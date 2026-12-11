@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.1] - 2026-12-11
+
+### Fixed
+
+1. GitHub Actions macOS 러너를 `macos-latest`로 전환해 macOS CI 및 릴리스 빌드를 정상화했습니다.
+2. Windows 환경의 `core.autocrlf` 설정에 영향받지 않도록 HTTP 패치 테스트의 저장소 줄바꿈 설정을 명시했습니다.
+
+### English
+
+1. Switched GitHub Actions macOS runners to `macos-latest` to restore macOS CI and release builds.
+2. Configured `core.autocrlf=false` in temporary HTTP patch test repositories to avoid CRLF mismatches on Windows.
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

@@ -160,6 +160,7 @@ fn validates_the_entire_patch_before_writing_any_file() {
     const SECOND: &str = "```diff\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-before\n+after\n```";
     let tmp = TempDir::new();
     tmp.git(&["init", "-q"]);
+    tmp.git(&["config", "core.autocrlf", "false"]);
     fs::write(tmp.0.join("one"), "old\n").unwrap();
     fs::write(tmp.0.join("two"), "before\n").unwrap();
     tmp.git(&["add", "."]);
@@ -192,6 +193,7 @@ fn validates_the_entire_patch_before_writing_any_file() {
 fn request_preparation_and_reply_processing_preserve_keys_and_patch_boundaries() {
     let tmp = TempDir::new();
     tmp.git(&["init", "-q"]);
+    tmp.git(&["config", "core.autocrlf", "false"]);
     fs::write(tmp.0.join("item"), "old\n").unwrap();
     let patch = "```diff\n--- a/item\n+++ b/item\n@@ -1 +1 @@\n-old\n+new\n```";
     let response = |patch: &str| json!({"choices":[{"message":{"content":patch}}]});
