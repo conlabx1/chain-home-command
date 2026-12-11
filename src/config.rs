@@ -38,7 +38,7 @@ pub struct RegisteredProject {
     pub worktree_names: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProtectedPathConfig {
     pub path: String,
@@ -398,15 +398,28 @@ pub(crate) fn load_from(
     dir: &Path,
     repo: Option<&Path>,
 ) -> io::Result<ChainHomeConfig> {
-    let mut files = vec![
-        (plugin.join("projects.json"), false),
-        (dir.join("config.toml"), false),
-        (dir.join("local.toml"), true),
-    ];
+    let mut settings = serde_json::to_value(ChainHomeConfig::default())?;
+    apply_layers(
+        &mut settings,
+        vec![
+            (plugin.join("projects.json"), false),
+            (dir.join("config.toml"), false),
+            (dir.join("local.toml"), true),
+        ],
+    )?;
+    let global_protected =
+        serde_json::from_value::<ChainHomeConfig>(settings.clone())?.protected_paths;
     if let Some(repo) = repo {
-        files.push((repo.join(".chain-home.toml"), false));
+        apply_layers(&mut settings, vec![(repo.join(".chain-home.toml"), false)])?;
     }
-    load_layers(files)
+    let mut cfg: ChainHomeConfig = serde_json::from_value(settings)?;
+    // 저장소 설정은 전역 보호 경로를 지우거나 약화할 수 없다
+    for entry in global_protected {
+        if !cfg.protected_paths.contains(&entry) {
+            cfg.protected_paths.push(entry);
+        }
+    }
+    Ok(cfg)
 }
 
 pub(crate) fn load_engine_config() -> io::Result<BTreeMap<String, EngineConfig>> {
@@ -420,6 +433,11 @@ pub(crate) fn load_engine_config() -> io::Result<BTreeMap<String, EngineConfig>>
 
 fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     let mut settings = serde_json::to_value(ChainHomeConfig::default())?;
+    apply_layers(&mut settings, files)?;
+    Ok(serde_json::from_value(settings)?)
+}
+
+fn apply_layers(settings: &mut Value, files: Vec<(PathBuf, bool)>) -> io::Result<()> {
     for (path, extend) in files {
         let data = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -449,11 +467,11 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
                 invalid(format!("invalid TOML at line {line}"))
             })?)?
         };
-        merge(&mut settings, layer, extend);
+        merge(settings, layer, extend);
         serde_json::from_value::<ChainHomeConfig>(settings.clone())
             .map_err(|_| invalid("invalid configuration field".into()))?;
     }
-    Ok(serde_json::from_value(settings)?)
+    Ok(())
 }
 
 pub fn load_config(repo: Option<&Path>) -> io::Result<ChainHomeConfig> {
@@ -548,6 +566,51 @@ args = ["read","more"]
         assert_eq!(cfg.engines["sample"].args, ["read", "more"]);
         assert_eq!(cfg.engines["sample"].options["timeout"], 12);
         assert_eq!(cfg.engines["sample"].command, "tool");
+    }
+
+    #[test]
+    fn repo_layer_cannot_remove_or_weaken_global_protected_paths() {
+        let tmp = TempDir::new();
+        let repo = TempDir::new();
+        fs::write(
+            tmp.0.join("config.toml"),
+            "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one']\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.0.join("local.toml"),
+            "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one','two']\n",
+        )
+        .unwrap();
+        let global = ProtectedPathConfig {
+            path: "area".into(),
+            allow_exceptions: strings(&["one", "two"]),
+        };
+        for (layer, expected) in [
+            ("protected_paths = []\n", vec![global.clone()]),
+            (
+                "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one','two','three']\n[[protected_paths]]\npath = 'extra'\n",
+                vec![
+                    ProtectedPathConfig {
+                        path: "area".into(),
+                        allow_exceptions: strings(&["one", "two", "three"]),
+                    },
+                    ProtectedPathConfig {
+                        path: "extra".into(),
+                        allow_exceptions: vec![],
+                    },
+                    global.clone(),
+                ],
+            ),
+        ] {
+            fs::write(repo.0.join(".chain-home.toml"), layer).unwrap();
+            let cfg = load_from(&tmp.0, &tmp.0, Some(&repo.0)).unwrap();
+            assert_eq!(cfg.protected_paths, expected, "{layer}");
+        }
+        assert_eq!(
+            load_from(&tmp.0, &tmp.0, None).unwrap().protected_paths,
+            [global]
+        );
     }
 
     #[test]

@@ -1,10 +1,10 @@
 # Chain Home Command
 
-가드 훅은 관리 대상 저장소에서 AI의 직접 수정을 막고 쓰기 작업을 워커에게 맡깁니다.
+기본 `lite` 모드는 모델이나 API 키 없이 `static-audit`으로 Git 변경분을 0토큰으로 검사하고, `check-automerge`로 조건부 자동 머지 가능 여부를 판정합니다.
+
+`full` 모드의 가드 훅은 관리 대상 저장소에서 AI의 직접 수정을 막고 쓰기 작업을 워커에게 맡깁니다.
 
 `run`은 워커를 실행하고 실제 파일 변경 여부와 실행 ID를 장부에 기록합니다.
-
-`static-audit`은 0토큰으로 Git 변경분을 검사하고, `check-automerge`는 자동 머지 가능 여부를 판정합니다.
 
 ```text
 요청 -> 문지기(PreToolUse) -> 워커(run) -> 0토큰 검사(static-audit) -> 보고
@@ -24,6 +24,13 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
 두 설치 스크립트는 기본으로 최신 릴리스를 받아 SHA-256을 확인합니다.
+
+`SHA256SUMS.txt`는 다운로드 무결성을 확인합니다. 빌드 출처 증명(provenance) 워크플로가 적용된 릴리스에서는 선택적으로 `gh attestation verify`로 GitHub Actions 빌드 출처를 검증할 수 있습니다. 아래 예시는 다운로드한 압축 파일(`.tar.gz` 또는 `.zip`)과 설치된 실행 파일을 각각 검증합니다.
+
+```sh
+gh attestation verify chain-home-<target>.tar.gz --repo conlabx1/chain-home-command
+gh attestation verify "$(command -v chain-home)" --repo conlabx1/chain-home-command
+```
 
 ## 상황별 30초 시작
 
@@ -95,7 +102,7 @@ jobs:
 
 | 명령 | 언제 사용하나요? |
 | --- | --- |
-| `init` | 저장소를 준비합니다. `--target-dir`로 경로를, `--host`로 도구를 선택합니다. 기본 호스트는 `all`입니다. `--dry-run`으로 변경을 미리 봅니다. |
+| `init` | 저장소를 준비합니다. `--target-dir`로 경로를, `--host`로 도구를 선택합니다. 기본 호스트는 `all`입니다. `--dry-run`으로 변경을 미리 봅니다. `--no-scaffold`는 `docs/verification/` 템플릿 생성을 건너뛰고, `--opt-in`은 새 `config.toml`을 자동 감지가 꺼진 상태로 만듭니다. |
 | `static-audit [PATH]` | 커밋 전 변경분을 검사합니다. `--json`은 파일, 줄 번호와 위반 규칙을 출력합니다. |
 | `check-automerge [PATH]` | 자동 머지 대상인지, 수동 검토가 필요하면 그 이유가 무엇인지 확인합니다. 별칭은 `automerge`입니다. |
 | `run` | `--engine`, `--mode`, `--workdir`와 `--prompt` 또는 `--prompt-file`을 지정해 워커를 실행합니다. |

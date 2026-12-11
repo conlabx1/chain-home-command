@@ -1,10 +1,10 @@
 # Chain Home Command
 
-Guard hooks block direct AI edits in managed repositories and route writes through a worker.
+The default `lite` mode checks Git diffs locally with zero model tokens (`static-audit`) and evaluates conditional merge eligibility (`check-automerge`), without requiring any model or API key.
 
-`run` starts the worker and records its run ID and whether any files changed.
+In `full` mode, guard hooks block direct AI edits in managed repositories and route write tasks through a worker.
 
-`static-audit` checks the Git diff locally with zero model tokens. `check-automerge` tells you whether the change qualifies for automatic merging.
+`run` executes the worker and records its run ID and actual file changes in the ledger.
 
 ```text
 Request -> Guard (PreToolUse) -> Worker (run) -> Zero-token check (static-audit) -> Report
@@ -24,6 +24,13 @@ Install Git, then choose how to install the single `chain-home` executable.
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
 Both installer scripts download the latest release by default and verify its SHA-256.
+
+`SHA256SUMS.txt` checks download integrity. For releases built with the provenance-enabled workflow, you can optionally verify GitHub Actions build provenance with `gh attestation verify` against either a downloaded archive (`.tar.gz` or `.zip`) or the installed binary:
+
+```sh
+gh attestation verify chain-home-<target>.tar.gz --repo conlabx1/chain-home-command
+gh attestation verify "$(command -v chain-home)" --repo conlabx1/chain-home-command
+```
 
 ## 30-second recipes
 
@@ -95,7 +102,7 @@ jobs:
 
 | Command | When to use it |
 | --- | --- |
-| `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. |
+| `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. `--no-scaffold` skips the `docs/verification/` templates, and `--opt-in` creates a new `config.toml` with auto detection disabled. |
 | `static-audit [PATH]` | Check a diff before committing. `--json` reports the file, line, and rule for each finding. |
 | `check-automerge [PATH]` | Check merge eligibility and see why a change needs manual review. Alias: `automerge`. |
 | `run` | Start a worker with `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |

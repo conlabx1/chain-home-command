@@ -323,13 +323,6 @@ pub fn issue_leaf_token(dir: &Path, id: &str, mode: &str) -> io::Result<String> 
             ..Default::default()
         };
         atomic_json(&path, &value)?;
-        if let Err(e) = atomic_json(
-            &legacy,
-            &serde_json::json!({"runId":id,"mode":mode,"token":token,"createdAt":Utc::now().to_rfc3339()}),
-        ) {
-            remove_if_present(&path)?;
-            return Err(e);
-        }
         Ok(token)
     })
 }
@@ -513,6 +506,7 @@ mod tests {
         let read = issue_leaf_token(&tmp.0, "run", "readonly").unwrap();
         assert!(!verify(&tmp.0, "run", &read));
         let write = issue_leaf_token(&tmp.0, "run", "write").unwrap();
+        assert!(!tmp.0.join("active_workers").exists());
         assert!(verify(&tmp.0, "run", &write));
         assert!(!verify(&tmp.0, "run", &read));
         assert!(!verify(&tmp.0, "../run", &write));

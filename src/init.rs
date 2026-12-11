@@ -54,6 +54,18 @@ const PLUGIN: [(&str, &str); 7] = [
     ),
 ];
 
+#[cfg(windows)]
+fn antigravity_hooks(raw: &str) -> String {
+    raw.replace(
+        r#""./bin/chain-home hook "#,
+        r#"".\\bin\\chain-home.exe hook "#,
+    )
+}
+#[cfg(not(windows))]
+fn antigravity_hooks(raw: &str) -> String {
+    raw.to_owned()
+}
+
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Mode {
     Full,
@@ -251,6 +263,14 @@ fn agents_section(existing: Option<Vec<u8>>, dry: bool) -> io::Result<String> {
     Ok(text)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InitOptions {
+    pub force: bool,
+    pub dry: bool,
+    pub no_scaffold: bool,
+    pub opt_in: bool,
+}
+
 pub struct Layout {
     pub home: PathBuf,
     pub config: PathBuf,
@@ -273,6 +293,26 @@ impl Layout {
         force: bool,
         dry: bool,
     ) -> io::Result<()> {
+        self.init_with_options(
+            mode,
+            host,
+            target,
+            InitOptions {
+                force,
+                dry,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn init_with_options(
+        &self,
+        mode: Mode,
+        host: TargetHost,
+        target: &Path,
+        options: InitOptions,
+    ) -> io::Result<()> {
+        let InitOptions { force, dry, .. } = options;
         let selected = |h| host == TargetHost::All || host == h;
         let full = mode == Mode::Full;
         let settings = self.home.join(".claude/settings.json");
@@ -289,12 +329,18 @@ impl Layout {
             .transpose()?;
         install(
             &self.config.join("config.toml"),
-            b"[auto_detect]\nenabled = true\n",
+            if options.opt_in {
+                b"[auto_detect]\nenabled = false\n".as_slice()
+            } else {
+                b"[auto_detect]\nenabled = true\n"
+            },
             false,
             dry,
             false,
         )?;
-        scaffold(target, force, dry)?;
+        if !options.no_scaffold {
+            scaffold(target, force, dry)?;
+        }
         for (h, dir) in [
             (TargetHost::Claude, ".claude/skills"),
             (TargetHost::Codex, ".agents/skills"),
@@ -333,6 +379,11 @@ impl Layout {
         if full && selected(TargetHost::Antigravity) {
             let dir = self.home.join(".gemini/config/plugins/chain-home");
             for (name, data) in PLUGIN {
+                let data = if name == "hooks.json" {
+                    antigravity_hooks(data)
+                } else {
+                    data.to_owned()
+                };
                 install(&dir.join(name), data.as_bytes(), force, dry, false)?;
             }
             let bin = dir
@@ -426,6 +477,11 @@ mod tests {
         let first = fs::read(&settings).unwrap();
         let manifest = home.join(".gemini/config/plugins/chain-home");
         for (name, expected) in PLUGIN {
+            let expected = if name == "hooks.json" {
+                antigravity_hooks(expected)
+            } else {
+                expected.to_owned()
+            };
             assert_eq!(fs::read_to_string(manifest.join(name)).unwrap(), expected);
         }
         let v: Value = serde_json::from_slice(&first).unwrap();
@@ -437,5 +493,93 @@ mod tests {
         assert_eq!(fs::read(&settings).unwrap(), first);
         assert_eq!(fs::read_to_string(agents).unwrap(), before);
         assert!(before.starts_with("before\n") && before.ends_with("after\n"));
+    }
+
+    #[test]
+    fn init_options_skip_scaffold_and_opt_in_without_changing_defaults() {
+        let tmp = TempDir::new();
+        let exe = tmp.0.join("binary");
+        fs::write(&exe, "binary").unwrap();
+        let layout = |name: &str| Layout {
+            config: tmp.0.join(name).join(".config/chain-home"),
+            home: tmp.0.join(name),
+            executable: exe.clone(),
+        };
+        let config =
+            |layout: &Layout| fs::read_to_string(layout.config.join("config.toml")).unwrap();
+
+        let defaults = layout("defaults");
+        let repo = tmp.0.join("default-repo");
+        defaults
+            .init(Mode::Lite, TargetHost::Claude, &repo, false, false)
+            .unwrap();
+        assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
+        assert!(repo.join("docs/verification/README.md").is_file());
+
+        let custom = layout("custom");
+        let repo = tmp.0.join("custom-repo");
+        let options = InitOptions {
+            no_scaffold: true,
+            opt_in: true,
+            ..Default::default()
+        };
+        custom
+            .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
+            .unwrap();
+        assert_eq!(config(&custom), "[auto_detect]\nenabled = false\n");
+        assert!(!repo.join("docs").exists());
+        assert!(custom
+            .home
+            .join(".claude/skills/orchestrate/SKILL.md")
+            .is_file());
+
+        defaults
+            .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
+            .unwrap();
+        assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
+        assert!(!repo.join("docs").exists());
+    }
+
+    #[test]
+    fn installed_antigravity_hooks_are_valid_json_with_platform_commands() {
+        let tmp = TempDir::new();
+        let home = tmp.0.join("home");
+        let exe = tmp.0.join("binary");
+        fs::write(&exe, "binary").unwrap();
+        let layout = Layout {
+            config: home.join(".config/chain-home"),
+            home: home.clone(),
+            executable: exe,
+        };
+        layout
+            .init(
+                Mode::Full,
+                TargetHost::Antigravity,
+                &tmp.0.join("repo"),
+                false,
+                false,
+            )
+            .unwrap();
+        let text =
+            fs::read_to_string(home.join(".gemini/config/plugins/chain-home/hooks.json")).unwrap();
+        let hooks = serde_json::from_str::<Value>(&text).unwrap();
+        let guard = &hooks["chain-home-guard"];
+        let prefix = if cfg!(windows) {
+            r".\bin\chain-home.exe hook "
+        } else {
+            "./bin/chain-home hook "
+        };
+        for (event, pointer) in [
+            ("SessionStart", "/0/command"),
+            ("PreInvocation", "/0/command"),
+            ("PreToolUse", "/0/hooks/0/command"),
+            ("PostToolUse", "/0/hooks/0/command"),
+            ("Stop", "/0/command"),
+        ] {
+            assert_eq!(
+                guard[event].pointer(pointer).and_then(Value::as_str),
+                Some(format!("{prefix}{event}").as_str())
+            );
+        }
     }
 }

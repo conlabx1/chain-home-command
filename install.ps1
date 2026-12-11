@@ -42,7 +42,18 @@ try {
     $entries = @(Select-String -LiteralPath $manifest -Pattern $pattern -CaseSensitive)
     if ($entries.Count -ne 1) { throw "Expected one SHA-256 entry for $asset." }
     $expected = $entries[0].Matches[0].Groups[1].Value
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($zip)
+        try {
+            $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+    if ($actual -ine $expected) {
         throw "SHA-256 mismatch for $asset."
     }
 

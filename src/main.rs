@@ -71,6 +71,10 @@ enum Commands {
         force: bool,
         #[arg(long, help = "설치 예정 경로와 설정 병합 내용 미리 보기")]
         dry_run: bool,
+        #[arg(long, help = "docs/verification/ 검증 템플릿 생성 생략")]
+        no_scaffold: bool,
+        #[arg(long, help = "새 config.toml의 자동 감지를 끈 상태로 시작")]
+        opt_in: bool,
     },
     #[command(hide = true, about = "호스트 훅 이벤트 처리(내부 연결용)")]
     Hook {
@@ -271,7 +275,19 @@ fn run() -> io::Result<i32> {
             target_dir,
             force,
             dry_run,
-        } => Layout::current()?.init(mode, host, &target_dir, force, dry_run)?,
+            no_scaffold,
+            opt_in,
+        } => Layout::current()?.init_with_options(
+            mode,
+            host,
+            &target_dir,
+            init::InitOptions {
+                force,
+                dry: dry_run,
+                no_scaffold,
+                opt_in,
+            },
+        )?,
         Commands::Scaffold {
             dir,
             force,
