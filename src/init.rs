@@ -1,4 +1,8 @@
-use crate::{config::config_dir_path, paths::home_dir};
+use crate::{
+    classifier::classify_path,
+    config::{config_dir_path, load_from},
+    paths::{find_git_root, home_dir},
+};
 use clap::ValueEnum;
 use serde_json::{json, Value};
 use std::{
@@ -77,15 +81,15 @@ fn install(
     replace: bool,
     dry: bool,
     executable: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if let Some(existing) = read(path)? {
         if !replace || existing == content {
-            return Ok(());
+            return Ok(false);
         }
     }
     println!("{} {}", if dry { "예정" } else { "설치" }, path.display());
     if dry {
-        return Ok(());
+        return Ok(true);
     }
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
@@ -119,7 +123,7 @@ fn install(
     if temp.exists() {
         fs::remove_file(temp)?;
     }
-    result
+    result.map(|()| true)
 }
 
 pub fn scaffold(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
@@ -147,6 +151,19 @@ fn command_path(path: &Path) -> String {
     }
 }
 
+fn claude_hooks(executable: &Path) -> impl Iterator<Item = (&'static str, String)> {
+    let bin = command_path(executable);
+    [
+        ("SessionStart", "SessionStart"),
+        ("UserPromptSubmit", "PreInvocation"),
+        ("PreToolUse", "PreToolUse"),
+        ("PostToolUse", "PostToolUse"),
+        ("Stop", "Stop"),
+    ]
+    .into_iter()
+    .map(move |(name, event)| (name, format!("{bin} hook {event} --host claude")))
+}
+
 fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Claude hook settings");
     let mut settings: Value = match existing {
@@ -160,14 +177,7 @@ fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<V
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(invalid)?;
-    for (name, event) in [
-        ("SessionStart", "SessionStart"),
-        ("UserPromptSubmit", "PreInvocation"),
-        ("PreToolUse", "PreToolUse"),
-        ("PostToolUse", "PostToolUse"),
-        ("Stop", "Stop"),
-    ] {
-        let cmd = format!("{} hook {event} --host claude", command_path(executable));
+    for (name, cmd) in claude_hooks(executable) {
         let groups = hooks
             .entry(name)
             .or_insert_with(|| json!([]))
@@ -196,7 +206,7 @@ fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<V
     Ok(data)
 }
 
-fn agents_section(existing: Option<Vec<u8>>) -> io::Result<String> {
+fn agents_section(existing: Option<Vec<u8>>, dry: bool) -> io::Result<String> {
     const BEGIN: &str = "<!-- CHAIN-HOME-START -->";
     const END: &str = "<!-- CHAIN-HOME-END -->";
     let mut text = String::from_utf8(existing.unwrap_or_default()).map_err(io::Error::other)?;
@@ -206,20 +216,32 @@ fn agents_section(existing: Option<Vec<u8>>) -> io::Result<String> {
             .map_or(RULE, |(_, body)| body)
             .trim()
     );
-    match (text.find(BEGIN), text.find(END)) {
+    let action = match (text.find(BEGIN), text.find(END)) {
         (None, None) => {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str(&section);
             text.push('\n');
+            "추가"
         }
         (Some(i), Some(j))
             if j > i && text.matches(BEGIN).count() == 1 && text.matches(END).count() == 1 =>
         {
-            text.replace_range(i..j + END.len(), &section)
+            let range = i..j + END.len();
+            if text[range.clone()] == section {
+                return Ok(text);
+            }
+            text.replace_range(range, &section);
+            "갱신"
         }
         _ => return Err(io::Error::other("invalid Chain Home section in AGENTS.md")),
+    };
+    if dry {
+        println!("AGENTS.md 규칙 블록 {action} 예정");
+        for line in section.lines().take(3) {
+            println!("{line}");
+        }
     }
     Ok(text)
 }
@@ -258,7 +280,7 @@ impl Layout {
             .then(|| claude_settings(read(&settings)?, &claude_bin))
             .transpose()?;
         let agents_data = (full && selected(TargetHost::Codex))
-            .then(|| agents_section(read(&agents)?))
+            .then(|| agents_section(read(&agents)?, dry))
             .transpose()?;
         install(
             &self.config.join("config.toml"),
@@ -285,9 +307,15 @@ impl Layout {
         }
         if let Some(data) = settings_data {
             install(&claude_bin, &fs::read(&self.executable)?, force, dry, true)?;
-            install(&settings, &data, true, dry, false)?;
+            if install(&settings, &data, true, dry, false)? && dry {
+                println!("Claude 설정 병합 미리 보기");
+                for (name, cmd) in claude_hooks(&claude_bin) {
+                    println!("  {name}: {cmd}");
+                }
+                println!("기존 ~/.claude/settings.json 사용자 설정은 보존됩니다.");
+            }
         }
-        if let Some(data) = agents_data {
+        if let Some(data) = &agents_data {
             install(
                 &target.join(".chain-home.toml"),
                 b"[auto_detect]\nmarker_files = ['.chain-home', '.chain-home.toml']\n",
@@ -306,6 +334,19 @@ impl Layout {
                 .join("bin")
                 .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
             install(&bin, &fs::read(&self.executable)?, force, dry, true)?;
+        }
+        if full && agents_data.is_none() {
+            if let Some(root) = find_git_root(target) {
+                let plugin = self.home.join(".gemini/config/plugins/chain-home");
+                let cfg = load_from(&plugin, &self.config, Some(&root))?;
+                let classification = classify_path(&target.to_string_lossy(), None, &cfg, false);
+                if !classification.enforced && !classification.exempt {
+                    println!(
+                        "안내: 이 저장소는 Git 추적 파일이 {}개 미만이라 자동 감지 대상이 아닙니다. 여기서도 훅을 켜려면 저장소 루트에 .chain-home 빈 파일을 만드세요 (예: touch .chain-home).",
+                        cfg.auto_detect.min_git_tracked_files
+                    );
+                }
+            }
         }
         Ok(())
     }

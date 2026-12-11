@@ -84,30 +84,47 @@ fn content(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn diff_base(root: &Path, base: Option<&str>) -> io::Result<Vec<u8>> {
-    let rev = format!("{}^{{tree}}", base.unwrap_or("HEAD"));
-    let args = [
-        "rev-parse".as_ref(),
-        "--verify".as_ref(),
-        "--end-of-options".as_ref(),
-        rev.as_ref(),
-    ];
-    let out = git(root, &args)?;
-    if out.status.success() {
-        return Ok(out.stdout);
+fn diff_base(root: &Path, base: Option<&str>) -> io::Result<String> {
+    let oid = |args: &[&OsStr]| {
+        let bytes = checked(root, args)?;
+        let value = std::str::from_utf8(&bytes)
+            .map_err(|e| invalid(e.to_string()))?
+            .trim();
+        if value.is_empty() {
+            return Err(invalid("git returned an empty object ID"));
+        }
+        Ok(value.to_owned())
+    };
+    let verify = |rev: &str, kind: &str| {
+        oid(&[
+            "rev-parse".as_ref(),
+            "--verify".as_ref(),
+            "--end-of-options".as_ref(),
+            format!("{rev}^{{{kind}}}").as_ref(),
+        ])
+    };
+    let merge_base = |left: &str, right: &str| {
+        let left = verify(left, "commit")?;
+        let right = verify(right, "commit")?;
+        oid(&[
+            "merge-base".as_ref(),
+            "--".as_ref(),
+            left.as_ref(),
+            right.as_ref(),
+        ])
+    };
+    let Some(raw) = base else {
+        return verify("HEAD", "tree")
+            .or_else(|_| oid(&["hash-object", "-t", "tree", "--stdin"].map(OsStr::new)));
+    };
+    if let Some((left, right)) = raw.split_once("...") {
+        return merge_base(
+            if left.is_empty() { "HEAD" } else { left },
+            if right.is_empty() { "HEAD" } else { right },
+        );
     }
-    if base.is_some() {
-        return Err(invalid(String::from_utf8_lossy(&out.stderr)));
-    }
-    checked(
-        root,
-        &[
-            "hash-object".as_ref(),
-            "-t".as_ref(),
-            "tree".as_ref(),
-            "--stdin".as_ref(),
-        ],
-    )
+    let tree = verify(raw, "tree")?;
+    Ok(merge_base(raw, "HEAD").unwrap_or(tree))
 }
 
 fn added_ranges(patch: &[u8]) -> io::Result<(BTreeSet<usize>, usize)> {
@@ -139,10 +156,7 @@ fn added_ranges(patch: &[u8]) -> io::Result<(BTreeSet<usize>, usize)> {
 pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Change>> {
     let root = checked(dir, &["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
     let root = os_path(root.strip_suffix(b"\n").unwrap_or(&root))?;
-    let base_bytes = diff_base(&root, options.base_ref.as_deref())?;
-    let base = std::str::from_utf8(&base_bytes)
-        .map_err(|e| invalid(e.to_string()))?
-        .trim();
+    let base = diff_base(&root, options.base_ref.as_deref())?;
     let mut common: Vec<&OsStr> = [
         "diff",
         "--no-ext-diff",
@@ -215,7 +229,7 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
             removed,
         });
     }
-    {
+    if !options.cached {
         let untracked = checked(
             &root,
             &[
@@ -556,22 +570,87 @@ mod tests {
         .unwrap();
         fs::write(tmp.0.join("extra.md"), "plain").unwrap();
         let cfg = StaticAuditConfig::default();
-        let cached = evaluate_static_audit(
-            &tmp.0,
-            &DiffOptions {
-                cached: true,
-                ..Default::default()
-            },
-            &cfg,
-        )
-        .unwrap();
+        let staged = DiffOptions {
+            cached: true,
+            ..Default::default()
+        };
+        let cached = || evaluate_static_audit(&tmp.0, &staged, &cfg).unwrap();
+        assert!(cached().findings.is_empty());
+        tmp.git(&["add", "extra.md"]);
+        let cached = cached();
         assert_eq!(cached.findings.len(), 1);
         assert_eq!(cached.findings[0].path, "extra.md");
         assert_eq!(cached.findings[0].rule, "new_md");
         let result = evaluate_static_audit(&tmp.0, &Default::default(), &cfg).unwrap();
         assert_eq!(result.findings.len(), 2);
+        assert_eq!(result.findings[0].path, "doc.md");
+        assert_eq!(result.findings[0].rule, "forbidden_style");
         assert_eq!(result.findings[0].line, Some(1));
         assert_eq!(result.findings[1].rule, "new_md");
+    }
+
+    #[test]
+    fn diverged_branches_only_report_findings_since_the_merge_base() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q", "-b", "main"]);
+        tmp.git(&["config", "user.name", "Test"]);
+        tmp.git(&["config", "user.email", "test@example.invalid"]);
+        fs::write(tmp.0.join("existing.md"), "shared\n").unwrap();
+        tmp.git(&["add", "existing.md"]);
+        tmp.git(&["commit", "-qm", "shared base"]);
+        tmp.git(&["branch", "feature"]);
+        tmp.git(&["rm", "existing.md"]);
+        tmp.git(&["commit", "-qm", "remove document on main"]);
+        tmp.git(&["checkout", "-q", "feature"]);
+        fs::write(tmp.0.join("clean.txt"), "clean\n").unwrap();
+        tmp.git(&["add", "clean.txt"]);
+        tmp.git(&["commit", "-qm", "clean change"]);
+        fs::write(tmp.0.join("feature.md"), "new\n").unwrap();
+        tmp.git(&["add", "feature.md"]);
+        tmp.git(&["commit", "-qm", "add feature document"]);
+
+        let audit = |base: &str| {
+            evaluate_static_audit(
+                &tmp.0,
+                &DiffOptions {
+                    base_ref: Some(base.into()),
+                    cached: false,
+                },
+                &Default::default(),
+            )
+            .unwrap()
+            .findings
+        };
+        for base in ["main", "main...HEAD", "main...", "...main"] {
+            let findings = audit(base);
+            assert_eq!(findings.len(), 1, "{base}: {findings:?}");
+            assert_eq!(findings[0].rule, "new_md");
+            assert_eq!(findings[0].path, "feature.md");
+        }
+        let tree_findings = audit("main^{tree}");
+        assert_eq!(tree_findings.len(), 2);
+        assert!(tree_findings.iter().any(|f| f.path == "existing.md"));
+        assert!(audit("...").is_empty());
+    }
+
+    #[test]
+    fn missing_base_refs_return_an_error() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        tmp.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ]);
+        for base in ["missing", "missing...HEAD", "HEAD...missing"] {
+            let error = diff_base(&tmp.0, Some(base)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{base}");
+        }
     }
 
     #[test]

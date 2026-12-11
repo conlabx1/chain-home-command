@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.1.0] - 2026-12-11
+
+### Added
+
+1. 전체 설치를 미리 보면 Claude 훅 5개의 실행 명령과 Codex가 AGENTS.md에 추가하거나 갱신할 규칙 블록이 표시됩니다.
+2. 자동 감지 기준에 못 미치는 저장소에서 전체 설치를 실행하면 가드를 켜는 마커 파일을 안내합니다.
+
+### Changed
+
+1. `chain-home init`의 기본 모드는 `lite`입니다. 루트 도움말에는 일상 명령의 한국어 설명과 시작 예시를 표시합니다. 내부 훅과 장부 명령은 직접 호출할 수 있습니다.
+2. 한국어와 영어 README에 호스트별 설치, 커밋 전 검사, PR 검사 예시를 추가했습니다.
+
+### Fixed
+
+1. `static-audit --cached`가 스테이징된 변경분만 검사합니다. 새 파일은 스테이징한 뒤 검사 대상에 포함됩니다.
+2. `--base`가 대상 브랜치와 HEAD의 공통 조상을 찾아 PR 분기 뒤 대상 브랜치에서만 생긴 변경을 제외합니다. `A...B`로 두 기준점을 지정할 수 있습니다.
+
+### English
+
+1. Full installation previews show the five Claude hook commands and the Codex rules block to add or update. Small unmanaged repositories get a marker hint.
+2. `init` defaults to `lite`. Top-level help shows everyday commands and quick-start examples. Both READMEs include host setup, pre-commit and PR checks.
+3. Cached audits read only staged changes. Branch comparisons use the merge base, with support for explicit `A...B` input.
+
 ## [1.0.2] - 2026-12-11
 
 ### Fixed

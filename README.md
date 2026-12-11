@@ -1,85 +1,129 @@
 # Chain Home Command
 
-`chain-home`은 단일 Rust 바이너리로 동작하는 멀티 모델 오케스트레이션 가드입니다. `run`으로 CLI 또는 HTTP API 워커에게 일을 맡기고, `static-audit`으로 모델 호출 없이 Git 변경분을 검사합니다. `check-automerge`는 변경을 자동 머지해도 되는지 판정합니다. `scaffold`는 프로젝트에서 검증 근거를 기록할 표준 템플릿 4종을 만듭니다.
+가드 훅은 관리 대상 저장소에서 AI의 직접 수정을 막고 쓰기 작업을 워커에게 맡깁니다.
+
+`run`은 워커를 실행하고 실제 파일 변경 여부와 실행 ID를 장부에 기록합니다.
+
+`static-audit`은 0토큰으로 Git 변경분을 검사하고, `check-automerge`는 자동 머지 가능 여부를 판정합니다.
+
+```text
+요청 -> 문지기(PreToolUse) -> 워커(run) -> 0토큰 검사(static-audit) -> 보고
+```
 
 [English documentation](README.en.md)
 
-## 빠른 시작
+## 설치
 
-Git을 준비하고 다음 방법 중 하나로 설치합니다.
+Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하나를 설치하세요.
 
-1. macOS 또는 GNU/Linux에서는 이 저장소를 내려받아 `bash install.sh`를 실행합니다. 최신 릴리스의 SHA-256을 확인한 후 `$HOME/.local/bin`에 설치합니다. 이 디렉터리를 셸의 `PATH`에 추가합니다. 버전과 설치 디렉터리를 지정하려면 `bash install.sh --version 1.0.0 --prefix "$HOME/bin"`을 사용합니다. 기본 디렉터리는 `CHAIN_HOME_INSTALL_DIR`로 바꿀 수 있습니다.
-2. Windows x64에서는 저장소 루트의 PowerShell에서 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 1.0.0`을 사용합니다. 설치기는 ZIP의 SHA-256을 확인한 후 실행 파일을 `$env:LOCALAPPDATA\ChainHome\bin`에 설치하고 현재 세션 및 사용자 `PATH`에 추가합니다.
-3. Rust를 사용한다면 `cargo install --git https://github.com/conlabx1/chain-home-command`로 소스에서 빌드합니다.
-4. 직접 설치하려면 운영체제와 CPU에 맞는 압축 파일과 `SHA256SUMS.txt`를 함께 받습니다. 해당 파일의 SHA-256이 목록과 일치하는지 확인한 후 실행 파일을 풀어 `PATH`에 있는 디렉터리에 둡니다. macOS와 GNU/Linux는 x86_64 및 arm64용 tar.gz, Windows는 x64용 ZIP을 사용합니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)
-
-작업할 Git 저장소에서 가드 적용 방식을 선택합니다.
-
-1. 독립 CLI로 시작하려면 `lite`를 사용합니다. 기본 설정, 호스트용 오케스트레이션 스킬, 검증 템플릿을 설치합니다. 훅은 설치하지 않습니다.
-
-   ```sh
-   chain-home --self-test
-   chain-home init --mode lite
-   chain-home static-audit .
-   ```
-
-2. 호스트에 가드를 연결하려면 `chain-home init --mode full --host <claude|antigravity|codex|all>`에서 사용할 호스트 하나를 선택합니다. `--host` 기본값은 `all`입니다. 다음은 Claude 설정 변경을 미리 확인하고 적용하는 예입니다.
-
-   ```sh
-   chain-home init --mode full --host claude --dry-run
-   chain-home init --mode full --host claude
-   chain-home check .
-   ```
-
-Claude는 사용자 훅 설정을 병합하고 Antigravity는 훅이 포함된 플러그인을 설치합니다. 두 호스트는 강제 대상에서 워커 실행, 쓰기, 종료 전 감사 근거를 검사합니다. Codex는 저장소의 `AGENTS.md`와 `.chain-home.toml`에 규칙을 설치합니다. `check .`에서 분류 이유를 확인할 수 있습니다. 자동 감지 기본값은 Git 추적 파일 30개이고, `.chain-home` 마커로 더 작은 저장소도 선택할 수 있습니다.
-
-## 명령 참조
-
-| 명령 | 용도 |
+| 환경 | 설치 방법 |
 | --- | --- |
-| `init --mode lite` 또는 `init --mode full` | 설정, 스킬, 템플릿과 선택한 호스트 연동을 설치합니다. 대상 저장소는 `--target-dir`로 지정합니다. |
-| `scaffold [DIR]` | `DIR/docs/verification/`에 템플릿과 안내서를 생성합니다. `--dry-run`은 미리보기, `--force`는 기존 템플릿 교체입니다. |
-| `run --engine ENGINE --mode MODE --workdir DIR` | `--prompt TEXT` 또는 `--prompt-file FILE`로 워커를 실행하고 변경 판정과 실행 ID를 출력합니다. |
-| `hook EVENT [--host HOST]` | 표준 입력으로 호스트 이벤트 JSON을 받습니다. 호스트 값은 `auto`, `claude`, `antigravity`입니다. |
-| `static-audit [PATH]` | Git 변경분에서 활성 규칙 위반을 찾습니다. `--json`은 파일, 행, 규칙을 반환합니다. |
-| `check-automerge [PATH]` | 같은 변경분의 자동 머지 적격 여부와 수동 검토 사유를 출력합니다. |
-| `status [--limit N] [--json]` | 장부 전체의 워커 및 훅 통계와 최근 이벤트를 조회합니다. |
-| `check [PATH] [--json]` | 해당 경로의 강제 적용 여부, 프로젝트 분류와 근거를 확인합니다. |
-| `engines [--json]` | 엔진별 종류, 가용 여부, 별칭, 폴백을 확인합니다. |
-| `record-worker --run-id ID --event worker_start` | 외부 실행의 시작을 기록합니다. 종료 시 `--event worker_run --change-verdict VERDICT`로 결과를 기록합니다. |
-| `leaf-token issue --run-id ID --mode write` | 하위 워커 토큰을 발급합니다. 실행이 끝나면 `leaf-token revoke --run-id ID`로 회수합니다. |
-| `resolve-path PATH` | 홈 디렉터리, 상대 경로와 기존 심볼릭 링크를 해석합니다. |
-| `--self-test` | 임시 저장소에서 분류, 훅, 정적 감사, 머지 게이트, 초기화와 장부를 검사합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 1.1.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 1.1.0`을 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| Rust | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
+| 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
-`scaffold`의 4종은 기능과 근거를 연결하는 `feature-map.template.md`, 검증 명령의 입출력을 정하는 `verify-cli.contract.md`, 린트 적용 범위를 기록하는 `lint-boundary.checklist.md`, 상태 전이와 TLA+ 모델을 작성하는 `statechart-and-tla.template.md`입니다. [템플릿 안내서](templates/verification-standard/README.md)
+두 설치 스크립트는 기본으로 최신 릴리스를 받아 SHA-256을 확인합니다.
 
-## 워커 실행과 HTTP API
+## 상황별 30초 시작
 
-CLI 엔진은 설치된 `codex`, `claude`, `gemini`, `agy`를 호출합니다. `auto`는 사용 가능한 CLI를 먼저 선택하고, 읽기 전용 모드에서 HTTP 엔진도 탐색합니다. HTTP 쓰기 작업은 엔진을 직접 지정하고 `--apply-patch`를 추가합니다.
+작업할 Git 저장소의 루트에서 시작하세요.
+
+### A. 0토큰 검사만 사용
 
 ```sh
-chain-home engines
-chain-home run --engine auto --mode readonly --workdir . --prompt "현재 변경분을 검토하세요."
-chain-home run --engine openai-api --mode readonly --workdir . --prompt-file CHANGELOG.md
-chain-home status --limit 5
+chain-home init
+chain-home static-audit .
 ```
 
-HTTP 엔진은 프롬프트 내용을 공급자에게 직접 보냅니다. 코드 검토를 맡길 때는 검토할 코드나 diff를 프롬프트 파일에 넣습니다. `openai-api`는 `OPENAI_API_KEY`, `anthropic-api`는 `ANTHROPIC_API_KEY`, `gemini-api`는 `GEMINI_API_KEY`를 사용합니다. 모델은 `--model`로 지정할 수 있습니다. HTTP 쓰기 모드는 응답의 unified diff를 `git apply --check`로 검증한 뒤 적용합니다.
+기본 모드 `lite`는 설정, 호스트별 스킬, 검증 템플릿을 설치합니다. 모델이나 API 키 없이 검사할 수 있습니다.
 
-## 설정
+### B. Claude Code에 가드 훅 연결
 
-가드 설정은 기본값, 선택적 플러그인 `projects.json`, `~/.config/chain-home/config.toml`, 같은 디렉터리의 `local.toml`, 저장소 루트의 `.chain-home.toml` 순서로 읽습니다. 뒤쪽 파일이 앞쪽 값을 재정의합니다. `local.toml`은 프로젝트 목록과 규칙을 확장할 수 있습니다. 엔진 정의와 자격 증명 명령은 사용자 설정인 `config.toml`과 `local.toml`에서만 읽습니다. 설정 디렉터리는 `CHAIN_HOME_CONFIG_DIR` 또는 `XDG_CONFIG_HOME`으로 바꿀 수 있습니다.
+```sh
+chain-home init --mode full --host claude --dry-run
+chain-home init --mode full --host claude
+chain-home check .
+```
 
-다음은 사용자 `config.toml` 예시입니다. 사용자 정의 CLI는 `pass`에 키 한 줄을 저장한 환경을 가정합니다.
+첫 명령은 설치 예정 경로와 병합할 훅 명령을 보여줍니다. 두 번째 명령은 기존 사용자 설정을 보존하며 훅을 연결합니다. 기본 자동 감지 기준은 Git 추적 파일 30개입니다. 작은 저장소도 관리하려면 루트에서 `touch .chain-home`을 실행하세요. `check .`에서 적용 여부와 이유를 확인할 수 있습니다.
+
+### C. Antigravity 플러그인 연결
+
+```sh
+chain-home init --mode full --host antigravity
+chain-home check .
+```
+
+플러그인과 훅이 설치됩니다. Claude와 Antigravity는 관리 대상에서 쓰기 작업과 워커 호출을 확인하고, 종료 전에 감사 근거를 확인합니다.
+
+### D. Codex 규칙, 커밋 전 검사, PR 검사 연결
+
+```sh
+chain-home init --mode full --host codex
+```
+
+Codex는 `AGENTS.md`에 규칙 블록을 병합하고 `.chain-home.toml`을 설치합니다. 커밋할 변경분을 검사하려면 `.git/hooks/pre-commit`에 다음 내용을 저장하고 `chmod +x .git/hooks/pre-commit`을 실행하세요. 기존 훅이 있다면 그 안에 `chain-home static-audit --cached || exit $?`를 추가하세요.
+
+```sh
+#!/bin/sh
+exec chain-home static-audit --cached
+```
+
+`main` 대상 PR을 검사하는 GitHub Actions 예시입니다. PR의 HEAD와 대상 브랜치 이력을 모두 받아 공통 조상 이후의 변경분을 검사합니다.
+
+```yaml
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: cargo install --locked --git https://github.com/conlabx1/chain-home-command
+      - run: chain-home static-audit --base origin/main
+```
+
+## 일상 명령
+
+| 명령 | 언제 사용하나요? |
+| --- | --- |
+| `init` | 저장소를 준비합니다. `--target-dir`로 경로를, `--host`로 도구를 선택합니다. 기본 호스트는 `all`입니다. `--dry-run`으로 변경을 미리 봅니다. |
+| `static-audit [PATH]` | 커밋 전 변경분을 검사합니다. `--json`은 파일, 줄 번호와 위반 규칙을 출력합니다. |
+| `check-automerge [PATH]` | 자동 머지 대상인지, 수동 검토가 필요하면 그 이유가 무엇인지 확인합니다. 별칭은 `automerge`입니다. |
+| `run` | `--engine`, `--mode`, `--workdir`와 `--prompt` 또는 `--prompt-file`을 지정해 워커를 실행합니다. |
+| `status [--limit N] [--json]` | 장부 전체의 실행 통계, 무변경률, 차단 건수와 최근 이벤트를 확인합니다. |
+| `check [PATH] [--json]` | 해당 경로에 가드를 적용하는지 확인하고 판정 이유를 읽습니다. |
+| `engines [--json]` | 사용할 수 있는 CLI·HTTP 엔진과 별칭, 폴백을 확인합니다. |
+| `scaffold [DIR]` | `docs/verification/`에 검증 템플릿 4종과 안내서를 생성합니다. `--force`는 기존 템플릿 교체, `--dry-run`은 미리보기입니다. [템플릿 안내서](templates/verification-standard/README.md) |
+
+## 상세 사용법
+
+<details>
+<summary>정적 감사 규칙, 스테이징 검사, 브랜치 비교</summary>
+
+기본 검사는 HEAD와 현재 작업 트리를 비교하고 미추적 파일도 확인합니다. `--cached`는 인덱스에 스테이징된 내용만 읽습니다. 새 파일은 `git add` 이후 포함되며, 그 뒤에 수정한 내용은 다시 스테이징할 때 포함됩니다.
+
+`--base origin/main`은 HEAD와 대상 브랜치의 공통 조상(merge-base)을 자동으로 찾습니다. `--base A...B`는 A와 B의 공통 조상을 기준으로 현재 작업 트리(`--cached` 사용 시 인덱스)를 검사합니다. 빈 쪽은 HEAD입니다. 트리 ID를 직접 주거나 단일 기준 브랜치와 공통 조상이 없으면 지정한 트리를 기준으로 삼습니다.
+
+| 기본 규칙 | 검사 대상 | 이번 실행에서 허용 |
+| --- | --- | --- |
+| `new_md` | 허용한 경로 접두사 밖에 추가된 Markdown 파일 | `--allow-new-md` |
+| `forbidden_style` | 산문에 추가된 굵은 서식과 긴 대시 | `--allow-style` |
+| `workaround_comment` | 임시 조치 주석, 지연값 0인 타이머 호출 | `--allow-workaround` |
+| `test_weakening` | 테스트 건너뛰기와 항상 참인 단언문 | `--allow-test-weakening` |
+| `branding_injection` | AI 저작 표시와 상투적인 면책 문구 | `--allow-branding` |
+
+다섯 규칙은 기본으로 켜져 있습니다. `[static_audit]`에서 규칙 값을 `false`로 지정하면 이후 실행에도 적용됩니다. 새 Markdown은 기본으로 `docs/verification/` 아래에서 허용합니다. 사용자 정의 정규식은 추가된 줄에서 검사하며 `path_pattern`으로 파일 범위를 정할 수 있습니다.
 
 ```toml
-[auto_detect]
-min_git_tracked_files = 30
-
-[automerge]
-max_files = 5
-max_lines = 200
-
 [static_audit]
 forbidden_style = true
 allowed_new_md_prefixes = ["docs/verification/"]
@@ -88,7 +132,46 @@ allowed_new_md_prefixes = ["docs/verification/"]
 id = "debug-output"
 path_pattern = '\.rs$'
 pattern = '\bdbg!\s*\('
-message = "Remove debug output before review"
+message = "검토 전 디버그 출력을 제거하세요"
+```
+
+</details>
+
+<details>
+<summary>자동 머지 판정 기준과 종료 코드</summary>
+
+`chain-home check-automerge . --base main`은 정적 감사 통과, 변경 파일 5개 이하, 추가·삭제 합계 200줄 이하를 요구합니다. 고위험 경로나 새 고위험 심볼이 있어도 수동 검토로 판정합니다. 위험 경로에는 인증, 결제, 패키지 매니페스트, GitHub 워크플로가 포함되며 이름을 바꾼 파일은 이전 경로와 새 경로를 모두 확인합니다.
+
+`[automerge]`에서 `max_files`, `max_lines`와 위험 패턴을 조정할 수 있습니다. 명령은 판정만 출력합니다. 두 검사 모두 통과 시 종료 코드 0, 위반 또는 수동 검토 시 1, 실행 오류 시 2를 반환합니다.
+
+</details>
+
+<details>
+<summary>CLI·HTTP 워커 실행과 TOML 설정 순서</summary>
+
+```sh
+chain-home run --engine auto --mode readonly --workdir . --prompt "현재 변경분을 검토하세요."
+chain-home run --engine openai-api --mode readonly --workdir . --prompt-file CHANGELOG.md
+chain-home status --limit 5
+```
+
+`auto`는 설치된 CLI(`codex`, `claude`, `agy`, `gemini`)를 먼저 찾고, `readonly` 모드에서는 HTTP 엔진도 찾습니다. HTTP 워커에는 프롬프트 내용이 전송됩니다. 파일 검토를 맡기려면 해당 코드나 diff를 프롬프트 파일에 넣으세요. `--model`로 모델을 지정하고 `--conversation-id`로 장부 기록을 대화에 연결할 수 있습니다. 위치 인자 형식은 `chain-home run ENGINE MODE WORKDIR PROMPT_FILE`입니다.
+
+| HTTP 엔진 | 키를 읽는 환경 변수 |
+| --- | --- |
+| `openai-api` | `OPENAI_API_KEY` |
+| `anthropic-api` | `ANTHROPIC_API_KEY` |
+| `gemini-api` | `GEMINI_API_KEY` |
+
+HTTP 쓰기 작업은 엔진을 직접 선택하고 `--mode write --apply-patch`를 사용합니다. 워커가 반환한 unified diff는 `git apply --check`를 통과한 뒤 적용됩니다.
+
+가드 설정은 기본값, 플러그인의 선택적 `projects.json`, `~/.config/chain-home/config.toml`, 같은 디렉터리의 `local.toml`, 저장소 루트의 `.chain-home.toml` 순서로 읽습니다. 뒤의 파일이 앞의 값을 재정의하고 `local.toml`은 프로젝트 목록과 규칙을 확장할 수 있습니다. 사용자 설정 디렉터리는 `CHAIN_HOME_CONFIG_DIR`로, 그 상위 디렉터리는 `XDG_CONFIG_HOME`으로 지정합니다. 엔진 정의와 자격 증명 명령은 사용자 `config.toml`과 `local.toml`에서만 읽습니다.
+
+다음은 사용자 설정 예시입니다. `secret_cmd`가 `pass`에서 읽은 키 한 줄을 CLI 자식 프로세스의 `secret_env`에 전달합니다.
+
+```toml
+[auto_detect]
+min_git_tracked_files = 30
 
 [engines.review-cli]
 kind = "cli"
@@ -103,26 +186,32 @@ fallback_engine = "gemini-api"
 limit_pattern = "(?i)rate limit|quota"
 ```
 
-`secret_cmd`의 표준 출력은 CLI 자식 프로세스의 `secret_env`에 전달됩니다. 사용자 정의 HTTP 엔진에는 `kind = "http"`, `provider`, `endpoint`, `model`과 `api_key_env` 또는 `api_key_cmd`를 설정합니다. `fallback_engine`은 오류 출력 또는 표준 출력이 지정한 정규식에 맞을 때 실행됩니다. 실패 종료에는 `limit_pattern`, 정상 종료에는 `fallback_on_exit0_pattern`을 사용합니다.
+출력이나 오류가 정규식과 일치하면 `fallback_engine`을 실행합니다. 실패 종료는 `limit_pattern`, 정상 종료는 `fallback_on_exit0_pattern`을 사용합니다. 사용자 정의 HTTP 엔진에는 `kind = "http"`, `provider`, `endpoint`, `model`과 `api_key_env` 또는 `api_key_cmd`를 설정합니다.
 
-## 정적 감사와 자동 머지
+</details>
 
-`static-audit`는 기본적으로 HEAD와 작업 트리를 비교하고 미추적 파일도 확인합니다. `--base REF`로 비교 대상을 지정합니다. `--cached`는 추적 파일의 스테이징 내용을 검사하며 미추적 파일도 검사 대상에 남습니다. 다섯 규칙은 모두 기본으로 켜져 있습니다.
+<details>
+<summary>호스트 연결용 명령과 자체 점검</summary>
 
-| `[static_audit]` 키 | 검사 대상 | 이번 실행에서 허용 |
-| --- | --- | --- |
-| `new_md` | 허용된 경로 접두사 밖의 새 Markdown 파일 | `--allow-new-md` |
-| `forbidden_style` | 산문에 추가된 굵은 표시와 긴 대시 | `--allow-style` |
-| `workaround_comment` | 임시 조치 주석과 지연값이 0인 타이머 호출 | `--allow-workaround` |
-| `test_weakening` | 테스트 건너뛰기와 항상 참인 단언문 | `--allow-test-weakening` |
-| `branding_injection` | 무단 AI 저작 표시와 정형화된 면책 문구 | `--allow-branding` |
+| 호출 | 용도 |
+| --- | --- |
+| `chain-home hook EVENT [--host HOST]` | 표준 입력으로 호스트 이벤트 JSON을 받습니다. 호스트는 `auto`, `claude`, `antigravity`입니다. |
+| `chain-home record-worker --event worker_start --run-id ID` | 외부 워커 시작을 기록합니다. 종료 시 `--event worker_run --change-verdict VERDICT`로 결과를 기록합니다. |
+| `chain-home leaf-token issue --run-id ID --mode write` | 하위 워커 토큰을 발급합니다. `leaf-token revoke --run-id ID`로 회수합니다. |
+| `chain-home resolve-path PATH` | 홈 디렉터리, 상대 경로와 기존 심볼릭 링크를 해석합니다. |
+| `chain-home --self-test` | 임시 저장소에서 분류, 훅, 감사, 자동 머지 판정, 초기화와 장부를 검사합니다. |
 
-여러 실행에 적용할 예외는 해당 키를 `false`로 설정합니다. `[[static_audit.custom_rules]]`는 추가된 줄에 적용할 정규식 규칙이며 `path_pattern`으로 범위를 제한할 수 있습니다.
+</details>
 
-`chain-home check-automerge . --base main`은 정적 감사 통과, 변경 파일 5개 이하, 추가 및 삭제 합계 200줄 이하, 고위험 경로와 새 고위험 심볼 부재를 모두 확인합니다. 경로 검사는 이름 변경 전후에 적용됩니다. 기본 고위험 경로에는 인증, 결제, 패키지 매니페스트, GitHub 워크플로가 포함됩니다. `[automerge]`에서 한도와 위험 패턴을 조정할 수 있습니다. 이 명령은 판정만 출력합니다. 두 검사 모두 통과 시 종료 코드 0, 위반 또는 수동 검토 시 1, 실행 오류 시 2를 반환합니다.
+<details>
+<summary>검증 템플릿 4종</summary>
+
+`chain-home scaffold`는 기능과 근거를 연결하는 `feature-map.template.md`, 검증 명령의 입출력을 정하는 `verify-cli.contract.md`, 린트 범위를 기록하는 `lint-boundary.checklist.md`, 상태 전이와 TLA+ 모델을 작성하는 `statechart-and-tla.template.md`를 설치합니다.
+
+</details>
 
 ## 버전과 라이선스
 
-릴리스는 SemVer `x.x.x`를 사용합니다. [변경 기록](CHANGELOG.md)과 [릴리스 절차](RELEASING.md)를 참고하세요.
+버전은 SemVer `x.x.x`를 따릅니다. [변경 기록](CHANGELOG.md), [릴리스 절차](RELEASING.md)
 
 라이선스는 `MIT OR Apache-2.0`입니다. [MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE)

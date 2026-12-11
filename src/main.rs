@@ -14,9 +14,18 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{io, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
-#[command(name = "chain-home", version, about = "Project orchestration guard")]
+#[command(
+    name = "chain-home",
+    version,
+    about = "AI 코딩 문지기: 직접 수정 차단, 0토큰 정적 diff 검사, 멀티 모델 워커 실행",
+    after_help = "30초 시작:\n  chain-home init\n  chain-home init --mode full --host claude --dry-run\n  chain-home static-audit .\n  chain-home status"
+)]
 struct Cli {
-    #[arg(long, exclusive = true)]
+    #[arg(
+        long,
+        exclusive = true,
+        help = "임시 저장소에서 전체 기능 자체 점검 실행"
+    )]
     self_test: bool,
     #[command(subcommand)]
     command: Option<Commands>,
@@ -24,55 +33,76 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(about = "Codex·Claude·Gemini·HTTP API 워커 실행 및 변경 판정·장부 기록")]
     Run(RunArgs),
+    #[command(about = "사용 가능한 CLI·HTTP 엔진 목록, 별칭, 폴백 확인")]
     Engines {
-        #[arg(long)]
+        #[arg(long, help = "엔진 목록을 JSON으로 출력")]
         json: bool,
     },
+    #[command(about = "저장소에 4종 검증 표준 템플릿(docs/verification/) 생성")]
     Scaffold {
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", help = "검증 템플릿을 설치할 저장소 경로")]
         dir: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "기존 검증 템플릿 교체")]
         force: bool,
-        #[arg(long)]
+        #[arg(long, help = "파일을 쓰기 전에 변경 예정 경로 확인")]
         dry_run: bool,
     },
+    #[command(about = "현재 저장소와 AI 도구(Claude, Antigravity, Codex)에 가드·스킬 설치")]
     Init {
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            default_value = "lite",
+            help = "설치 방식: lite(스킬·템플릿만) 또는 full(훅 포함)"
+        )]
         mode: Mode,
-        #[arg(long, value_enum, default_value = "all")]
+        #[arg(
+            long,
+            value_enum,
+            default_value = "all",
+            help = "스킬과 연동을 설치할 AI 도구 선택"
+        )]
         host: TargetHost,
-        #[arg(long, default_value = ".")]
+        #[arg(long, default_value = ".", help = "설치 대상 저장소 경로")]
         target_dir: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "기존 스킬·템플릿과 선택한 호스트의 설치 파일 교체")]
         force: bool,
-        #[arg(long)]
+        #[arg(long, help = "설치 예정 경로와 설정 병합 내용 미리 보기")]
         dry_run: bool,
     },
+    #[command(hide = true, about = "호스트 훅 이벤트 처리(내부 연결용)")]
     Hook {
         #[arg(value_enum)]
         event: HookEvent,
         #[arg(long, value_enum, default_value = "auto")]
         host: Host,
     },
+    #[command(about = "모델 호출 없이(0토큰) Git 변경분의 5종 금지 패턴 검사")]
     StaticAudit(AuditArgs),
-    #[command(visible_alias = "automerge")]
+    #[command(
+        visible_alias = "automerge",
+        about = "변경 규모·위험 경로·정적 감사를 묶어 자동 머지 가능 여부 판정"
+    )]
     CheckAutomerge(AuditArgs),
+    #[command(about = "워커 실행 통계, 무변경률, 차단 건수와 최근 장부 조회")]
     Status {
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, help = "표시할 최근 장부 항목 수")]
         limit: usize,
-        #[arg(long)]
+        #[arg(long, help = "통계와 최근 장부를 JSON으로 출력")]
         json: bool,
     },
+    #[command(about = "지정한 경로의 가드 강제 여부와 판정 이유 확인")]
     Check {
-        #[arg(long)]
+        #[arg(long, help = "경로 판정을 JSON으로 출력")]
         json: bool,
-        #[arg(default_value = ".")]
+        #[arg(default_value = ".", help = "가드 적용 여부를 확인할 경로")]
         path: String,
     },
-    ResolvePath {
-        path: String,
-    },
+    #[command(hide = true, about = "경로 정규화(내부 연결용)")]
+    ResolvePath { path: String },
+    #[command(hide = true, about = "외부 워커 실행 이력 수동 기록(내부 연결용)")]
     RecordWorker {
         #[arg(long,default_value="worker_run", value_parser=["worker_start","worker_run"])]
         event: String,
@@ -97,6 +127,7 @@ enum Commands {
         #[arg(long, default_value = "")]
         branch: String,
     },
+    #[command(hide = true, about = "하위 워커 토큰 발급·회수(내부 연결용)")]
     LeafToken {
         #[arg(value_enum)]
         action: TokenAction,
@@ -121,23 +152,42 @@ enum TokenAction {
 
 #[derive(Args)]
 struct AuditArgs {
-    #[arg(default_value = ".")]
+    #[arg(default_value = ".", help = "검사할 Git 저장소 또는 그 하위 경로")]
     path: String,
-    #[arg(long, visible_alias = "base-ref")]
+    #[arg(
+        long,
+        visible_alias = "base-ref",
+        help = "비교 기준 커밋·브랜치(PR 분기점 merge-base 자동 계산, A...B 지원)"
+    )]
     base: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "스테이징된 변경분만 검사(미추적 파일 제외, git pre-commit용)"
+    )]
     cached: bool,
-    #[arg(long)]
+    #[arg(long, help = "검사 결과를 JSON으로 출력")]
     json: bool,
-    #[arg(long)]
+    #[arg(long, help = "새 Markdown 파일 허용")]
     allow_new_md: bool,
-    #[arg(long, visible_alias = "allow-forbidden-style")]
+    #[arg(
+        long,
+        visible_alias = "allow-forbidden-style",
+        help = "본문의 금지 서식 허용"
+    )]
     allow_style: bool,
-    #[arg(long, visible_alias = "allow-workaround-comment")]
+    #[arg(
+        long,
+        visible_alias = "allow-workaround-comment",
+        help = "임시 조치 주석과 지연값 0인 타이머 허용"
+    )]
     allow_workaround: bool,
-    #[arg(long)]
+    #[arg(long, help = "테스트 건너뛰기와 항상 참인 단언문 허용")]
     allow_test_weakening: bool,
-    #[arg(long, visible_alias = "allow-branding-injection")]
+    #[arg(
+        long,
+        visible_alias = "allow-branding-injection",
+        help = "AI 저작 표시와 상투적인 면책 문구 허용"
+    )]
     allow_branding: bool,
 }
 impl AuditArgs {

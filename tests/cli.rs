@@ -93,12 +93,80 @@ fn filenames_flags_json_and_exit_statuses() {
     assert!(stdout(&f.run(&["check-automerge"]), 1).contains("MANUAL_REVIEW_REQUIRED"));
     assert!(stdout(&f.run(&["check-automerge", "--allow-new-md"]), 0)
         .contains("ELIGIBLE (1 files, 1 lines)"));
+    assert!(stdout(&f.run(&["static-audit", "--cached"]), 0).contains("PASS"));
+    assert!(Command::new("git")
+        .current_dir(f.repo())
+        .args(["add", "--", "new file.md"])
+        .status()
+        .unwrap()
+        .success());
     assert!(stdout(&f.run(&["static-audit", "--cached"]), 1).contains("new file.md"));
     assert!(stdout(&f.run(&["static-audit", "--cached", "--allow-new-md"]), 0).contains("PASS"));
     assert_eq!(
         f.run(&["static-audit", "--base", "missing"]).status.code(),
         Some(2)
     );
+}
+
+#[test]
+fn help_lists_everyday_commands_and_internal_commands_still_run() {
+    let f = Sandbox::new();
+    let help = stdout(&f.run(&["--help"]), 0);
+    for (name, description) in [
+        ("init", "가드·스킬 설치"),
+        ("static-audit", "5종 금지 패턴 검사"),
+        ("run", "워커 실행 및 변경 판정·장부 기록"),
+        ("status", "차단 건수와 최근 장부 조회"),
+    ] {
+        assert!(
+            help.lines().any(|line| {
+                line.split_whitespace().next() == Some(name) && line.contains(description)
+            }),
+            "{name}: {help}"
+        );
+    }
+    for name in ["leaf-token", "record-worker", "resolve-path", "hook"] {
+        assert!(!help.contains(name), "{name}: {help}");
+    }
+    assert_eq!(
+        stdout(&f.run(&["leaf-token", "issue", "worker"]), 0)
+            .trim()
+            .len(),
+        64
+    );
+    stdout(&f.run(&["leaf-token", "revoke", "worker"]), 0);
+    let record = stdout(
+        &f.run(&[
+            "record-worker",
+            "--run-id",
+            "worker",
+            "--event",
+            "worker_start",
+        ]),
+        0,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&record).unwrap()["event"],
+        "worker_start"
+    );
+    assert_eq!(
+        Path::new(stdout(&f.run(&["resolve-path", "."]), 0).trim_end()),
+        f.repo()
+    );
+    assert!(hook(f.command(), "SessionStart", &json!({"cwd":f.repo()})).is_object());
+}
+
+#[test]
+fn init_without_mode_previews_lite_installation() {
+    let f = Sandbox::new();
+    let preview = stdout(&f.run(&["init", "--dry-run"]), 0);
+    assert_eq!(
+        preview,
+        stdout(&f.run(&["init", "--mode", "lite", "--dry-run"]), 0)
+    );
+    assert!(preview.contains("예정") && preview.contains("SKILL.md"));
+    assert!(!preview.contains("AGENTS.md") && !preview.contains("settings.json"));
+    assert!(!f.repo().join("docs").exists());
 }
 
 #[test]
@@ -564,9 +632,31 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
         "--target-dir",
         ".",
     ];
-    let preview = f.command().args(args).arg("--dry-run").output().unwrap();
-    assert!(stdout(&preview, 0).contains("예정"));
+    let preview = || {
+        stdout(
+            &f.command().args(args).arg("--dry-run").output().unwrap(),
+            0,
+        )
+    };
+    let plan = preview();
+    assert!(
+        plan.contains("예정")
+            && plan.contains("기존 ~/.claude/settings.json 사용자 설정은 보존됩니다.")
+    );
+    assert!(
+        plan.contains("AGENTS.md 규칙 블록 추가")
+            && plan.contains("<!-- CHAIN-HOME-START -->\n# Chain Home")
+    );
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        r#"{"permissions":{"allow":["Read"]}}"#
+    );
     assert!(!f.repo().join("AGENTS.md").exists());
+    assert!(!f.repo().join(".chain-home.toml").exists());
+    assert!(!f.repo().join("docs").exists());
+    assert!(!home.join(".agents").exists());
+    assert!(!home.join(".gemini").exists());
+    assert!(!f.0.join("settings/bin").exists());
     stdout(&f.run(&args), 0);
     let content = fs::read(&settings).unwrap();
     let value: Value = serde_json::from_slice(&content).unwrap();
@@ -575,6 +665,21 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
         .as_str()
         .unwrap();
     assert!(cmd.contains("hook PreToolUse --host claude"));
+    for (name, event) in [
+        ("SessionStart", "SessionStart"),
+        ("UserPromptSubmit", "PreInvocation"),
+        ("PreToolUse", "PreToolUse"),
+        ("PostToolUse", "PostToolUse"),
+        ("Stop", "Stop"),
+    ] {
+        let installed = value["hooks"][name][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(installed.ends_with(&format!(" hook {event} --host claude")));
+        assert!(plan
+            .lines()
+            .any(|line| line.trim_start() == format!("{name}: {installed}")));
+    }
     let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
     assert!(f.0.join("settings/bin").join(&binary).is_file());
     assert!(home
@@ -589,6 +694,28 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
     stdout(&f.run(&args), 0);
     assert_eq!(fs::read(&agents).unwrap(), first);
     assert_eq!(fs::read(&settings).unwrap(), content);
+    assert!(preview().is_empty());
+    let previous = "before\n<!-- CHAIN-HOME-START -->\nold rules\n<!-- CHAIN-HOME-END -->\nafter\n";
+    fs::write(&agents, previous).unwrap();
+    let update = preview();
+    assert!(
+        update.contains("AGENTS.md 규칙 블록 갱신")
+            && update.contains("<!-- CHAIN-HOME-START -->\n# Chain Home")
+    );
+    assert!(!update.contains("--host claude"));
+    assert_eq!(fs::read_to_string(&agents).unwrap(), previous);
+}
+
+#[test]
+fn full_init_explains_how_to_enable_a_small_repository() {
+    let f = Sandbox::new();
+    let config = f.0.join("settings/config.toml");
+    fs::write(&config, "exempt_paths = []\n").unwrap();
+    let args = ["init", "--mode", "full", "--host", "claude"];
+    let notice = stdout(&f.run(&args), 0);
+    assert!(notice.contains("30개 미만") && notice.contains("touch .chain-home"));
+    fs::write(f.repo().join(".chain-home"), "").unwrap();
+    assert!(!stdout(&f.run(&args), 0).contains("touch .chain-home"));
 }
 
 #[cfg(unix)]

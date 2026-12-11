@@ -29,23 +29,27 @@ const CLIS: [&str; 4] = ["codex", "claude", "agy", "gemini"];
 
 #[derive(Args)]
 pub struct RunArgs {
-    #[arg(long)]
+    #[arg(long, help = "워커 엔진 이름 또는 별칭(auto는 자동 선택)")]
     engine: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "워커 모드: readonly(검토) 또는 write(수정)")]
     mode: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "워커를 실행할 작업 디렉터리")]
     workdir: Option<String>,
-    #[arg(long, conflicts_with = "prompt")]
+    #[arg(
+        long,
+        conflicts_with = "prompt",
+        help = "워커에게 전달할 프롬프트 파일"
+    )]
     prompt_file: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "워커에게 전달할 프롬프트 문구")]
     prompt: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "HTTP 쓰기 워커가 반환한 패치를 검사한 뒤 적용")]
     apply_patch: bool,
-    #[arg(long)]
+    #[arg(long, help = "실행 장부에 연결할 대화 ID")]
     conversation_id: Option<String>,
-    #[arg(long)]
+    #[arg(long, help = "워커에서 사용할 모델 이름")]
     model: Option<String>,
-    #[arg(num_args=4, value_names=["ENGINE","MODE","WORKDIR","PROMPT_FILE"], conflicts_with_all=["engine","mode","workdir","prompt","prompt_file"])]
+    #[arg(num_args=4, value_names=["ENGINE","MODE","WORKDIR","PROMPT_FILE"], conflicts_with_all=["engine","mode","workdir","prompt","prompt_file"], help = "엔진, 모드, 작업 디렉터리, 프롬프트 파일을 순서대로 지정")]
     positional: Vec<String>,
 }
 

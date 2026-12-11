@@ -393,7 +393,11 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
     }
 }
 
-pub fn load_from(plugin: &Path, dir: &Path, repo: Option<&Path>) -> io::Result<ChainHomeConfig> {
+pub(crate) fn load_from(
+    plugin: &Path,
+    dir: &Path,
+    repo: Option<&Path>,
+) -> io::Result<ChainHomeConfig> {
     let mut files = vec![
         (plugin.join("projects.json"), false),
         (dir.join("config.toml"), false),
