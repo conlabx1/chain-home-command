@@ -1,0 +1,73 @@
+[CmdletBinding()]
+param([string]$Version = 'latest')
+
+$ErrorActionPreference = 'Stop'
+$releases = 'https://github.com/conlabx1/chain-home-command/releases'
+if ($Version -ceq 'latest') {
+    $download = "$releases/latest/download"
+} elseif ($Version -cmatch '^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z') {
+    $download = "$releases/download/v$($Matches[1])"
+} else {
+    throw 'Expected version X.Y.Z or latest.'
+}
+
+$architecture = $env:PROCESSOR_ARCHITEW6432
+if (-not $architecture) { $architecture = $env:PROCESSOR_ARCHITECTURE }
+if ($architecture -ne 'AMD64' -or -not $env:LOCALAPPDATA) {
+    throw 'This installer requires x64 Windows.'
+}
+
+function Add-BinToPath([string]$Bin, [EnvironmentVariableTarget]$Scope) {
+    $pathValue = [Environment]::GetEnvironmentVariable('Path', $Scope)
+    foreach ($entry in ($pathValue -split ';')) {
+        if ($entry -and [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"')).TrimEnd('\') -ieq $Bin) {
+            return
+        }
+    }
+    $newPath = if ($pathValue) { $pathValue.TrimEnd(';') + ';' + $Bin } else { $Bin }
+    [Environment]::SetEnvironmentVariable('Path', $newPath, $Scope)
+}
+
+$bin = Join-Path $env:LOCALAPPDATA 'ChainHome\bin'
+$asset = 'chain-home-x86_64-pc-windows-msvc.zip'
+$temp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+$pending = Join-Path $bin ('.chain-home-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+[void][IO.Directory]::CreateDirectory($temp)
+try {
+    $zip = Join-Path $temp $asset
+    $manifest = Join-Path $temp 'SHA256SUMS.txt'
+    Invoke-WebRequest -UseBasicParsing -Uri "$download/$asset" -OutFile $zip
+    Invoke-WebRequest -UseBasicParsing -Uri "$download/SHA256SUMS.txt" -OutFile $manifest
+    $pattern = '^([A-Fa-f0-9]{64})\s+\*?' + [regex]::Escape($asset) + '$'
+    $entries = @(Select-String -LiteralPath $manifest -Pattern $pattern -CaseSensitive)
+    if ($entries.Count -ne 1) { throw "Expected one SHA-256 entry for $asset." }
+    $expected = $entries[0].Matches[0].Groups[1].Value
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $expected) {
+        throw "SHA-256 mismatch for $asset."
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $executables = @($archive.Entries | Where-Object { $_.FullName -ceq 'chain-home.exe' })
+        if ($executables.Count -ne 1 -or $executables[0].Length -eq 0) {
+            throw 'Expected one nonempty chain-home.exe at the root of the zip.'
+        }
+        [void][IO.Directory]::CreateDirectory($bin)
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($executables[0], $pending)
+    } finally {
+        $archive.Dispose()
+    }
+    $destination = Join-Path $bin 'chain-home.exe'
+    if ([IO.File]::Exists($destination)) {
+        [IO.File]::Replace($pending, $destination, [System.Management.Automation.Language.NullString]::Value)
+    } else {
+        [IO.File]::Move($pending, $destination)
+    }
+    Add-BinToPath $bin User
+    Add-BinToPath $bin Process
+    Write-Output "Installed $destination"
+} finally {
+    if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) }
+    [IO.Directory]::Delete($temp, $true)
+}

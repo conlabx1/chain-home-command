@@ -1,0 +1,567 @@
+mod process;
+mod tree;
+
+use crate::{
+    classifier::protected,
+    config::{load_config, load_engine_config, state_dir_path, EngineConfig},
+    http_api,
+    ledger::{append_event, now, revoke_leaf_token, LedgerEvent, WorkerRunSummary},
+    paths::{find_git_root, resolve_path},
+    static_audit::{evaluate_static_audit, DiffOptions},
+    status::print_json,
+};
+use chrono::Utc;
+use clap::Args;
+use process::{executable, Invocation, Output};
+use regex::Regex;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
+};
+use tree::Tree;
+
+const CLIS: [&str; 4] = ["codex", "claude", "agy", "gemini"];
+
+#[derive(Args)]
+pub struct RunArgs {
+    #[arg(long)]
+    engine: Option<String>,
+    #[arg(long)]
+    mode: Option<String>,
+    #[arg(long)]
+    workdir: Option<String>,
+    #[arg(long, conflicts_with = "prompt")]
+    prompt_file: Option<String>,
+    #[arg(long)]
+    prompt: Option<String>,
+    #[arg(long)]
+    apply_patch: bool,
+    #[arg(long)]
+    conversation_id: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(num_args=4, value_names=["ENGINE","MODE","WORKDIR","PROMPT_FILE"], conflicts_with_all=["engine","mode","workdir","prompt","prompt_file"])]
+    positional: Vec<String>,
+}
+
+fn cli(name: &str) -> EngineConfig {
+    let (common, ro, rw): (&[&str], &[&str], &[&str]) = match name {
+        "codex" => (
+            &["exec", "--skip-git-repo-check"],
+            &["--sandbox", "read-only"],
+            &["--sandbox", "workspace-write"],
+        ),
+        "claude" => (
+            &["-p"],
+            &["--permission-mode", "plan", "--tools", "Read,Grep,Glob"],
+            &["--permission-mode", "acceptEdits"],
+        ),
+        "agy" => (
+            &[],
+            &["--mode", "plan", "--print", "{prompt}"],
+            &["--mode", "accept-edits", "--print", "{prompt}"],
+        ),
+        _ => (
+            &[],
+            &["--approval-mode", "plan", "--prompt", "{prompt}"],
+            &["--approval-mode", "auto_edit", "--prompt", "{prompt}"],
+        ),
+    };
+    let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
+    EngineConfig {
+        kind: "cli".into(),
+        leaf_token: name == "claude",
+        command: name.into(),
+        args: strings(common),
+        args_readonly: strings(ro),
+        args_write: strings(rw),
+        ..Default::default()
+    }
+}
+
+struct Engines {
+    entries: BTreeMap<String, EngineConfig>,
+    aliases: BTreeMap<String, String>,
+}
+impl Engines {
+    fn new(cfg: &BTreeMap<String, EngineConfig>) -> io::Result<Self> {
+        let mut entries: BTreeMap<String, _> = CLIS
+            .into_iter()
+            .map(|name| (name.into(), cli(name)))
+            .chain(
+                http_api::BUILTINS
+                    .into_iter()
+                    .map(|name| (name.into(), http_api::builtin(name).unwrap())),
+            )
+            .collect();
+        for (name, cfg) in cfg {
+            let mut custom = cfg.clone();
+            if let Some(builtin) = entries.get(name) {
+                if custom.kind.is_empty() {
+                    custom.kind = builtin.kind.clone();
+                }
+                if custom.kind == "http" {
+                    for (field, default) in [
+                        (&mut custom.endpoint, &builtin.endpoint),
+                        (&mut custom.provider, &builtin.provider),
+                        (&mut custom.api_key_env, &builtin.api_key_env),
+                    ] {
+                        if field.is_empty() {
+                            field.clone_from(default);
+                        }
+                    }
+                    if custom.model.is_none() {
+                        custom.model.clone_from(&builtin.model);
+                    }
+                } else if custom.command.is_empty() {
+                    custom.command = builtin.command.clone();
+                    if custom.args.is_empty() {
+                        custom.args = builtin.args.clone();
+                    }
+                    if custom.args_readonly.is_empty() {
+                        custom.args_readonly = builtin.args_readonly.clone();
+                    }
+                    if custom.args_write.is_empty() {
+                        custom.args_write = builtin.args_write.clone();
+                    }
+                }
+            }
+            if custom.kind.is_empty() {
+                custom.kind = "cli".into();
+            }
+            if !matches!(custom.kind.as_str(), "cli" | "http") {
+                return Err(io::Error::other("unknown engine kind"));
+            }
+            entries.insert(name.clone(), custom);
+        }
+        let mut aliases = BTreeMap::new();
+        for (name, engine) in &entries {
+            for alias in &engine.aliases {
+                if alias == "auto"
+                    || entries.contains_key(alias)
+                    || aliases.insert(alias.clone(), name.clone()).is_some()
+                {
+                    return Err(io::Error::other("duplicate engine alias"));
+                }
+            }
+        }
+        Ok(Self { entries, aliases })
+    }
+    fn resolve(&self, name: &str) -> io::Result<(&str, &EngineConfig)> {
+        let key = self.aliases.get(name).map_or(name, String::as_str);
+        self.entries
+            .get_key_value(key)
+            .map(|(n, e)| (n.as_str(), e))
+            .ok_or_else(|| io::Error::other("unknown worker engine"))
+    }
+    fn ready(engine: &EngineConfig, dir: &Path) -> bool {
+        if engine.kind == "http" {
+            http_api::ready(engine, dir)
+        } else {
+            executable(&engine.command, dir).is_some()
+        }
+    }
+    fn auto(&self, mode: &str, dir: &Path) -> io::Result<&str> {
+        for (kind, defaults) in [
+            ("cli", CLIS.as_slice()),
+            ("http", http_api::BUILTINS.as_slice()),
+        ] {
+            if kind == "http" && mode == "write" {
+                break;
+            }
+            let custom = self
+                .entries
+                .keys()
+                .map(String::as_str)
+                .filter(|name| !defaults.contains(name));
+            for name in defaults.iter().copied().chain(custom) {
+                let e = &self.entries[name];
+                if e.kind == kind && Self::ready(e, dir) {
+                    return Ok(name);
+                }
+            }
+        }
+        Err(io::Error::other("no available worker engine"))
+    }
+}
+
+pub fn engines(json: bool) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        name: &'a str,
+        kind: &'a str,
+        available: bool,
+        aliases: &'a [String],
+        fallback_engine: &'a str,
+    }
+    let dir = env::current_dir()?;
+    let registry = Engines::new(&load_engine_config()?)?;
+    let rows: Vec<_> = registry
+        .entries
+        .iter()
+        .map(|(name, e)| Row {
+            name,
+            kind: &e.kind,
+            available: Engines::ready(e, &dir),
+            aliases: &e.aliases,
+            fallback_engine: &e.fallback_engine,
+        })
+        .collect();
+    if json {
+        return print_json(&rows);
+    }
+    for r in rows {
+        println!(
+            "{} ({}) {}  별칭 {}  폴백 {}",
+            r.name,
+            r.kind,
+            r.available,
+            r.aliases.join(", "),
+            r.fallback_engine
+        );
+    }
+    Ok(())
+}
+
+struct Active {
+    dir: PathBuf,
+    worker: WorkerRunSummary,
+    started: Instant,
+    pending: bool,
+    pid: Option<u32>,
+    temp: Option<PathBuf>,
+}
+impl Active {
+    fn cleanup(&mut self) -> io::Result<()> {
+        if let Some(pid) = self.pid.take() {
+            process::kill_tree(pid);
+        }
+        if let Some(p) = self.temp.take() {
+            fs::remove_file(p)?;
+        }
+        revoke_leaf_token(&self.dir, &self.worker.run_id)
+    }
+    fn event(&self, name: &str) -> io::Result<()> {
+        append_event(
+            &self.dir,
+            &LedgerEvent {
+                event: name.into(),
+                worker: self.worker.clone(),
+                ..Default::default()
+            },
+        )
+    }
+    fn finish(&mut self, verdict: &str, code: i32) -> io::Result<()> {
+        self.cleanup()?;
+        self.worker.change_verdict = verdict.into();
+        self.worker.exit_code = Some(code);
+        self.worker.timestamp = now();
+        self.worker.duration_sec = self.started.elapsed().as_secs_f64();
+        self.event("worker_run")?;
+        self.pending = false;
+        Ok(())
+    }
+}
+
+struct Run(Arc<Mutex<Active>>);
+impl Run {
+    fn lock(&self) -> MutexGuard<'_, Active> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn id(&self) -> String {
+        self.lock().worker.run_id.clone()
+    }
+    fn start(worker: WorkerRunSummary) -> io::Result<Self> {
+        let active = Arc::new(Mutex::new(Active {
+            dir: state_dir_path(),
+            worker,
+            started: Instant::now(),
+            pending: false,
+            pid: None,
+            temp: None,
+        }));
+        let signal = Arc::clone(&active);
+        ctrlc::set_handler(move || {
+            let mut s = signal.lock().unwrap_or_else(|p| p.into_inner());
+            if s.pending {
+                if let Err(e) = s.finish("INTERRUPTED", 130) {
+                    eprintln!("chain-home: {e}");
+                }
+                eprintln!(
+                    "[WORKER-CHANGE-VERDICT] INTERRUPTED\n[ORCH-RUN-ID] {}",
+                    s.worker.run_id
+                );
+            }
+            std::process::exit(130);
+        })
+        .map_err(|_| io::Error::other("could not register interrupt handler"))?;
+        let run = Self(active);
+        {
+            let mut s = run.lock();
+            s.event("worker_start")?;
+            s.pending = true;
+        }
+        Ok(run)
+    }
+
+    fn prompt_file(&self, text: &str) -> io::Result<PathBuf> {
+        let mut state = self.lock();
+        if let Some(path) = &state.temp {
+            return Ok(path.clone());
+        }
+        let path =
+            env::temp_dir().join(format!("chain-home-prompt-{:032x}", rand::random::<u128>()));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        state.temp = Some(path.clone());
+        file.write_all(text.as_bytes())?;
+        Ok(path)
+    }
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        let mut state = self.lock();
+        if state.pending {
+            let _ = state.finish("INTERRUPTED", 2);
+        }
+    }
+}
+
+fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
+    if pattern.is_empty() {
+        return Ok(false);
+    }
+    let regex = Regex::new(pattern).map_err(|_| io::Error::other("invalid fallback pattern"))?;
+    Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
+}
+
+fn attempts(
+    registry: &Engines,
+    mut name: String,
+    request: &Invocation<'_>,
+    patch: bool,
+    run: &Run,
+) -> io::Result<i32> {
+    let mut seen = BTreeSet::new();
+    loop {
+        let (canonical, engine) = registry.resolve(&name)?;
+        if !seen.insert(canonical.to_string()) {
+            return Err(io::Error::other("worker fallback cycle"));
+        }
+        run.lock().worker.engine = canonical.into();
+        let model = if request.model.is_empty() {
+            engine.model.as_deref().unwrap_or_default()
+        } else {
+            request.model
+        };
+        let output = if engine.kind == "http" {
+            if request.mode == "write" && !patch {
+                return Err(io::Error::other(
+                    "--apply-patch is required for HTTP write mode",
+                ));
+            }
+            match http_api::execute(
+                engine,
+                request.mode,
+                request.dir,
+                request.prompt,
+                model,
+                patch,
+            ) {
+                Ok(text) => Output {
+                    code: 0,
+                    stdout: text + "\n",
+                    stderr: String::new(),
+                },
+                Err(e) => Output {
+                    code: 2,
+                    stdout: String::new(),
+                    stderr: format!("{e}\n"),
+                },
+            }
+        } else {
+            let mut engine = engine.clone();
+            if CLIS.contains(&canonical)
+                && !model.is_empty()
+                && !engine
+                    .args
+                    .iter()
+                    .chain(&engine.args_readonly)
+                    .chain(&engine.args_write)
+                    .any(|s| s.contains("{model}"))
+            {
+                engine.args.extend(["--model".into(), model.into()]);
+            }
+            Invocation { model, ..*request }.cli(&engine, run)?
+        };
+        print!("{}", output.stdout);
+        eprint!("{}", output.stderr);
+        if engine.fallback_engine.is_empty()
+            || !matches_output(
+                if output.code == 0 {
+                    &engine.fallback_on_exit0_pattern
+                } else {
+                    &engine.limit_pattern
+                },
+                &output,
+            )?
+        {
+            return Ok(output.code);
+        }
+        let (next, _) = registry.resolve(&engine.fallback_engine)?;
+        if seen.contains(next) {
+            return Err(io::Error::other("worker fallback cycle"));
+        }
+        println!("[ORCH-FALLBACK] {canonical} -> {next}");
+        name = next.into();
+    }
+}
+
+pub fn run(args: RunArgs) -> io::Result<i32> {
+    let mut pos = args.positional.into_iter();
+    let required = |s: Option<String>, message| {
+        s.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, message))
+    };
+    let name = required(args.engine.or_else(|| pos.next()), "missing engine")?;
+    let mode = required(args.mode.or_else(|| pos.next()), "missing mode")?;
+    if !matches!(mode.as_str(), "readonly" | "write") {
+        return Err(io::Error::other("invalid worker mode"));
+    }
+    let dir = resolve_path(
+        &required(args.workdir.or_else(|| pos.next()), "missing workdir")?,
+        None,
+    );
+    if !dir.is_dir() {
+        return Err(io::Error::other("worker directory unavailable"));
+    }
+    let root = find_git_root(&dir);
+    let global = load_config(None)?;
+    let cfg = load_config(root.as_deref())?;
+    if protected(&dir, None, &global) || protected(&dir, None, &cfg) {
+        return Err(io::Error::other("worker directory is protected"));
+    }
+    let registry = Engines::new(&load_engine_config()?)?;
+    let name = if name == "auto" {
+        registry.auto(&mode, &dir)?
+    } else {
+        &name
+    };
+    let (name, engine) = registry.resolve(name)?;
+    if engine.kind == "http" && mode == "write" && !args.apply_patch {
+        return Err(io::Error::other(
+            "--apply-patch is required for HTTP write mode",
+        ));
+    }
+    let prompt_file = args
+        .prompt_file
+        .or_else(|| pos.next())
+        .map(|s| resolve_path(&s, None));
+    let prompt = match (&prompt_file, args.prompt) {
+        (Some(p), None) => fs::read_to_string(p)?,
+        (None, Some(s)) => s,
+        _ => return Err(io::Error::other("specify --prompt or --prompt-file")),
+    };
+    let before = root.as_deref().map(Tree::read).transpose()?;
+    let id = format!(
+        "ORCH-{}-{:04x}",
+        Utc::now().format("%Y%m%d-%H%M%S"),
+        rand::random::<u16>()
+    );
+    let conversation = args
+        .conversation_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            [
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "CLAUDE_SESSION_ID",
+                "CHAIN_HOME_CONVERSATION_ID",
+            ]
+            .iter()
+            .filter_map(|k| env::var(k).ok())
+            .find(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let run = Run::start(WorkerRunSummary {
+        run_id: id.clone(),
+        conversation_id: conversation,
+        mode: mode.clone(),
+        workdir: dir.to_string_lossy().into(),
+        engine: name.into(),
+        timestamp: now(),
+        ..Default::default()
+    })?;
+    println!(
+        "[PRE-STATUS] {}\n[ORCH-RUN-ID] {id}",
+        before.as_ref().map_or("NOT_GIT_REPO", |s| &s.hash)
+    );
+    let req = Invocation {
+        dir: &dir,
+        prompt: &prompt,
+        mode: &mode,
+        prompt_file: prompt_file.as_deref(),
+        model: args.model.as_deref().unwrap_or_default(),
+    };
+    let result = attempts(&registry, name.into(), &req, args.apply_patch, &run);
+    let code = result.as_ref().copied().unwrap_or(2);
+    let after = root.as_deref().map(Tree::read).transpose()?;
+    let verdict = match (&before, &after) {
+        (Some(a), Some(b)) if a.hash == b.hash => "NO_CHANGES_DETECTED",
+        (Some(_), Some(_)) if mode == "readonly" => "UNEXPECTED_CHANGES_IN_READONLY",
+        (Some(_), Some(_)) => "CHANGES_DETECTED",
+        _ => "NOT_GIT_REPO",
+    };
+    println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
+    if let (Some(dir), Some(tree), Some(prior)) = (root.as_ref(), after, before.as_ref()) {
+        let files = tree.changed_files(dir, prior)?;
+        let stat = Tree::stat(dir, &prior.base)?;
+        if stat.is_empty() {
+            for path in &files {
+                println!("{path}");
+            }
+        } else {
+            print!("{stat}");
+        }
+        if matches!(
+            verdict,
+            "CHANGES_DETECTED" | "UNEXPECTED_CHANGES_IN_READONLY"
+        ) {
+            let options = DiffOptions {
+                base_ref: before.as_ref().map(|s| s.base.clone()),
+                cached: false,
+            };
+            let audit = evaluate_static_audit(dir, &options, &cfg.static_audit);
+            match audit {
+                Ok(audit) => {
+                    println!(
+                        "[STATIC-DIFF-AUDIT] {}",
+                        if audit.passed { "PASS" } else { "FAIL" }
+                    );
+                    for finding in audit.findings {
+                        println!("{} [{}] {}", finding.path, finding.rule, finding.message);
+                    }
+                }
+                Err(e) => {
+                    println!("[STATIC-DIFF-AUDIT] FAIL");
+                    eprintln!("chain-home: {e}");
+                }
+            }
+        }
+        let mut state = run.lock();
+        state.worker.changed_files = files;
+        state.worker.branch = tree.branch;
+    }
+    run.lock().finish(verdict, code)?;
+    println!("[ORCH-RUN-ID] {id}");
+    result
+}

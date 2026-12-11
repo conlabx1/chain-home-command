@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup default stable
+          rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release --locked
+      - name: Run self-test and audit the changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          exe=./target/release/chain-home
+          if [[ $RUNNER_OS == Windows ]]; then exe+=.exe; fi
+          "$exe" --self-test
+          if [[ $BASE =~ ^0+$ ]]; then
+            BASE=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -w -t tree --stdin </dev/null)
+          fi
+          "$exe" static-audit . --allow-new-md --base "$BASE"
+      - name: Install a local Windows release twice and reject a checksum mismatch
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'installer-test'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          $asset = 'chain-home-x86_64-pc-windows-msvc.zip'
+          $zip = Join-Path $fixture $asset
+          Compress-Archive -LiteralPath target/release/chain-home.exe -DestinationPath $zip
+          $manifest = Join-Path $fixture 'SHA256SUMS.txt'
+          "$( (Get-FileHash $zip).Hash )  $asset" | Set-Content $manifest
+          function Invoke-WebRequest([switch]$UseBasicParsing, [uri]$Uri, [string]$OutFile) {
+            Copy-Item -LiteralPath (Join-Path $fixture $Uri.Segments[-1]) -Destination $OutFile
+          }
+          $env:LOCALAPPDATA = Join-Path $fixture 'local'
+          $bin = Join-Path $env:LOCALAPPDATA 'ChainHome\bin'
+          $exe = Join-Path $bin 'chain-home.exe'
+          $previousPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          try {
+            .\install.ps1
+            .\install.ps1
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+            if (@($userPath -eq $bin).Count -ne 1) { throw 'Duplicate or missing PATH entry' }
+            $expected = (Get-FileHash target/release/chain-home.exe).Hash
+            if ((Get-FileHash $exe).Hash -ne $expected) { throw 'Installed executable differs' }
+            "$( '0' * 64 )  $asset" | Set-Content $manifest
+            try {
+              .\install.ps1
+              throw 'Accepted an invalid checksum'
+            } catch {
+              if ($_.Exception.Message -notlike 'SHA-256 mismatch*') { throw }
+            }
+            if ((Get-FileHash $exe).Hash -ne $expected) { throw 'Failed update changed the executable' }
+          } finally {
+            [Environment]::SetEnvironmentVariable('Path', $previousPath, 'User')
+          }
+
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n install.sh
+      - run: bash -n scripts/pii-scan.sh
+      - run: ./scripts/pii-scan.sh

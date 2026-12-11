@@ -1,0 +1,681 @@
+use crate::config::StaticAuditConfig;
+use regex::Regex;
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const FILE_LIMIT: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct DiffOptions {
+    pub base_ref: Option<String>,
+    pub cached: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Finding {
+    pub rule: String,
+    pub path: String,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditResult {
+    pub passed: bool,
+    pub findings: Vec<Finding>,
+}
+
+pub(crate) struct Change {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub new_file: bool,
+    scan: bool,
+    pub content: Vec<String>,
+    pub added: BTreeSet<usize>,
+    pub removed: usize,
+}
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn git(dir: &Path, args: &[&OsStr]) -> io::Result<Output> {
+    Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+}
+
+fn checked(dir: &Path, args: &[&OsStr]) -> io::Result<Vec<u8>> {
+    let out = git(dir, args)?;
+    if !out.status.success() {
+        return Err(invalid(format!(
+            "git: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(unix)]
+pub(crate) fn os_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+#[cfg(not(unix))]
+pub(crate) fn os_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?,
+    ))
+}
+
+fn content(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn diff_base(root: &Path, base: Option<&str>) -> io::Result<Vec<u8>> {
+    let rev = format!("{}^{{tree}}", base.unwrap_or("HEAD"));
+    let args = [
+        "rev-parse".as_ref(),
+        "--verify".as_ref(),
+        "--end-of-options".as_ref(),
+        rev.as_ref(),
+    ];
+    let out = git(root, &args)?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    if base.is_some() {
+        return Err(invalid(String::from_utf8_lossy(&out.stderr)));
+    }
+    checked(
+        root,
+        &[
+            "hash-object".as_ref(),
+            "-t".as_ref(),
+            "tree".as_ref(),
+            "--stdin".as_ref(),
+        ],
+    )
+}
+
+fn added_ranges(patch: &[u8]) -> io::Result<(BTreeSet<usize>, usize)> {
+    fn range(word: Option<&str>, prefix: char) -> io::Result<(usize, usize)> {
+        let field = word
+            .and_then(|s| s.strip_prefix(prefix))
+            .ok_or_else(|| invalid("invalid diff range"))?;
+        let (a, b) = field.split_once(',').unwrap_or((field, "1"));
+        Ok((
+            a.parse().map_err(|_| invalid("invalid diff start"))?,
+            b.parse().map_err(|_| invalid("invalid diff count"))?,
+        ))
+    }
+    let mut added = BTreeSet::new();
+    let mut removed = 0;
+    for header in patch
+        .split(|&c| c == b'\n')
+        .filter_map(|l| l.strip_prefix(b"@@ "))
+    {
+        let header = String::from_utf8_lossy(header);
+        let mut fields = header.split_whitespace();
+        removed += range(fields.next(), '-')?.1;
+        let (start, count) = range(fields.next(), '+')?;
+        added.extend(start..start + count);
+    }
+    Ok((added, removed))
+}
+
+pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Change>> {
+    let root = checked(dir, &["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
+    let root = os_path(root.strip_suffix(b"\n").unwrap_or(&root))?;
+    let base_bytes = diff_base(&root, options.base_ref.as_deref())?;
+    let base = std::str::from_utf8(&base_bytes)
+        .map_err(|e| invalid(e.to_string()))?
+        .trim();
+    let mut common: Vec<&OsStr> = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--ignore-submodules=none",
+    ]
+    .into_iter()
+    .map(OsStr::new)
+    .collect();
+    if options.cached {
+        common.push("--cached".as_ref());
+    }
+    common.push(base.as_ref());
+    let mut args = common.clone();
+    args.extend(["--name-status", "-z", "--"].map(OsStr::new));
+    let names = checked(&root, &args)?;
+    let mut fields = names.split(|&b| b == 0);
+    let mut result = Vec::new();
+    while let Some(status) = fields.next().filter(|s| !s.is_empty()) {
+        let mut next_path = || {
+            fields
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("missing diff path"))
+                .and_then(os_path)
+        };
+        let first = next_path()?;
+        let (old, path) = if matches!(status.first(), Some(b'R' | b'C')) {
+            (Some(first), next_path()?)
+        } else {
+            (None, first)
+        };
+        let mut args = common.clone();
+        args.extend(["--unified=0", "--inter-hunk-context=0", "--no-color", "--"].map(OsStr::new));
+        if let Some(ref p) = old {
+            args.push(p.as_os_str());
+        }
+        args.push(path.as_os_str());
+        let (added, removed) = added_ranges(&checked(&root, &args)?)?;
+        let data = if added.is_empty() {
+            vec![]
+        } else if options.cached {
+            let mut object = OsString::from(":");
+            object.push(&path);
+            let kind = checked(&root, &["cat-file".as_ref(), "-t".as_ref(), &object])?;
+            if kind == b"blob\n" {
+                checked(&root, &["cat-file".as_ref(), "blob".as_ref(), &object])?
+            } else {
+                vec![]
+            }
+        } else {
+            let file = root.join(&path);
+            let meta = fs::symlink_metadata(&file)?;
+            if meta.is_file() {
+                fs::read(file)?
+            } else if meta.is_symlink() {
+                fs::read_link(file)?.to_string_lossy().as_bytes().to_vec()
+            } else {
+                vec![]
+            }
+        };
+        result.push(Change {
+            path: path.to_string_lossy().into_owned(),
+            old_path: old.map(|p| p.to_string_lossy().into_owned()),
+            new_file: status == b"A",
+            scan: true,
+            content: content(&data),
+            added,
+            removed,
+        });
+    }
+    {
+        let untracked = checked(
+            &root,
+            &[
+                "ls-files".as_ref(),
+                "--others".as_ref(),
+                "--exclude-standard".as_ref(),
+                "-z".as_ref(),
+            ],
+        )?;
+        for name in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let path = os_path(name)?;
+            let file = root.join(&path);
+            let meta = fs::symlink_metadata(&file)?;
+            let (scan, lines) = if meta.is_file() && meta.len() <= FILE_LIMIT {
+                let bytes = fs::read(file)?;
+                if bytes.contains(&0) {
+                    (false, vec![])
+                } else {
+                    (true, content(&bytes))
+                }
+            } else {
+                (false, vec![])
+            };
+            result.push(Change {
+                path: path.to_string_lossy().into_owned(),
+                old_path: None,
+                new_file: true,
+                scan,
+                added: (1..=lines.len()).collect(),
+                removed: 0,
+                content: lines,
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn test_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let normalized = lower.replace('\\', "/");
+    let p = Path::new(&normalized);
+    let name = p.file_stem().unwrap_or_default().to_string_lossy();
+    p.ancestors().any(|d| {
+        d.file_name().is_some_and(|n| {
+            ["tests", "test", "spec", "specs", "__tests__"]
+                .iter()
+                .any(|s| n == *s)
+        })
+    }) || ["test", "tests", "spec"].iter().any(|s| name.ends_with(s))
+        || name.starts_with("test_")
+        || name.starts_with("spec_")
+}
+
+fn inline_prose(line: &str) -> String {
+    let mut rest = line;
+    let mut output = String::new();
+    while let Some(i) = rest.find('`') {
+        output.push_str(&rest[..i]);
+        let run = rest[i..].bytes().take_while(|&b| b == b'`').count();
+        let tail = &rest[i + run..];
+        let mut offset = 0;
+        let mut closed = false;
+        while let Some(j) = tail[offset..].find('`') {
+            let j = j + offset;
+            let n = tail[j..].bytes().take_while(|&b| b == b'`').count();
+            offset = j + n;
+            if n == run {
+                closed = true;
+                break;
+            }
+        }
+        if closed {
+            output.push(' ');
+            rest = &tail[offset..];
+        } else {
+            output.push_str(&rest[i..i + run]);
+            rest = tail;
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+fn fence_line(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+    let text = line.trim_start();
+    let first = text.as_bytes().first().copied();
+    if let Some(c @ (b'`' | b'~')) = first {
+        let n = text.bytes().take_while(|b| *b == c).count();
+        if n >= 3 {
+            match *fence {
+                None => {
+                    *fence = Some((c, n));
+                    return true;
+                }
+                Some((kind, min)) if c == kind && n >= min && text[n..].trim().is_empty() => {
+                    *fence = None;
+                    return true;
+                }
+                _ => (),
+            }
+        }
+    }
+    fence.is_some()
+}
+
+fn zero_delay_timers(change: &Change, timer: &Regex) -> BTreeSet<usize> {
+    let source = change.content.join("\n");
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
+    let mut flagged = BTreeSet::new();
+    for call in timer.find_iter(&source) {
+        let mut depth = 1;
+        let mut quote = None;
+        let mut escaped = false;
+        let mut delay = None;
+        for (offset, c) in source[call.end()..].char_indices() {
+            let pos = call.end() + offset;
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if let Some(q) = quote {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if delay.is_some_and(|start| source[start..pos].trim() == "0") {
+                            let lines = starts.partition_point(|&n| n <= call.start())
+                                ..=starts.partition_point(|&n| n <= pos);
+                            if let Some(line) = change.added.range(lines).next() {
+                                flagged.insert(*line);
+                            }
+                        }
+                        break;
+                    }
+                }
+                ',' if depth == 1 => {
+                    if delay.is_some() {
+                        break;
+                    }
+                    delay = Some(pos + 1);
+                }
+                _ => (),
+            }
+        }
+    }
+    flagged
+}
+
+fn regex(pattern: &str) -> io::Result<Regex> {
+    Regex::new(pattern).map_err(|e| invalid(e.to_string()))
+}
+
+pub(crate) fn audit_changes(
+    changes: &[Change],
+    config: &StaticAuditConfig,
+) -> io::Result<AuditResult> {
+    let style = regex(r"\x{2013}|\x{2014}|\*\*[^*]+\*\*")?;
+    let comment = regex(
+        r"(?i)^\s*(?://+|/\*|\*|#|<!--|--|;).*?(?:work[ -]?around|quick[ -]?fix|\bhack\b|temp(?:orary)?[ -]?fix|우회|임시\s*(?:방편|수정|처리|조치|해결|패치)|땜빵|꼼수)",
+    )?;
+    let option_name =
+        regex(r"(?i)(?:--allow-workaround(?:-comment)?|\ballow_workaround|\ballowWorkaround)\b")?;
+    let timeout = regex(r"\bsetTimeout\s*\(")?;
+    let weakening = regex(
+        r"XCTSkip|#\s*\[\s*ignore\b|\.skip\s*\(|\b(?:test|it|describe)\.skip\b|@Disabled|pytest\.mark\.skip|XCTAssertTrue\(\s*true\s*\)|#expect\(\s*true\s*\)|assert!\(\s*true\s*\)|\bassert\s+True\b|expect\(\s*true\s*\)\.toBe\(\s*true\s*\)",
+    )?;
+    let branding = regex(
+        r"(?i)co-authored-by\s*:.*(?:claude|anthropic|copilot|gpt)|generated\s+with.*(?:claude|anthropic)|as\s+an\s+ai\s+language\s+model|cannot\s+fulfill.*safety\s+guidelines|ethical\s+disclaimer",
+    )?;
+    let mut custom = vec![];
+    for rule in &config.custom_rules {
+        if rule.pattern.is_empty() {
+            return Err(invalid("custom rule requires a pattern"));
+        }
+        custom.push((
+            rule,
+            regex(&rule.pattern)?,
+            rule.path_pattern.as_deref().map(regex).transpose()?,
+        ));
+    }
+    let mut findings = vec![];
+    for change in changes.iter().filter(|c| c.scan) {
+        let md = change.path.to_ascii_lowercase().ends_with(".md");
+        let test = test_file(&change.path);
+        let mut add = |rule: &str, line: Option<usize>, message: &str| {
+            findings.push(Finding {
+                rule: rule.into(),
+                path: change.path.clone(),
+                line,
+                message: message.into(),
+            })
+        };
+        let normalized = change.path.replace('\\', "/");
+        if config.new_md
+            && change.new_file
+            && md
+            && !config
+                .allowed_new_md_prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && normalized.starts_with(prefix))
+        {
+            add("new_md", None, "New Markdown file");
+        }
+        let timers = if config.workaround_comment && !test && !md {
+            zero_delay_timers(change, &timeout)
+        } else {
+            BTreeSet::new()
+        };
+        let mut fence = None;
+        for (i, line) in change.content.iter().enumerate() {
+            let in_fence = md && fence_line(line, &mut fence);
+            let n = i + 1;
+            if !change.added.contains(&n) {
+                continue;
+            }
+            if config.forbidden_style && !in_fence && style.is_match(&inline_prose(line)) {
+                add("forbidden_style", Some(n), "Restricted prose formatting");
+            }
+            if config.workaround_comment
+                && ((!line.trim_start().starts_with("#[")
+                    && !line.trim_start().starts_with("#!")
+                    && comment.is_match(&option_name.replace_all(line, "")))
+                    || timers.contains(&n))
+            {
+                add("workaround_comment", Some(n), "Temporary fix marker");
+            }
+            if config.test_weakening && test && weakening.is_match(line) {
+                add("test_weakening", Some(n), "Skipped or unconditional test");
+            }
+            if config.branding_injection && branding.is_match(line) {
+                add("branding_injection", Some(n), "Attribution or disclaimer");
+            }
+            for (rule, re, scope) in &custom {
+                if scope.as_ref().is_none_or(|p| p.is_match(&change.path)) && re.is_match(line) {
+                    add(&rule.id, Some(n), &rule.message);
+                }
+            }
+        }
+    }
+    Ok(AuditResult {
+        passed: findings.is_empty(),
+        findings,
+    })
+}
+
+pub fn evaluate_static_audit(
+    dir: &Path,
+    options: &DiffOptions,
+    config: &StaticAuditConfig,
+) -> io::Result<AuditResult> {
+    audit_changes(&changes(dir, options)?, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::CustomAuditRule, test_support::TempDir};
+
+    #[test]
+    fn verification_prefix_only_exempts_file_creation() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        let folder = tmp.0.join("docs/verification");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("feature-map.md"), "map").unwrap();
+        let mut cfg = StaticAuditConfig::default();
+        let audit = |cfg: &StaticAuditConfig| {
+            evaluate_static_audit(&tmp.0, &Default::default(), cfg).unwrap()
+        };
+        assert!(audit(&cfg).passed);
+        fs::write(
+            folder.join("feature-map.md"),
+            format!("{0}map{0}", "*".repeat(2)),
+        )
+        .unwrap();
+        let findings = audit(&cfg).findings;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "forbidden_style");
+        cfg.allowed_new_md_prefixes.clear();
+        assert!(audit(&cfg).findings.iter().any(|f| f.rule == "new_md"));
+    }
+
+    #[test]
+    fn documented_flags_and_attributes_preserve_comment_detection() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::write(tmp.0.join("options.sh"), "#!/bin/workaround\n# pass --allow-workaround\n// see allow_workaround and allowWorkaround\n#![doc = \"workaround\"]\n#[doc = \"workaround\"]\n# workaround for race\n# --allow-workaround: quick fix").unwrap();
+        let findings = evaluate_static_audit(&tmp.0, &Default::default(), &Default::default())
+            .unwrap()
+            .findings;
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| (f.rule.as_str(), f.line))
+                .collect::<Vec<_>>(),
+            [
+                ("workaround_comment", Some(6)),
+                ("workaround_comment", Some(7))
+            ]
+        );
+    }
+
+    #[test]
+    fn staged_content_and_unchanged_fence_context() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::write(tmp.0.join("doc.md"), "```text\nold\n```\n").unwrap();
+        tmp.git(&["add", "."]);
+        tmp.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        fs::write(
+            tmp.0.join("doc.md"),
+            format!("```text\n{0}code{0}\n```\n`{0}inline{0}`\n", "*".repeat(2)),
+        )
+        .unwrap();
+        tmp.git(&["add", "."]);
+        fs::write(
+            tmp.0.join("doc.md"),
+            format!("{0}prose{0}\n", "*".repeat(2)),
+        )
+        .unwrap();
+        fs::write(tmp.0.join("extra.md"), "plain").unwrap();
+        let cfg = StaticAuditConfig::default();
+        let cached = evaluate_static_audit(
+            &tmp.0,
+            &DiffOptions {
+                cached: true,
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(cached.findings.len(), 1);
+        assert_eq!(cached.findings[0].path, "extra.md");
+        assert_eq!(cached.findings[0].rule, "new_md");
+        let result = evaluate_static_audit(&tmp.0, &Default::default(), &cfg).unwrap();
+        assert_eq!(result.findings.len(), 2);
+        assert_eq!(result.findings[0].line, Some(1));
+        assert_eq!(result.findings[1].rule, "new_md");
+    }
+
+    #[test]
+    fn test_rules_recognize_multiple_languages_and_respect_toggles() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        let weak = [
+            "XCTSkip()".to_owned(),
+            format!("#[{}]", "ignore"),
+            "suite.skip()".into(),
+            "test.skip".into(),
+            "it.skip".into(),
+            "describe.skip".into(),
+            "@Disabled".into(),
+            "pytest.mark.skip".into(),
+            "XCTAssertTrue(true)".into(),
+            "#expect(true)".into(),
+            format!("{}({})", "assert!", "true"),
+            "assert True".into(),
+            "expect(true).toBe(true)".into(),
+        ];
+        fs::write(tmp.0.join("unit.spec.txt"), weak.join("\n")).unwrap();
+        fs::write(
+            tmp.0.join("timer.js"),
+            ["setTimeout(", "  () => { work(); },", "  0", ")"].join("\n"),
+        )
+        .unwrap();
+        let mut cfg = StaticAuditConfig::default();
+        let changes = changes(&tmp.0, &DiffOptions::default()).unwrap();
+        let result = audit_changes(&changes, &cfg).unwrap();
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .filter(|f| f.rule == "test_weakening")
+                .count(),
+            weak.len()
+        );
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .filter(|f| f.rule == "workaround_comment")
+                .count(),
+            1
+        );
+        cfg.test_weakening = false;
+        cfg.workaround_comment = false;
+        assert!(audit_changes(&changes, &cfg).unwrap().passed);
+    }
+
+    #[test]
+    fn all_rules_and_binary_size_limits_on_unborn_repository() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::write(
+            tmp.0.join("logic.spec.js"),
+            ["it.", "skip('case')\n// quick", " fix\n"].concat(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.0.join("main.js"),
+            [
+                "setTimeout(task, ",
+                "0)\n",
+                "generated with ",
+                "claude\n",
+                "unique_marker",
+            ]
+            .concat(),
+        )
+        .unwrap();
+        fs::write(tmp.0.join("large.md"), vec![b'a'; FILE_LIMIT as usize + 1]).unwrap();
+        fs::write(tmp.0.join("binary.md"), b"a\0b").unwrap();
+        let mut cfg = StaticAuditConfig::default();
+        cfg.custom_rules.push(CustomAuditRule {
+            id: "custom".into(),
+            pattern: "unique_marker".into(),
+            message: "marker".into(),
+            path_pattern: Some(r"\.js$".into()),
+        });
+        let result = evaluate_static_audit(&tmp.0, &Default::default(), &cfg).unwrap();
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .map(|f| f.rule.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "test_weakening",
+                "workaround_comment",
+                "workaround_comment",
+                "branding_injection",
+                "custom"
+            ]
+        );
+        assert!(evaluate_static_audit(
+            &tmp.0,
+            &DiffOptions {
+                base_ref: Some("missing".into()),
+                cached: false
+            },
+            &cfg
+        )
+        .is_err());
+    }
+}

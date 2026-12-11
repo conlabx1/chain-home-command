@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Match the release tag to the manifests
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if os.environ["GITHUB_REF_TYPE"] != "tag" or not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
+              raise SystemExit("Select an existing vX.Y.Z tag for the release.")
+          version = tag[1:]
+          with open("Cargo.toml", "rb") as manifest:
+              if tomllib.load(manifest)["package"]["version"] != version:
+                  raise SystemExit("Cargo.toml version differs from tag")
+          for path in ("plugin.json", ".claude-plugin/plugin.json"):
+              if json.loads(Path(path).read_text())["version"] != version:
+                  raise SystemExit(f"{path} version differs from tag")
+
+  build:
+    needs: version
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: macos-14, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Rust target
+        shell: bash
+        run: |
+          rustup default stable
+          rustup target add "$TARGET"
+      - name: Build the release binary without local paths
+        shell: python
+        run: |
+          import os
+          import subprocess
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          roots = [(Path.home(), "/build"), (Path.cwd(), "/source")]
+          remaps = {}
+          for path, replacement in roots:
+              for spelling in (str(path), path.as_posix()):
+                  remaps[spelling] = replacement
+          flags = [f"--remap-path-prefix={path}={replacement}" for path, replacement in remaps.items()]
+          if target.endswith("-msvc"):
+              flags.append("-Clink-arg=/PDBALTPATH:%_PDB%")
+          env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+          subprocess.run(["cargo", "build", "--release", "--locked", "--target", target], env=env, check=True)
+          name = "chain-home.exe" if os.name == "nt" else "chain-home"
+          binary = (Path("target") / target / "release" / name).read_bytes()
+          for path in remaps:
+              if any(path.encode(enc) in binary for enc in ("utf-8", "utf-16-le")):
+                  raise SystemExit("Release binary contains a builder path")
+      - name: Package the Unix binary
+        if: runner.os != 'Windows'
+        shell: python
+        run: |
+          import os
+          import tarfile
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          binary = Path("target") / target / "release" / "chain-home"
+          Path("dist").mkdir()
+          with tarfile.open(f"dist/chain-home-{target}.tar.gz", "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+              for path in (binary, Path("LICENSE-MIT"), Path("LICENSE-APACHE")):
+                  entry = tarfile.TarInfo(path.name)
+                  entry.size = path.stat().st_size
+                  entry.mode = 0o755 if path == binary else 0o644
+                  with path.open("rb") as contents:
+                      archive.addfile(entry, contents)
+      - name: Package the Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $exe = "target/$env:TARGET/release/chain-home.exe"
+          Compress-Archive -LiteralPath $exe, 'LICENSE-MIT', 'LICENSE-APACHE' -DestinationPath "dist/chain-home-$env:TARGET.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chain-home-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chain-home-*
+          merge-multiple: true
+          path: dist
+      - name: Generate the checksum manifest
+        working-directory: dist
+        run: |
+          sha256sum chain-home-*.tar.gz chain-home-*.zip > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - name: Extract the tagged changelog entry
+        run: |
+          awk -v heading="[${GITHUB_REF_NAME#v}]" '
+            /^## / { if (found) exit; found = ($2 == heading); next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: dist/*
+          fail_on_unmatched_files: true

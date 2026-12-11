@@ -1,0 +1,845 @@
+use crate::{
+    classifier::classify_path,
+    config::{load_config, state_dir_path, ChainHomeConfig},
+    ledger::{
+        append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
+        LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
+    },
+    paths::{find_git_root, resolve_path},
+    shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
+};
+use clap::ValueEnum;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Host {
+    Auto,
+    Antigravity,
+    Claude,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "PascalCase")]
+pub enum HookEvent {
+    SessionStart,
+    #[value(alias = "UserPromptSubmit")]
+    PreInvocation,
+    PreToolUse,
+    PostToolUse,
+    Stop,
+}
+
+fn field<'a>(object: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names
+        .iter()
+        .find_map(|k| object.get(k).and_then(Value::as_str))
+}
+
+impl Host {
+    fn detect(self, payload: &Value) -> Self {
+        match self {
+            Self::Auto
+                if payload.get("conversationId").is_some() || payload.get("toolCall").is_some() =>
+            {
+                Self::Antigravity
+            }
+            Self::Auto
+                if ["hook_event_name", "tool_name", "session_id"]
+                    .iter()
+                    .any(|k| payload.get(k).is_some()) =>
+            {
+                Self::Claude
+            }
+            Self::Auto => Self::Antigravity,
+            host => host,
+        }
+    }
+    fn context(self, event: HookEvent, text: &str) -> Value {
+        if self == Self::Claude {
+            json!({"hookSpecificOutput":{"hookEventName": if event==HookEvent::SessionStart {"SessionStart"} else {"UserPromptSubmit"}, "additionalContext":text}})
+        } else {
+            json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]})
+        }
+    }
+    fn decision(self, event: HookEvent, reason: Option<&str>) -> Value {
+        match (self, event, reason) {
+            (Self::Claude, HookEvent::PreToolUse, Some(r)) => {
+                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":r}})
+            }
+            (Self::Claude, HookEvent::Stop, Some(r)) => json!({"decision":"block","reason":r}),
+            (Self::Antigravity, HookEvent::Stop, Some(r)) => {
+                json!({"decision":"continue","reason":r})
+            }
+            (Self::Antigravity, HookEvent::Stop, None) => json!({"decision":""}),
+            (Self::Antigravity, HookEvent::PreToolUse, Some(r)) => {
+                json!({"decision":"deny","reason":r})
+            }
+            (Self::Antigravity, HookEvent::PreToolUse, None) => Value::Null,
+            _ => json!({}),
+        }
+    }
+}
+
+fn local_path(s: &str) -> String {
+    let Some(uri) = s.strip_prefix("file://") else {
+        return s.into();
+    };
+    let uri = uri
+        .strip_prefix("localhost/")
+        .map(|x| format!("/{x}"))
+        .unwrap_or_else(|| uri.into());
+    let mut bytes = vec![];
+    let mut remaining = uri.as_bytes();
+    while let Some((&b, rest)) = remaining.split_first() {
+        if b == b'%' && rest.len() >= 2 {
+            if let Some(n) = std::str::from_utf8(&rest[..2])
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+            {
+                bytes.push(n);
+                remaining = &rest[2..];
+                continue;
+            }
+        }
+        bytes.push(b);
+        remaining = rest;
+    }
+    let path = String::from_utf8_lossy(&bytes);
+    #[cfg(windows)]
+    if path.starts_with('/') && path.as_bytes().get(2) == Some(&b':') {
+        return path[1..].into();
+    }
+    path.into_owned()
+}
+
+fn workspace(payload: &Value) -> PathBuf {
+    let p = payload
+        .pointer("/workspacePaths/0")
+        .and_then(Value::as_str)
+        .or_else(|| field(payload, &["cwd", "workdir"]))
+        .unwrap_or(".");
+    resolve_path(&local_path(p), None)
+}
+
+fn assistant_text(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        return Some(s.into());
+    }
+    if let Some(array) = v.as_array() {
+        let parts: Vec<_> = array
+            .iter()
+            .filter(|part| part["type"] == "text" || part.get("type").is_none())
+            .filter_map(|v| field(v, &["text", "content"]))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    field(v, &["text", "content"]).map(str::to_owned)
+}
+
+fn response_text(payload: &Value) -> io::Result<String> {
+    for k in [
+        "last_assistant_message",
+        "lastAssistantMessage",
+        "lastResponse",
+        "response",
+        "finalResponse",
+    ] {
+        if let Some(s) = assistant_text(&payload[k]) {
+            return Ok(s);
+        }
+    }
+    let Some(path) = field(payload, &["transcriptPath", "transcript_path"]) else {
+        return Ok(String::new());
+    };
+    let reader = File::open(resolve_path(&local_path(path), None))?;
+    let mut result = String::new();
+    for line in BufReader::new(reader).lines() {
+        let line = line?;
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v["role"] == "assistant"
+            || v["type"] == "assistant"
+            || (v["source"] == "MODEL"
+                && (v["type"] == "PLANNER_RESPONSE" || v.get("type").is_none())
+                && (v["status"] == "DONE" || v.get("status").is_none()))
+            || v["type"] == "MODEL_MESSAGE"
+        {
+            if let Some(s) = assistant_text(&v["content"])
+                .or_else(|| assistant_text(&v["message"]["content"]))
+                .or_else(|| assistant_text(&v["text"]))
+            {
+                result = s;
+            }
+        } else if v["type"] == "user" || v["role"] == "user" || v["type"] == "USER_INPUT" {
+            result.clear();
+        }
+    }
+    Ok(result)
+}
+
+fn completion(e: &LedgerEvent) -> bool {
+    !e.worker.run_id.is_empty()
+        && e.event != "worker_start"
+        && (matches!(
+            e.event.as_str(),
+            "worker_end"
+                | "worker_finish"
+                | "worker_finished"
+                | "worker_complete"
+                | "worker_completed"
+                | "worker_recorded"
+                | "worker_run"
+        ) || (!e.worker.change_verdict.is_empty() && !e.event.starts_with("stop_")))
+}
+
+fn audit_root(dir: &Path) -> PathBuf {
+    find_git_root(dir).unwrap_or_else(|| resolve_path(".", Some(dir)))
+}
+
+fn require_audit(s: &mut SessionState, dir: &Path) {
+    s.audit_workdirs.insert(audit_root(dir), Default::default());
+    s.needs_audit = true;
+    s.git_checked = false;
+    s.tests_checked = false;
+    s.static_checked = false;
+}
+
+fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64) {
+    for e in events.iter().filter(|e| completion(e)) {
+        let w = &e.worker;
+        if s.workers.iter().any(|prev| prev.run_id == w.run_id) {
+            continue;
+        }
+        let pending = s.pending_workers.iter().position(|p| {
+            !w.workdir.is_empty()
+                && resolve_path(&w.workdir, None) == resolve_path(&p.workdir, None)
+                && (w.mode.is_empty() || p.mode == w.mode)
+        });
+        let matched = if !w.conversation_id.is_empty() {
+            w.conversation_id == s.conversation_id
+        } else {
+            pending.is_some() && (0..=600).contains(&time.saturating_sub(w.timestamp))
+        };
+        if !matched {
+            continue;
+        }
+        if let Some(i) = pending {
+            s.pending_workers.remove(i);
+        }
+        s.activity += 1;
+        s.last_worker_workdir = w.workdir.clone();
+        if w.change_verdict == "UNEXPECTED_CHANGES_IN_READONLY"
+            || w.change_verdict == "CHANGES_DETECTED"
+            || w.mode == "write" && w.change_verdict != "NO_CHANGES_DETECTED"
+        {
+            require_audit(s, Path::new(&w.workdir));
+        }
+        s.workers.push(w.clone());
+    }
+}
+
+fn failed(payload: &Value) -> bool {
+    [payload, &payload["tool_response"], &payload["toolResult"]]
+        .iter()
+        .any(|v| {
+            field(v, &["error"]).is_some_and(|s| !s.is_empty())
+                || ["is_error", "isError", "interrupted"]
+                    .iter()
+                    .any(|k| v[k].as_bool() == Some(true))
+                || ["exitCode", "exit_code", "code"]
+                    .iter()
+                    .any(|k| v[k].as_i64().is_some_and(|n| n != 0))
+        })
+}
+
+fn write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_file"
+            | "edit_file"
+            | "apply_patch"
+    )
+}
+
+struct Call {
+    shell: ShellCommandInspection,
+    direct_write: Option<PathBuf>,
+    cwd: PathBuf,
+    tool_name: String,
+    tool_id: String,
+}
+
+impl Call {
+    fn parse(payload: &Value, base: &Path, cfg: &ChainHomeConfig) -> Self {
+        let tool = &payload["toolCall"];
+        let tool_name = field(tool, &["name"])
+            .or_else(|| field(payload, &["tool_name"]))
+            .unwrap_or("");
+        let input = tool
+            .get("args")
+            .or_else(|| payload.get("tool_input"))
+            .unwrap_or(&Value::Null);
+        let cwd = resolve_path(
+            &local_path(
+                field(input, &["Cwd", "cwd", "workdir", "WorkingDirectory"]).unwrap_or("."),
+            ),
+            Some(base),
+        );
+        let shell = if matches!(
+            tool_name,
+            "Bash" | "run_command" | "exec_command" | "Shell" | "shell" | "terminal"
+        ) {
+            inspect_shell_command(
+                field(input, &["CommandLine", "command", "cmd"]).unwrap_or(""),
+                &cwd,
+                cfg,
+            )
+        } else {
+            Default::default()
+        };
+        let direct_write = write_tool(tool_name).then(|| {
+            resolve_path(
+                &local_path(
+                    field(
+                        input,
+                        &[
+                            "file_path",
+                            "TargetFile",
+                            "target_file",
+                            "path",
+                            "filePath",
+                            "AbsolutePath",
+                            "notebook_path",
+                        ],
+                    )
+                    .unwrap_or("."),
+                ),
+                Some(&cwd),
+            )
+        });
+        Self {
+            shell,
+            direct_write,
+            cwd,
+            tool_name: tool_name.into(),
+            tool_id: field(tool, &["id"])
+                .or_else(|| field(payload, &["tool_use_id"]))
+                .unwrap_or("")
+                .into(),
+        }
+    }
+
+    fn deny(&self, cfg: &ChainHomeConfig, leaf: bool) -> Option<&'static str> {
+        if self.shell.raw_worker_blocked {
+            return Some("Use chain-home run (or ./bin/chain-home run) to launch a worker.");
+        }
+        for call in &self.shell.detected_worker_calls {
+            if classify_path(&call.workdir.to_string_lossy(), None, cfg, false)
+                .worker_blocked_protected_path
+            {
+                return Some("The worker directory is protected.");
+            }
+        }
+        for path in self
+            .direct_write
+            .iter()
+            .chain(&self.shell.shell_write_targets)
+        {
+            let c = classify_path(&path.to_string_lossy(), None, cfg, false);
+            if c.worker_blocked_protected_path {
+                return Some("The write target is protected.");
+            }
+            if c.enforced && !leaf {
+                return Some("Use chain-home run (or ./bin/chain-home run) with --mode write for changes in this project.");
+            }
+        }
+        None
+    }
+
+    fn record(&self, s: &mut SessionState) {
+        if self.tool_name.is_empty() {
+            return;
+        }
+        s.activity += 1;
+        if self.direct_write.is_some() || !self.shell.shell_write_targets.is_empty() {
+            require_audit(s, &self.cwd);
+        }
+        for call in &self.shell.detected_worker_calls {
+            let record = OrcaWorkerRecord {
+                mode: call.mode.clone(),
+                workdir: call.workdir.to_string_lossy().into_owned(),
+                conversation_id: s.conversation_id.clone(),
+                ..Default::default()
+            };
+            if self.shell.has_orca_worker_start {
+                s.orca_workers.push(record.clone());
+            }
+            s.pending_workers.push(record);
+        }
+    }
+
+    fn record_checks(&self, s: &mut SessionState, success: bool) {
+        for (kind, dir) in &self.shell.checks {
+            if s.audit_workdirs.is_empty() {
+                match kind {
+                    CheckKind::Git => s.git_checked = success,
+                    CheckKind::Test => s.tests_checked = success,
+                    CheckKind::Static => s.static_checked = success,
+                }
+            } else if let Some(e) = s.audit_workdirs.get_mut(&audit_root(dir)) {
+                match kind {
+                    CheckKind::Git => e.git_checked = success,
+                    CheckKind::Test => e.tests_checked = success,
+                    CheckKind::Static => e.static_checked = success,
+                }
+            }
+        }
+        if !s.audit_workdirs.is_empty() {
+            s.git_checked = s.audit_workdirs.values().all(|e| e.git_checked);
+            s.tests_checked = s.audit_workdirs.values().all(|e| e.tests_checked);
+            s.static_checked = s.audit_workdirs.values().all(|e| e.static_checked);
+        }
+    }
+}
+
+static RUN_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bORCH-[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b").unwrap());
+fn stop_gate(s: &SessionState, text: &str) -> Option<(&'static str, &'static str)> {
+    if text.trim() == "NO_REPLY" {
+        return None;
+    }
+    if RUN_ID
+        .find_iter(text)
+        .any(|id| !s.workers.iter().any(|w| w.run_id == id.as_str()))
+    {
+        return Some((
+            "stop_blocked_report",
+            "The report contains an unverified worker run ID.",
+        ));
+    }
+    if s.activity == 0 && !s.needs_audit && s.pending_workers.is_empty() {
+        return None;
+    }
+    if s.pending_workers.iter().any(|p| p.mode == "write")
+        || s.needs_audit && !(s.git_checked && s.tests_checked)
+    {
+        return Some((
+            "stop_blocked_audit",
+            "Verify worker completion, inspect git diff or status, and run project tests.",
+        ));
+    }
+    if s.needs_audit && !s.static_checked {
+        return Some((
+            "stop_blocked_static_audit",
+            "Run chain-home static-audit and resolve its findings.",
+        ));
+    }
+    if ![
+        "[Chain Home 현황]",
+        "[오케스트레이션 현황]",
+        "[Chain Home Status]",
+    ]
+    .iter()
+    .any(|heading| text.contains(heading))
+    {
+        return Some((
+            "stop_blocked_report",
+            "Include the Chain Home status report.",
+        ));
+    }
+    None
+}
+
+fn end_turn(s: &mut SessionState) {
+    s.activity = 0;
+    s.needs_audit = false;
+    s.git_checked = false;
+    s.tests_checked = false;
+    s.static_checked = false;
+    s.stop_retries = 0;
+    s.turn_started = now();
+    s.pending_workers.clear();
+    s.audit_workdirs.clear();
+    s.completed_tool_calls.clear();
+}
+
+pub fn handle_hook(
+    event: HookEvent,
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    dir: &Path,
+) -> io::Result<Value> {
+    let host = host.detect(payload);
+    let base = workspace(payload);
+    if event == HookEvent::Stop && payload["fullyIdle"] == false {
+        return Ok(host.decision(event, None));
+    }
+    let call = Call::parse(payload, &base, cfg);
+    let enforced = classify_path(&base.to_string_lossy(), None, cfg, true).enforced
+        || classify_path(&call.cwd.to_string_lossy(), None, cfg, true).enforced;
+    let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
+    if event == HookEvent::PreToolUse {
+        let denial = call.deny(cfg, is_verified_leaf_worker(dir));
+        if let Some(reason) = denial {
+            let raw = call.shell.raw_worker_blocked;
+            let kind = if raw {
+                "blocked_raw_worker"
+            } else if call.direct_write.is_some() {
+                "blocked_direct_edit"
+            } else {
+                "blocked_shell_edit"
+            };
+            if !id.is_empty() {
+                update_session(dir, id, |s| {
+                    if raw {
+                        s.blocked_raw_worker += 1;
+                    } else {
+                        s.blocked_edits += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+            append_event(
+                dir,
+                &LedgerEvent {
+                    event: kind.into(),
+                    worker: WorkerRunSummary {
+                        conversation_id: id.into(),
+                        timestamp: now(),
+                        ..Default::default()
+                    },
+                    detail: reason.into(),
+                },
+            )?;
+        }
+        return Ok(host.decision(event, denial));
+    }
+    let managed = enforced
+        || call
+            .shell
+            .detected_worker_calls
+            .iter()
+            .any(|w| classify_path(&w.workdir.to_string_lossy(), None, cfg, false).enforced);
+    if !managed
+        && !(matches!(event, HookEvent::PostToolUse | HookEvent::Stop) && session_exists(dir, id))
+    {
+        return Ok(host.decision(event, None));
+    }
+    if matches!(event, HookEvent::SessionStart | HookEvent::PreInvocation) {
+        if event == HookEvent::PreInvocation
+            && payload["invocationNum"].as_u64().is_some_and(|n| n > 0)
+        {
+            return Ok(json!({}));
+        }
+        return Ok(host.context(event,"Use chain-home run (or ./bin/chain-home run) for project changes. Verify completed work and include a Chain Home status report."));
+    }
+    if id.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hook session identifier is required",
+        ));
+    }
+    update_session(dir, id, |s| {
+        if !managed && s.activity == 0 && !s.needs_audit && s.pending_workers.is_empty() {
+            return Ok(host.decision(event, None));
+        }
+        s.conversation_id = id.into();
+        let events = read_events(dir)?;
+        if event == HookEvent::PostToolUse {
+            if !call.tool_id.is_empty() {
+                if s.completed_tool_calls.contains(&call.tool_id) {
+                    return Ok(json!({}));
+                }
+                s.completed_tool_calls.push(call.tool_id.clone());
+            }
+            let success = !failed(payload);
+            if success {
+                call.record(s);
+            }
+            sync_workers(s, &events, now());
+            call.record_checks(s, success);
+            return Ok(json!({}));
+        }
+        sync_workers(s, &events, now());
+        let text = response_text(payload)?;
+        if let Some((kind, reason)) = stop_gate(s, &text) {
+            let exhausted = s.stop_retries >= cfg.stop_gate_max_retry;
+            append_event(
+                dir,
+                &LedgerEvent {
+                    event: if exhausted {
+                        "stop_gate_max_retry"
+                    } else {
+                        kind
+                    }
+                    .into(),
+                    worker: WorkerRunSummary {
+                        conversation_id: id.into(),
+                        timestamp: now(),
+                        ..Default::default()
+                    },
+                    detail: reason.into(),
+                },
+            )?;
+            if !exhausted {
+                s.stop_retries += 1;
+                return Ok(host.decision(event, Some(reason)));
+            }
+        }
+        end_turn(s);
+        Ok(host.decision(event, None))
+    })
+}
+
+pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Value> {
+    let config = load_config(find_git_root(&workspace(payload)).as_deref())?;
+    handle_hook(event, host, payload, &config, &state_dir_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::RegisteredProject, test_support::TempDir};
+
+    struct Fixture {
+        tmp: TempDir,
+        cfg: ChainHomeConfig,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = TempDir::new();
+            let mut cfg = ChainHomeConfig {
+                exempt_paths: vec![],
+                ..Default::default()
+            };
+            cfg.registered_projects.insert(
+                "sample".into(),
+                RegisteredProject {
+                    paths: vec![tmp.0.to_string_lossy().into_owned()],
+                    ..Default::default()
+                },
+            );
+            Self { tmp, cfg }
+        }
+        fn send(&self, event: HookEvent, mut input: Value) -> Value {
+            input["cwd"] = json!(self.tmp.0);
+            if input.get("session_id").is_none() && input.get("conversationId").is_none() {
+                input["conversationId"] = json!("session");
+            }
+            handle_hook(event, Host::Auto, &input, &self.cfg, &self.tmp.0).unwrap()
+        }
+        fn post(&self, cmd: &str) -> Value {
+            self.send(
+                HookEvent::PostToolUse,
+                json!({"toolCall":{"name":"run_command","args":{"CommandLine":cmd}}}),
+            )
+        }
+        fn stop(&self, text: &str) -> Value {
+            self.send(HookEvent::Stop, json!({"lastResponse":text}))
+        }
+        fn worker(&self, id: &str, conv: &str, mode: &str, verdict: &str, age: i64) {
+            append_event(
+                &self.tmp.0,
+                &LedgerEvent {
+                    event: "worker_end".into(),
+                    worker: WorkerRunSummary {
+                        run_id: id.into(),
+                        mode: mode.into(),
+                        change_verdict: verdict.into(),
+                        conversation_id: conv.into(),
+                        workdir: self.tmp.0.to_string_lossy().into_owned(),
+                        timestamp: now() - age,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn host_shapes_include_injection_allow_deny_and_empty_post() {
+        let f = Fixture::new();
+        assert!(
+            f.send(HookEvent::SessionStart, json!({}))["injectSteps"][0]["systemMessage"]
+                ["systemMessage"]
+                .is_string()
+        );
+        assert!(
+            f.send(HookEvent::SessionStart, json!({"session_id":"other"}))["hookSpecificOutput"]
+                ["additionalContext"]
+                .is_string()
+        );
+        assert_eq!(
+            f.send(HookEvent::PreInvocation, json!({"invocationNum":1})),
+            json!({})
+        );
+        let tool =
+            json!({"toolCall":{"name":"run_command","args":{"CommandLine":"codex exec task"}}});
+        assert_eq!(f.send(HookEvent::PreToolUse, tool)["decision"], "deny");
+        assert_eq!(
+            f.send(
+                HookEvent::PreToolUse,
+                json!({"toolCall":{"name":"read_file"}})
+            ),
+            Value::Null
+        );
+        let edit =
+            json!({"session_id":"other","tool_name":"Edit","tool_input":{"file_path":"code.rs"}});
+        assert_eq!(
+            f.send(HookEvent::PreToolUse, edit)["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+        assert_eq!(f.post("git status"), json!({}));
+    }
+
+    #[test]
+    fn evidence_is_fresh_and_readonly_changes_require_all_checks() {
+        let f = Fixture::new();
+        f.post("git status && cargo test && chain-home static-audit");
+        f.worker(
+            "ORCH-001",
+            "session",
+            "readonly",
+            "UNEXPECTED_CHANGES_IN_READONLY",
+            0,
+        );
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-001")["decision"],
+            "continue"
+        );
+        f.post("git diff");
+        f.send(HookEvent::PostToolUse,json!({"error":"exit 1","toolCall":{"name":"run_command","args":{"CommandLine":"cargo test"}}}));
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        f.post("cargo test");
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        f.post("chain-home static-audit");
+        assert_eq!(
+            f.stop("[오케스트레이션 현황] ORCH-001"),
+            json!({"decision":""})
+        );
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
+        let events = read_events(&f.tmp.0).unwrap();
+        assert_eq!(events.last().unwrap().event, "stop_blocked_static_audit");
+    }
+
+    #[test]
+    fn matching_legacy_window_and_cross_session_ids() {
+        let f = Fixture::new();
+        f.post("chain-home run --mode write");
+        f.worker("ORCH-other", "separate", "write", "CHANGES_DETECTED", 0);
+        f.worker("ORCH-old", "", "write", "CHANGES_DETECTED", 601);
+        f.worker("ORCH-valid", "", "write", "NO_CHANGES_DETECTED", 598);
+        assert_eq!(
+            f.stop("[Chain Home 현황] ORCH-valid"),
+            json!({"decision":""})
+        );
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-other")["decision"],
+            "continue"
+        );
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-old")["decision"],
+            "continue"
+        );
+        assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn evidence_belongs_to_the_worker_directory_and_latest_attempt() {
+        let f = Fixture::new();
+        f.worker("ORCH-run", "session", "write", "CHANGES_DETECTED", 0);
+        f.post("cd elsewhere && git status && cargo test && chain-home static-audit");
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        f.post("git diff && cargo test && chain-home static-audit");
+        f.send(HookEvent::PostToolUse, json!({"error":"exit 1","toolCall":{"name":"run_command","args":{"CommandLine":"chain-home static-audit"}}}));
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(
+            read_events(&f.tmp.0).unwrap().last().unwrap().event,
+            "stop_blocked_static_audit"
+        );
+        f.post("chain-home static-audit");
+        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn transcript_reports_use_only_the_current_assistant_reply() {
+        let f = Fixture::new();
+        let path = f.tmp.0.join("transcript.jsonl");
+        let lines = [
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"[Chain Home Status]"}),
+            json!({"type":"USER_INPUT","content":"new turn"}),
+            json!({"type":"GENERIC","source":"MODEL","content":"[Chain Home Status]"}),
+        ];
+        let write = |lines: &[Value]| {
+            std::fs::write(
+                &path,
+                lines
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap()
+        };
+        write(&lines);
+        let payload = json!({"transcriptPath":path});
+        assert_eq!(response_text(&payload).unwrap(), "");
+        write(&[
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"[Chain Home Status]"}]}}),
+        ]);
+        assert_eq!(response_text(&payload).unwrap(), "[Chain Home Status]");
+    }
+
+    #[test]
+    fn retried_tool_event_does_not_create_a_second_pending_worker() {
+        let f = Fixture::new();
+        let call = json!({"toolCall":{"id":"call","name":"run_command","args":{"CommandLine":"chain-home run --mode write"}}});
+        f.send(HookEvent::PostToolUse, call.clone());
+        f.worker("ORCH-run", "session", "write", "NO_CHANGES_DETECTED", 0);
+        f.send(HookEvent::PostToolUse, call);
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-run"),
+            json!({"decision":""})
+        );
+    }
+
+    #[test]
+    fn reports_retries_and_idle_exemptions() {
+        let mut f = Fixture::new();
+        f.cfg.stop_gate_max_retry = 1;
+        f.post("git diff");
+        assert_eq!(
+            f.send(HookEvent::Stop, json!({"fullyIdle":false})),
+            json!({"decision":""})
+        );
+        let stop = json!({"session_id":"session","last_assistant_message":"answer"});
+        assert_eq!(f.send(HookEvent::Stop, stop.clone())["decision"], "block");
+        assert_eq!(f.send(HookEvent::Stop, stop), json!({}));
+        let events = read_events(&f.tmp.0).unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
+            ["stop_blocked_report", "stop_gate_max_retry"]
+        );
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
+    }
+}

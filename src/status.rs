@@ -1,0 +1,244 @@
+use crate::{
+    classifier::classify_configured,
+    config::state_dir_path,
+    ledger::{
+        append_event, issue_leaf_token, now, read_events, revoke_leaf_token, LedgerEvent,
+        WorkerRunSummary,
+    },
+    paths::resolve_path,
+};
+use serde::Serialize;
+use std::{io, path::Path};
+
+pub fn print_json(value: &impl Serialize) -> io::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Status {
+    total_events: usize,
+    completed_workers: usize,
+    changed_workers: usize,
+    unchanged_workers: usize,
+    readonly_workers: usize,
+    interrupted_workers: usize,
+    unexpected_changes: usize,
+    blocked_stops: usize,
+    hook_blocks: usize,
+    duration_sec: f64,
+    changed_sec: f64,
+    unchanged_sec: f64,
+    readonly_sec: f64,
+    interrupted_sec: f64,
+    recent: Vec<LedgerEvent>,
+}
+
+pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
+    let events = read_events(dir)?;
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|e| !e.worker.change_verdict.is_empty() && e.event != "worker_start")
+        .map(|e| &e.worker)
+        .collect();
+    let count = |verdict: &str| {
+        completed
+            .iter()
+            .filter(|w| w.change_verdict == verdict)
+            .count()
+    };
+    let seconds = |verdict: &str| {
+        completed
+            .iter()
+            .filter(|w| w.change_verdict == verdict)
+            .map(|w| w.duration_sec)
+            .sum()
+    };
+    let blocked = events
+        .iter()
+        .filter(|e| e.event.starts_with("stop_blocked_"))
+        .count();
+    Ok(Status {
+        total_events: events.len(),
+        completed_workers: completed.len(),
+        changed_workers: count("CHANGES_DETECTED") + count("UNEXPECTED_CHANGES_IN_READONLY"),
+        unchanged_workers: count("NO_CHANGES_DETECTED"),
+        readonly_workers: completed.iter().filter(|w| w.mode == "readonly").count(),
+        interrupted_workers: count("INTERRUPTED"),
+        unexpected_changes: count("UNEXPECTED_CHANGES_IN_READONLY"),
+        blocked_stops: blocked,
+        hook_blocks: events
+            .iter()
+            .filter(|e| e.event.contains("blocked"))
+            .count(),
+        changed_sec: seconds("CHANGES_DETECTED"),
+        unchanged_sec: seconds("NO_CHANGES_DETECTED"),
+        readonly_sec: completed
+            .iter()
+            .filter(|w| w.mode == "readonly")
+            .map(|w| w.duration_sec)
+            .sum(),
+        interrupted_sec: seconds("INTERRUPTED"),
+        duration_sec: completed.iter().map(|w| w.duration_sec).sum(),
+        recent: events.into_iter().rev().take(limit).collect(),
+    })
+}
+
+fn duration(seconds: f64) -> String {
+    if seconds <= 0.0 {
+        return String::new();
+    }
+    let total = seconds as u64;
+    format!(
+        " ({}시간 {}분 {}초)",
+        total / 3600,
+        total / 60 % 60,
+        total % 60
+    )
+}
+
+pub fn run_status(limit: usize, json: bool) -> io::Result<()> {
+    let s = status(&state_dir_path(), limit)?;
+    if json {
+        return print_json(&s);
+    }
+    println!("Chain Home 상태");
+    for (label, count, seconds) in [
+        ("총 워커 실행", s.completed_workers, s.duration_sec),
+        (
+            "실제 변경(CHANGES_DETECTED)",
+            s.changed_workers - s.unexpected_changes,
+            s.changed_sec,
+        ),
+        (
+            "무변경(NO_CHANGES_DETECTED)",
+            s.unchanged_workers,
+            s.unchanged_sec,
+        ),
+        ("교차 검증(readonly)", s.readonly_workers, s.readonly_sec),
+        (
+            "중단(INTERRUPTED)",
+            s.interrupted_workers,
+            s.interrupted_sec,
+        ),
+    ] {
+        println!("{label} {count}회{}", duration(seconds));
+    }
+    println!(
+        "읽기 전용에서 발생한 변경 {}회\n훅 마찰 {}회\n최근 이벤트",
+        s.unexpected_changes, s.hook_blocks
+    );
+    for e in &s.recent {
+        println!(
+            "{} {} {} {}{}",
+            e.worker.timestamp,
+            e.event,
+            e.worker.run_id,
+            e.worker.change_verdict,
+            duration(e.worker.duration_sec)
+        );
+    }
+    Ok(())
+}
+
+pub fn run_check(path: &str, json: bool) -> io::Result<()> {
+    let c = classify_configured(path, None, true)?;
+    if json {
+        return print_json(&c);
+    }
+    let yes = |b: bool| if b { "예" } else { "아니요" };
+    println!("입력 경로 {path}\n정규화 경로 {}\n강제 적용 {}\n프로젝트 {}\n판정 이유 {}\n저장소 루트 {}\n보호 경로 워커 차단 {}",
+        c.resolved_path.display(), yes(c.enforced), c.project.as_deref().unwrap_or("없음"), c.reason,
+        c.repo_root.as_deref().map_or_else(|| "없음".into(), |p| p.display().to_string()), yes(c.worker_blocked_protected_path));
+    Ok(())
+}
+
+pub fn run_resolve_path(path: &str) {
+    println!("{}", resolve_path(path, None).display());
+}
+
+pub fn run_record_worker(event_name: &str, mut worker: WorkerRunSummary) -> io::Result<()> {
+    let verdict = worker.change_verdict.as_str();
+    if worker.run_id.trim().is_empty()
+        || !matches!(worker.mode.as_str(), "" | "write" | "readonly")
+        || !matches!(event_name, "worker_start" | "worker_run")
+        || !(matches!(
+            verdict,
+            "CHANGES_DETECTED"
+                | "UNEXPECTED_CHANGES_IN_READONLY"
+                | "NO_CHANGES_DETECTED"
+                | "NOT_GIT_REPO"
+                | "INTERRUPTED"
+        ) || verdict.is_empty() && event_name == "worker_start")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid worker summary",
+        ));
+    }
+    if !worker.workdir.is_empty() {
+        worker.workdir = resolve_path(&worker.workdir, None)
+            .to_string_lossy()
+            .into_owned();
+    }
+    worker.timestamp = now();
+    let event = LedgerEvent {
+        event: event_name.into(),
+        worker,
+        ..Default::default()
+    };
+    append_event(&state_dir_path(), &event)?;
+    print_json(&event)
+}
+
+pub fn run_leaf_token(issue: bool, run_id: &str, mode: &str) -> io::Result<()> {
+    if issue {
+        println!("{}", issue_leaf_token(&state_dir_path(), run_id, mode)?);
+    } else {
+        revoke_leaf_token(&state_dir_path(), run_id)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    #[test]
+    fn limit_only_changes_recent_entries() {
+        let dir = TempDir::new();
+        assert!(status(&dir.0, 3).unwrap().recent.is_empty());
+        for (event, change) in [
+            ("worker_end", "NO_CHANGES_DETECTED"),
+            ("worker_end", "CHANGES_DETECTED"),
+            ("stop_blocked_report", ""),
+        ] {
+            append_event(
+                &dir.0,
+                &LedgerEvent {
+                    event: event.into(),
+                    worker: WorkerRunSummary {
+                        change_verdict: change.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let s = status(&dir.0, 1).unwrap();
+        assert_eq!(
+            (
+                s.total_events,
+                s.completed_workers,
+                s.changed_workers,
+                s.unchanged_workers,
+                s.blocked_stops
+            ),
+            (3, 2, 1, 1, 1)
+        );
+        assert_eq!(s.recent.len(), 1);
+        assert_eq!(s.recent[0].event, "stop_blocked_report");
+    }
+}

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { printf 'chain-home: %s\n' "$*" >&2; exit 1; }
+
+prefix=${CHAIN_HOME_INSTALL_DIR:-"$HOME/.local/bin"}
+version=latest
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prefix|--version)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || fail "missing value for $1"
+            if [[ $1 == --prefix ]]; then prefix=$2; else version=$2; fi
+            shift 2
+            ;;
+        --help|-h)
+            printf 'Usage: bash install.sh [--version latest|vX.Y.Z] [--prefix BIN_DIR]\n'
+            exit 0
+            ;;
+        *) fail "unknown option: $1" ;;
+    esac
+done
+
+releases=https://github.com/conlabx1/chain-home-command/releases
+if [[ $version == latest ]]; then
+    download=$releases/latest/download
+else
+    version=${version#v}
+    [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "expected version X.Y.Z"
+    download=$releases/download/v$version
+fi
+
+case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    arm64|aarch64) arch=aarch64 ;;
+    *) fail "unsupported CPU architecture" ;;
+esac
+case "$(uname -s)" in
+    Darwin) target=$arch-apple-darwin ;;
+    Linux) target=$arch-unknown-linux-gnu ;;
+    *) fail "supported platforms are macOS and GNU/Linux" ;;
+esac
+asset=chain-home-$target.tar.gz
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/chain-home.XXXXXXXX")
+pending=
+cleanup() {
+    rm -rf -- "$tmp"
+    if [[ -n $pending ]]; then rm -f -- "$pending"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+for name in "$asset" SHA256SUMS.txt; do
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --output "$tmp/$name" "$download/$name"
+done
+
+expected=$(awk -v asset="$asset" '{sub(/\r$/, ""); sub(/^\*/, "", $2)} NF == 2 && $2 == asset {print tolower($1)}' "$tmp/SHA256SUMS.txt")
+[[ $expected =~ ^[0-9a-f]{64}$ ]] || fail "expected one SHA-256 entry for $asset"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum < "$tmp/$asset")
+elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 < "$tmp/$asset")
+else
+    fail "install sha256sum or shasum"
+fi
+[[ ${actual%% *} == "$expected" ]] || fail "SHA-256 mismatch for $asset"
+
+mkdir -p -- "$prefix"
+[[ ! -d "$prefix/chain-home" ]] || fail "destination is a directory"
+pending=$(mktemp "$prefix/.chain-home.XXXXXXXX")
+tar -xzOf "$tmp/$asset" chain-home > "$pending"
+[[ -s $pending ]] || fail "empty executable in $asset"
+chmod 755 "$pending"
+mv -f -- "$pending" "$prefix/chain-home"
+pending=
+printf 'Installed %s/chain-home\n' "$prefix"

@@ -1,0 +1,1129 @@
+use crate::{
+    classifier::classify_path,
+    config::ChainHomeConfig,
+    paths::{home_dir, resolve_path},
+};
+use regex::Regex;
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerCallHint {
+    pub mode: String,
+    pub workdir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CheckKind {
+    Git,
+    Test,
+    Static,
+}
+
+#[derive(Default, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellCommandInspection {
+    pub raw_worker_engine: Option<String>,
+    pub raw_worker_target_dir: Option<PathBuf>,
+    pub raw_worker_blocked: bool,
+    pub shell_write_targets: Vec<PathBuf>,
+    pub has_run_worker_wrapper: bool,
+    pub has_orca_worker_start: bool,
+    pub has_git_diff_or_status: bool,
+    pub has_test_command: bool,
+    pub has_static_audit_command: bool,
+    pub detected_worker_workdir: Option<PathBuf>,
+    pub detected_worker_mode: Option<String>,
+    pub detected_worker_calls: Vec<WorkerCallHint>,
+    #[serde(skip)]
+    pub(crate) checks: Vec<(CheckKind, PathBuf)>,
+}
+
+#[derive(Clone, Debug)]
+enum Part {
+    Literal(String),
+    Var(String),
+    Command(String),
+}
+type Word = Vec<Part>;
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+enum Separator {
+    Sequence,
+    And,
+    Or,
+    Pipe,
+    Background,
+}
+
+#[derive(Debug)]
+enum Token {
+    Word(Word),
+    Redirect(String),
+    HereDoc(String),
+    Break(Separator),
+    GroupStart,
+    GroupEnd,
+}
+
+fn variable_char(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric()
+}
+fn literal(w: &mut Word, c: char) {
+    if let Some(Part::Literal(s)) = w.last_mut() {
+        s.push(c);
+    } else {
+        w.push(Part::Literal(c.to_string()));
+    }
+}
+
+struct Lexer {
+    chars: Vec<char>,
+    pos: usize,
+}
+impl Lexer {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn take(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn substitution(&mut self, end: char) -> String {
+        let start = self.pos;
+        let mut level = 1;
+        let mut quote = None;
+        while let Some(c) = self.take() {
+            if c == '\\' && quote != Some('\'') {
+                self.take();
+                continue;
+            }
+            if quote == Some(c) {
+                quote = None;
+                continue;
+            }
+            if quote.is_some() {
+                continue;
+            }
+            if c == end {
+                level -= 1;
+                if level == 0 {
+                    return self.chars[start..self.pos - 1].iter().collect();
+                }
+            } else if matches!(c, '\'' | '"' | '`') {
+                quote = Some(c);
+            } else if c == '(' && end == ')' {
+                level += 1;
+            }
+        }
+        self.chars[start..].iter().collect()
+    }
+
+    fn word(&mut self) -> Word {
+        let mut w = vec![];
+        let mut quote = None;
+        while let Some(c) = self.peek() {
+            if quote.is_none() && (c.is_whitespace() || ";&|<>()".contains(c)) {
+                break;
+            }
+            self.pos += 1;
+            if quote == Some(c) {
+                quote = None;
+                continue;
+            }
+            if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c);
+                continue;
+            }
+            if quote == Some('\'') {
+                literal(&mut w, c);
+                continue;
+            }
+            match c {
+                '\\' => {
+                    if quote == Some('"') && !self.peek().is_some_and(|n| "$`\"\\\n".contains(n)) {
+                        literal(&mut w, c);
+                        continue;
+                    }
+                    match self.take() {
+                        Some('\n') => (),
+                        Some(next) => literal(&mut w, next),
+                        None => literal(&mut w, c),
+                    }
+                }
+                '`' => w.push(Part::Command(self.substitution('`'))),
+                '$' if self.eat('(') => w.push(Part::Command(self.substitution(')'))),
+                '$' => {
+                    let brace = self.eat('{');
+                    let start = self.pos;
+                    while self.peek().is_some_and(variable_char) {
+                        self.pos += 1;
+                    }
+                    if self.pos > start && (!brace || self.peek() == Some('}')) {
+                        w.push(Part::Var(self.chars[start..self.pos].iter().collect()));
+                        if brace {
+                            self.pos += 1;
+                        }
+                    } else {
+                        literal(&mut w, '$');
+                        if brace {
+                            literal(&mut w, '{');
+                        }
+                        self.pos = start;
+                    }
+                }
+                _ => literal(&mut w, c),
+            }
+        }
+        w
+    }
+
+    fn tokens(mut self) -> Vec<Token> {
+        let mut result = vec![];
+        let mut pending: Vec<(usize, String, bool)> = vec![];
+        while let Some(c) = self.peek() {
+            if c == '\n' {
+                self.pos += 1;
+                for (idx, delimiter, strip) in pending.drain(..) {
+                    let mut body = String::new();
+                    while self.peek().is_some() {
+                        let start = self.pos;
+                        while self.peek().is_some_and(|v| v != '\n') {
+                            self.pos += 1;
+                        }
+                        let line: String = self.chars[start..self.pos].iter().collect();
+                        self.eat('\n');
+                        let text = if strip {
+                            line.trim_start_matches('\t')
+                        } else {
+                            &line
+                        };
+                        if text.trim_end_matches('\r') == delimiter {
+                            break;
+                        }
+                        body.push_str(text);
+                        body.push('\n');
+                    }
+                    if let Token::HereDoc(text) = &mut result[idx] {
+                        *text = body;
+                    }
+                }
+                if !matches!(
+                    result.last(),
+                    Some(Token::Break(
+                        Separator::And | Separator::Or | Separator::Pipe
+                    ))
+                ) {
+                    result.push(Token::Break(Separator::Sequence));
+                }
+                continue;
+            }
+            if c.is_whitespace() {
+                self.pos += 1;
+                continue;
+            }
+            if c == '#' {
+                while self.peek().is_some_and(|v| v != '\n') {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            let start = self.pos;
+            while self.peek().is_some_and(|v| v.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            let amp = self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'>');
+            if amp {
+                self.pos += 1;
+            }
+            if self.peek().is_some_and(|v| v == '<' || v == '>') {
+                let operator = self.take().unwrap();
+                let double = self.eat(operator);
+                if operator == '<' && double && !self.eat('<') {
+                    let strip = self.eat('-');
+                    while self.peek().is_some_and(|c| c == ' ' || c == '\t') {
+                        self.pos += 1;
+                    }
+                    let word = self.word();
+                    let delimiter = render_literal(&word);
+                    pending.push((result.len(), delimiter, strip));
+                    result.push(Token::HereDoc(String::new()));
+                } else {
+                    if !double && !self.eat('&') {
+                        self.eat('|');
+                    }
+                    result.push(Token::Redirect(
+                        self.chars[start..self.pos].iter().collect(),
+                    ));
+                }
+                continue;
+            }
+            self.pos = start;
+            match c {
+                ';' | '&' | '|' => {
+                    self.pos += 1;
+                    let doubled = self.eat(c);
+                    let op = match (c, doubled) {
+                        ('&', true) => Separator::And,
+                        ('&', false) => Separator::Background,
+                        ('|', true) => Separator::Or,
+                        ('|', false) => Separator::Pipe,
+                        _ => Separator::Sequence,
+                    };
+                    result.push(Token::Break(op));
+                }
+                '(' => {
+                    self.pos += 1;
+                    result.push(Token::GroupStart);
+                }
+                ')' => {
+                    self.pos += 1;
+                    result.push(Token::GroupEnd);
+                }
+                _ => result.push(Token::Word(self.word())),
+            }
+        }
+        result
+    }
+}
+
+fn render_literal(word: &[Part]) -> String {
+    word.iter()
+        .map(|p| match p {
+            Part::Literal(s) => s.clone(),
+            Part::Var(v) => format!("${v}"),
+            Part::Command(c) => format!("$({c})"),
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct Context {
+    cwd: PathBuf,
+    vars: HashMap<String, String>,
+}
+
+fn command_name(s: &str) -> &str {
+    s.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(s)
+        .trim_end_matches(".exe")
+}
+fn is_shell(s: &str) -> bool {
+    matches!(s, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+}
+fn assignment(s: &str) -> Option<(&str, &str)> {
+    let (k, v) = s.split_once('=')?;
+    (k.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && k.chars().all(variable_char))
+        .then_some((k, v))
+}
+fn argument<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
+    for (i, s) in args.iter().enumerate() {
+        if names.contains(&s.as_str()) {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some((key, value)) = s.split_once('=') {
+            if names.contains(&key) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn mktemp_value(command: &str, ctx: &Context) -> Option<String> {
+    let tokens = Lexer {
+        chars: command.chars().collect(),
+        pos: 0,
+    }
+    .tokens();
+    let mut words = Vec::new();
+    for token in tokens {
+        let Token::Word(w) = token else {
+            return None;
+        };
+        words.push(
+            w.iter()
+                .map(|p| match p {
+                    Part::Var(k) => ctx.vars.get(k).cloned().unwrap_or_default(),
+                    _ => render_literal(std::slice::from_ref(p)),
+                })
+                .collect::<String>(),
+        );
+    }
+    if words.first().map(|s| command_name(s)) != Some("mktemp") {
+        return None;
+    }
+    let temp = ctx
+        .vars
+        .get("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let args = &words[1..];
+    let parent = argument(args, &["-p", "--tmpdir"]).map(|s| resolve_path(s, Some(&ctx.cwd)));
+    let mut template = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" | "--tmpdir" => i += 1,
+            v if !v.starts_with('-') => template = Some(v),
+            _ => (),
+        }
+        i += 1;
+    }
+    let root = parent.unwrap_or_else(|| {
+        if template.is_none() || args.iter().any(|a| a == "-t") {
+            temp
+        } else {
+            ctx.cwd.clone()
+        }
+    });
+    Some(
+        resolve_path(template.unwrap_or("tmp.XXXXXXXX"), Some(&root))
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+pub fn is_simple_cli_query(args: &[String]) -> bool {
+    let a: Vec<_> = args.iter().map(String::as_str).collect();
+    matches!(
+        a.as_slice(),
+        ["--version" | "-v" | "-V" | "--help" | "-h"]
+            | ["login" | "auth", "status"]
+            | ["plugin" | "plugins" | "mcp", "list"]
+    )
+}
+
+fn unwrap_command<'a>(mut words: &'a [String], ctx: &mut Context) -> &'a [String] {
+    while let Some((first, args)) = words.split_first() {
+        if let Some((k, v)) = assignment(first) {
+            ctx.vars.insert(k.into(), v.into());
+            words = args;
+            continue;
+        }
+        let cmd = command_name(first);
+        if !matches!(
+            cmd,
+            "env"
+                | "nohup"
+                | "exec"
+                | "command"
+                | "time"
+                | "sudo"
+                | "caffeinate"
+                | "nice"
+                | "timeout"
+                | "gtimeout"
+                | "xargs"
+        ) {
+            break;
+        }
+        if cmd == "command"
+            && args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "-v" | "-V"))
+        {
+            return &[];
+        }
+        let mut i = 0;
+        while let Some(s) = args.get(i).filter(|s| s.starts_with('-')) {
+            i += 1;
+            if s == "--" {
+                break;
+            }
+            if matches!(
+                (cmd, s.as_str()),
+                ("env", "-u" | "--unset" | "-C" | "--chdir")
+                    | ("sudo", "-u" | "-g" | "-h" | "-p" | "-C")
+                    | ("nice", "-n" | "--adjustment")
+                    | (
+                        "timeout" | "gtimeout",
+                        "-k" | "--kill-after" | "-s" | "--signal"
+                    )
+                    | ("xargs", "-n" | "-I" | "-P" | "-L" | "-a" | "-d" | "-s")
+                    | ("caffeinate", "-t" | "-w")
+                    | ("time", "-f" | "-o")
+                    | ("exec", "-a")
+            ) {
+                if cmd == "env" && matches!(s.as_str(), "-C" | "--chdir") {
+                    if let Some(p) = args.get(i) {
+                        ctx.cwd = resolve_path(p, Some(&ctx.cwd));
+                    }
+                }
+                i = (i + 1).min(args.len());
+            }
+        }
+        if matches!(cmd, "timeout" | "gtimeout") {
+            i = (i + 1).min(args.len());
+        }
+        words = &args[i..];
+    }
+    words
+}
+
+fn test_command(cmd: &str, args: &[String]) -> bool {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let action = args.first().copied().unwrap_or("");
+    let common = |s: &str| {
+        matches!(
+            s,
+            "test" | "check" | "typecheck" | "lint" | "build" | "verify"
+        )
+    };
+    if args
+        .iter()
+        .any(|s| matches!(*s, "--self-test" | "--selftest"))
+    {
+        return true;
+    }
+    match cmd {
+        "swift" | "bazel" => matches!(action, "test" | "build"),
+        "cargo" => matches!(action, "test" | "check" | "clippy"),
+        "pytest" | "vitest" | "jest" | "tsc" | "check" | "verify.sh" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            common(action) || (action == "run" && args.get(1).is_some_and(|s| common(s)))
+        }
+        "npx" | "pnpx" | "bunx" => args
+            .iter()
+            .find(|s| !s.starts_with('-'))
+            .is_some_and(|s| matches!(*s, "pytest" | "vitest" | "jest" | "tsc" | "eslint")),
+        "python" | "python3" => args.windows(2).any(|w| {
+            w[0] == "-m" && matches!(w[1], "pytest" | "unittest" | "mypy" | "ruff" | "flake8")
+        }),
+        "make" => args.iter().any(|s| common(s)),
+        "node" => args.contains(&"--test"),
+        "gradle" | "gradlew" | "mvn" => args
+            .iter()
+            .any(|s| matches!(*s, "test" | "check" | "verify")),
+        "go" => action == "test",
+        "agy" => args.starts_with(&["plugin", "validate"]),
+        _ => false,
+    }
+}
+
+static PY_WRITE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"['"][rwaxbt+]*[wax+][rwaxbt+]*['"]|\b(?:write_text|write_bytes|shutil\.copy(?:2|file|tree)?|os\.(?:replace|rename|remove))\s*\("#).unwrap()
+});
+static PY_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?x)(?:\bopen\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*,\s*(?:mode\s*=\s*)?['"][waxrbt+]*[wax+][waxrbt+]*['"]"#,
+        r#"|\bPath\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*\)\s*\.\s*write_(?:text|bytes)\s*\("#,
+        r#"|os\.remove\s*\(\s*[rbu]*['"]([^'"]+)['"]"#,
+        r#"|os\.(?:replace|rename)\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*,\s*[rbu]*['"]([^'"]+)['"]"#,
+        r#"|(?:shutil\.copy(?:2|file|tree)?|os\.(?:replace|rename))\s*\([^,]+,\s*[rbu]*['"]([^'"]+)['"])"#
+    )).unwrap()
+});
+static PY_ARGV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sys\.argv\[(\d+)\]").unwrap());
+
+struct Inspector<'a> {
+    result: ShellCommandInspection,
+    config: &'a ChainHomeConfig,
+}
+impl Inspector<'_> {
+    fn write(&mut self, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        let resolved = resolve_path(path, Some(&ctx.cwd));
+        if !self.result.shell_write_targets.contains(&resolved) {
+            self.result.shell_write_targets.push(resolved);
+        }
+    }
+    fn expand(&mut self, w: &Word, ctx: &Context, depth: u8) -> String {
+        w.iter()
+            .map(|part| match part {
+                Part::Literal(t) => t.clone(),
+                Part::Var(k) => ctx.vars.get(k).cloned().unwrap_or_else(|| format!("${k}")),
+                Part::Command(command) => {
+                    if depth < 4 {
+                        let prior = self.result.checks.len();
+                        self.inspect(command, &mut ctx.clone(), depth + 1);
+                        self.result.checks.truncate(prior);
+                    }
+                    mktemp_value(command, ctx).unwrap_or_else(|| format!("$({command})"))
+                }
+            })
+            .collect()
+    }
+    fn inspect(&mut self, script: &str, ctx: &mut Context, depth: u8) {
+        let mut segment = Vec::new();
+        let mut stack = Vec::new();
+        let mut tokens = Lexer {
+            chars: script.chars().collect(),
+            pos: 0,
+        }
+        .tokens();
+        while matches!(tokens.last(), Some(Token::Break(Separator::Sequence))) {
+            tokens.pop();
+        }
+        // Only commands whose exit status contributes to the final success provide audit evidence.
+        let last_reset = tokens
+            .iter()
+            .rposition(|t| matches!(t, Token::Break(op) if *op != Separator::And));
+        let mut conditional = false;
+        let mut start = 0;
+        for (i, token) in tokens
+            .into_iter()
+            .chain([Token::Break(Separator::Sequence)])
+            .enumerate()
+        {
+            match token {
+                Token::Break(_) | Token::GroupStart | Token::GroupEnd => {
+                    let prior = self.result.checks.len();
+                    self.segment(&segment, ctx, depth);
+                    if conditional || last_reset.is_some_and(|boundary| start <= boundary) {
+                        self.result.checks.truncate(prior);
+                    }
+                    if let Token::Break(op) = token {
+                        conditional = op == Separator::Or;
+                    }
+                    start = i + 1;
+                    segment.clear();
+                    match token {
+                        Token::GroupStart => stack.push(ctx.clone()),
+                        Token::GroupEnd => {
+                            if let Some(parent) = stack.pop() {
+                                *ctx = parent;
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                t => segment.push(t),
+            }
+        }
+    }
+    fn segment(&mut self, tokens: &[Token], ctx: &mut Context, depth: u8) {
+        let mut words = vec![];
+        let mut bodies = vec![];
+        let mut stream = None;
+        let mut local = ctx.clone();
+        for token in tokens {
+            match token {
+                Token::Redirect(op) => stream = Some(op.as_str()),
+                Token::HereDoc(body) => bodies.push(body.clone()),
+                Token::Word(w) => {
+                    let s = self.expand(w, &local, depth);
+                    if let Some(op) = stream.take() {
+                        if op.contains('>')
+                            && !(op.ends_with('&')
+                                && (s == "-" || s.bytes().all(|b| b.is_ascii_digit())))
+                        {
+                            self.write(&s, ctx);
+                        }
+                        if op.ends_with("<<<") {
+                            bodies.push(s);
+                        }
+                    } else {
+                        if words
+                            .iter()
+                            .all(|v: &String| assignment(v).is_some() || v == "export")
+                        {
+                            if let Some((k, v)) = assignment(&s) {
+                                local.vars.insert(k.into(), v.into());
+                            }
+                        }
+                        words.push(s);
+                    }
+                }
+                _ => (),
+            }
+        }
+        if words.is_empty() {
+            return;
+        }
+        if words
+            .iter()
+            .all(|v| assignment(v).is_some() || v == "export")
+        {
+            ctx.vars = local.vars;
+            return;
+        }
+        let bodies: Vec<_> = bodies.iter().map(String::as_str).collect();
+        let words = unwrap_command(&words, &mut local);
+        let Some((program, args)) = words.split_first() else {
+            return;
+        };
+        let cmd = command_name(program);
+        if cmd == "cd" {
+            let path = args
+                .iter()
+                .find(|s| s.as_str() != "--")
+                .map(String::as_str)
+                .unwrap_or("~");
+            ctx.cwd = resolve_path(path, Some(&ctx.cwd));
+            ctx.vars
+                .insert("PWD".into(), ctx.cwd.to_string_lossy().into_owned());
+            return;
+        }
+        if depth < 4 {
+            if is_shell(cmd) {
+                if let Some(i) = args
+                    .iter()
+                    .position(|s| s.starts_with('-') && !s.starts_with("--") && s.contains('c'))
+                {
+                    if let Some(script) = args.get(i + 1) {
+                        self.inspect(script, &mut local, depth + 1);
+                    }
+                } else if args.is_empty() || args.iter().all(|s| s == "-" || s == "-s") {
+                    for script in &bodies {
+                        self.inspect(script, &mut local, depth + 1);
+                    }
+                } else if let Some((script, rest)) = args
+                    .split_first()
+                    .filter(|(s, _)| command_name(s) == "run-worker.sh")
+                {
+                    self.command(command_name(script), rest, &local, &bodies);
+                }
+            }
+            if cmd == "eval" {
+                self.inspect(&args.join(" "), ctx, depth + 1);
+                return;
+            }
+        }
+        if cmd == "uv" && args.first().is_some_and(|s| s == "run") {
+            if let Some(i) = args[1..].iter().position(|s| !s.starts_with('-')) {
+                self.command(command_name(&args[i + 1]), &args[i + 2..], &local, &bodies);
+            }
+            return;
+        }
+        self.command(cmd, args, &local, &bodies);
+    }
+
+    fn command(&mut self, cmd: &str, args: &[String], ctx: &Context, bodies: &[&str]) {
+        let names: Vec<_> = args.iter().map(String::as_str).collect();
+        if matches!(cmd, "echo" | "printf") {
+            return;
+        }
+        if test_command(cmd, args) {
+            self.result.has_test_command = true;
+            self.result.checks.push((CheckKind::Test, ctx.cwd.clone()));
+        }
+        let guard = matches!(cmd, "chain-home" | "chain-home-guard" | "orch-guard");
+        let orca = cmd == "orca" && names.starts_with(&["orchestration", "worker-start"]);
+        let wrapper = cmd == "run-worker.sh" || guard && names.first() == Some(&"run");
+        let query = names
+            .iter()
+            .take_while(|s| !matches!(*s, &"--prompt" | &"--"))
+            .any(|s| matches!(*s, "--help" | "-h" | "--self-test" | "--selftest"));
+        if (wrapper || orca) && !query {
+            self.result.has_run_worker_wrapper |= wrapper;
+            self.result.has_orca_worker_start |= orca;
+            let positional = if guard && wrapper && args.len() == 5 && !args[1].starts_with('-') {
+                Some(&args[1..])
+            } else {
+                None
+            };
+            let workdir = resolve_path(
+                argument(args, &["--workdir", "--cwd", "-C", "--working-directory"])
+                    .or_else(|| positional.map(|p| p[2].as_str()))
+                    .unwrap_or("."),
+                Some(&ctx.cwd),
+            );
+            let mode = argument(args, &["--mode"])
+                .or_else(|| positional.map(|p| p[1].as_str()))
+                .unwrap_or("readonly")
+                .to_owned();
+            self.result.detected_worker_mode = Some(mode.clone());
+            self.result.detected_worker_workdir = Some(workdir.clone());
+            self.result
+                .detected_worker_calls
+                .push(WorkerCallHint { mode, workdir });
+        }
+        if guard && names.first() == Some(&"static-audit") && !query {
+            self.result.has_static_audit_command = true;
+            let mut options = names[1..].iter().copied();
+            let mut path = ".";
+            while let Some(arg) = options.next() {
+                match arg {
+                    "--base" | "--base-ref" => {
+                        options.next();
+                    }
+                    "--" => {
+                        path = options.next().unwrap_or(".");
+                        break;
+                    }
+                    p if !p.starts_with('-') => {
+                        path = p;
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+            self.result
+                .checks
+                .push((CheckKind::Static, resolve_path(path, Some(&ctx.cwd))));
+        }
+        if matches!(cmd, "codex" | "claude") {
+            let target = resolve_path(
+                argument(args, &["-C", "--cd", "--cwd", "--workdir"]).unwrap_or("."),
+                Some(&ctx.cwd),
+            );
+            let classification = classify_path(&target.to_string_lossy(), None, self.config, false);
+            let blocked = !is_simple_cli_query(args)
+                && (classification.enforced || classification.worker_blocked_protected_path);
+            if blocked || !self.result.raw_worker_blocked {
+                self.result.raw_worker_engine = Some(cmd.into());
+                self.result.raw_worker_target_dir = Some(target);
+            }
+            self.result.raw_worker_blocked |= blocked;
+        }
+        match cmd {
+            "tee" => {
+                for file in args.iter().filter(|s| !s.starts_with('-')) {
+                    self.write(file, ctx);
+                }
+            }
+            "git" => {
+                let mut git_ctx = ctx.clone();
+                let mut i = 0;
+                while i < args.len() && args[i].starts_with('-') {
+                    let key = &args[i];
+                    i += 1;
+                    if matches!(key.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        if key == "-C" {
+                            if let Some(p) = args.get(i) {
+                                git_ctx.cwd = resolve_path(p, Some(&git_ctx.cwd));
+                            }
+                        }
+                        i = (i + 1).min(args.len());
+                    }
+                }
+                let action = args.get(i).map(String::as_str);
+                if matches!(action, Some("diff" | "status")) {
+                    self.result.has_git_diff_or_status = true;
+                    self.result
+                        .checks
+                        .push((CheckKind::Git, git_ctx.cwd.clone()));
+                }
+                if action == Some("apply")
+                    && !args[i + 1..].iter().any(|s| {
+                        matches!(s.as_str(), "--check" | "--stat" | "--summary" | "--numstat")
+                    })
+                {
+                    self.write(".", &git_ctx);
+                }
+            }
+            "sed" | "perl" => {
+                let mut inplace = false;
+                let mut expression = false;
+                let mut files = vec![];
+                let mut i = 0;
+                while i < args.len() {
+                    let a = &args[i];
+                    i += 1;
+                    if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i') {
+                        inplace = true;
+                        if cmd == "sed"
+                            && a == "-i"
+                            && args
+                                .get(i)
+                                .is_some_and(|s| s.is_empty() || s.starts_with('.'))
+                        {
+                            i += 1;
+                        }
+                    }
+                    if a == "-e"
+                        || a == "-f"
+                        || (cmd == "perl" && a.starts_with('-') && a.ends_with('e'))
+                    {
+                        expression = true;
+                        i = (i + 1).min(args.len());
+                    } else if a.starts_with("-e") || a.starts_with("-f") {
+                        expression = true;
+                    } else if !a.starts_with('-') {
+                        if expression {
+                            files.push(a);
+                        } else {
+                            expression = true;
+                        }
+                    }
+                }
+                if inplace {
+                    for f in files {
+                        self.write(f, ctx);
+                    }
+                }
+            }
+            "python" | "python3" => {
+                let mut scripts = bodies.to_vec();
+                let first_arg = if let Some(index) = args.iter().position(|s| s == "-c") {
+                    if let Some(code) = args.get(index + 1) {
+                        scripts.push(code);
+                    }
+                    index + 2
+                } else {
+                    args.iter().position(|s| s == "-").map_or(0, |i| i + 1)
+                };
+                for script in scripts.into_iter().filter(|s| PY_WRITE.is_match(s)) {
+                    let mut found = false;
+                    for captures in PY_TARGET.captures_iter(script) {
+                        for path in captures.iter().skip(1).flatten() {
+                            self.write(path.as_str(), ctx);
+                            found = true;
+                        }
+                    }
+                    for capture in PY_ARGV.captures_iter(script) {
+                        if let Some(arg) = capture[1]
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|n| args.get(first_arg.saturating_add(n)))
+                        {
+                            self.write(arg, ctx);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        self.write(".", ctx);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+pub fn inspect_shell_command(
+    script: &str,
+    base: &Path,
+    config: &ChainHomeConfig,
+) -> ShellCommandInspection {
+    let cwd = resolve_path(".", Some(base));
+    let vars = HashMap::from([
+        ("HOME".into(), home_dir().to_string_lossy().into_owned()),
+        (
+            "TMPDIR".into(),
+            std::env::var_os("TMPDIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("PWD".into(), cwd.to_string_lossy().into_owned()),
+    ]);
+    let mut inspector = Inspector {
+        result: Default::default(),
+        config,
+    };
+    inspector.inspect(script, &mut Context { cwd, vars }, 0);
+    inspector.result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::RegisteredProject, test_support::TempDir};
+
+    fn inspect(script: &str, base: &Path) -> ShellCommandInspection {
+        let mut cfg = ChainHomeConfig {
+            exempt_paths: vec![],
+            ..Default::default()
+        };
+        cfg.registered_projects.insert(
+            "sample".into(),
+            RegisteredProject {
+                paths: vec![base.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+        );
+        inspect_shell_command(script, base, &cfg)
+    }
+
+    #[test]
+    fn quoting_assignments_redirects_and_workdirs() {
+        let tmp = TempDir::new();
+        let r = inspect(
+            r#"OUT="one two"; cd sub && printf x >> "${OUT}" 2>/dev/null; echo ok >|a; echo x 1>b &>c; tee 'd e' f\ g; echo x >'$OUT' 2>&1"#,
+            &tmp.0,
+        );
+        let expected = ["one two", "a", "b", "c", "d e", "f g", "$OUT"]
+            .map(|p| resolve_path(&format!("sub/{p}"), Some(&tmp.0)));
+        assert_eq!(r.shell_write_targets, expected);
+    }
+
+    #[test]
+    fn substitutions_temp_templates_heredocs_and_nested_shells() {
+        let tmp = TempDir::new();
+        let cmd="OUT=$(mktemp -p \"$TMPDIR\" work.XXXXXX); echo x > \"$OUT\"\npython3 - <<-'PY'\n\tif a > b: pass\n\tPY\npython <<EOF\nopen('file','wb')\nEOF\nsh -c 'eval \"cargo test\"'\necho `tee other`\ncat <<< 'x > y'";
+        let r = inspect(cmd, &tmp.0);
+        assert_eq!(
+            r.shell_write_targets,
+            [
+                resolve_path("work.XXXXXX", Some(&std::env::temp_dir())),
+                resolve_path("file", Some(&tmp.0)),
+                resolve_path("other", Some(&tmp.0))
+            ]
+        );
+        assert!(r.has_test_command);
+    }
+
+    #[test]
+    fn wrappers_raw_queries_and_call_hints() {
+        let tmp = TempDir::new();
+        for prefix in [
+            "env KEY=value nohup",
+            "exec command",
+            "time sudo -u user",
+            "caffeinate -i nice -n 3",
+            "gtimeout -k 2 10",
+            "timeout 5",
+            "xargs -n 1",
+        ] {
+            assert!(
+                inspect(&format!("{prefix} codex exec task"), &tmp.0).raw_worker_blocked,
+                "{prefix}"
+            );
+        }
+        for args in [
+            "--version",
+            "-v",
+            "-V",
+            "--help",
+            "-h",
+            "login status",
+            "auth status",
+            "plugin list",
+            "plugins list",
+            "mcp list",
+        ] {
+            assert!(
+                !inspect(&format!("claude {args}"), &tmp.0).raw_worker_blocked,
+                "{args}"
+            );
+        }
+        let r=inspect("chain-home run --help; run-worker.sh --selftest; chain-home-guard run --mode write --workdir sub; orca orchestration worker-start --workdir other; orch-guard static-audit; git -C sub status",&tmp.0);
+        assert_eq!(r.detected_worker_calls.len(), 2);
+        assert_eq!(
+            r.detected_worker_calls[0].workdir,
+            resolve_path("sub", Some(&tmp.0))
+        );
+        assert_eq!(r.detected_worker_calls[0].mode, "write");
+        assert!(
+            r.has_orca_worker_start
+                && r.has_run_worker_wrapper
+                && r.has_static_audit_command
+                && r.has_git_diff_or_status
+        );
+        assert!(!inspect("chain-home run --self-test", &tmp.0).has_run_worker_wrapper);
+    }
+
+    #[test]
+    fn write_commands_and_read_only_alternatives() {
+        let tmp = TempDir::new();
+        let r=inspect("sed -i '' 's/a/b/' a b; perl -pi -e 's/a/b/' c; git -C sub apply change.patch; python -c \"from pathlib import Path; Path('d').write_text('v')\"",&tmp.0);
+        assert_eq!(
+            r.shell_write_targets,
+            ["a", "b", "c", "sub", "d"].map(|p| resolve_path(p, Some(&tmp.0)))
+        );
+        for s in [
+            "git apply --check p",
+            "git apply --summary p",
+            "git apply --stat p",
+            "git apply --numstat p",
+            "sed -e 's/a/b/' a",
+            "python -c 'print(3 > 2)'",
+        ] {
+            assert!(inspect(s, &tmp.0).shell_write_targets.is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn successful_shell_exit_only_attests_to_required_checks() {
+        let tmp = TempDir::new();
+        for script in [
+            "cargo test || echo failed",
+            "echo ok || cargo test",
+            "cargo test | tee log",
+            "echo $(cargo test)",
+            "cargo test &",
+        ] {
+            let r = inspect(script, &tmp.0);
+            assert!(r.has_test_command, "{script}");
+            assert!(r.checks.is_empty(), "{script}");
+        }
+        assert_eq!(
+            inspect("cargo test && git diff && chain-home static-audit;", &tmp.0)
+                .checks
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn python_targets_distinguish_reads_writes_and_arguments() {
+        let tmp = TempDir::new();
+        let script = r#"python -c "open('input','r'); open('output','w+b'); os.rename('old','new'); shutil.copy('input','copy')"; python - arg <<'PY'
+open(sys.argv[1], 'w')
+PY
+python <<< "Path('here').write_bytes(data)""#;
+        let r = inspect(script, &tmp.0);
+        assert_eq!(
+            r.shell_write_targets,
+            ["output", "old", "new", "copy", "arg", "here"].map(|p| resolve_path(p, Some(&tmp.0)))
+        );
+    }
+
+    #[test]
+    fn build_and_test_commands_require_a_command_position() {
+        let tmp = TempDir::new();
+        for s in [
+            "swift build",
+            "cargo clippy",
+            "pytest",
+            "vitest run",
+            "jest",
+            "tsc",
+            "npm run typecheck",
+            "pnpm lint",
+            "yarn test",
+            "bun run build",
+            "npx -y jest",
+            "bunx tsc",
+            "pnpx vitest",
+            "python -m unittest",
+            "uv run python -m ruff",
+            "make verify",
+            "node --test",
+            "./gradlew check",
+            "mvn verify",
+            "bazel build //target",
+            "go test ./...",
+            "agy plugin validate",
+            "./check",
+            "./verify.sh",
+            "run-worker.sh --self-test",
+        ] {
+            assert!(inspect(s, &tmp.0).has_test_command, "{s}");
+        }
+        for s in [
+            "echo cargo test",
+            "printf 'pytest'",
+            "git status",
+            "npm publish",
+            "echo --selftest",
+        ] {
+            assert!(!inspect(s, &tmp.0).has_test_command, "{s}");
+        }
+    }
+}

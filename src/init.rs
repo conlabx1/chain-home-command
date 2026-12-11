@@ -1,0 +1,381 @@
+use crate::{config::config_dir_path, paths::home_dir};
+use clap::ValueEnum;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+const TEMPLATES: [(&str, &str); 5] = [
+    (
+        "README.md",
+        include_str!("../templates/verification-standard/README.md"),
+    ),
+    (
+        "feature-map.template.md",
+        include_str!("../templates/verification-standard/feature-map.template.md"),
+    ),
+    (
+        "verify-cli.contract.md",
+        include_str!("../templates/verification-standard/verify-cli.contract.md"),
+    ),
+    (
+        "lint-boundary.checklist.md",
+        include_str!("../templates/verification-standard/lint-boundary.checklist.md"),
+    ),
+    (
+        "statechart-and-tla.template.md",
+        include_str!("../templates/verification-standard/statechart-and-tla.template.md"),
+    ),
+];
+const SKILL: &str = include_str!("../skills/orchestrate/SKILL.md");
+const RULE: &str = include_str!("../rules/orchestration.md");
+const PLUGIN: [(&str, &str); 7] = [
+    ("skills/orchestrate/SKILL.md", SKILL),
+    ("rules/orchestration.md", RULE),
+    (
+        "agents/diff-auditor.md",
+        include_str!("../agents/diff-auditor.md"),
+    ),
+    (
+        "agents/security-auditor.md",
+        include_str!("../agents/security-auditor.md"),
+    ),
+    ("plugin.json", include_str!("../plugin.json")),
+    ("hooks.json", include_str!("../hooks.json")),
+    (
+        ".claude-plugin/plugin.json",
+        include_str!("../.claude-plugin/plugin.json"),
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum Mode {
+    Full,
+    Lite,
+}
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum TargetHost {
+    Claude,
+    Antigravity,
+    Codex,
+    All,
+}
+
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn install(
+    path: &Path,
+    content: &[u8],
+    replace: bool,
+    dry: bool,
+    executable: bool,
+) -> io::Result<()> {
+    if let Some(existing) = read(path)? {
+        if !replace || existing == content {
+            return Ok(());
+        }
+    }
+    println!("{} {}", if dry { "예정" } else { "설치" }, path.display());
+    if dry {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".chain-home-{:032x}.tmp", rand::random::<u128>()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if executable { 0o755 } else { 0o600 });
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    let mut out = options.open(&temp)?;
+    let result = (|| {
+        out.write_all(content)?;
+        if let Ok(meta) = fs::metadata(path) {
+            out.set_permissions(meta.permissions())?;
+        }
+        out.sync_all()?;
+        drop(out);
+        if replace {
+            fs::rename(&temp, path)
+        } else {
+            match fs::hard_link(&temp, path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                r => r,
+            }
+        }
+    })();
+    if temp.exists() {
+        fs::remove_file(temp)?;
+    }
+    result
+}
+
+pub fn scaffold(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
+    for (name, content) in TEMPLATES {
+        install(
+            &dir.join("docs/verification").join(name),
+            content.as_bytes(),
+            force,
+            dry,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn command_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        format!("& '{}'", path.replace('\'', "''"))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<Vec<u8>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Claude hook settings");
+    let mut settings: Value = match existing {
+        Some(s) => serde_json::from_slice(&s)?,
+        None => json!({}),
+    };
+    let hooks = settings
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(invalid)?;
+    for (name, event) in [
+        ("SessionStart", "SessionStart"),
+        ("UserPromptSubmit", "PreInvocation"),
+        ("PreToolUse", "PreToolUse"),
+        ("PostToolUse", "PostToolUse"),
+        ("Stop", "Stop"),
+    ] {
+        let cmd = format!("{} hook {event} --host claude", command_path(executable));
+        let groups = hooks
+            .entry(name)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(invalid)?;
+        if !groups.iter().any(|group| {
+            group["hooks"].as_array().is_some_and(|hs| {
+                hs.iter()
+                    .any(|h| h["command"] == cmd && h["type"] == "command")
+            }) && group["matcher"]
+                .as_str()
+                .is_none_or(|s| matches!(s, "" | "*" | ".*"))
+        }) {
+            let hook = json!({"type":"command","command":cmd,"timeout":10});
+            #[cfg(windows)]
+            let hook = {
+                let mut h = hook;
+                h["shell"] = json!("powershell");
+                h
+            };
+            groups.push(json!({"hooks":[hook]}));
+        }
+    }
+    let mut data = serde_json::to_vec_pretty(&settings)?;
+    data.push(b'\n');
+    Ok(data)
+}
+
+fn agents_section(existing: Option<Vec<u8>>) -> io::Result<String> {
+    const BEGIN: &str = "<!-- CHAIN-HOME-START -->";
+    const END: &str = "<!-- CHAIN-HOME-END -->";
+    let mut text = String::from_utf8(existing.unwrap_or_default()).map_err(io::Error::other)?;
+    let section = format!(
+        "{BEGIN}\n{}\n{END}",
+        RULE.split_once("---\n\n")
+            .map_or(RULE, |(_, body)| body)
+            .trim()
+    );
+    match (text.find(BEGIN), text.find(END)) {
+        (None, None) => {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&section);
+            text.push('\n');
+        }
+        (Some(i), Some(j))
+            if j > i && text.matches(BEGIN).count() == 1 && text.matches(END).count() == 1 =>
+        {
+            text.replace_range(i..j + END.len(), &section)
+        }
+        _ => return Err(io::Error::other("invalid Chain Home section in AGENTS.md")),
+    }
+    Ok(text)
+}
+
+pub struct Layout {
+    pub home: PathBuf,
+    pub config: PathBuf,
+    pub executable: PathBuf,
+}
+impl Layout {
+    pub fn current() -> io::Result<Self> {
+        Ok(Self {
+            home: home_dir(),
+            config: config_dir_path(),
+            executable: std::env::current_exe()?,
+        })
+    }
+
+    pub fn init(
+        &self,
+        mode: Mode,
+        host: TargetHost,
+        target: &Path,
+        force: bool,
+        dry: bool,
+    ) -> io::Result<()> {
+        let selected = |h| host == TargetHost::All || host == h;
+        let full = mode == Mode::Full;
+        let settings = self.home.join(".claude/settings.json");
+        let agents = target.join("AGENTS.md");
+        let claude_bin = self
+            .config
+            .join("bin")
+            .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
+        let settings_data = (full && selected(TargetHost::Claude))
+            .then(|| claude_settings(read(&settings)?, &claude_bin))
+            .transpose()?;
+        let agents_data = (full && selected(TargetHost::Codex))
+            .then(|| agents_section(read(&agents)?))
+            .transpose()?;
+        install(
+            &self.config.join("config.toml"),
+            b"[auto_detect]\nenabled = true\n",
+            false,
+            dry,
+            false,
+        )?;
+        scaffold(target, force, dry)?;
+        for (h, dir) in [
+            (TargetHost::Claude, ".claude/skills"),
+            (TargetHost::Codex, ".agents/skills"),
+            (TargetHost::Antigravity, ".gemini/config/skills"),
+        ] {
+            if selected(h) {
+                install(
+                    &self.home.join(dir).join("orchestrate/SKILL.md"),
+                    SKILL.as_bytes(),
+                    force,
+                    dry,
+                    false,
+                )?;
+            }
+        }
+        if let Some(data) = settings_data {
+            install(&claude_bin, &fs::read(&self.executable)?, force, dry, true)?;
+            install(&settings, &data, true, dry, false)?;
+        }
+        if let Some(data) = agents_data {
+            install(
+                &target.join(".chain-home.toml"),
+                b"[auto_detect]\nmarker_files = ['.chain-home', '.chain-home.toml']\n",
+                force,
+                dry,
+                false,
+            )?;
+            install(&agents, data.as_bytes(), true, dry, false)?;
+        }
+        if full && selected(TargetHost::Antigravity) {
+            let dir = self.home.join(".gemini/config/plugins/chain-home");
+            for (name, data) in PLUGIN {
+                install(&dir.join(name), data.as_bytes(), force, dry, false)?;
+            }
+            let bin = dir
+                .join("bin")
+                .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
+            install(&bin, &fs::read(&self.executable)?, force, dry, true)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn scaffold_preserves_existing_and_dry_run_creates_nothing() {
+        let tmp = TempDir::new();
+        scaffold(&tmp.0, false, true).unwrap();
+        assert!(!tmp.0.join("docs").exists());
+        scaffold(&tmp.0, false, false).unwrap();
+        let dir = tmp.0.join("docs/verification");
+        assert_eq!(dir.read_dir().unwrap().count(), 5);
+        let file = dir.join("README.md");
+        fs::write(&file, "existing").unwrap();
+        scaffold(&tmp.0, false, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "existing");
+        scaffold(&tmp.0, true, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), TEMPLATES[0].1);
+    }
+
+    #[test]
+    fn init_merges_only_selected_hosts_and_converges() {
+        let tmp = TempDir::new();
+        let home = tmp.0.join("home");
+        let target = tmp.0.join("repo");
+        let exe = tmp.0.join("binary");
+        fs::write(&exe, "binary").unwrap();
+        let layout = Layout {
+            config: home.join(".config/chain-home"),
+            home: home.clone(),
+            executable: exe,
+        };
+        layout
+            .init(Mode::Lite, TargetHost::Codex, &target, false, false)
+            .unwrap();
+        assert!(layout.config.join("config.toml").is_file());
+        assert!(home.join(".agents/skills/orchestrate/SKILL.md").is_file());
+        assert!(!home.join(".claude").exists());
+        assert!(!target.join("AGENTS.md").exists());
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let settings = home.join(".claude/settings.json");
+        fs::write(&settings,r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}}"#).unwrap();
+        let agents = target.join("AGENTS.md");
+
+        fs::write(&agents, "before\n").unwrap();
+        let full = || {
+            layout
+                .init(Mode::Full, TargetHost::All, &target, false, false)
+                .unwrap()
+        };
+        full();
+        let first = fs::read(&settings).unwrap();
+        let manifest = home.join(".gemini/config/plugins/chain-home");
+        for (name, expected) in PLUGIN {
+            assert_eq!(fs::read_to_string(manifest.join(name)).unwrap(), expected);
+        }
+        let v: Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        let before = fs::read_to_string(&agents).unwrap() + "after\n";
+        fs::write(&agents, &before).unwrap();
+        full();
+        assert_eq!(fs::read(&settings).unwrap(), first);
+        assert_eq!(fs::read_to_string(agents).unwrap(), before);
+        assert!(before.starts_with("before\n") && before.ends_with("after\n"));
+    }
+}

@@ -1,0 +1,17 @@
+pub mod automerge;
+mod child_env;
+pub mod classifier;
+pub mod config;
+pub mod hooks;
+pub mod ledger;
+pub mod paths;
+pub mod shell_parser;
+pub mod static_audit;
+pub mod status;
+
+pub mod http_api;
+pub mod init;
+pub mod runner;
+pub mod selftest;
+#[cfg(test)]
+mod test_support;

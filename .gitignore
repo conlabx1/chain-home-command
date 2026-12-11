@@ -1,0 +1,7 @@
+/target
+*.rs.bk
+*.bak
+.DS_Store
+state/
+local.toml
+.chain-home-local.toml
