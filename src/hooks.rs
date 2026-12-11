@@ -214,7 +214,21 @@ fn require_audit(s: &mut SessionState, dir: &Path) {
     s.static_checked = false;
 }
 
-fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64) {
+fn reconcile_audit_workdirs(s: &mut SessionState, cfg: &ChainHomeConfig) {
+    s.audit_workdirs.retain(|k, _| {
+        let c = classify_path(&k.to_string_lossy(), None, cfg, false);
+        c.enforced && !c.exempt
+    });
+    if !s.audit_workdirs.is_empty() {
+        s.git_checked = s.audit_workdirs.values().all(|e| e.git_checked);
+        s.tests_checked = s.audit_workdirs.values().all(|e| e.tests_checked);
+        s.static_checked = s.audit_workdirs.values().all(|e| e.static_checked);
+    } else if s.needs_audit && s.pending_workers.iter().all(|p| p.mode != "write") {
+        s.needs_audit = false;
+    }
+}
+
+fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64, cfg: &ChainHomeConfig) {
     for e in events.iter().filter(|e| completion(e)) {
         let w = &e.worker;
         if s.workers.iter().any(|prev| prev.run_id == w.run_id) {
@@ -238,11 +252,15 @@ fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64) {
         }
         s.activity += 1;
         s.last_worker_workdir = w.workdir.clone();
-        if w.change_verdict == "UNEXPECTED_CHANGES_IN_READONLY"
-            || w.change_verdict == "CHANGES_DETECTED"
-            || w.mode == "write" && w.change_verdict != "NO_CHANGES_DETECTED"
-        {
-            require_audit(s, Path::new(&w.workdir));
+        let c = classify_path(&w.workdir, None, cfg, false);
+        let requires_audit = match w.change_verdict.as_str() {
+            "UNEXPECTED_CHANGES_IN_READONLY" | "CHANGES_DETECTED" => true,
+            "NO_CHANGES_DETECTED" | "NOT_GIT_REPO" => false,
+            "INTERRUPTED" => w.mode == "write" && !w.changed_files.is_empty(),
+            _ => w.mode == "write",
+        };
+        if c.enforced && !c.exempt && requires_audit {
+            require_audit(s, c.repo_root.as_deref().unwrap_or(Path::new(&w.workdir)));
         }
         s.workers.push(w.clone());
     }
@@ -373,13 +391,20 @@ impl Call {
         None
     }
 
-    fn record(&self, s: &mut SessionState) {
+    fn record(&self, s: &mut SessionState, cfg: &ChainHomeConfig) {
         if self.tool_name.is_empty() {
             return;
         }
         s.activity += 1;
-        if self.direct_write.is_some() || !self.shell.shell_write_targets.is_empty() {
-            require_audit(s, &self.cwd);
+        for target in self
+            .direct_write
+            .iter()
+            .chain(&self.shell.shell_write_targets)
+        {
+            let c = classify_path(&target.to_string_lossy(), None, cfg, false);
+            if c.enforced && !c.exempt {
+                require_audit(s, c.repo_root.as_deref().unwrap_or(&c.resolved_path));
+            }
         }
         for call in &self.shell.detected_worker_calls {
             let record = OrcaWorkerRecord {
@@ -410,11 +435,6 @@ impl Call {
                     CheckKind::Static => e.static_checked = success,
                 }
             }
-        }
-        if !s.audit_workdirs.is_empty() {
-            s.git_checked = s.audit_workdirs.values().all(|e| e.git_checked);
-            s.tests_checked = s.audit_workdirs.values().all(|e| e.tests_checked);
-            s.static_checked = s.audit_workdirs.values().all(|e| e.static_checked);
         }
     }
 }
@@ -572,13 +592,15 @@ pub fn handle_hook(
             }
             let success = !failed(payload);
             if success {
-                call.record(s);
+                call.record(s, cfg);
             }
-            sync_workers(s, &events, now());
+            sync_workers(s, &events, now(), cfg);
             call.record_checks(s, success);
+            reconcile_audit_workdirs(s, cfg);
             return Ok(json!({}));
         }
-        sync_workers(s, &events, now());
+        sync_workers(s, &events, now(), cfg);
+        reconcile_audit_workdirs(s, cfg);
         let text = response_text(payload)?;
         if let Some((kind, reason)) = stop_gate(s, &text) {
             let exhausted = s.stop_retries >= cfg.stop_gate_max_retry;
@@ -654,6 +676,9 @@ mod tests {
         }
         fn stop(&self, text: &str) -> Value {
             self.send(HookEvent::Stop, json!({"lastResponse":text}))
+        }
+        fn state(&self) -> SessionState {
+            update_session(&self.tmp.0, "session", |s| Ok(s.clone())).unwrap()
         }
         fn worker(&self, id: &str, conv: &str, mode: &str, verdict: &str, age: i64) {
             append_event(
@@ -740,6 +765,130 @@ mod tests {
         assert_eq!(f.stop("answer"), json!({"decision":""}));
         let events = read_events(&f.tmp.0).unwrap();
         assert_eq!(events.last().unwrap().event, "stop_blocked_static_audit");
+    }
+
+    #[test]
+    fn only_writes_to_the_enforced_repo_require_checks() {
+        let mut f = Fixture::new();
+        f.tmp.git(&["init", "-q"]);
+        let repo = audit_root(&f.tmp.0);
+        let outside = TempDir::new();
+        f.cfg
+            .exempt_paths
+            .push(repo.join("scratch").to_string_lossy().into_owned());
+        f.cfg
+            .bot_home_projects
+            .insert(outside.0.to_string_lossy().into_owned(), "sample".into());
+
+        f.send(
+            HookEvent::PostToolUse,
+            json!({"tool_name":"Edit","tool_input":{"cwd":outside.0,"file_path":repo.join("src/lib.rs")}}),
+        );
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        f.post("git diff && cargo test && chain-home static-audit");
+        f.post("tee scratch/output src/lib.rs");
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        f.post("git diff && cargo test && chain-home static-audit");
+        f.post("echo ok > scratch/output");
+        f.send(
+            HookEvent::PostToolUse,
+            json!({"tool_name":"Write","tool_input":{"file_path":outside.0.join("settings")}}),
+        );
+        let s = f.state();
+        assert_eq!(s.audit_workdirs.keys().collect::<Vec<_>>(), [&repo]);
+        assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
+        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn stop_prunes_stale_exempt_evidence_before_checking_the_repo() {
+        let mut f = Fixture::new();
+        let exempt = TempDir::new();
+        f.cfg
+            .exempt_paths
+            .push(exempt.0.to_string_lossy().into_owned());
+        f.worker("ORCH-run", "session", "write", "CHANGES_DETECTED", 0);
+        f.post("git diff && cargo test && chain-home static-audit");
+        update_session(&f.tmp.0, "session", |s| {
+            assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
+            require_audit(s, &exempt.0);
+            assert_eq!(s.audit_workdirs.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-run"),
+            json!({"decision":""})
+        );
+    }
+
+    #[test]
+    fn post_clears_a_stale_audit_only_after_pending_writes_finish() {
+        let f = Fixture::new();
+        let unmanaged = TempDir::new();
+        update_session(&f.tmp.0, "session", |s| {
+            require_audit(s, &unmanaged.0);
+            Ok(())
+        })
+        .unwrap();
+
+        f.post("chain-home run --mode write");
+        let s = f.state();
+        assert!(s.audit_workdirs.is_empty() && s.needs_audit);
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        f.worker("ORCH-run", "session", "write", "NO_CHANGES_DETECTED", 0);
+        f.post("git status");
+        let s = f.state();
+        assert!(s.audit_workdirs.is_empty() && !s.needs_audit);
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-run"),
+            json!({"decision":""})
+        );
+    }
+
+    #[test]
+    fn write_worker_audit_depends_on_workdir_verdict_and_changed_files() {
+        let mut f = Fixture::new();
+        let outside = TempDir::new();
+        let repo = audit_root(&f.tmp.0);
+        let exempt = repo.join("scratch");
+        f.cfg
+            .exempt_paths
+            .push(exempt.to_string_lossy().into_owned());
+        for (workdir, verdict, files, expect_audit) in [
+            (&repo, "INTERRUPTED", vec![], false),
+            (&repo, "NOT_GIT_REPO", vec![], false),
+            (&repo, "INTERRUPTED", vec!["changed".into()], true),
+            (&exempt, "CHANGES_DETECTED", vec!["changed".into()], false),
+            (
+                &outside.0,
+                "CHANGES_DETECTED",
+                vec!["changed".into()],
+                false,
+            ),
+        ] {
+            let event = LedgerEvent {
+                event: "worker_run".into(),
+                worker: WorkerRunSummary {
+                    run_id: "ORCH-run".into(),
+                    conversation_id: "session".into(),
+                    mode: "write".into(),
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    change_verdict: verdict.into(),
+                    changed_files: files,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut s = SessionState {
+                conversation_id: "session".into(),
+                ..Default::default()
+            };
+            sync_workers(&mut s, &[event], now(), &f.cfg);
+            assert_eq!(s.workers.len(), 1);
+            assert_eq!(s.needs_audit, expect_audit, "{verdict}");
+            assert_eq!(s.audit_workdirs.len(), usize::from(expect_audit));
+        }
     }
 
     #[test]

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.2] - 2026-12-11
+
+### Fixed
+
+1. 예외 경로와 비관리 경로 파일 쓰기가 감사 대상 디렉터리에 추가되어 `Stop` 훅이 종료를 차단하던 문제를 수정했습니다.
+2. `worker_run` 중 `NOT_GIT_REPO` 또는 변경 없는 `INTERRUPTED` 상태가 불필요한 감사 대기를 만들지 않도록 정리했습니다.
+
+### English
+
+1. Stopped `Call::record` and `sync_workers` from adding exempt or unmanaged write paths into `audit_workdirs`, and pruned stale non-enforced entries before evaluating the `Stop` gate.
+2. Avoided setting `needs_audit` for `NOT_GIT_REPO` runs or `INTERRUPTED` write runs with no changed files.
+
 ## [1.0.1] - 2026-12-11
 
 ### Fixed
