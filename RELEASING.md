@@ -47,7 +47,7 @@ grep -q '[^[:space:]]' "$notes" && git tag -a "$tag" -F "$notes" && git push ori
 
 ## 게시와 확인
 
-태그 푸시로 Release 워크플로가 시작됩니다. 태그와 매니페스트 버전이 일치하면 macOS와 GNU/Linux의 arm64 및 x86_64 바이너리, Windows x64 바이너리를 빌드합니다. 게시 작업은 압축 파일 5개를 모아 `SHA256SUMS.txt`를 생성하고, 변경 기록의 해당 버전을 릴리스 본문으로 게시합니다. 같은 태그로 수동 실행하려면 `gh workflow run release.yml --ref "$tag"`를 사용합니다.
+태그 푸시로 Release 워크플로가 시작됩니다. 태그와 매니페스트 버전이 일치하면 macOS와 GNU/Linux의 arm64 및 x86_64 바이너리, Windows x64 바이너리를 빌드합니다. 게시 작업은 압축 파일 5개를 모아 `SHA256SUMS.txt`를 생성하고, 변경 기록의 해당 버전을 릴리스 본문으로 게시합니다. `release.yml`은 릴리스 압축 파일, 바이너리, `SHA256SUMS.txt`에 대한 GitHub Actions 빌드 출처 증명(attestation)도 생성합니다. 같은 태그로 수동 실행하려면 `gh workflow run release.yml --ref "$tag"`를 사용합니다.
 
 자동 게시가 중단되어 수동 게시가 필요한 경우, 해당 태그의 Release 실행이 종료되고 릴리스가 아직 생성되지 않았는지 확인합니다. 빌드 5개가 모두 성공한 실행의 ID를 `run_id`에 지정합니다. 다음은 GNU/Linux에서 검증한 태그의 주석을 릴리스 노트로 게시하는 명령입니다.
 
@@ -73,4 +73,4 @@ gh release download "$tag" --dir "$download"
 (cd "$download" && sha256sum --check SHA256SUMS.txt)
 ```
 
-macOS에서는 마지막 검사에 `shasum -a 256 -c SHA256SUMS.txt`를 사용할 수 있습니다. [GitHub CLI 릴리스 생성 명령](https://cli.github.com/manual/gh_release_create)
+macOS에서는 마지막 검사에 `shasum -a 256 -c SHA256SUMS.txt`를 사용할 수 있습니다. 빌드 출처는 `gh attestation verify <file> --repo conlabx1/chain-home-command`로 검증할 수 있습니다. [GitHub CLI 릴리스 생성 명령](https://cli.github.com/manual/gh_release_create)

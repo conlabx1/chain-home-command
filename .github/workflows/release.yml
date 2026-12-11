@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -43,6 +43,8 @@ jobs:
     needs: version
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +112,20 @@ jobs:
           New-Item -ItemType Directory -Path dist | Out-Null
           $exe = "target/$env:TARGET/release/chain-home.exe"
           Compress-Archive -LiteralPath $exe, 'LICENSE-MIT', 'LICENSE-APACHE' -DestinationPath "dist/chain-home-$env:TARGET.zip"
+      - name: Attest Unix binary and archive
+        if: runner.os != 'Windows'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/chain-home-${{ matrix.target }}.tar.gz
+            target/${{ matrix.target }}/release/chain-home
+      - name: Attest Windows binary and archive
+        if: runner.os == 'Windows'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/chain-home-${{ matrix.target }}.zip
+            target/${{ matrix.target }}/release/chain-home.exe
       - uses: actions/upload-artifact@v7
         with:
           name: chain-home-${{ matrix.target }}
@@ -119,6 +135,10 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -131,6 +151,10 @@ jobs:
         run: |
           sha256sum chain-home-*.tar.gz chain-home-*.zip > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
+      - name: Attest checksum manifest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/SHA256SUMS.txt
       - name: Extract the tagged changelog entry
         run: |
           awk -v heading="[${GITHUB_REF_NAME#v}]" '
