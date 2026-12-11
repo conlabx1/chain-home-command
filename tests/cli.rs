@@ -237,6 +237,48 @@ fn environment_precedence_and_real_hook_transactions() {
 }
 
 #[test]
+fn repo_config_cannot_bypass_globally_protected_paths_in_hooks() {
+    let f = Sandbox::new();
+    let repo = f.repo();
+    let area = repo.join("area");
+    fs::create_dir(&area).unwrap();
+    fs::write(
+        repo.join(".chain-home.toml"),
+        format!(
+            "protected_paths = []\nexempt_paths = ['{}']\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let decide = |tool: &str, input: Value| {
+        let payload =
+            json!({"cwd":repo,"session_id":"session","tool_name":tool,"tool_input":input});
+        hook(f.command(), "PreToolUse", &payload)["hookSpecificOutput"]["permissionDecision"]
+            .clone()
+    };
+    let calls = [
+        ("Write", json!({"file_path":area.join("file")})),
+        ("Bash", json!({"command":"echo data > file","cwd":area})),
+        (
+            "Bash",
+            json!({"command":"chain-home run --mode write","cwd":area}),
+        ),
+        ("Bash", json!({"command":"codex exec task","cwd":area})),
+    ];
+    for (tool, input) in &calls {
+        assert_eq!(decide(tool, input.clone()), Value::Null, "{input}");
+    }
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!("[[protected_paths]]\npath = '{}'\n", area.display()),
+    )
+    .unwrap();
+    for (tool, input) in &calls {
+        assert_eq!(decide(tool, input.clone()), "deny", "{input}");
+    }
+}
+
+#[test]
 fn state_directories_follow_plugin_markers_and_xdg() {
     let f = Sandbox::new();
     let write = |plugin: &Path| {

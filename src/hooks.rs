@@ -1,5 +1,5 @@
 use crate::{
-    classifier::classify_path,
+    classifier::{classify_path, protected},
     config::{load_config, state_dir_path, ChainHomeConfig},
     ledger::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
@@ -305,7 +305,12 @@ struct Call {
 }
 
 impl Call {
-    fn parse(payload: &Value, base: &Path, cfg: &ChainHomeConfig) -> Self {
+    fn parse(
+        payload: &Value,
+        base: &Path,
+        cfg: &ChainHomeConfig,
+        global: &ChainHomeConfig,
+    ) -> Self {
         let tool = &payload["toolCall"];
         let tool_name = field(tool, &["name"])
             .or_else(|| field(payload, &["tool_name"]))
@@ -324,10 +329,15 @@ impl Call {
             tool_name,
             "Bash" | "run_command" | "exec_command" | "Shell" | "shell" | "terminal"
         ) {
+            // 파서의 원시 워커 판정에도 전역 보호 경로가 반영되어야 한다
+            let mut guarded = cfg.clone();
+            guarded
+                .protected_paths
+                .extend(global.protected_paths.iter().cloned());
             inspect_shell_command(
                 field(input, &["CommandLine", "command", "cmd"]).unwrap_or(""),
                 &cwd,
-                cfg,
+                &guarded,
             )
         } else {
             Default::default()
@@ -342,6 +352,7 @@ impl Call {
                             "TargetFile",
                             "target_file",
                             "path",
+                            "Path",
                             "filePath",
                             "AbsolutePath",
                             "notebook_path",
@@ -364,13 +375,19 @@ impl Call {
         }
     }
 
-    fn deny(&self, cfg: &ChainHomeConfig, leaf: bool) -> Option<&'static str> {
+    fn deny(
+        &self,
+        cfg: &ChainHomeConfig,
+        global: &ChainHomeConfig,
+        leaf: bool,
+    ) -> Option<&'static str> {
         if self.shell.raw_worker_blocked {
             return Some("Use chain-home run (or ./bin/chain-home run) to launch a worker.");
         }
         for call in &self.shell.detected_worker_calls {
-            if classify_path(&call.workdir.to_string_lossy(), None, cfg, false)
-                .worker_blocked_protected_path
+            if protected(&call.workdir, None, global)
+                || classify_path(&call.workdir.to_string_lossy(), None, cfg, false)
+                    .worker_blocked_protected_path
             {
                 return Some("The worker directory is protected.");
             }
@@ -381,7 +398,7 @@ impl Call {
             .chain(&self.shell.shell_write_targets)
         {
             let c = classify_path(&path.to_string_lossy(), None, cfg, false);
-            if c.worker_blocked_protected_path {
+            if protected(path, None, global) || c.worker_blocked_protected_path {
                 return Some("The write target is protected.");
             }
             if c.enforced && !leaf {
@@ -507,17 +524,28 @@ pub fn handle_hook(
     cfg: &ChainHomeConfig,
     dir: &Path,
 ) -> io::Result<Value> {
+    handle_hook_with_global(event, host, payload, cfg, cfg, dir)
+}
+
+pub fn handle_hook_with_global(
+    event: HookEvent,
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    global: &ChainHomeConfig,
+    dir: &Path,
+) -> io::Result<Value> {
     let host = host.detect(payload);
     let base = workspace(payload);
     if event == HookEvent::Stop && payload["fullyIdle"] == false {
         return Ok(host.decision(event, None));
     }
-    let call = Call::parse(payload, &base, cfg);
+    let call = Call::parse(payload, &base, cfg, global);
     let enforced = classify_path(&base.to_string_lossy(), None, cfg, true).enforced
         || classify_path(&call.cwd.to_string_lossy(), None, cfg, true).enforced;
     let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
     if event == HookEvent::PreToolUse {
-        let denial = call.deny(cfg, is_verified_leaf_worker(dir));
+        let denial = call.deny(cfg, global, is_verified_leaf_worker(dir));
         if let Some(reason) = denial {
             let raw = call.shell.raw_worker_blocked;
             let kind = if raw {
@@ -632,14 +660,21 @@ pub fn handle_hook(
 }
 
 pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Value> {
-    let config = load_config(find_git_root(&workspace(payload)).as_deref())?;
-    handle_hook(event, host, payload, &config, &state_dir_path())
+    let global = load_config(None)?;
+    let config = match find_git_root(&workspace(payload)) {
+        Some(repo) => load_config(Some(&repo))?,
+        None => global.clone(),
+    };
+    handle_hook_with_global(event, host, payload, &config, &global, &state_dir_path())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::RegisteredProject, test_support::TempDir};
+    use crate::{
+        config::{ProtectedPathConfig, RegisteredProject},
+        test_support::TempDir,
+    };
 
     struct Fixture {
         tmp: TempDir,
@@ -990,5 +1025,72 @@ mod tests {
             ["stop_blocked_report", "stop_gate_max_retry"]
         );
         assert_eq!(f.stop("answer"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn pascal_case_path_argument_is_a_write_target() {
+        let mut f = Fixture::new();
+        let outside = TempDir::new();
+        let scratch = f.tmp.0.join("scratch");
+        f.cfg
+            .exempt_paths
+            .push(scratch.to_string_lossy().into_owned());
+        let decide = |name: &str, cwd: &Path, target: PathBuf| {
+            let input = json!({"conversationId":"session","cwd":cwd,"toolCall":{"name":name,"args":{"Path":target}}});
+            handle_hook(HookEvent::PreToolUse, Host::Auto, &input, &f.cfg, &f.tmp.0).unwrap()
+        };
+        for name in ["write_file", "edit_file"] {
+            assert_eq!(
+                decide(name, &outside.0, f.tmp.0.join("src/lib.rs"))["decision"],
+                "deny",
+                "{name}"
+            );
+            for allowed in [scratch.join("note"), outside.0.join("note")] {
+                assert_eq!(decide(name, &f.tmp.0, allowed), Value::Null, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn repo_config_cannot_bypass_globally_protected_paths() {
+        let f = Fixture::new();
+        let area = f.tmp.0.join("area");
+        std::fs::create_dir(&area).unwrap();
+        let mut global = f.cfg.clone();
+        global.protected_paths.push(ProtectedPathConfig {
+            path: area.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        });
+        let mut cfg = f.cfg.clone();
+        cfg.exempt_paths.push(area.to_string_lossy().into_owned());
+        assert!(cfg.protected_paths.is_empty());
+        let decide = |global: &ChainHomeConfig, name: &str, args: &Value| {
+            let input = json!({"conversationId":"session","cwd":f.tmp.0,"toolCall":{"name":name,"args":args}});
+            handle_hook_with_global(
+                HookEvent::PreToolUse,
+                Host::Auto,
+                &input,
+                &cfg,
+                global,
+                &f.tmp.0,
+            )
+            .unwrap()
+        };
+        let shell = |cmd: &str| json!({"CommandLine":cmd,"Cwd":area});
+        for (name, args) in [
+            ("write_file", json!({"Path":area.join("file")})),
+            ("edit_file", json!({"Path":area.join("file")})),
+            ("run_command", shell("echo data > file")),
+            ("run_command", shell("chain-home run --mode write")),
+            ("run_command", shell("codex exec task")),
+            ("run_command", shell("codex exec task; codex --version")),
+        ] {
+            assert_eq!(decide(&global, name, &args)["decision"], "deny", "{args}");
+            assert_eq!(decide(&cfg, name, &args), Value::Null, "{args}");
+        }
+        assert_eq!(
+            decide(&global, "run_command", &shell("codex --version")),
+            Value::Null
+        );
     }
 }

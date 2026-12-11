@@ -283,6 +283,42 @@ fn test_file(path: &str) -> bool {
         || name.starts_with("spec_")
 }
 
+fn extension(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    Path::new(&normalized)
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn prose_file(path: &str) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "md" | "markdown" | "mdx" | "txt" | "rst" | "adoc"
+    )
+}
+
+fn markdown_file(path: &str) -> bool {
+    matches!(extension(path).as_str(), "md" | "markdown" | "mdx")
+}
+
+fn matches_allowed_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let prefix = prefix.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        path.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(&prefix)
+    }
+}
+
 fn inline_prose(line: &str) -> String {
     let mut rest = line;
     let mut output = String::new();
@@ -423,6 +459,8 @@ pub(crate) fn audit_changes(
     let mut findings = vec![];
     for change in changes.iter().filter(|c| c.scan) {
         let md = change.path.to_ascii_lowercase().ends_with(".md");
+        let prose = prose_file(&change.path);
+        let markdown = markdown_file(&change.path);
         let test = test_file(&change.path);
         let mut add = |rule: &str, line: Option<usize>, message: &str| {
             findings.push(Finding {
@@ -439,7 +477,7 @@ pub(crate) fn audit_changes(
             && !config
                 .allowed_new_md_prefixes
                 .iter()
-                .any(|prefix| !prefix.is_empty() && normalized.starts_with(prefix))
+                .any(|prefix| matches_allowed_prefix(&normalized, prefix))
         {
             add("new_md", None, "New Markdown file");
         }
@@ -450,12 +488,12 @@ pub(crate) fn audit_changes(
         };
         let mut fence = None;
         for (i, line) in change.content.iter().enumerate() {
-            let in_fence = md && fence_line(line, &mut fence);
+            let in_fence = markdown && fence_line(line, &mut fence);
             let n = i + 1;
             if !change.added.contains(&n) {
                 continue;
             }
-            if config.forbidden_style && !in_fence && style.is_match(&inline_prose(line)) {
+            if config.forbidden_style && prose && !in_fence && style.is_match(&inline_prose(line)) {
                 add("forbidden_style", Some(n), "Restricted prose formatting");
             }
             if config.workaround_comment
@@ -497,6 +535,105 @@ pub fn evaluate_static_audit(
 mod tests {
     use super::*;
     use crate::{config::CustomAuditRule, test_support::TempDir};
+
+    fn new_file(path: &str, lines: &[String]) -> Change {
+        Change {
+            path: path.into(),
+            old_path: None,
+            new_file: true,
+            scan: true,
+            content: lines.to_vec(),
+            added: (1..=lines.len()).collect(),
+            removed: 0,
+        }
+    }
+
+    fn rules(changes: &[Change], cfg: &StaticAuditConfig) -> Vec<(String, Option<usize>)> {
+        audit_changes(changes, cfg)
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|f| (f.rule, f.line))
+            .collect()
+    }
+
+    #[test]
+    fn forbidden_style_only_applies_to_prose_files() {
+        let s = "*".repeat(2);
+        let dashes = "a \u{2013} b \u{2014} c".to_owned();
+        let globs = format!(r#""{s}/*.rs", "{s}/*.toml""#);
+        let code = [
+            ("calc.py", format!("2 {s} 3 + 4 {s} 5")),
+            ("pointer.c", format!("int {s}a, {s}b;")),
+            ("globs.json", globs.clone()),
+            ("src/globs.rs", globs.clone()),
+            ("Cargo.toml", globs),
+            ("dash.py", dashes.clone()),
+            ("dash.rs", dashes.clone()),
+        ]
+        .map(|(path, line)| new_file(path, &[line]));
+        let cfg = StaticAuditConfig {
+            new_md: false,
+            ..Default::default()
+        };
+        assert!(rules(&code, &cfg).is_empty());
+
+        let bold = format!("{s}bold{s}");
+        for name in [
+            "a.md",
+            "a.txt",
+            "a.rst",
+            "a.adoc",
+            "a.markdown",
+            "a.mdx",
+            "A.MD",
+        ] {
+            let lines = [bold.clone(), dashes.clone(), "plain".into()];
+            assert_eq!(
+                rules(&[new_file(name, &lines)], &cfg),
+                [
+                    ("forbidden_style".to_owned(), Some(1)),
+                    ("forbidden_style".to_owned(), Some(2))
+                ],
+                "{name}"
+            );
+        }
+        for name in ["a.md", "a.markdown", "a.mdx"] {
+            let lines = [
+                "```text".to_owned(),
+                bold.clone(),
+                dashes.clone(),
+                "```".into(),
+                format!("`{bold}` and `{dashes}`"),
+            ];
+            assert!(rules(&[new_file(name, &lines)], &cfg).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn allowed_new_md_prefixes_normalize_separators_and_windows_case() {
+        let audit = |path: &str, prefix: &str| {
+            let cfg = StaticAuditConfig {
+                allowed_new_md_prefixes: vec![prefix.into()],
+                ..Default::default()
+            };
+            rules(&[new_file(path, &["plain".into()])], &cfg)
+        };
+        let flagged = [("new_md".to_owned(), None::<usize>)];
+        assert!(audit("docs/verification/README.md", r"docs\verification\").is_empty());
+        assert_eq!(audit("docs/other/README.md", "docs/verification/"), flagged);
+        assert_eq!(audit("docs/README.md", ""), flagged);
+        for prefix in ["docs/verification/", r"docs\verification\"] {
+            let found = audit("Docs/verification/README.md", prefix);
+            #[cfg(windows)]
+            assert!(found.is_empty(), "{prefix}");
+            #[cfg(not(windows))]
+            assert_eq!(found, flagged, "{prefix}");
+        }
+        // 접두사 길이가 문자 경계 중간에 걸려도 패닉하지 않아야 한다
+        assert_eq!(audit("한글/file.md", "ab"), flagged);
+        assert!(audit("한글/file.md", "한글/").is_empty());
+    }
 
     #[test]
     fn verification_prefix_only_exempts_file_creation() {

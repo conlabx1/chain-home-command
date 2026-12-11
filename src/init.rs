@@ -54,6 +54,18 @@ const PLUGIN: [(&str, &str); 7] = [
     ),
 ];
 
+#[cfg(windows)]
+fn antigravity_hooks(raw: &str) -> String {
+    raw.replace(
+        r#""./bin/chain-home hook "#,
+        r#"".\\bin\\chain-home.exe hook "#,
+    )
+}
+#[cfg(not(windows))]
+fn antigravity_hooks(raw: &str) -> String {
+    raw.to_owned()
+}
+
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum Mode {
     Full,
@@ -333,6 +345,11 @@ impl Layout {
         if full && selected(TargetHost::Antigravity) {
             let dir = self.home.join(".gemini/config/plugins/chain-home");
             for (name, data) in PLUGIN {
+                let data = if name == "hooks.json" {
+                    antigravity_hooks(data)
+                } else {
+                    data.to_owned()
+                };
                 install(&dir.join(name), data.as_bytes(), force, dry, false)?;
             }
             let bin = dir
@@ -426,6 +443,11 @@ mod tests {
         let first = fs::read(&settings).unwrap();
         let manifest = home.join(".gemini/config/plugins/chain-home");
         for (name, expected) in PLUGIN {
+            let expected = if name == "hooks.json" {
+                antigravity_hooks(expected)
+            } else {
+                expected.to_owned()
+            };
             assert_eq!(fs::read_to_string(manifest.join(name)).unwrap(), expected);
         }
         let v: Value = serde_json::from_slice(&first).unwrap();
@@ -437,5 +459,48 @@ mod tests {
         assert_eq!(fs::read(&settings).unwrap(), first);
         assert_eq!(fs::read_to_string(agents).unwrap(), before);
         assert!(before.starts_with("before\n") && before.ends_with("after\n"));
+    }
+
+    #[test]
+    fn installed_antigravity_hooks_are_valid_json_with_platform_commands() {
+        let tmp = TempDir::new();
+        let home = tmp.0.join("home");
+        let exe = tmp.0.join("binary");
+        fs::write(&exe, "binary").unwrap();
+        let layout = Layout {
+            config: home.join(".config/chain-home"),
+            home: home.clone(),
+            executable: exe,
+        };
+        layout
+            .init(
+                Mode::Full,
+                TargetHost::Antigravity,
+                &tmp.0.join("repo"),
+                false,
+                false,
+            )
+            .unwrap();
+        let text =
+            fs::read_to_string(home.join(".gemini/config/plugins/chain-home/hooks.json")).unwrap();
+        let hooks = serde_json::from_str::<Value>(&text).unwrap();
+        let guard = &hooks["chain-home-guard"];
+        let prefix = if cfg!(windows) {
+            r".\bin\chain-home.exe hook "
+        } else {
+            "./bin/chain-home hook "
+        };
+        for (event, pointer) in [
+            ("SessionStart", "/0/command"),
+            ("PreInvocation", "/0/command"),
+            ("PreToolUse", "/0/hooks/0/command"),
+            ("PostToolUse", "/0/hooks/0/command"),
+            ("Stop", "/0/command"),
+        ] {
+            assert_eq!(
+                guard[event].pointer(pointer).and_then(Value::as_str),
+                Some(format!("{prefix}{event}").as_str())
+            );
+        }
     }
 }
