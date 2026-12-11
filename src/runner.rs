@@ -72,8 +72,8 @@ fn cli(name: &str) -> EngineConfig {
         ),
         _ => (
             &[],
-            &["--approval-mode", "plan", "--prompt", "{prompt}"],
-            &["--approval-mode", "auto_edit", "--prompt", "{prompt}"],
+            &["--approval-mode", "plan", "--prompt", ""],
+            &["--approval-mode", "auto_edit", "--prompt", ""],
         ),
     };
     let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
@@ -407,7 +407,12 @@ fn attempts(
             {
                 engine.args.extend(["--model".into(), model.into()]);
             }
-            Invocation { model, ..*request }.cli(&engine, run)?
+            Invocation {
+                engine: canonical,
+                model,
+                ..*request
+            }
+            .cli(&engine, run)?
         };
         print!("{}", output.stdout);
         eprint!("{}", output.stderr);
@@ -510,6 +515,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         before.as_ref().map_or("NOT_GIT_REPO", |s| &s.hash)
     );
     let req = Invocation {
+        engine: name,
         dir: &dir,
         prompt: &prompt,
         mode: &mode,

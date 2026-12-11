@@ -102,7 +102,7 @@ jobs:
 
 | Command | When to use it |
 | --- | --- |
-| `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. |
+| `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. `--no-scaffold` skips the `docs/verification/` templates, and `--opt-in` creates a new `config.toml` with auto detection disabled. |
 | `static-audit [PATH]` | Check a diff before committing. `--json` reports the file, line, and rule for each finding. |
 | `check-automerge [PATH]` | Check merge eligibility and see why a change needs manual review. Alias: `automerge`. |
 | `run` | Start a worker with `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |

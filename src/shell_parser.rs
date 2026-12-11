@@ -278,6 +278,21 @@ impl Lexer {
                 ';' | '&' | '|' => {
                     self.pos += 1;
                     let doubled = self.eat(c);
+                    if c == '&'
+                        && !doubled
+                        && matches!(
+                            result.last(),
+                            None | Some(Token::Break(_) | Token::GroupStart)
+                        )
+                        && self.chars[self.pos..]
+                            .iter()
+                            .find(|v| !matches!(**v, ' ' | '\t'))
+                            .is_some_and(|v| !";&|)\n".contains(*v))
+                    {
+                        // A leading ampersand is the PowerShell call operator, not a job separator.
+                        result.push(Token::Word(vec![Part::Literal("&".into())]));
+                        continue;
+                    }
                     let op = match (c, doubled) {
                         ('&', true) => Separator::And,
                         ('&', false) => Separator::Background,
@@ -319,13 +334,119 @@ struct Context {
 }
 
 fn command_name(s: &str) -> &str {
-    s.rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(s)
-        .trim_end_matches(".exe")
+    let name = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    match name.len().checked_sub(4) {
+        Some(i) if name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".exe") => &name[..i],
+        _ => name,
+    }
 }
 fn is_shell(s: &str) -> bool {
     matches!(s, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+}
+fn is_powershell(s: &str) -> bool {
+    s.eq_ignore_ascii_case("powershell") || s.eq_ignore_ascii_case("pwsh")
+}
+
+const PS_PATH_FLAGS: [&str; 4] = ["-path", "-literalpath", "-filepath", "-destination"];
+const PS_VALUE_FLAGS: [&str; 16] = [
+    "-value",
+    "-encoding",
+    "-itemtype",
+    "-filter",
+    "-include",
+    "-exclude",
+    "-stream",
+    "-delimiter",
+    "-width",
+    "-name",
+    "-credential",
+    "-erroraction",
+    "-warningaction",
+    "-outvariable",
+    "-outbuffer",
+    "-pipelinevariable",
+];
+
+/// Splits PowerShell arguments into lowercased value-taking flags and positional arguments.
+fn powershell_args(args: &[String]) -> (Vec<(String, &str)>, Vec<&str>) {
+    let mut named = vec![];
+    let mut positional = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if !arg.starts_with('-') {
+            positional.push(arg);
+            continue;
+        }
+        let (flag, inline) = match arg.split_once([':', '=']) {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg, None),
+        };
+        let flag = flag.to_ascii_lowercase();
+        if !PS_PATH_FLAGS.contains(&flag.as_str()) && !PS_VALUE_FLAGS.contains(&flag.as_str()) {
+            continue;
+        }
+        let value = inline.or_else(|| args.get(i).map(String::as_str));
+        if inline.is_none() {
+            i += 1;
+        }
+        if let Some(value) = value {
+            named.push((flag, value));
+        }
+    }
+    (named, positional)
+}
+
+fn powershell_write_targets<'a>(cmd: &str, args: &'a [String]) -> Option<Vec<&'a str>> {
+    let (named, positional) = powershell_args(args);
+    let flags = |names: &[&str]| -> Vec<&'a str> {
+        named
+            .iter()
+            .filter(|(flag, _)| names.contains(&flag.as_str()))
+            .map(|(_, value)| *value)
+            .collect()
+    };
+    let mut targets = match cmd {
+        "set-content" | "sc" | "add-content" | "ac" | "out-file" | "new-item" | "ni" => {
+            let mut target = flags(&["-path", "-literalpath", "-filepath"]);
+            if target.is_empty() && matches!(cmd, "new-item" | "ni") {
+                target = flags(&["-name"]);
+            }
+            target.truncate(1);
+            if target.is_empty() {
+                target.extend(positional.first());
+            }
+            target
+        }
+        "copy-item" | "cp" | "cpi" => {
+            let mut target = flags(&["-destination"]);
+            target.truncate(1);
+            if target.is_empty() {
+                if !flags(&["-path", "-literalpath"]).is_empty() {
+                    target.extend(positional.first());
+                } else if positional.len() >= 2 {
+                    target.extend(positional.last());
+                }
+            }
+            target
+        }
+        "move-item" | "mv" | "mi" => {
+            let mut target = flags(&["-path", "-literalpath", "-destination"]);
+            target.extend(positional);
+            target
+        }
+        "remove-item" | "rm" | "ri" | "del" => {
+            let mut target = flags(&["-path", "-literalpath"]);
+            target.extend(positional);
+            target
+        }
+        _ => return None,
+    };
+    if targets.is_empty() {
+        targets.push(".");
+    }
+    Some(targets)
 }
 fn assignment(s: &str) -> Option<(&str, &str)> {
     let (k, v) = s.split_once('=')?;
@@ -412,6 +533,10 @@ pub fn is_simple_cli_query(args: &[String]) -> bool {
 
 fn unwrap_command<'a>(mut words: &'a [String], ctx: &mut Context) -> &'a [String] {
     while let Some((first, args)) = words.split_first() {
+        if first == "&" {
+            words = args;
+            continue;
+        }
         if let Some((k, v)) = assignment(first) {
             ctx.vars.insert(k.into(), v.into());
             words = args;
@@ -492,10 +617,14 @@ fn test_command(cmd: &str, args: &[String]) -> bool {
     {
         return true;
     }
-    match cmd {
+    match cmd.to_ascii_lowercase().as_str() {
         "swift" | "bazel" => matches!(action, "test" | "build"),
+        "dotnet" => action.eq_ignore_ascii_case("test") || action.eq_ignore_ascii_case("build"),
         "cargo" => matches!(action, "test" | "check" | "clippy"),
-        "pytest" | "vitest" | "jest" | "tsc" | "check" | "verify.sh" => true,
+        "pytest" | "vitest" | "jest" | "tsc" | "check" | "verify.sh" | "check.ps1"
+        | "verify.ps1" => true,
+        // The POSIX lexer drops the backslash of `.\name.ps1`, leaving a leading dot.
+        ".check.ps1" | ".verify.ps1" => true,
         "npm" | "pnpm" | "yarn" | "bun" => {
             common(action) || (action == "run" && args.get(1).is_some_and(|s| common(s)))
         }
@@ -695,6 +824,16 @@ impl Inspector<'_> {
                     self.command(command_name(script), rest, &local, &bodies);
                 }
             }
+            if is_powershell(cmd) {
+                if let Some(i) = args.iter().position(|s| {
+                    s.eq_ignore_ascii_case("-c") || s.eq_ignore_ascii_case("-command")
+                }) {
+                    let script = args[i + 1..].join(" ");
+                    if !script.is_empty() {
+                        self.inspect(&script, &mut local, depth + 1);
+                    }
+                }
+            }
             if cmd == "eval" {
                 self.inspect(&args.join(" "), ctx, depth + 1);
                 return;
@@ -773,7 +912,7 @@ impl Inspector<'_> {
                 .checks
                 .push((CheckKind::Static, resolve_path(path, Some(&ctx.cwd))));
         }
-        if matches!(cmd, "codex" | "claude") {
+        if cmd.eq_ignore_ascii_case("codex") || cmd.eq_ignore_ascii_case("claude") {
             let target = resolve_path(
                 argument(args, &["-C", "--cd", "--cwd", "--workdir"]).unwrap_or("."),
                 Some(&ctx.cwd),
@@ -782,10 +921,15 @@ impl Inspector<'_> {
             let blocked = !is_simple_cli_query(args)
                 && (classification.enforced || classification.worker_blocked_protected_path);
             if blocked || !self.result.raw_worker_blocked {
-                self.result.raw_worker_engine = Some(cmd.into());
+                self.result.raw_worker_engine = Some(cmd.to_ascii_lowercase());
                 self.result.raw_worker_target_dir = Some(target);
             }
             self.result.raw_worker_blocked |= blocked;
+        }
+        if let Some(targets) = powershell_write_targets(&cmd.to_ascii_lowercase(), args) {
+            for target in targets {
+                self.write(target, ctx);
+            }
         }
         match cmd {
             "tee" => {
@@ -1071,6 +1215,111 @@ mod tests {
     }
 
     #[test]
+    fn powershell_write_cmdlets_report_their_targets() {
+        let tmp = TempDir::new();
+        for (script, expected) in [
+            ("Set-Content out.txt hello", vec!["out.txt"]),
+            (
+                "Set-Content -Encoding utf8 out.txt \"hello\"",
+                vec!["out.txt"],
+            ),
+            ("set-content -Path:a.txt -Value x", vec!["a.txt"]),
+            ("sc b.txt hello", vec!["b.txt"]),
+            ("Add-Content -LiteralPath c.txt -Value x", vec!["c.txt"]),
+            ("ac d.txt x", vec!["d.txt"]),
+            (
+                "Get-Content in.txt | Out-File -FilePath=e.txt",
+                vec!["e.txt"],
+            ),
+            ("Out-File", vec!["."]),
+            ("Copy-Item src.txt dst.txt", vec!["dst.txt"]),
+            ("cpi -Path src.txt dst.txt", vec!["dst.txt"]),
+            ("cp src.txt -Destination dst.txt", vec!["dst.txt"]),
+            ("Copy-Item -Path src.txt", vec!["."]),
+            ("Copy-Item src.txt", vec!["."]),
+            ("Move-Item old.txt new.txt", vec!["old.txt", "new.txt"]),
+            (
+                "mi -LiteralPath old.txt -Destination new.txt",
+                vec!["old.txt", "new.txt"],
+            ),
+            ("Move-Item", vec!["."]),
+            (
+                "Remove-Item -Recurse -Force a.txt b.txt",
+                vec!["a.txt", "b.txt"],
+            ),
+            ("ri -Path a.txt", vec!["a.txt"]),
+            ("del a.txt", vec!["a.txt"]),
+            ("Remove-Item", vec!["."]),
+            ("New-Item -ItemType File -Path f.txt", vec!["f.txt"]),
+            ("New-Item -Name g.txt -ItemType File", vec!["g.txt"]),
+            ("ni h.txt", vec!["h.txt"]),
+            ("New-Item -ItemType Directory", vec!["."]),
+        ] {
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|p| resolve_path(p, Some(&tmp.0)))
+                .collect();
+            assert_eq!(
+                inspect(script, &tmp.0).shell_write_targets,
+                expected,
+                "{script}"
+            );
+        }
+        for script in ["Get-Content file.txt", "Write-Output \"hello\""] {
+            assert!(
+                inspect(script, &tmp.0).shell_write_targets.is_empty(),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_commands_and_call_operators_are_unwrapped() {
+        let tmp = TempDir::new();
+        let out = [resolve_path("out.txt", Some(&tmp.0))];
+        for script in [
+            "pwsh -Command \"Set-Content out.txt hello\"",
+            "PowerShell.EXE -NoProfile -c Set-Content out.txt hello",
+            "& Set-Content out.txt hello",
+            "cd . && & Set-Content out.txt hello",
+        ] {
+            assert_eq!(inspect(script, &tmp.0).shell_write_targets, out, "{script}");
+        }
+        for script in [
+            "& claude -p task",
+            "& codex exec task",
+            "& 'C:\\Tools\\Claude.EXE' -p task",
+            "CODEX exec task",
+            "pwsh -Command \"& codex exec task\"",
+        ] {
+            let r = inspect(script, &tmp.0);
+            assert!(r.raw_worker_blocked, "{script}");
+            assert!(
+                matches!(r.raw_worker_engine.as_deref(), Some("claude" | "codex")),
+                "{script}"
+            );
+        }
+        for script in [
+            "& dotnet test",
+            "pwsh -Command \"dotnet test\"",
+            "powershell -NoProfile -c dotnet test",
+        ] {
+            let r = inspect(script, &tmp.0);
+            assert!(r.has_test_command, "{script}");
+            assert_eq!(r.checks.len(), 1, "{script}");
+        }
+        for script in [
+            "cargo test &",
+            "cargo test & echo ok",
+            "dotnet test; echo ok",
+        ] {
+            let r = inspect(script, &tmp.0);
+            assert!(r.has_test_command, "{script}");
+            assert!(r.checks.is_empty(), "{script}");
+        }
+    }
+
+    #[test]
     fn python_targets_distinguish_reads_writes_and_arguments() {
         let tmp = TempDir::new();
         let script = r#"python -c "open('input','r'); open('output','w+b'); os.rename('old','new'); shutil.copy('input','copy')"; python - arg <<'PY'
@@ -1112,6 +1361,12 @@ python <<< "Path('here').write_bytes(data)""#;
             "agy plugin validate",
             "./check",
             "./verify.sh",
+            "dotnet test",
+            "dotnet.exe build",
+            "DotNet Test",
+            ".\\check.ps1",
+            ".\\verify.ps1",
+            "./check.ps1",
             "run-worker.sh --self-test",
         ] {
             assert!(inspect(s, &tmp.0).has_test_command, "{s}");
@@ -1121,6 +1376,7 @@ python <<< "Path('here').write_bytes(data)""#;
             "printf 'pytest'",
             "git status",
             "npm publish",
+            "dotnet restore",
             "echo --selftest",
         ] {
             assert!(!inspect(s, &tmp.0).has_test_command, "{s}");

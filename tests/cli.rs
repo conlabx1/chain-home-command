@@ -749,6 +749,24 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
 }
 
 #[test]
+fn init_can_skip_scaffold_and_start_with_auto_detect_disabled() {
+    let f = Sandbox::new();
+    stdout(
+        &f.run(&["init", "--no-scaffold", "--opt-in", "--host", "claude"]),
+        0,
+    );
+    assert!(!f.repo().join("docs").exists());
+    assert_eq!(
+        fs::read_to_string(f.0.join("settings/config.toml")).unwrap(),
+        "[auto_detect]\nenabled = false\n"
+    );
+    assert!(f
+        .0
+        .join("home/.claude/skills/orchestrate/SKILL.md")
+        .is_file());
+}
+
+#[test]
 fn full_init_explains_how_to_enable_a_small_repository() {
     let f = Sandbox::new();
     let config = f.0.join("settings/config.toml");
