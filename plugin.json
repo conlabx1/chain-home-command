@@ -1,6 +1,6 @@
 {
   "name": "chain-home",
   "displayName": "Chain Home Command",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Cross-platform Rust single-binary multi-model orchestration guard, worker runner, zero-token static diff audit, and conditional auto-merge gate."
 }

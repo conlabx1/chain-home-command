@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.1] - 2026-12-11
+
+### Fixed
+
+Windows에서 `init`이 규칙을 `AGENTS.md`에 병합할 때 CRLF 줄바꿈 때문에 YAML 머리말까지 복사하던 문제를 수정했습니다. 규칙 본문은 LF로 삽입됩니다.
+
+### Changed
+
+CI와 Release 워크플로에서 Node 24 기반 액션(`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`)을 사용합니다. 한국어와 영어 README의 CI 예시도 `actions/checkout@v7`로 갱신했습니다.
+
+### English
+
+1. Fixed a Windows issue where `init` copied YAML frontmatter into `AGENTS.md` when the rule used CRLF line endings. The merged rule body now uses LF.
+2. Updated the CI and Release workflows to Node 24 actions (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`). Both README examples now use `actions/checkout@v7`.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added

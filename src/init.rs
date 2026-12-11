@@ -206,16 +206,21 @@ fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<V
     Ok(data)
 }
 
+fn rule_body(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    normalized
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n").map(|(_, body)| body))
+        .unwrap_or(normalized.as_str())
+        .trim()
+        .to_owned()
+}
+
 fn agents_section(existing: Option<Vec<u8>>, dry: bool) -> io::Result<String> {
     const BEGIN: &str = "<!-- CHAIN-HOME-START -->";
     const END: &str = "<!-- CHAIN-HOME-END -->";
     let mut text = String::from_utf8(existing.unwrap_or_default()).map_err(io::Error::other)?;
-    let section = format!(
-        "{BEGIN}\n{}\n{END}",
-        RULE.split_once("---\n\n")
-            .map_or(RULE, |(_, body)| body)
-            .trim()
-    );
+    let section = format!("{BEGIN}\n{}\n{END}", rule_body(RULE));
     let action = match (text.find(BEGIN), text.find(END)) {
         (None, None) => {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -356,6 +361,20 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn agents_section_strips_frontmatter_and_uses_lf() {
+        assert_eq!(
+            rule_body("---\r\ntrigger: always_on\r\n---\r\n\r\n# Chain Home\r\nline\r\n"),
+            "# Chain Home\nline"
+        );
+        assert_eq!(rule_body("plain\r\n"), "plain");
+
+        let merged = agents_section(Some(b"before\n".to_vec()), false).unwrap();
+        assert!(merged.starts_with("before\n<!-- CHAIN-HOME-START -->\n# Chain Home"));
+        assert!(!merged.contains('\r'));
+        assert!(!merged.contains("trigger: always_on"));
+    }
 
     #[test]
     fn scaffold_preserves_existing_and_dry_run_creates_nothing() {

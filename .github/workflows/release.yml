@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Match the release tag to the manifests
         shell: python
         run: |
@@ -56,7 +56,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the Rust target
         shell: bash
         run: |
@@ -110,7 +110,7 @@ jobs:
           New-Item -ItemType Directory -Path dist | Out-Null
           $exe = "target/$env:TARGET/release/chain-home.exe"
           Compress-Archive -LiteralPath $exe, 'LICENSE-MIT', 'LICENSE-APACHE' -DestinationPath "dist/chain-home-$env:TARGET.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: chain-home-${{ matrix.target }}
           path: dist/*
@@ -120,8 +120,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: chain-home-*
           merge-multiple: true
@@ -138,7 +138,7 @@ jobs:
             found { print }
           ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
           grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           body_path: ${{ runner.temp }}/release-notes.md
           files: dist/*
