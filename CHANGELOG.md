@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.2.0] - 2026-12-12
+
+### Added
+
+1. `chain-home init`에 스캐폴드 복사를 건너뛰는 `--no-scaffold` 옵션과 현재 저장소에 `.chain-home` 마커를 생성해 전체 모드를 활성화하는 `--opt-in` 옵션을 추가했습니다.
+2. `shell_parser`가 PowerShell(`pwsh`, `powershell`) 명령, 선행 `&` 호출 연산자, PowerShell 파일 쓰기 cmdlet, 그리고 `dotnet` 및 `.ps1` 테스트/검증 스크립트 실행을 인식합니다.
+3. `release.yml`에 `actions/attest-build-provenance@v4`를 적용해 플랫폼별 압축 파일, 바이너리, `SHA256SUMS.txt`의 빌드 출처 증명을 생성하고, 한국어/영어 README와 `RELEASING.md`에 `gh attestation verify` 검증 방법을 문서화했습니다.
+
+### Changed
+
+1. 한국어와 영어 README 도입부를 기본 `lite` 모드(`static-audit`, `check-automerge`) 중심으로 재구성했습니다.
+2. `agy` 워커는 8192바이트를 초과하는 긴 프롬프트를 `stream-json` 표준 입력 모드로 전달하고, `gemini` 워커는 프롬프트를 표준 입력으로 파이핑합니다.
+3. 리프 토큰 발급 시 해시 전용 `leaf-tokens` 저장소만 기록하고 레거시 `active_workers`에 평문 토큰을 새로 쓰지 않습니다. 기존 레거시 조회와 폐기 호환성은 유지합니다.
+
+### Fixed
+
+1. Windows용 Antigravity `hooks.json`에 `.\bin\chain-home.exe` 실행 경로를 생성하고, 훅 쓰기 대상 판별에서 Antigravity의 PascalCase `Path` 인자를 인식하도록 수정했습니다.
+2. `static-audit`의 `forbidden_style` 검사를 문서 파일(`.md`, `.markdown`, `.mdx`, `.txt`, `.rst`, `.adoc`)로 한정하고, Windows에서 `allowed_new_md_prefixes` 경로 접두사를 대소문자 구분 없이 비교합니다.
+3. `install.ps1`에서 `PSModulePath`의 `Get-FileHash` 충돌을 피하도록 순수 .NET SHA-256 검증을 사용합니다.
+4. 저장소 `.chain-home.toml`이 전역 `protected_paths` 보호 경계를 제거하거나 약화하지 못하도록 설정 로딩과 `PreToolUse` 훅에서 전역 경계를 보존합니다.
+
+### English
+
+1. Added `--no-scaffold` and `--opt-in` flags to `chain-home init`, and extended `shell_parser` to inspect PowerShell (`pwsh`, `powershell`, leading `&`, file-writing cmdlets) and recognize `dotnet` and `.ps1` test commands.
+2. Added `actions/attest-build-provenance@v4` to `release.yml` for release archives, binaries, and `SHA256SUMS.txt`, documented `gh attestation verify`, and reordered both READMEs to lead with default `lite` mode.
+3. Switched `agy` long prompts (over 8192 bytes) to `stream-json` stdin mode, piped `gemini` prompts over stdin, and changed leaf-token issuance to write hashed-only `leaf-tokens` without adding new plaintext `active_workers` records.
+4. Fixed Windows Antigravity `hooks.json` (`.\bin\chain-home.exe`) and PascalCase `Path` write detection, scoped `static-audit` `forbidden_style` to prose files with Windows case-insensitive `allowed_new_md_prefixes`, switched `install.ps1` to pure-.NET SHA-256 verification to avoid `PSModulePath` `Get-FileHash` shadowing, and preserved global `protected_paths` boundaries against repository `.chain-home.toml` overrides in hooks.
+
 ## [1.1.1] - 2026-12-11
 
 ### Fixed
