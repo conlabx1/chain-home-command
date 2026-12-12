@@ -89,7 +89,16 @@ fn all_providers_use_expected_headers_messages_and_response_paths() {
         let (url, request) = server(200, response);
         let e = engine(name, url + "/v1");
         assert_eq!(
-            execute(&e, "readonly", &tmp.0, "inspect", "fixture-model", false).unwrap(),
+            execute(
+                &e,
+                "readonly",
+                &tmp.0,
+                "inspect",
+                "fixture-model",
+                false,
+                &[]
+            )
+            .unwrap(),
             "review"
         );
         let req = request.join().unwrap();
@@ -130,7 +139,7 @@ fn credential_is_redacted_from_errors_and_model_output() {
     let tmp = TempDir::new();
     let (url, req) = server(401, json!({"error":KEY}));
     let e = engine("openai-api", url);
-    let error = execute(&e, "readonly", &tmp.0, "inspect", "model", false)
+    let error = execute(&e, "readonly", &tmp.0, "inspect", "model", false, &[])
         .unwrap_err()
         .to_string();
     req.join().unwrap();
@@ -142,12 +151,12 @@ fn credential_is_redacted_from_errors_and_model_output() {
     let mut e = engine("openai-api", url);
     e.provider = "openai-compatible".into();
     assert_eq!(
-        execute(&e, "readonly", &tmp.0, "inspect", "model", false).unwrap(),
+        execute(&e, "readonly", &tmp.0, "inspect", "model", false, &[]).unwrap(),
         "reflected [REDACTED]"
     );
     assert_eq!(req.join().unwrap().body["max_tokens"], 53);
     assert_eq!(
-        execute(&e, "write", &tmp.0, "edit", "model", false)
+        execute(&e, "write", &tmp.0, "edit", "model", false, &[])
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -173,6 +182,7 @@ fn validates_the_entire_patch_before_writing_any_file() {
             "edit",
             "model",
             true,
+            &[],
         );
         assert_eq!(
             request.join().unwrap().body["messages"][0]["content"],
@@ -211,10 +221,10 @@ fn request_preparation_and_reply_processing_preserve_keys_and_patch_boundaries()
         patch.replace("+new", KEY),
         format!("{patch}\n```diff\n"),
     ] {
-        assert!(response_text(&response(&invalid), "openai", true, &tmp.0, KEY).is_err());
+        assert!(response_text(&response(&invalid), "openai", true, &tmp.0, KEY, &[]).is_err());
         assert_eq!(fs::read_to_string(tmp.0.join("item")).unwrap(), "old\n");
     }
-    response_text(&response(patch), "openai", true, &tmp.0, KEY).unwrap();
+    response_text(&response(patch), "openai", true, &tmp.0, KEY, &[]).unwrap();
     assert_eq!(fs::read_to_string(tmp.0.join("item")).unwrap(), "new\n");
     let anthropic = engine("anthropic-api", "http://127.0.0.1/v1/messages".into());
     let (req, body) = request(&anthropic, false, "inspect", "model", KEY).unwrap();
@@ -226,7 +236,8 @@ fn request_preparation_and_reply_processing_preserve_keys_and_patch_boundaries()
             "anthropic",
             false,
             &tmp.0,
-            KEY
+            KEY,
+            &[]
         )
         .unwrap(),
         "[REDACTED]"
@@ -242,7 +253,8 @@ fn request_preparation_and_reply_processing_preserve_keys_and_patch_boundaries()
             "gemini",
             false,
             &tmp.0,
-            KEY
+            KEY,
+            &[]
         )
         .unwrap(),
         "one\ntwo"
@@ -267,4 +279,174 @@ fn key_lookup_prefers_an_existing_variable_and_expands_command_arguments() {
     assert!(
         credential("", &args, &tmp.0, &[]).is_ok_and(|value| value == home_dir().to_string_lossy())
     );
+}
+
+#[test]
+fn readiness_requires_a_supported_provider_endpoint_model_and_credential() {
+    let tmp = TempDir::new();
+    let mut e = engine("openai-api", "http://127.0.0.1/v1".into());
+    e.model = Some("fixture-model".into());
+    for provider in ["openai", "openai-compatible", "anthropic", "gemini"] {
+        e.provider = provider.into();
+        assert!(ready(&e, &tmp.0));
+    }
+    e.provider = "unknown".into();
+    assert!(!ready(&e, &tmp.0));
+    e.provider = "openai".into();
+    for model in [None, Some(String::new()), Some(" ".into())] {
+        e.model = model;
+        assert!(!ready(&e, &tmp.0));
+    }
+    e.model = Some("fixture-model".into());
+    for endpoint in ["", "   "] {
+        e.endpoint = endpoint.into();
+        assert!(!ready(&e, &tmp.0));
+    }
+    e.endpoint = "http://127.0.0.1/v1".into();
+    e.api_key_cmd.clear();
+    assert!(!ready(&e, &tmp.0));
+}
+
+#[test]
+fn patch_headers_check_both_paths_and_decode_git_escaping() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    let protected = [ProtectedPathConfig {
+        path: "vault".into(),
+        allow_exceptions: vec!["public".into()],
+    }];
+    let check = |patch: &str| check_patch_paths(&tmp.0, patch, &protected);
+    for header in [
+        "diff --git a/vault/file b/safe",
+        "diff --git a/safe b/vault/file",
+        r#"diff --git "a/good" "b/\166ault/data""#,
+        r#"diff --git "a/va\165lt/file" b/good"#,
+        "rename from vault/old",
+        "rename to vault/new",
+        r#"rename to "va\165lt/new""#,
+        "copy from vault/old",
+        "copy to vault/new",
+        "--- a/vault/item\t2026",
+        "+++ b/vault/item",
+        r#"+++ "b/vault/a\tb""#,
+        "+++ /absolute",
+        "+++ b//absolute",
+        "+++ b/C:/absolute",
+        "+++ b/a/../b",
+        "+++ b/../other",
+        r#"+++ "b/\056\056/other""#,
+        "+++ b/.git/config",
+        "+++ b/nested/.Git/file",
+        r#"rename to "\056git/hooks/item""#,
+        r#"rename to "..\\escape""#,
+        r#"+++ "b/foo\400""#,
+        r#"+++ "b/unterminated"#,
+        "@@ -1 +1 @@\n--- a/vault/file\n+++ b/vault/file",
+        "--- a/good\n+++ b/good\n@@ -1 +1 @@\nrename to vault/new",
+    ] {
+        assert!(check(header).is_err(), "{header}");
+    }
+    for patch in [
+        "diff --git a/normal file b/normal file",
+        r#"diff --git "a/\303\251" "b/\303\251""#,
+        "--- /dev/null\n+++ b/vault/public/item\n@@ -0,0 +1 @@\n+new",
+        "--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-old",
+        "--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- old\n+++ new",
+        "rename from old name\nrename to vault/public/new name",
+    ] {
+        check(patch).unwrap();
+    }
+    assert_eq!(
+        patch_path(r#""caf\303\251\t\"file\"""#).unwrap(),
+        "café\t\"file\""
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn patch_paths_cannot_follow_a_link_outside_the_root_or_into_protected_data() {
+    let tmp = TempDir::new();
+    let repo = tmp.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir(repo.join("vault")).unwrap();
+    std::os::unix::fs::symlink("vault", repo.join("link")).unwrap();
+    std::os::unix::fs::symlink("..", repo.join("outside")).unwrap();
+    let paths = [ProtectedPathConfig {
+        path: "vault".into(),
+        ..Default::default()
+    }];
+    for header in ["+++ b/link/file", "+++ b/outside/file"] {
+        assert!(check_patch_paths(&repo, header, &paths).is_err());
+    }
+}
+
+#[test]
+fn rejected_http_write_keeps_every_file_unchanged() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    fs::write(tmp.0.join("one"), "old\n").unwrap();
+    fs::write(tmp.0.join("two"), "old\n").unwrap();
+    let paths = [ProtectedPathConfig {
+        path: "two".into(),
+        ..Default::default()
+    }];
+    for (target, kind) in [
+        ("two", io::ErrorKind::PermissionDenied),
+        ("../outside", io::ErrorKind::InvalidData),
+    ] {
+        let patch = format!("```diff\n--- a/one\n+++ b/one\n@@ -1 +1 @@\n-old\n+new\n--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old\n+new\n```");
+        let data = json!({"choices":[{"message":{"content":patch}}]});
+        let error = response_text(&data, "openai", true, &tmp.0, KEY, &paths).unwrap_err();
+        assert_eq!(error.kind(), kind);
+        for file in ["one", "two"] {
+            assert_eq!(fs::read_to_string(tmp.0.join(file)).unwrap(), "old\n");
+        }
+    }
+}
+
+#[test]
+fn offline_response_checks_the_complete_diff_before_applying_quoted_renames() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    tmp.git(&["config", "core.autocrlf", "false"]);
+    fs::write(tmp.0.join("first file"), "original\n").unwrap();
+    fs::write(tmp.0.join("second"), "original\n").unwrap();
+    tmp.git(&["add", "."]);
+    let diff = r#"```diff
+diff --git a/first file b/first file
+--- a/first file
++++ b/first file
+@@ -1 +1 @@
+-original
++updated
+diff --git a/second "b/\164hird"
+similarity index 100%
+rename from second
+rename to "\164hird"
+```"#;
+    let run = |patch: &str, paths: &[ProtectedPathConfig]| {
+        let data = json!({"content":[{"text":patch}]});
+        response_text(&data, "anthropic", true, &tmp.0, KEY, paths)
+    };
+    let paths = [ProtectedPathConfig {
+        path: "third".into(),
+        ..Default::default()
+    }];
+    assert_eq!(
+        run(diff, &paths).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(run(&diff.replace("original", "missing"), &[]).is_err());
+    tmp.git(&["diff", "--exit-code"]);
+    assert!(!tmp.0.join("third").exists());
+    assert_eq!(run(diff, &[]).unwrap(), "Patch applied");
+    assert_eq!(
+        fs::read_to_string(tmp.0.join("first file")).unwrap(),
+        "updated\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.0.join("third")).unwrap(),
+        "original\n"
+    );
+    assert!(!tmp.0.join("second").exists());
 }

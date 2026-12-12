@@ -2,8 +2,8 @@ mod process;
 mod tree;
 
 use crate::{
-    classifier::protected,
-    config::{load_config, load_engine_config, state_dir_path, EngineConfig},
+    classifier::{combined_protected_paths, protected},
+    config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
     http_api,
     ledger::{append_event, now, revoke_leaf_token, LedgerEvent, WorkerRunSummary},
     paths::{find_git_root, resolve_path},
@@ -15,6 +15,7 @@ use clap::Args;
 use process::{executable, Invocation, Output};
 use regex::Regex;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -25,7 +26,7 @@ use std::{
 };
 use tree::Tree;
 
-const CLIS: [&str; 4] = ["codex", "claude", "agy", "gemini"];
+pub(crate) const CLIS: [&str; 4] = ["codex", "claude", "agy", "gemini"];
 
 #[derive(Args)]
 pub struct RunArgs {
@@ -79,7 +80,7 @@ fn cli(name: &str) -> EngineConfig {
     let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
     EngineConfig {
         kind: "cli".into(),
-        leaf_token: name == "claude",
+        leaf_token: Some(name == "claude"),
         command: name.into(),
         args: strings(common),
         args_readonly: strings(ro),
@@ -106,6 +107,9 @@ impl Engines {
         for (name, cfg) in cfg {
             let mut custom = cfg.clone();
             if let Some(builtin) = entries.get(name) {
+                if custom.leaf_token.is_none() {
+                    custom.leaf_token = builtin.leaf_token;
+                }
                 if custom.kind.is_empty() {
                     custom.kind = builtin.kind.clone();
                 }
@@ -356,6 +360,7 @@ fn attempts(
     request: &Invocation<'_>,
     patch: bool,
     run: &Run,
+    protected_paths: &[ProtectedPathConfig],
 ) -> io::Result<i32> {
     let mut seen = BTreeSet::new();
     loop {
@@ -382,6 +387,7 @@ fn attempts(
                 request.prompt,
                 model,
                 patch,
+                protected_paths,
             ) {
                 Ok(text) => Output {
                     code: 0,
@@ -437,6 +443,24 @@ fn attempts(
     }
 }
 
+fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result<fs::File> {
+    let locks = state.join("repo-locks");
+    fs::create_dir_all(&locks)?;
+    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(format!("{hash:x}.lock")))?;
+    if readonly {
+        file.lock_shared()?;
+    } else {
+        file.lock()?;
+    }
+    Ok(file)
+}
+
 pub fn run(args: RunArgs) -> io::Result<i32> {
     let mut pos = args.positional.into_iter();
     let required = |s: Option<String>, message| {
@@ -455,10 +479,28 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         return Err(io::Error::other("worker directory unavailable"));
     }
     let root = find_git_root(&dir);
-    let global = load_config(None)?;
+    let _repo_lock = root
+        .as_deref()
+        .map(|root| lock_repo(&state_dir_path(), root, mode == "readonly"))
+        .transpose()?;
     let cfg = load_config(root.as_deref())?;
-    if protected(&dir, None, &global) || protected(&dir, None, &cfg) {
+    let protected_paths = combined_protected_paths(&cfg)?;
+    let blocked = |path: &Path| {
+        protected(path, None, &protected_paths)
+            || protected(path, Some(&dir), &protected_paths)
+            || root
+                .as_deref()
+                .is_some_and(|root| root != dir && protected(path, Some(root), &protected_paths))
+    };
+    if blocked(&dir) {
         return Err(io::Error::other("worker directory is protected"));
+    }
+    let prompt_file = args
+        .prompt_file
+        .or_else(|| pos.next())
+        .map(|s| resolve_path(&s, None));
+    if prompt_file.as_deref().is_some_and(blocked) {
+        return Err(io::Error::other("prompt file is protected"));
     }
     let registry = Engines::new(&load_engine_config()?)?;
     let name = if name == "auto" {
@@ -472,10 +514,6 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             "--apply-patch is required for HTTP write mode",
         ));
     }
-    let prompt_file = args
-        .prompt_file
-        .or_else(|| pos.next())
-        .map(|s| resolve_path(&s, None));
     let prompt = match (&prompt_file, args.prompt) {
         (Some(p), None) => fs::read_to_string(p)?,
         (None, Some(s)) => s,
@@ -522,18 +560,32 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         prompt_file: prompt_file.as_deref(),
         model: args.model.as_deref().unwrap_or_default(),
     };
-    let result = attempts(&registry, name.into(), &req, args.apply_patch, &run);
-    let code = result.as_ref().copied().unwrap_or(2);
+    let mut result = attempts(
+        &registry,
+        name.into(),
+        &req,
+        args.apply_patch,
+        &run,
+        &protected_paths,
+    );
     let after = root.as_deref().map(Tree::read).transpose()?;
-    let verdict = match (&before, &after) {
+    let mut verdict = match (&before, &after) {
         (Some(a), Some(b)) if a.hash == b.hash => "NO_CHANGES_DETECTED",
         (Some(_), Some(_)) if mode == "readonly" => "UNEXPECTED_CHANGES_IN_READONLY",
         (Some(_), Some(_)) => "CHANGES_DETECTED",
         _ => "NOT_GIT_REPO",
     };
-    println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
     if let (Some(dir), Some(tree), Some(prior)) = (root.as_ref(), after, before.as_ref()) {
         let files = tree.changed_files(dir, prior)?;
+        for rel in &files {
+            let path = dir.join(rel);
+            if blocked(&path) || blocked(&resolve_path(&path.to_string_lossy(), None)) {
+                eprintln!("[PROTECTED-PATH-VIOLATION] {rel}");
+                verdict = "PROTECTED_PATH_VIOLATION";
+                result = Ok(2);
+            }
+        }
+        println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
         let stat = Tree::stat(dir, &prior.base)?;
         if stat.is_empty() {
             for path in &files {
@@ -542,10 +594,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         } else {
             print!("{stat}");
         }
-        if matches!(
-            verdict,
-            "CHANGES_DETECTED" | "UNEXPECTED_CHANGES_IN_READONLY"
-        ) {
+        if tree.hash != prior.hash {
             let options = DiffOptions {
                 base_ref: before.as_ref().map(|s| s.base.clone()),
                 cached: false,
@@ -570,7 +619,10 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         let mut state = run.lock();
         state.worker.changed_files = files;
         state.worker.branch = tree.branch;
+    } else {
+        println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
     }
+    let code = result.as_ref().copied().unwrap_or(2);
     run.lock().finish(verdict, code)?;
     println!("[ORCH-RUN-ID] {id}");
     result

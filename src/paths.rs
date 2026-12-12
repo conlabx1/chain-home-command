@@ -83,28 +83,27 @@ pub fn resolve_path(raw: &str, base: Option<&Path>) -> PathBuf {
             _ => clean.push(part),
         }
     }
-    let resolved = existing_prefix(&clean);
-    resolved
-        .to_str()
-        .map(nfc)
-        .map(PathBuf::from)
-        .unwrap_or(resolved)
+    existing_prefix(&clean)
 }
 
 pub fn is_path_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let mut parts = candidate.components();
-        parent.components().all(|p| {
-            parts
-                .next()
-                .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(p.as_os_str()))
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        candidate.starts_with(parent)
-    }
+    let mut parts = candidate.components();
+    parent.components().all(|p| {
+        let Some(c) = parts.next() else {
+            return false;
+        };
+        let (c, p) = (c.as_os_str(), p.as_os_str());
+        if c == p {
+            return true;
+        }
+        match (c.to_str(), p.to_str()) {
+            #[cfg(windows)]
+            (Some(c), Some(p)) => nfc(c).eq_ignore_ascii_case(&nfc(p)),
+            #[cfg(not(windows))]
+            (Some(c), Some(p)) => nfc(c) == nfc(p),
+            _ => cfg!(windows) && c.eq_ignore_ascii_case(p),
+        }
+    })
 }
 
 pub fn find_git_root(path: &Path) -> Option<PathBuf> {
@@ -131,7 +130,8 @@ mod tests {
         let tmp = TempDir::new();
         let root = resolve_path(".", Some(&tmp.0));
         let path = resolve_path("project/./old/../e\u{301}", Some(&tmp.0));
-        assert_eq!(path, root.join("project/é"));
+        assert_eq!(path, root.join("project/e\u{301}"));
+        assert!(is_path_equal_or_inside(&path, &root.join("project/é")));
         assert!(is_path_equal_or_inside(&path, &root.join("project")));
         assert!(!is_path_equal_or_inside(&path, &root.join("pro")));
         assert!(is_path_equal_or_inside(&root, &root));
@@ -139,6 +139,37 @@ mod tests {
             resolve_path("~", None),
             resolve_path(&home_dir().to_string_lossy(), None)
         );
+    }
+
+    #[test]
+    fn preserves_disk_spelling_and_compares_canonical_equivalents() {
+        let tmp = TempDir::new();
+        let root = resolve_path(".", Some(&tmp.0));
+        let folder = root.join("cafe\u{301}");
+        let file = folder.join("e\u{301}.txt");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&file, "contents").unwrap();
+        let resolved = resolve_path("cafe\u{301}/e\u{301}.txt", Some(&root));
+        assert_eq!(
+            resolved.as_os_str().as_encoded_bytes(),
+            file.as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(fs::read_to_string(&resolved).unwrap(), "contents");
+        let composed = root.join("café/é.txt");
+        assert!(is_path_equal_or_inside(&resolved, &root.join("café")));
+        assert!(is_path_equal_or_inside(&resolved, &composed));
+        assert!(is_path_equal_or_inside(&composed, &folder));
+        assert!(!is_path_equal_or_inside(&resolved, &root.join("café2")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_utf8_components_remain_distinct() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let first = Path::new(OsStr::from_bytes(b"dir/\xfe"));
+        let second = Path::new(OsStr::from_bytes(b"dir/\xff"));
+        assert!(!is_path_equal_or_inside(first, second));
+        assert!(is_path_equal_or_inside(&first.join("file"), first));
     }
 
     #[test]
@@ -165,6 +196,10 @@ mod tests {
         assert!(is_path_equal_or_inside(
             Path::new(r"C:\Tree\item"),
             Path::new(r"c:\tree")
+        ));
+        assert!(is_path_equal_or_inside(
+            Path::new("C:\\Tree\\Cafe\u{301}\\item"),
+            Path::new(r"c:\tree\café")
         ));
     }
 

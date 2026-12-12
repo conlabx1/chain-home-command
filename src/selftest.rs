@@ -47,11 +47,6 @@ fn suite(tmp: &Path) -> io::Result<()> {
     };
     let root = resolve_path(".", Some(&repo));
     verify("paths", root == resolve_path("a/..", Some(&repo)))?;
-    fs::write(repo.join(".chain-home"), "")?;
-    verify(
-        "classifier",
-        classify_path(".", Some(&repo), &cfg, false).enforced,
-    )?;
     let shell = inspect_shell_command("git status && cargo test", &repo, &cfg);
     verify(
         "shell",
@@ -67,6 +62,11 @@ fn suite(tmp: &Path) -> io::Result<()> {
     verify(
         "automerge",
         evaluate_automerge(&repo, &Default::default(), &cfg)?.eligible,
+    )?;
+    fs::write(repo.join(".chain-home"), "")?;
+    verify(
+        "classifier",
+        classify_path(".", Some(&repo), &cfg, false).enforced,
     )?;
     let dir = tmp.join("state");
     let payload = json!({"cwd":repo,"conversationId":"selftest"});

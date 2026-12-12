@@ -1,14 +1,16 @@
+use crate::paths::{is_path_equal_or_inside, resolve_path};
 use chrono::{DateTime, Utc};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+use subtle::ConstantTimeEq;
 
 fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     let value = Value::deserialize(d)?;
@@ -74,17 +76,23 @@ pub struct OrcaWorkerRecord {
     pub mode: String,
     pub workdir: String,
     pub conversation_id: String,
+    #[serde(default, deserialize_with = "timestamp")]
+    pub timestamp: i64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct AuditEvidence {
+pub struct AuditProgress {
     pub git_checked: bool,
     pub tests_checked: bool,
     pub static_checked: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub classified_path: String,
 }
+
+pub type AuditEvidence = AuditProgress;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -110,7 +118,9 @@ pub struct SessionState {
     pub turn_started: i64,
     pub last_worker_workdir: String,
     pub pending_workers: Vec<OrcaWorkerRecord>,
-    pub audit_workdirs: BTreeMap<PathBuf, AuditEvidence>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaiting_worker_posts: BTreeSet<String>,
+    pub audit_workdirs: BTreeMap<PathBuf, AuditProgress>,
     pub completed_tool_calls: Vec<String>,
     pub detected_project: Option<String>,
     pub detection_reason: Option<String>,
@@ -142,6 +152,8 @@ pub struct LeafTokenRecord {
     pub token: String,
     pub token_hash: String,
     pub mode: String,
+    #[serde(default)]
+    pub workdir: String,
     pub active: bool,
 }
 
@@ -177,7 +189,7 @@ fn private_options() -> OpenOptions {
     options
 }
 
-fn with_lock<T>(lock: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn with_lock<T>(lock: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let file = private_options()
         .read(true)
         .create(true)
@@ -236,13 +248,14 @@ pub fn update_session<T>(
                 .filter(|s| !s.is_empty())
             {
                 let path = crate::paths::resolve_path(path, None);
-                let root = crate::paths::find_git_root(&path).unwrap_or(path);
+                let root = crate::paths::find_git_root(&path).unwrap_or_else(|| path.clone());
                 state.audit_workdirs.insert(
                     root,
-                    AuditEvidence {
+                    AuditProgress {
                         git_checked: state.git_checked,
                         tests_checked: state.tests_checked,
                         static_checked: state.static_checked,
+                        classified_path: path.to_string_lossy().into_owned(),
                     },
                 );
             }
@@ -259,9 +272,18 @@ pub fn append_event(dir: &Path, event: &LedgerEvent) -> io::Result<()> {
     line.push(b'\n');
     with_lock(&dir.join("ledger.lock"), || {
         let mut file = private_options()
+            .read(true)
             .append(true)
             .create(true)
             .open(dir.join("ledger.jsonl"))?;
+        if file.metadata()?.len() != 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n")?;
+            }
+        }
         file.write_all(&line)?;
         file.sync_data()
     })
@@ -278,15 +300,14 @@ pub fn read_events(dir: &Path) -> io::Result<Vec<LedgerEvent>> {
             Err(e) => return Err(e),
         };
         let mut events = Vec::new();
-        for (i, line) in BufReader::new(file).lines().enumerate() {
+        for (i, line) in BufReader::new(file).split(b'\n').enumerate() {
             let line = line?;
-            if !line.trim().is_empty() {
-                events.push(serde_json::from_str(&line).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("ledger line {}: {e}", i + 1),
-                    )
-                })?);
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match serde_json::from_slice(&line) {
+                Ok(event) => events.push(event),
+                Err(_) => eprintln!("chain-home: skipping malformed ledger line {}", i + 1),
             }
         }
         Ok(events)
@@ -294,6 +315,15 @@ pub fn read_events(dir: &Path) -> io::Result<Vec<LedgerEvent>> {
 }
 
 pub fn issue_leaf_token(dir: &Path, id: &str, mode: &str) -> io::Result<String> {
+    issue_leaf_token_for(dir, id, mode, None)
+}
+
+pub fn issue_leaf_token_for(
+    dir: &Path,
+    id: &str,
+    mode: &str,
+    workdir: Option<&Path>,
+) -> io::Result<String> {
     if !matches!(mode, "write" | "readonly") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -319,6 +349,13 @@ pub fn issue_leaf_token(dir: &Path, id: &str, mode: &str) -> io::Result<String> 
             run_id: id.into(),
             token_hash: format!("{:x}", Sha256::digest(token.as_bytes())),
             mode: mode.into(),
+            workdir: workdir
+                .map(|p| {
+                    resolve_path(&p.to_string_lossy(), None)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default(),
             active: true,
             ..Default::default()
         };
@@ -369,42 +406,58 @@ pub fn revoke_leaf_token(dir: &Path, id: &str) -> io::Result<()> {
     })
 }
 
-fn verify(dir: &Path, id: &str, token: &str) -> bool {
+fn verify(dir: &Path, id: &str, token: &str, target: Option<&Path>) -> bool {
     if token.is_empty() {
         return false;
     }
-    ["leaf-tokens", "active_workers"].into_iter().any(|name| {
-        let path = if name == "active_workers" {
-            legacy_leaf_path(dir, id)
-        } else {
-            record_path(&dir.join(name), id)
-        };
-        let Some(value) = path
-            .ok()
-            .and_then(|p| File::open(p).ok())
-            .and_then(|f| serde_json::from_reader::<_, Value>(f).ok())
-        else {
+    let primary = record_path(&dir.join("leaf-tokens"), id)
+        .ok()
+        .map(File::open);
+    let (file, legacy) = match primary {
+        Some(Ok(file)) => (file, false),
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return false,
+        _ => {
+            let Ok(file) = legacy_leaf_path(dir, id).and_then(File::open) else {
+                return false;
+            };
+            (file, true)
+        }
+    };
+    let Ok(value) = serde_json::from_reader::<_, Value>(file) else {
+        return false;
+    };
+    let legacy_active = legacy && value.get("active").is_none();
+    let Ok(r) = serde_json::from_value::<LeafTokenRecord>(value) else {
+        return false;
+    };
+    if !(r.active || legacy_active) || r.mode != "write" || r.run_id != id {
+        return false;
+    }
+    if !r.workdir.is_empty() {
+        let Some(target) = target else {
             return false;
         };
-        let legacy_active = name == "active_workers" && value.get("active").is_none();
-        let Ok(r) = serde_json::from_value::<LeafTokenRecord>(value) else {
+        if !is_path_equal_or_inside(
+            &resolve_path(&target.to_string_lossy(), None),
+            &resolve_path(&r.workdir, None),
+        ) {
             return false;
-        };
-        let matches = if r.token_hash.is_empty() {
-            r.token == token
-        } else {
-            r.token_hash == format!("{:x}", Sha256::digest(token.as_bytes()))
-        };
-        (r.active || legacy_active) && r.mode == "write" && r.run_id == id && matches
-    })
+        }
+    }
+    if r.token_hash.is_empty() {
+        r.token.as_bytes().ct_eq(token.as_bytes()).into()
+    } else {
+        let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
+        r.token_hash.as_bytes().ct_eq(hash.as_bytes()).into()
+    }
 }
 
-pub fn is_verified_leaf_worker(state_dir: &Path) -> bool {
+pub fn is_verified_leaf_worker(state_dir: &Path, target: Option<&Path>) -> bool {
     match (
         env::var("CHAIN_HOME_RUN_ID"),
         env::var("CHAIN_HOME_LEAF_TOKEN"),
     ) {
-        (Ok(id), Ok(token)) => verify(state_dir, &id, &token),
+        (Ok(id), Ok(token)) => verify(state_dir, &id, &token, target),
         _ => false,
     }
 }
@@ -413,6 +466,22 @@ pub fn is_verified_leaf_worker(state_dir: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn older_audit_progress_round_trips_without_new_empty_fields() {
+        let old = serde_json::json!({
+            "gitChecked":true, "testsChecked":false, "staticChecked":true
+        });
+        let progress: AuditEvidence = serde_json::from_value(old.clone()).unwrap();
+        assert!(progress.classified_path.is_empty());
+        assert_eq!(serde_json::to_value(progress).unwrap(), old);
+        let session: SessionState = serde_json::from_str("{}").unwrap();
+        assert!(session.awaiting_worker_posts.is_empty());
+        assert!(serde_json::to_value(&session)
+            .unwrap()
+            .get("awaitingWorkerPosts")
+            .is_none());
+    }
 
     #[test]
     fn swift_session_evidence_and_extensions_survive_updates() {
@@ -431,6 +500,10 @@ mod tests {
         update_session(&tmp.0, "thread", |s| {
             assert!(s.needs_audit && s.git_checked && !s.tests_checked && !s.static_checked);
             assert_eq!(s.audit_workdirs.len(), 1);
+            assert_eq!(
+                Path::new(&s.audit_workdirs.values().next().unwrap().classified_path),
+                resolve_path(".", Some(&tmp.0))
+            );
             assert_eq!(
                 (s.stop_retries, s.blocked_edits, s.blocked_raw_worker),
                 (2, 3, 4)
@@ -451,6 +524,13 @@ mod tests {
         let saved: SessionState = serde_json::from_reader(File::open(path).unwrap()).unwrap();
         assert_eq!(saved.extra["additionalSetting"], true);
         assert_eq!(saved.orca_workers[0].extra["command"], "worker");
+        assert_eq!(saved.orca_workers[0].timestamp, saved.workers[0].timestamp);
+        assert_eq!(
+            serde_json::from_str::<OrcaWorkerRecord>("{}")
+                .unwrap()
+                .timestamp,
+            0
+        );
     }
 
     #[test]
@@ -462,9 +542,15 @@ mod tests {
             &serde_json::json!({"runId":"run.test","token":"fixture","mode":"write"}),
         )
         .unwrap();
-        assert!(verify(&tmp.0, "run.test", "fixture"));
-        assert!(!verify(&tmp.0, "run_test", "fixture"));
-        assert!(!verify(&tmp.0, "run.test", "other"));
+        assert!(verify(&tmp.0, "run.test", "fixture", None));
+        assert!(!verify(&tmp.0, "run_test", "fixture", None));
+        assert!(!verify(&tmp.0, "run.test", "other", None));
+        atomic_json(
+            &path,
+            &serde_json::json!({"runId":"run.test","token":"fixture","tokenHash":"invalid","mode":"write","active":true}),
+        )
+        .unwrap();
+        assert!(!verify(&tmp.0, "run.test", "fixture", None));
         revoke_leaf_token(&tmp.0, "run.test").unwrap();
         assert!(!path.exists());
     }
@@ -501,15 +587,95 @@ mod tests {
     }
 
     #[test]
+    fn damaged_ledger_lines_are_skipped_and_the_last_line_is_terminated() {
+        let tmp = TempDir::new();
+        let path = tmp.0.join("ledger.jsonl");
+        let broken =
+            b"{\"event\":\"first\"}\nnot json\n\xff\n{\"event\":\"next\"}\n{\"event\":\"part";
+        fs::write(&path, broken).unwrap();
+        let names = || {
+            read_events(&tmp.0)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.event)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(), ["first", "next"]);
+        for name in ["after", "last"] {
+            append_event(
+                &tmp.0,
+                &LedgerEvent {
+                    event: name.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.starts_with(broken));
+        assert!(bytes[broken.len()..].starts_with(b"\n{"));
+        assert!(bytes.ends_with(b"\n"));
+        assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 7);
+        assert_eq!(names(), ["first", "next", "after", "last"]);
+    }
+
+    #[test]
+    fn scoped_tokens_store_only_hashes_and_require_targets_inside_the_workdir() {
+        let tmp = TempDir::new();
+        let project = tmp.0.join("project");
+        let other = tmp.0.join("project-other");
+        fs::create_dir_all(project.join("nested")).unwrap();
+        fs::create_dir(&other).unwrap();
+        let token =
+            issue_leaf_token_for(&tmp.0, "run.1", "write", Some(&project.join("nested/..")))
+                .unwrap();
+        assert!(!tmp.0.join("active_workers").exists());
+        let text = fs::read_to_string(tmp.0.join("leaf-tokens/run.1.json")).unwrap();
+        let record: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(record["runId"], "run.1");
+        assert_eq!(record["mode"], "write");
+        assert_eq!(
+            record["workdir"],
+            resolve_path(".", Some(&project)).to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            record["tokenHash"],
+            format!("{:x}", Sha256::digest(token.as_bytes()))
+        );
+        assert_eq!(record["active"], true);
+        assert!(record.get("token").is_none());
+        assert!(!text.contains(&token));
+        let allows = |path: Option<&Path>| verify(&tmp.0, "run.1", &token, path);
+        assert!(!allows(None));
+        assert!(allows(Some(&project)));
+        assert!(allows(Some(&project.join("nested/new"))));
+        assert!(!allows(Some(&other.join("new"))));
+        assert!(!allows(Some(&project.join("../project-other/new"))));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, project.join("link")).unwrap();
+            assert!(!allows(Some(&project.join("link/new"))));
+        }
+        let active = tmp.0.join("active_workers/run_1.json");
+        let mut stale: LeafTokenRecord = serde_json::from_value(record).unwrap();
+        stale.workdir.clear();
+        atomic_json(&active, &stale).unwrap();
+        assert!(!allows(Some(&other)));
+        revoke_leaf_token(&tmp.0, "run.1").unwrap();
+        assert!(!active.exists());
+        assert!(!allows(Some(&project)));
+    }
+
+    #[test]
     fn leaf_tokens_require_active_matching_write_record() {
         let tmp = TempDir::new();
         let read = issue_leaf_token(&tmp.0, "run", "readonly").unwrap();
-        assert!(!verify(&tmp.0, "run", &read));
+        assert!(!verify(&tmp.0, "run", &read, None));
         let write = issue_leaf_token(&tmp.0, "run", "write").unwrap();
         assert!(!tmp.0.join("active_workers").exists());
-        assert!(verify(&tmp.0, "run", &write));
-        assert!(!verify(&tmp.0, "run", &read));
-        assert!(!verify(&tmp.0, "../run", &write));
+        assert!(verify(&tmp.0, "run", &write, None));
+        assert!(!verify(&tmp.0, "run", &read, None));
+        assert!(!verify(&tmp.0, "../run", &write, None));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -523,6 +689,6 @@ mod tests {
             );
         }
         revoke_leaf_token(&tmp.0, "run").unwrap();
-        assert!(!verify(&tmp.0, "run", &write));
+        assert!(!verify(&tmp.0, "run", &write, None));
     }
 }

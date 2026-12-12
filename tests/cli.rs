@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -77,6 +78,209 @@ fn hook(mut command: Command, event: &str, payload: &Value) -> Value {
     serde_json::from_str(&stdout(&child.wait_with_output().unwrap(), 0)).unwrap()
 }
 
+mod guard {
+    use super::*;
+
+    fn managed(subdir: &str) -> Sandbox {
+        let f = Sandbox::new();
+        let dir = f.repo().join(subdir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            f.0.join("plugin/projects.json"),
+            json!({"registeredProjects":{"sample":{"paths":[dir]}},"exemptPaths":[]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("settings/config.toml"),
+            "stop_gate_max_retry = 1\n",
+        )
+        .unwrap();
+        f
+    }
+
+    fn shell(f: &Sandbox, event: &str, script: &str, code: i32) -> Value {
+        hook(
+            f.command(),
+            event,
+            &json!({
+                "cwd":f.repo(), "session_id":"session", "tool_name":"Bash",
+                "tool_input":{"command":script}, "tool_response":{"exit_code":code}
+            }),
+        )
+    }
+
+    fn stop(f: &Sandbox, text: &str) -> Value {
+        hook(
+            f.command(),
+            "Stop",
+            &json!({
+                "cwd":f.repo(), "session_id":"session", "last_assistant_message":text
+            }),
+        )
+    }
+
+    fn session(f: &Sandbox) -> Value {
+        serde_json::from_slice(&fs::read(f.0.join("state/sessions/session.json")).unwrap()).unwrap()
+    }
+
+    fn complete(f: &Sandbox, dir: &str, verdict: &str) {
+        stdout(
+            &f.run(&[
+                "record-worker",
+                "--workdir",
+                dir,
+                "--mode",
+                "write",
+                "--run-id",
+                "ORCH-write",
+                "--conversation-id",
+                "session",
+                "--verdict",
+                verdict,
+            ]),
+            0,
+        );
+    }
+
+    #[test]
+    fn pre_tool_denies_shell_changes_and_worker_prompts_but_accepts_queries() {
+        let f = managed(".");
+        for script in [
+            "touch .no-chain-home",
+            "touch .no-legacy-orchestrate",
+            "mv src/a ../moved",
+            "cp ../file src/a",
+            "rm -f src/b",
+            "unlink src/a",
+            "dd if=../data of=src/a",
+            "patch -i ../update.patch",
+            "sed --in-place 's/a/b/' src/a",
+            "git checkout -- src/a",
+            "git restore src/a",
+            "git reset --hard",
+            "git clean -fd",
+            "{ echo x > f; }",
+            "{ codex exec x; }",
+            "if true; then codex exec x; fi",
+            r#"for f in *; do sed -i "" s/a/b/ "$f"; done"#,
+            r#"(cd /tmp && echo x > "$OLDPWD/src/a")"#,
+            "gemini --prompt task",
+            "agy --print task",
+        ] {
+            let decision = shell(&f, "PreToolUse", script, 0);
+            assert_eq!(
+                decision["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{script}"
+            );
+        }
+        for script in [
+            "agy plugin validate .",
+            "agy plugin list",
+            "gemini models",
+            "gemini --version",
+            "git checkout -b topic",
+            "git restore --staged -- src/a",
+            "cp src/a ../copy",
+            r#"python3 -c "print('bar')""#,
+            r#"python3 -c "print('raw')""#,
+        ] {
+            assert_eq!(shell(&f, "PreToolUse", script, 0), json!({}), "{script}");
+        }
+    }
+
+    #[test]
+    fn post_tool_requires_full_checks_after_worker_changes() {
+        let f = managed(".");
+        complete(&f, ".", "CHANGES_DETECTED");
+        let post = |cmd| shell(&f, "PostToolUse", cmd, 0);
+        post("git status && cargo test && chain-home static-audit && chain-home run --mode write . p");
+        let state = session(&f);
+        assert_eq!(state["needsAudit"], true);
+        assert_eq!(state["pendingWorkers"], json!([]));
+        for key in ["gitChecked", "testsChecked", "staticChecked"] {
+            assert_eq!(state[key], false, "{key}");
+        }
+        post("git diff && true --self-test && chain-home --self-test && cargo test --help && chain-home static-audit --allow-new-md");
+        let state = session(&f);
+        assert_eq!(state["gitChecked"], true);
+        assert_eq!(state["testsChecked"], false);
+        assert_eq!(state["staticChecked"], false);
+        post("./check && chain-home static-audit --cached");
+        assert_eq!(session(&f)["testsChecked"], true);
+        assert_eq!(stop(&f, "[Chain Home Status]")["decision"], "block");
+        post("chain-home static-audit . --json");
+        assert_eq!(stop(&f, "[Chain Home Status]"), json!({}));
+        assert_eq!(session(&f)["needsAudit"], false);
+    }
+
+    #[test]
+    fn failed_worker_keeps_pending_and_interrupted_audit_across_stops() {
+        let f = managed(".");
+        let state = f.0.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let stale = json!({
+            "event":"worker_run", "runId":"ORCH-old", "mode":"write", "workdir":f.repo(),
+            "changeVerdict":"NO_CHANGES_DETECTED", "timestamp":chain_home_command::ledger::now() - 60
+        });
+        fs::write(state.join("ledger.jsonl"), format!("{stale}\n")).unwrap();
+        shell(&f, "PostToolUse", "chain-home run --mode write . p", 130);
+        assert_eq!(stop(&f, "NO_REPLY"), json!({}));
+        let s = session(&f);
+        assert_eq!(s["pendingWorkers"][0]["mode"], "write");
+        assert_eq!(s["workers"], json!([]));
+        complete(&f, ".", "INTERRUPTED");
+        let report = "[Chain Home Status] ORCH-write";
+        for text in ["NO_REPLY", report] {
+            assert_eq!(stop(&f, report)["decision"], "block");
+            assert_eq!(stop(&f, text), json!({}));
+            let s = session(&f);
+            assert_eq!(s["pendingWorkers"], json!([]));
+            assert_eq!(s["needsAudit"], true);
+            assert_eq!(s["auditWorkdirs"].as_object().unwrap().len(), 1);
+            assert_eq!(s["stopRetries"], 0);
+        }
+        shell(
+            &f,
+            "PostToolUse",
+            "git status && cargo test && chain-home static-audit",
+            0,
+        );
+        assert_eq!(stop(&f, report), json!({}));
+        assert_eq!(session(&f)["needsAudit"], false);
+    }
+
+    #[test]
+    fn registered_service_remains_auditable_when_completion_precedes_its_post() {
+        let f = managed("service");
+        hook(
+            f.command(),
+            "PostToolUse",
+            &json!({
+                "cwd":f.repo(), "session_id":"session", "tool_name":"Edit",
+                "tool_input":{"file_path":"service/src/a"}, "tool_response":{"is_error":true}
+            }),
+        );
+        assert_eq!(session(&f)["needsAudit"], true);
+        complete(&f, "service", "CHANGES_DETECTED");
+        shell(&f, "PostToolUse", "git diff", 0);
+        let start = "chain-home run --mode write --workdir service";
+        shell(&f, "PostToolUse", start, 0);
+        let s = session(&f);
+        assert_eq!(s["pendingWorkers"], json!([]));
+        assert_eq!(s["needsAudit"], true);
+        assert_eq!(
+            s["auditWorkdirs"][f.repo().to_str().unwrap()]["classifiedPath"],
+            json!(f.repo().join("service"))
+        );
+        assert_eq!(stop(&f, "[Chain Home Status]")["decision"], "block");
+        shell(&f, "PostToolUse", "./check && chain-home static-audit", 0);
+        assert_eq!(stop(&f, "[Chain Home Status]"), json!({}));
+        assert_eq!(session(&f)["auditWorkdirs"], json!({}));
+        shell(&f, "PostToolUse", start, 0);
+        assert_eq!(session(&f)["pendingWorkers"].as_array().unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn filenames_flags_json_and_exit_statuses() {
     let f = Sandbox::new();
@@ -106,6 +310,50 @@ fn filenames_flags_json_and_exit_statuses() {
         f.run(&["static-audit", "--base", "missing"]).status.code(),
         Some(2)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn privacy_scan_reads_staged_blobs_and_never_follows_links() {
+    use std::os::unix::fs::symlink;
+
+    let f = Sandbox::new();
+    let file = f.repo().join("source file\tone\n");
+    let link = f.repo().join("link");
+    let outside = f.0.join("outside");
+    let marker = ["gh", "p_", "fixture"].concat();
+    let stage = || {
+        assert!(Command::new("git")
+            .current_dir(f.repo())
+            .args(["add", "--all"])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let scan = || {
+        Command::new("bash")
+            .current_dir(f.repo())
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/pii-scan.sh"))
+            .output()
+            .unwrap()
+    };
+    fs::write(&file, &marker).unwrap();
+    fs::write(outside, &marker).unwrap();
+    symlink("../outside", &link).unwrap();
+    stage();
+    fs::write(&file, "clean").unwrap();
+    let blocked = scan();
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Privacy match in"));
+    stage();
+    fs::write(&file, &marker).unwrap();
+    assert_eq!(stdout(&scan(), 0), "PASS\n");
+    fs::write(&file, "clean").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(marker, &link).unwrap();
+    stage();
+    fs::remove_file(&link).unwrap();
+    assert_eq!(scan().status.code(), Some(1));
 }
 
 #[test]
@@ -279,6 +527,53 @@ fn repo_config_cannot_bypass_globally_protected_paths_in_hooks() {
 }
 
 #[test]
+fn issued_token_is_limited_to_its_workdir_for_each_hook_target() {
+    let f = Sandbox::new();
+    let other = f.0.join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    for path in [f.repo(), other.clone()] {
+        fs::write(path.join(".chain-home"), "").unwrap();
+    }
+    fs::write(f.0.join("settings/config.toml"), "exempt_paths=[]").unwrap();
+    let token = stdout(
+        &f.run(&["leaf-token", "issue", "run.1", "write", "--workdir", "."]),
+        0,
+    );
+    let token = token.trim();
+    assert_eq!(token.len(), 64);
+    assert!(!f.0.join("state/active_workers").exists());
+    let saved = fs::read_to_string(f.0.join("state/leaf-tokens/run.1.json")).unwrap();
+    let record: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(record["workdir"], json!(f.repo()));
+    assert!(record.get("token").is_none() && !saved.contains(token));
+    assert_eq!(
+        record["tokenHash"],
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    );
+    assert_eq!(record["active"], true);
+    let check = |tool: &str, input: Value| {
+        let mut command = f.command();
+        command
+            .env("CHAIN_HOME_RUN_ID", "run.1")
+            .env("CHAIN_HOME_LEAF_TOKEN", token);
+        hook(
+            command,
+            "PreToolUse",
+            &json!({
+                "cwd":f.repo(), "session_id":"session","tool_name":tool,"tool_input":input
+            }),
+        )
+    };
+    assert_eq!(check("Edit", json!({"file_path":"nested/item"})), json!({}));
+    for denied in [
+        check("Edit", json!({"file_path":other.join("item")})),
+        check("Bash", json!({"command":"tee inside ../other/item"})),
+    ] {
+        assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+}
+
+#[test]
 fn state_directories_follow_plugin_markers_and_xdg() {
     let f = Sandbox::new();
     let write = |plugin: &Path| {
@@ -304,6 +599,29 @@ fn state_directories_follow_plugin_markers_and_xdg() {
     fs::write(plugin.join("hooks.json"), "{}").unwrap();
     write(&plugin);
     assert!(plugin.join("state/leaf-tokens/run.json").is_file());
+    fs::write(f.repo().join("hooks.json"), "{}").unwrap();
+    fs::write(f.repo().join("projects.json"), "invalid").unwrap();
+    fs::create_dir(f.repo().join("state")).unwrap();
+    let mut local = f.command();
+    local
+        .env_remove("CHAIN_HOME_PLUGIN_ROOT")
+        .env_remove("PLUGIN_ROOT")
+        .env_remove("CHAIN_HOME_STATE_DIR");
+    stdout(
+        &local.args(["leaf-token", "issue", "cwd"]).output().unwrap(),
+        0,
+    );
+    assert!(f.0.join("settings/state/leaf-tokens/cwd.json").is_file());
+    assert!(!f.repo().join("state/leaf-tokens").exists());
+    stdout(
+        &f.command()
+            .env_remove("CHAIN_HOME_PLUGIN_ROOT")
+            .env_remove("PLUGIN_ROOT")
+            .args(["check", "."])
+            .output()
+            .unwrap(),
+        0,
+    );
 }
 
 #[test]
@@ -573,6 +891,263 @@ command={actor:?}
     }
 
     #[test]
+    fn protected_prompt_and_its_link_are_refused_before_reading() {
+        let f = Sandbox::new();
+        let actor = tool(&f, "actor", "touch ran");
+        fs::create_dir(f.repo().join("vault")).unwrap();
+        fs::write(f.repo().join("vault/prompt"), [0xff]).unwrap();
+        std::os::unix::fs::symlink("vault/prompt", f.repo().join("link")).unwrap();
+        config(
+            &f,
+            format!("[[protected_paths]]\npath='vault'\n[engines.actor]\ncommand={actor:?}"),
+        );
+        fs::write(f.repo().join(".chain-home.toml"), "protected_paths=[]").unwrap();
+        for path in ["vault/prompt", "link", "vault/missing"] {
+            let out = f.run(&[
+                "run",
+                "--engine",
+                "actor",
+                "--mode",
+                "readonly",
+                "--workdir",
+                ".",
+                "--prompt-file",
+                path,
+            ]);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("prompt file is protected"));
+        }
+        assert!(!f.repo().join("ran").exists());
+        assert!(!f.0.join("state/ledger.jsonl").exists());
+    }
+
+    #[test]
+    fn protected_worker_changes_are_recorded_and_fail_both_modes() {
+        let f = Sandbox::new();
+        let actor = tool(&f, "actor", "mkdir -p vault\necho changed >> vault/item");
+        config(
+            &f,
+            format!("[[protected_paths]]\npath='vault'\n[engines.actor]\ncommand={actor:?}"),
+        );
+        fs::write(f.repo().join(".chain-home.toml"), "protected_paths=[]").unwrap();
+        for mode in ["write", "readonly"] {
+            let out = run(&f, "actor", mode);
+            let text = stdout(&out, 2);
+            assert!(String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("[PROTECTED-PATH-VIOLATION] vault/item"));
+            assert!(text.contains("[WORKER-CHANGE-VERDICT] PROTECTED_PATH_VIOLATION"));
+            assert!(text.contains("[STATIC-DIFF-AUDIT] PASS"));
+            let events = records(&f);
+            let last = events.last().unwrap();
+            assert_eq!(last["changeVerdict"], "PROTECTED_PATH_VIOLATION");
+            assert_eq!(last["exitCode"], 2);
+            assert_eq!(last["changedFiles"], json!(["vault/item"]));
+        }
+        let status: Value =
+            serde_json::from_str(&stdout(&f.run(&["status", "--json"]), 0)).unwrap();
+        assert_eq!(status["changedWorkers"], 2);
+        assert_eq!(status["unexpectedChanges"], 1);
+    }
+
+    #[test]
+    fn parent_credentials_are_filtered_and_worker_output_is_redacted() {
+        let f = Sandbox::new();
+        let key = tool(
+            &f,
+            "key",
+            r#"
+test -z "${OPENAI_API_KEY-}${ANTHROPIC_API_KEY-}${GEMINI_API_KEY-}${GOOGLE_API_KEY-}${XAI_API_KEY-}"
+test -z "${CHAIN_HOME_RUN_ID-}${CHAIN_HOME_LEAF_TOKEN-}${PARENT_CONV_ID-}"
+printf only-for-worker
+"#,
+        );
+        let actor = tool(
+            &f,
+            "gemini",
+            r#"
+test "$GOOGLE_API_KEY" = google-value
+test "$XAI_API_KEY" = only-for-worker
+test -z "${GEMINI_API_KEY-}${ANTHROPIC_API_KEY-}${OPENAI_API_KEY-}"
+test -z "${CHAIN_HOME_LEAF_TOKEN-}${PARENT_CONV_ID-}"
+test "$CHAIN_HOME_RUN_ID" != parent-id
+printf '%s\n' "$GOOGLE_API_KEY" "$XAI_API_KEY"
+printf '%s\n' openai-value anthropic-value gemini-value xai-value >&2
+"#,
+        );
+        config(
+            &f,
+            format!(
+                r#"[engines.actor]
+command={actor:?}
+secret_cmd=[{key:?}]
+secret_env='XAI_API_KEY'
+unset_env=['GEMINI_API_KEY']
+[engines.review]
+kind='http'
+provider='openai'
+endpoint='http://127.0.0.1/v1'
+model='fixture-model'
+api_key_cmd=[{key:?}]
+"#
+            ),
+        );
+        let command = |args: &[&str]| {
+            f.command()
+                .env("OPENAI_API_KEY", "openai-value")
+                .env("ANTHROPIC_API_KEY", "anthropic-value")
+                .env("GEMINI_API_KEY", "gemini-value")
+                .env("GOOGLE_API_KEY", "google-value")
+                .env("XAI_API_KEY", "xai-value")
+                .env("CHAIN_HOME_RUN_ID", "parent-id")
+                .env("CHAIN_HOME_LEAF_TOKEN", "parent-token")
+                .env("PARENT_CONV_ID", "parent")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let rows: Vec<Value> =
+            serde_json::from_str(&stdout(&command(&["engines", "--json"]), 0)).unwrap();
+        assert!(rows
+            .iter()
+            .any(|r| r["name"] == "review" && r["available"] == true));
+        let out = command(&[
+            "run",
+            "--engine",
+            "actor",
+            "--workdir",
+            ".",
+            "--mode",
+            "readonly",
+            "--prompt",
+            "inspect",
+        ]);
+        let text = stdout(&out, 0);
+        let errors = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(text.matches("[REDACTED]").count(), 2);
+        assert_eq!(errors.matches("[REDACTED]").count(), 4);
+        assert!(!text.contains("-value") && !text.contains("only-for-worker"));
+        assert!(!errors.contains("-value"));
+    }
+
+    #[test]
+    fn custom_claude_inherits_scoped_tokens_unless_disabled() {
+        let f = Sandbox::new();
+        let actor = tool(
+            &f,
+            "actor",
+            r#"
+if test -n "${CHAIN_HOME_LEAF_TOKEN-}"; then
+    cat "$CHAIN_HOME_STATE_DIR/leaf-tokens/$CHAIN_HOME_RUN_ID.json" > ../record
+    echo token-present
+else
+    echo token-absent
+fi
+"#,
+        );
+        config(&f, format!("[engines.claude]\ncommand={actor:?}"));
+        assert!(stdout(&run(&f, "claude", "write"), 0).contains("token-present"));
+        let record: Value = serde_json::from_slice(&fs::read(f.0.join("record")).unwrap()).unwrap();
+        assert_eq!(record["workdir"], json!(f.repo()));
+        assert!(record.get("token").is_none());
+        assert!(stdout(&run(&f, "claude", "readonly"), 0).contains("token-absent"));
+        fs::write(
+            f.0.join("settings/local.toml"),
+            "[engines.claude]\nleaf_token=false",
+        )
+        .unwrap();
+        assert!(stdout(&run(&f, "claude", "write"), 0).contains("token-absent"));
+    }
+
+    #[test]
+    fn repository_lock_is_shared_for_readers_and_exclusive_for_writers() {
+        let f = Sandbox::new();
+        let actor = tool(
+            &f,
+            "actor",
+            "touch ../ready\nwhile [ ! -f ../done ]; do sleep 0.02; done",
+        );
+        config(
+            &f,
+            format!("[engines.actor]\ncommand={actor:?}\ntimeout_sec=10"),
+        );
+        let hash = Sha256::digest(f.repo().as_os_str().as_encoded_bytes());
+        let lock = f.0.join(format!("state/repo-locks/{hash:x}.lock"));
+        fs::create_dir(f.repo().join("nested")).unwrap();
+        for mode in ["readonly", "write"] {
+            let child = f
+                .command()
+                .args([
+                    "run",
+                    "--engine",
+                    "actor",
+                    "--workdir",
+                    "nested",
+                    "--mode",
+                    mode,
+                    "--prompt",
+                    "wait",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let ready = f.repo().join("ready");
+            let done = f.repo().join("done");
+            while !ready.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(ready.is_file());
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock)
+                .unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            if mode == "readonly" {
+                probe.try_lock_shared().unwrap();
+                probe.unlock().unwrap();
+            } else {
+                assert!(matches!(
+                    probe.try_lock_shared(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            fs::write(&done, "").unwrap();
+            stdout(&child.wait_with_output().unwrap(), 0);
+            probe.try_lock().unwrap();
+            fs::remove_file(ready).unwrap();
+            fs::remove_file(done).unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_exit_does_not_wait_for_a_grandchild_holding_pipes() {
+        let f = Sandbox::new();
+        let actor = tool(&f, "actor", "sleep 12 &\necho finished\nexit 0");
+        config(&f, format!("[engines.actor]\ncommand={actor:?}"));
+        let started = Instant::now();
+        let out = run(&f, "actor", "readonly");
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(stdout(&out, 0).contains("finished"));
+        let timed = tool(&f, "timed", "sleep 12 &\nsleep 0.85\nexit 0");
+        config(
+            &f,
+            format!("[engines.timed]\ncommand={timed:?}\ntimeout_sec=1"),
+        );
+        let started = Instant::now();
+        stdout(&run(&f, "timed", "readonly"), 124);
+        assert!(started.elapsed() < Duration::from_secs(6));
+        assert_eq!(records(&f).last().unwrap()["exitCode"], 124);
+    }
+
+    #[test]
     fn interrupt_revokes_leaf_and_finishes_one_record() {
         let f = Sandbox::new();
         let worker = tool(
@@ -623,7 +1198,26 @@ command={actor:?}
     fn engine_readiness_prints_only_public_metadata_and_non_git_runs_complete() {
         let f = Sandbox::new();
         let worker = tool(&f, "worker", "printf '%s' \"$1\"");
-        config(&f,format!("[engines.worker]\ncommand={worker:?}\nprompt_via='arg'\n[engines.review]\nkind='http'\nprovider='openai-compatible'\napi_key_env='FIXTURE_HTTP_KEY'\nfallback_engine='worker'\n"));
+        config(
+            &f,
+            format!(
+                r#"[engines.worker]
+command={worker:?}
+prompt_via='arg'
+[engines.review]
+kind='http'
+provider='openai-compatible'
+endpoint='http://127.0.0.1/v1'
+model='fixture-model'
+api_key_env='FIXTURE_HTTP_KEY'
+fallback_engine='worker'
+[engines.incomplete]
+kind='http'
+provider='openai-compatible'
+api_key_env='FIXTURE_HTTP_KEY'
+"#
+            ),
+        );
         let out = f
             .command()
             .env("FIXTURE_HTTP_KEY", "opaque-fixture-value")
@@ -632,7 +1226,11 @@ command={actor:?}
             .unwrap();
         let text = stdout(&out, 0);
         assert!(!text.contains("opaque-fixture-value"));
+        assert!(!text.contains("fixture-model") && !text.contains("127.0.0.1"));
         let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+        assert!(rows
+            .iter()
+            .any(|r| r["name"] == "incomplete" && r["available"] == false));
         assert!(rows.iter().any(|r| r["name"] == "review"
             && r["available"] == true
             && r["fallback_engine"] == "worker"));
@@ -767,6 +1365,43 @@ fn init_can_skip_scaffold_and_start_with_auto_detect_disabled() {
 }
 
 #[test]
+fn full_init_replaces_stale_hook_binaries_without_force() {
+    let f = Sandbox::new();
+    let name = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
+    let binaries = [
+        f.0.join("settings/bin").join(&name),
+        f.0.join("home")
+            .join(".gemini/config/plugins/chain-home/bin")
+            .join(&name),
+    ];
+    let args = ["init", "--mode", "full"];
+    for path in &binaries {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "stale").unwrap();
+    }
+    let preview = stdout(
+        &f.command().args(args).arg("--dry-run").output().unwrap(),
+        0,
+    );
+    for path in &binaries {
+        assert!(preview.contains(path.to_str().unwrap()));
+        assert_eq!(fs::read(path).unwrap(), b"stale");
+    }
+    let upgraded = stdout(&f.run(&args), 0);
+    let expected = fs::read(env!("CARGO_BIN_EXE_chain-home")).unwrap();
+    for path in &binaries {
+        assert!(upgraded.contains(path.to_str().unwrap()));
+        assert!(fs::read(path).unwrap() == expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(fs::metadata(path).unwrap().permissions().mode() & 0o100, 0);
+        }
+    }
+    assert!(stdout(&f.run(&args), 0).is_empty());
+}
+
+#[test]
 fn full_init_explains_how_to_enable_a_small_repository() {
     let f = Sandbox::new();
     let config = f.0.join("settings/config.toml");
@@ -776,6 +1411,16 @@ fn full_init_explains_how_to_enable_a_small_repository() {
     assert!(notice.contains("30개 미만") && notice.contains("touch .chain-home"));
     fs::write(f.repo().join(".chain-home"), "").unwrap();
     assert!(!stdout(&f.run(&args), 0).contains("touch .chain-home"));
+
+    fs::remove_file(f.repo().join(".chain-home")).unwrap();
+    fs::write(
+        &config,
+        "exempt_paths = []\n[auto_detect]\nenabled = false\n",
+    )
+    .unwrap();
+    let notice = stdout(&f.run(&args), 0);
+    assert!(notice.contains("자동 감지가 꺼져") && notice.contains("touch .chain-home"));
+    assert!(!notice.contains("30개 미만"));
 }
 
 #[cfg(unix)]
@@ -824,4 +1469,89 @@ fn auto_selects_a_cli_and_audits_a_workers_first_commit() {
     let completed: Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
     assert_eq!(completed["engine"], "codex");
     assert_eq!(completed["changedFiles"], json!(["feature.md"]));
+}
+
+#[test]
+fn audit_uses_the_index_or_merge_base_policy_for_the_requested_diff() {
+    let f = Sandbox::new();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(f.repo())
+            .env("GIT_CONFIG_GLOBAL", f.0.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        stdout(&output, 0);
+    };
+    let policy = |id: &str| {
+        fs::write(
+            f.repo().join(".chain-home.toml"),
+            format!("[[static_audit.custom_rules]]\nid='{id}'\npattern='^{id}$'\n"),
+        )
+        .unwrap();
+    };
+    let inspect = |args: &[&str], expected: &str| {
+        let report: Value = serde_json::from_str(&stdout(&f.run(args), 1)).unwrap();
+        let audit = report.get("audit").unwrap_or(&report);
+        let findings = audit["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{report}");
+        assert_eq!(findings[0]["rule"], expected);
+        assert_eq!(findings[0]["path"], "code.rs");
+    };
+    policy("base");
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["branch", "baseline"]);
+    policy("index");
+    fs::write(f.repo().join("code.rs"), "base\nindex\nworking\n").unwrap();
+    git(&["add", "."]);
+    policy("working");
+    inspect(&["static-audit", "--json"], "working");
+    inspect(&["static-audit", "--cached", "--json"], "index");
+    inspect(&["check-automerge", "--cached", "--json"], "index");
+    inspect(&["check-automerge", "--json"], "base");
+    git(&["commit", "-qm", "feature"]);
+    inspect(
+        &["check-automerge", "--base", "baseline...HEAD", "--json"],
+        "base",
+    );
+    inspect(
+        &["check-automerge", "--base", "baseline^{tree}", "--json"],
+        "base",
+    );
+}
+
+#[test]
+fn missing_git_policy_does_not_fall_back_to_untracked_toml() {
+    let f = Sandbox::new();
+    fs::write(f.repo().join(".chain-home.toml"), "invalid = [").unwrap();
+    assert_eq!(f.run(&["static-audit"]).status.code(), Some(2));
+    assert!(stdout(&f.run(&["static-audit", "--cached"]), 0).contains("PASS"));
+    let report = stdout(&f.run(&["check-automerge"]), 1);
+    assert!(report.contains("MANUAL_REVIEW_REQUIRED"));
+    assert!(report.contains("high-risk path: .chain-home.toml"));
+}
+
+#[test]
+fn untracked_binary_and_oversized_files_each_require_manual_review() {
+    for (name, contents) in [
+        ("binary.bin", b"left\0right".to_vec()),
+        ("large.dat", vec![b'a'; 512 * 1024 + 1]),
+    ] {
+        let f = Sandbox::new();
+        fs::write(f.repo().join(name), contents).unwrap();
+        let report = stdout(&f.run(&["check-automerge"]), 1);
+        assert!(report.contains("MANUAL_REVIEW_REQUIRED (1 files, 0 lines)"));
+        assert!(report.contains(&format!(
+            "unscanned file (binary or exceeds size limit): {name}"
+        )));
+        assert!(stdout(&f.run(&["static-audit"]), 0).contains("PASS"));
+    }
 }

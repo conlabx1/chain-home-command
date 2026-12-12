@@ -1,6 +1,7 @@
 use crate::{
     classifier::classify_path,
     config::{config_dir_path, load_from},
+    ledger::with_lock,
     paths::{find_git_root, home_dir},
 };
 use clap::ValueEnum;
@@ -119,7 +120,15 @@ fn install(
     let result = (|| {
         out.write_all(content)?;
         if let Ok(meta) = fs::metadata(path) {
-            out.set_permissions(meta.permissions())?;
+            let permissions = meta.permissions();
+            #[cfg(unix)]
+            let permissions = if executable {
+                use std::os::unix::fs::PermissionsExt;
+                fs::Permissions::from_mode(permissions.mode() | 0o100)
+            } else {
+                permissions
+            };
+            out.set_permissions(permissions)?;
         }
         out.sync_all()?;
         drop(out);
@@ -312,6 +321,28 @@ impl Layout {
         target: &Path,
         options: InitOptions,
     ) -> io::Result<()> {
+        let apply = || self.install_hosts(mode, host, target, options);
+        if options.dry || mode == Mode::Lite {
+            return apply();
+        }
+        fs::create_dir_all(&self.config)?;
+        let claude = self.config.join("init-claude.lock");
+        let agents = self.config.join("init-agents.lock");
+        match host {
+            TargetHost::All => with_lock(&claude, || with_lock(&agents, apply)),
+            TargetHost::Claude => with_lock(&claude, apply),
+            TargetHost::Codex => with_lock(&agents, apply),
+            TargetHost::Antigravity => apply(),
+        }
+    }
+
+    fn install_hosts(
+        &self,
+        mode: Mode,
+        host: TargetHost,
+        target: &Path,
+        options: InitOptions,
+    ) -> io::Result<()> {
         let InitOptions { force, dry, .. } = options;
         let selected = |h| host == TargetHost::All || host == h;
         let full = mode == Mode::Full;
@@ -357,7 +388,7 @@ impl Layout {
             }
         }
         if let Some(data) = settings_data {
-            install(&claude_bin, &fs::read(&self.executable)?, force, dry, true)?;
+            install(&claude_bin, &fs::read(&self.executable)?, true, dry, true)?;
             if install(&settings, &data, true, dry, false)? && dry {
                 println!("Claude 설정 병합 미리 보기");
                 for (name, cmd) in claude_hooks(&claude_bin) {
@@ -389,7 +420,7 @@ impl Layout {
             let bin = dir
                 .join("bin")
                 .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
-            install(&bin, &fs::read(&self.executable)?, force, dry, true)?;
+            install(&bin, &fs::read(&self.executable)?, true, dry, true)?;
         }
         if full && agents_data.is_none() {
             if let Some(root) = find_git_root(target) {
@@ -397,10 +428,15 @@ impl Layout {
                 let cfg = load_from(&plugin, &self.config, Some(&root))?;
                 let classification = classify_path(&target.to_string_lossy(), None, &cfg, false);
                 if !classification.enforced && !classification.exempt {
-                    println!(
-                        "안내: 이 저장소는 Git 추적 파일이 {}개 미만이라 자동 감지 대상이 아닙니다. 여기서도 훅을 켜려면 저장소 루트에 .chain-home 빈 파일을 만드세요 (예: touch .chain-home).",
-                        cfg.auto_detect.min_git_tracked_files
-                    );
+                    let reason = if cfg.auto_detect.enabled {
+                        format!(
+                            "Git 추적 파일이 {}개 미만입니다.",
+                            cfg.auto_detect.min_git_tracked_files
+                        )
+                    } else {
+                        "자동 감지가 꺼져 있습니다.".to_owned()
+                    };
+                    println!("{reason} 훅을 켜려면 저장소 루트에 .chain-home 빈 파일을 만드세요 (예: touch .chain-home).");
                 }
             }
         }
@@ -441,6 +477,75 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "existing");
         scaffold(&tmp.0, true, false).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), TEMPLATES[0].1);
+    }
+
+    fn test_layout(tmp: &TempDir) -> Layout {
+        let layout = Layout {
+            config: tmp.0.join("config"),
+            home: tmp.0.join("home"),
+            executable: tmp.0.join("binary"),
+        };
+        fs::write(&layout.executable, "initial").unwrap();
+        layout
+    }
+
+    #[test]
+    fn full_init_upgrades_only_stale_binaries_and_dry_run_creates_no_locks() {
+        let tmp = TempDir::new();
+        let target = tmp.0.join("repo");
+        let layout = test_layout(&tmp);
+        let full = |dry| {
+            layout
+                .init(Mode::Full, TargetHost::All, &target, false, dry)
+                .unwrap()
+        };
+        full(true);
+        assert!(!layout.config.exists());
+        assert!(!layout.home.exists());
+        assert!(!target.exists());
+        full(false);
+        for name in ["init-claude.lock", "init-agents.lock"] {
+            assert!(layout.config.join(name).is_file());
+        }
+        let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
+        let installed = [
+            layout.config.join("bin").join(&binary),
+            layout
+                .home
+                .join(".gemini/config/plugins/chain-home/bin")
+                .join(&binary),
+        ];
+        fs::write(&layout.executable, "updated").unwrap();
+        full(true);
+        for path in &installed {
+            assert_eq!(fs::read_to_string(path).unwrap(), "initial");
+        }
+        full(false);
+        for path in &installed {
+            assert_eq!(fs::read_to_string(path).unwrap(), "updated");
+            assert!(!install(path, b"updated", true, false, true).unwrap());
+        }
+    }
+
+    #[test]
+    fn full_init_requires_each_selected_merge_lock_before_installing() {
+        for (host, name) in [
+            (TargetHost::Claude, "init-claude.lock"),
+            (TargetHost::Codex, "init-agents.lock"),
+            (TargetHost::All, "init-agents.lock"),
+        ] {
+            let tmp = TempDir::new();
+            let target = tmp.0.join("repo");
+            let layout = test_layout(&tmp);
+            fs::create_dir_all(layout.config.join(name)).unwrap();
+            layout.init(Mode::Full, host, &target, false, true).unwrap();
+            assert!(layout
+                .init(Mode::Full, host, &target, false, false)
+                .is_err());
+            assert!(!layout.home.exists());
+            assert!(!target.exists());
+            assert!(!layout.config.join("config.toml").exists());
+        }
     }
 
     #[test]

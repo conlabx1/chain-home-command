@@ -3,7 +3,7 @@ use crate::{
     config::{load_config, state_dir_path, ChainHomeConfig},
     ledger::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
-        LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
+        AuditProgress, LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
     },
     paths::{find_git_root, resolve_path},
     shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
@@ -206,8 +206,14 @@ fn audit_root(dir: &Path) -> PathBuf {
     find_git_root(dir).unwrap_or_else(|| resolve_path(".", Some(dir)))
 }
 
-fn require_audit(s: &mut SessionState, dir: &Path) {
-    s.audit_workdirs.insert(audit_root(dir), Default::default());
+fn require_audit(s: &mut SessionState, dir: &Path, trigger_path: &Path) {
+    s.audit_workdirs.insert(
+        audit_root(dir),
+        AuditProgress {
+            classified_path: trigger_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    );
     s.needs_audit = true;
     s.git_checked = false;
     s.tests_checked = false;
@@ -215,9 +221,13 @@ fn require_audit(s: &mut SessionState, dir: &Path) {
 }
 
 fn reconcile_audit_workdirs(s: &mut SessionState, cfg: &ChainHomeConfig) {
-    s.audit_workdirs.retain(|k, _| {
-        let c = classify_path(&k.to_string_lossy(), None, cfg, false);
+    let enforced = |path: &str| {
+        let c = classify_path(path, None, cfg, false);
         c.enforced && !c.exempt
+    };
+    s.audit_workdirs.retain(|k, progress| {
+        enforced(&k.to_string_lossy())
+            || (!progress.classified_path.is_empty() && enforced(&progress.classified_path))
     });
     if !s.audit_workdirs.is_empty() {
         s.git_checked = s.audit_workdirs.values().all(|e| e.git_checked);
@@ -234,33 +244,44 @@ fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64, cfg: &C
         if s.workers.iter().any(|prev| prev.run_id == w.run_id) {
             continue;
         }
+        let legacy = w.conversation_id.is_empty();
         let pending = s.pending_workers.iter().position(|p| {
             !w.workdir.is_empty()
-                && resolve_path(&w.workdir, None) == resolve_path(&p.workdir, None)
                 && (w.mode.is_empty() || p.mode == w.mode)
+                && (!legacy || p.timestamp == 0 || w.timestamp.saturating_add(2) >= p.timestamp)
+                && resolve_path(&w.workdir, None) == resolve_path(&p.workdir, None)
         });
-        let matched = if !w.conversation_id.is_empty() {
-            w.conversation_id == s.conversation_id
+        let matched = if legacy {
+            pending.is_some()
+                && w.timestamp >= s.turn_started.saturating_sub(2)
+                && (0..=600).contains(&time.saturating_sub(w.timestamp))
         } else {
-            pending.is_some() && (0..=600).contains(&time.saturating_sub(w.timestamp))
+            w.conversation_id == s.conversation_id
         };
         if !matched {
             continue;
         }
         if let Some(i) = pending {
             s.pending_workers.remove(i);
+        } else if w.timestamp >= s.turn_started && !w.workdir.is_empty() {
+            s.awaiting_worker_posts.insert(w.run_id.clone());
         }
         s.activity += 1;
         s.last_worker_workdir = w.workdir.clone();
         let c = classify_path(&w.workdir, None, cfg, false);
         let requires_audit = match w.change_verdict.as_str() {
-            "UNEXPECTED_CHANGES_IN_READONLY" | "CHANGES_DETECTED" => true,
+            "UNEXPECTED_CHANGES_IN_READONLY" | "CHANGES_DETECTED" | "PROTECTED_PATH_VIOLATION" => {
+                true
+            }
             "NO_CHANGES_DETECTED" | "NOT_GIT_REPO" => false,
-            "INTERRUPTED" => w.mode == "write" && !w.changed_files.is_empty(),
             _ => w.mode == "write",
         };
         if c.enforced && !c.exempt && requires_audit {
-            require_audit(s, c.repo_root.as_deref().unwrap_or(Path::new(&w.workdir)));
+            require_audit(
+                s,
+                c.repo_root.as_deref().unwrap_or(&c.resolved_path),
+                &c.resolved_path,
+            );
         }
         s.workers.push(w.clone());
     }
@@ -305,12 +326,7 @@ struct Call {
 }
 
 impl Call {
-    fn parse(
-        payload: &Value,
-        base: &Path,
-        cfg: &ChainHomeConfig,
-        global: &ChainHomeConfig,
-    ) -> Self {
+    fn parse(payload: &Value, base: &Path, cfg: &ChainHomeConfig) -> Self {
         let tool = &payload["toolCall"];
         let tool_name = field(tool, &["name"])
             .or_else(|| field(payload, &["tool_name"]))
@@ -329,15 +345,10 @@ impl Call {
             tool_name,
             "Bash" | "run_command" | "exec_command" | "Shell" | "shell" | "terminal"
         ) {
-            // 파서의 원시 워커 판정에도 전역 보호 경로가 반영되어야 한다
-            let mut guarded = cfg.clone();
-            guarded
-                .protected_paths
-                .extend(global.protected_paths.iter().cloned());
             inspect_shell_command(
                 field(input, &["CommandLine", "command", "cmd"]).unwrap_or(""),
                 &cwd,
-                &guarded,
+                cfg,
             )
         } else {
             Default::default()
@@ -375,33 +386,36 @@ impl Call {
         }
     }
 
-    fn deny(
-        &self,
-        cfg: &ChainHomeConfig,
-        global: &ChainHomeConfig,
-        leaf: bool,
-    ) -> Option<&'static str> {
+    fn write_targets(&self) -> impl Iterator<Item = &PathBuf> {
+        self.direct_write
+            .iter()
+            .chain(&self.shell.shell_write_targets)
+    }
+
+    fn deny(&self, cfg: &ChainHomeConfig, dir: &Path, base: &Path) -> Option<&'static str> {
         if self.shell.raw_worker_blocked {
             return Some("Use chain-home run (or ./bin/chain-home run) to launch a worker.");
         }
+        let classify_target = |path: &Path| {
+            let mut c = classify_path(&path.to_string_lossy(), None, cfg, false);
+            c.worker_blocked_protected_path |=
+                [Some(base), Some(&self.cwd), c.repo_root.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|root| protected(path, Some(root), &cfg.protected_paths));
+            c
+        };
         for call in &self.shell.detected_worker_calls {
-            if protected(&call.workdir, None, global)
-                || classify_path(&call.workdir.to_string_lossy(), None, cfg, false)
-                    .worker_blocked_protected_path
-            {
+            if classify_target(&call.workdir).worker_blocked_protected_path {
                 return Some("The worker directory is protected.");
             }
         }
-        for path in self
-            .direct_write
-            .iter()
-            .chain(&self.shell.shell_write_targets)
-        {
-            let c = classify_path(&path.to_string_lossy(), None, cfg, false);
-            if protected(path, None, global) || c.worker_blocked_protected_path {
+        for path in self.write_targets() {
+            let c = classify_target(path);
+            if c.worker_blocked_protected_path {
                 return Some("The write target is protected.");
             }
-            if c.enforced && !leaf {
+            if c.enforced && !is_verified_leaf_worker(dir, Some(path)) {
                 return Some("Use chain-home run (or ./bin/chain-home run) with --mode write for changes in this project.");
             }
         }
@@ -413,14 +427,14 @@ impl Call {
             return;
         }
         s.activity += 1;
-        for target in self
-            .direct_write
-            .iter()
-            .chain(&self.shell.shell_write_targets)
-        {
+        for target in self.write_targets() {
             let c = classify_path(&target.to_string_lossy(), None, cfg, false);
             if c.enforced && !c.exempt {
-                require_audit(s, c.repo_root.as_deref().unwrap_or(&c.resolved_path));
+                require_audit(
+                    s,
+                    c.repo_root.as_deref().unwrap_or(&c.resolved_path),
+                    &c.resolved_path,
+                );
             }
         }
         for call in &self.shell.detected_worker_calls {
@@ -428,12 +442,22 @@ impl Call {
                 mode: call.mode.clone(),
                 workdir: call.workdir.to_string_lossy().into_owned(),
                 conversation_id: s.conversation_id.clone(),
+                timestamp: now(),
                 ..Default::default()
             };
             if self.shell.has_orca_worker_start {
                 s.orca_workers.push(record.clone());
             }
-            s.pending_workers.push(record);
+            if let Some(w) = s.workers.iter().find(|w| {
+                w.timestamp >= s.turn_started
+                    && w.mode == call.mode
+                    && s.awaiting_worker_posts.contains(&w.run_id)
+                    && resolve_path(&w.workdir, None) == call.workdir
+            }) {
+                s.awaiting_worker_posts.remove(&w.run_id);
+            } else {
+                s.pending_workers.push(record);
+            }
         }
     }
 
@@ -513,6 +537,7 @@ fn end_turn(s: &mut SessionState) {
     s.stop_retries = 0;
     s.turn_started = now();
     s.pending_workers.clear();
+    s.awaiting_worker_posts.clear();
     s.audit_workdirs.clear();
     s.completed_tool_calls.clear();
 }
@@ -540,12 +565,20 @@ pub fn handle_hook_with_global(
     if event == HookEvent::Stop && payload["fullyIdle"] == false {
         return Ok(host.decision(event, None));
     }
-    let call = Call::parse(payload, &base, cfg, global);
+    // Apply the same global boundaries to shell inspection and every write target.
+    let mut guarded = std::borrow::Cow::Borrowed(cfg);
+    for entry in &global.protected_paths {
+        if !guarded.protected_paths.contains(entry) {
+            guarded.to_mut().protected_paths.push(entry.clone());
+        }
+    }
+    let cfg = guarded.as_ref();
+    let call = Call::parse(payload, &base, cfg);
     let enforced = classify_path(&base.to_string_lossy(), None, cfg, true).enforced
         || classify_path(&call.cwd.to_string_lossy(), None, cfg, true).enforced;
     let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
     if event == HookEvent::PreToolUse {
-        let denial = call.deny(cfg, global, is_verified_leaf_worker(dir));
+        let denial = call.deny(cfg, dir, &audit_root(&base));
         if let Some(reason) = denial {
             let raw = call.shell.raw_worker_blocked;
             let kind = if raw {
@@ -585,7 +618,11 @@ pub fn handle_hook_with_global(
             .shell
             .detected_worker_calls
             .iter()
-            .any(|w| classify_path(&w.workdir.to_string_lossy(), None, cfg, false).enforced);
+            .any(|w| classify_path(&w.workdir.to_string_lossy(), None, cfg, false).enforced)
+        || event == HookEvent::PostToolUse
+            && call
+                .write_targets()
+                .any(|p| classify_path(&p.to_string_lossy(), None, cfg, false).enforced);
     if !managed
         && !(matches!(event, HookEvent::PostToolUse | HookEvent::Stop) && session_exists(dir, id))
     {
@@ -619,9 +656,7 @@ pub fn handle_hook_with_global(
                 s.completed_tool_calls.push(call.tool_id.clone());
             }
             let success = !failed(payload);
-            if success {
-                call.record(s, cfg);
-            }
+            call.record(s, cfg);
             sync_workers(s, &events, now(), cfg);
             call.record_checks(s, success);
             reconcile_audit_workdirs(s, cfg);
@@ -653,6 +688,14 @@ pub fn handle_hook_with_global(
                 s.stop_retries += 1;
                 return Ok(host.decision(event, Some(reason)));
             }
+            s.stop_retries = 0;
+            return Ok(host.decision(event, None));
+        }
+        if text.trim() == "NO_REPLY"
+            && (s.needs_audit || s.pending_workers.iter().any(|p| p.mode == "write"))
+        {
+            s.stop_retries = 0;
+            return Ok(host.decision(event, None));
         }
         end_turn(s);
         Ok(host.decision(event, None))
@@ -773,6 +816,44 @@ mod tests {
     }
 
     #[test]
+    fn pre_tool_use_protects_workspace_paths_and_preserves_exceptions() {
+        let mut f = Fixture::new();
+        f.tmp.git(&["init", "-q"]);
+        f.cfg.registered_projects.clear();
+        f.cfg
+            .protected_paths
+            .push(crate::config::ProtectedPathConfig {
+                path: "private".into(),
+                allow_exceptions: vec!["allowed".into()],
+            });
+        let edit = |target| {
+            f.send(
+                HookEvent::PreToolUse,
+                json!({"toolCall":{"name":"write_file","args":{"path":target}}}),
+            )
+        };
+        assert_eq!(
+            edit("private/data")["reason"],
+            "The write target is protected."
+        );
+        assert_eq!(edit("private/allowed/data"), Value::Null);
+        let command = |cmd| {
+            f.send(
+                HookEvent::PreToolUse,
+                json!({"toolCall":{"name":"run_command","args":{"CommandLine":cmd}}}),
+            )
+        };
+        assert_eq!(
+            command("tee public private/data")["reason"],
+            "The write target is protected."
+        );
+        assert_eq!(
+            command("chain-home run --workdir private --mode write")["reason"],
+            "The worker directory is protected."
+        );
+    }
+
+    #[test]
     fn evidence_is_fresh_and_readonly_changes_require_all_checks() {
         let f = Fixture::new();
         f.post("git status && cargo test && chain-home static-audit");
@@ -800,6 +881,23 @@ mod tests {
         assert_eq!(f.stop("answer"), json!({"decision":""}));
         let events = read_events(&f.tmp.0).unwrap();
         assert_eq!(events.last().unwrap().event, "stop_blocked_static_audit");
+    }
+
+    #[test]
+    fn protected_path_violation_requires_an_audit_even_for_readonly_workers() {
+        let f = Fixture::new();
+        f.worker(
+            "ORCH-run",
+            "session",
+            "readonly",
+            "PROTECTED_PATH_VIOLATION",
+            0,
+        );
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-run")["decision"],
+            "continue"
+        );
+        assert!(f.state().needs_audit);
     }
 
     #[test]
@@ -846,7 +944,7 @@ mod tests {
         f.post("git diff && cargo test && chain-home static-audit");
         update_session(&f.tmp.0, "session", |s| {
             assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
-            require_audit(s, &exempt.0);
+            require_audit(s, &exempt.0, &exempt.0);
             assert_eq!(s.audit_workdirs.len(), 2);
             Ok(())
         })
@@ -862,7 +960,7 @@ mod tests {
         let f = Fixture::new();
         let unmanaged = TempDir::new();
         update_session(&f.tmp.0, "session", |s| {
-            require_audit(s, &unmanaged.0);
+            require_audit(s, &unmanaged.0, &unmanaged.0);
             Ok(())
         })
         .unwrap();
@@ -870,6 +968,7 @@ mod tests {
         f.post("chain-home run --mode write");
         let s = f.state();
         assert!(s.audit_workdirs.is_empty() && s.needs_audit);
+        assert!(s.pending_workers[0].timestamp > 0);
         assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
         f.worker("ORCH-run", "session", "write", "NO_CHANGES_DETECTED", 0);
         f.post("git status");
@@ -882,6 +981,88 @@ mod tests {
     }
 
     #[test]
+    fn failed_posts_track_writes_and_revoke_failed_check_evidence() {
+        let f = Fixture::new();
+        f.tmp.git(&["init", "-q"]);
+        f.send(
+            HookEvent::PostToolUse,
+            json!({"tool_name":"Edit","tool_input":{"file_path":"src/a"},"tool_response":{"is_error":true}}),
+        );
+        assert!(f.state().needs_audit);
+        f.post("git diff && cargo test && chain-home static-audit");
+        let state = f.state();
+        assert!(state.git_checked && state.tests_checked && state.static_checked);
+        let fail = |cmd| {
+            f.send(
+                HookEvent::PostToolUse,
+                json!({"toolCall":{"name":"run_command","args":{"CommandLine":cmd}},"toolResult":{"exitCode":1}}),
+            )
+        };
+        fail("cargo test");
+        let state = f.state();
+        assert!(state.git_checked && !state.tests_checked && state.static_checked);
+        fail("chain-home run --mode write . p");
+        assert_eq!(f.state().pending_workers.len(), 1);
+        f.worker("ORCH-run", "session", "write", "INTERRUPTED", 0);
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        let state = f.state();
+        assert!(state.pending_workers.is_empty() && state.needs_audit);
+        assert!(!state.git_checked && !state.tests_checked && !state.static_checked);
+    }
+
+    #[test]
+    fn registered_subdirectory_keeps_audit_at_the_unmanaged_repo_root() {
+        let mut f = Fixture::new();
+        f.tmp.git(&["init", "-q"]);
+        let root = audit_root(&f.tmp.0);
+        let service = root.join("service");
+        std::fs::create_dir(&service).unwrap();
+        f.cfg.auto_detect.enabled = false;
+        f.cfg.registered_projects.get_mut("sample").unwrap().paths =
+            vec![service.to_string_lossy().into_owned()];
+        f.send(
+            HookEvent::PostToolUse,
+            json!({"tool_name":"Write","tool_input":{"file_path":"service/src/a"}}),
+        );
+        let state = f.state();
+        assert!(state.needs_audit);
+        assert_eq!(
+            Path::new(&state.audit_workdirs[&root].classified_path),
+            service.join("src/a")
+        );
+        f.post("git diff && cargo test && chain-home static-audit");
+        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        f.post("chain-home run --mode write --workdir service");
+        append_event(
+            &f.tmp.0,
+            &LedgerEvent {
+                event: "worker_end".into(),
+                worker: WorkerRunSummary {
+                    conversation_id: "session".into(),
+                    run_id: "ORCH-run".into(),
+                    mode: "write".into(),
+                    change_verdict: "CHANGES_DETECTED".into(),
+                    workdir: service.to_string_lossy().into_owned(),
+                    timestamp: now(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        let state = f.state();
+        assert!(state.needs_audit && state.pending_workers.is_empty());
+        assert_eq!(
+            Path::new(&state.audit_workdirs[&root].classified_path),
+            service
+        );
+        f.post("git diff && cargo test && chain-home static-audit");
+        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert!(f.state().audit_workdirs.is_empty());
+    }
+
+    #[test]
     fn write_worker_audit_depends_on_workdir_verdict_and_changed_files() {
         let mut f = Fixture::new();
         let outside = TempDir::new();
@@ -891,7 +1072,7 @@ mod tests {
             .exempt_paths
             .push(exempt.to_string_lossy().into_owned());
         for (workdir, verdict, files, expect_audit) in [
-            (&repo, "INTERRUPTED", vec![], false),
+            (&repo, "INTERRUPTED", vec![], true),
             (&repo, "NOT_GIT_REPO", vec![], false),
             (&repo, "INTERRUPTED", vec!["changed".into()], true),
             (&exempt, "CHANGES_DETECTED", vec!["changed".into()], false),
@@ -930,6 +1111,12 @@ mod tests {
     fn matching_legacy_window_and_cross_session_ids() {
         let f = Fixture::new();
         f.post("chain-home run --mode write");
+        update_session(&f.tmp.0, "session", |s| {
+            s.turn_started = now() - 900;
+            s.pending_workers[0].timestamp = s.turn_started;
+            Ok(())
+        })
+        .unwrap();
         f.worker("ORCH-other", "separate", "write", "CHANGES_DETECTED", 0);
         f.worker("ORCH-old", "", "write", "CHANGES_DETECTED", 601);
         f.worker("ORCH-valid", "", "write", "NO_CHANGES_DETECTED", 598);
@@ -946,6 +1133,105 @@ mod tests {
             "continue"
         );
         assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn legacy_completion_must_be_fresh_for_both_turn_and_pending_slot() {
+        let f = Fixture::new();
+        f.worker("ORCH-legacy", "", "write", "NO_CHANGES_DETECTED", 120);
+        let events = read_events(&f.tmp.0).unwrap();
+        let completed = events[0].worker.timestamp;
+        for (turn, pending, age, matched) in [
+            (completed + 3, 0, 120, false),
+            (completed - 60, completed + 3, 120, false),
+            (completed + 2, completed + 2, 120, true),
+            (completed, 0, 600, true),
+            (completed, 0, 601, false),
+        ] {
+            let mut state = SessionState {
+                conversation_id: "session".into(),
+                turn_started: turn,
+                pending_workers: vec![OrcaWorkerRecord {
+                    mode: "write".into(),
+                    workdir: f.tmp.0.to_string_lossy().into_owned(),
+                    timestamp: pending,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            sync_workers(&mut state, &events, completed + age, &f.cfg);
+            assert_eq!(state.pending_workers.is_empty(), matched);
+            assert_eq!(state.workers.len(), usize::from(matched));
+        }
+    }
+
+    #[test]
+    fn early_completion_matches_only_one_post_in_the_same_turn_mode_and_directory() {
+        let f = Fixture::new();
+        f.post("git status");
+        f.worker("ORCH-first", "session", "write", "CHANGES_DETECTED", 0);
+        f.post("git diff");
+        f.post("chain-home run --mode readonly");
+        f.post("chain-home run --mode write --workdir sub");
+        f.post("chain-home run --mode write --workdir ./");
+        let state = f.state();
+        assert!(state.needs_audit && state.git_checked);
+        assert_eq!(state.pending_workers.len(), 2);
+        assert_eq!(state.pending_workers[0].mode, "readonly");
+        assert!(Path::new(&state.pending_workers[1].workdir).ends_with("sub"));
+        f.post("chain-home run --mode write");
+        assert_eq!(f.state().pending_workers.len(), 3);
+        f.worker("ORCH-second", "session", "write", "NO_CHANGES_DETECTED", 0);
+        f.post("git status");
+        assert_eq!(f.state().pending_workers.len(), 2);
+        f.post("chain-home run --mode write");
+        assert_eq!(f.state().pending_workers.len(), 3);
+    }
+
+    #[test]
+    fn prior_turn_and_stale_completions_cannot_consume_new_posts() {
+        let f = Fixture::new();
+        f.post("git status");
+        f.worker("ORCH-first", "session", "write", "NO_CHANGES_DETECTED", 0);
+        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        f.worker("ORCH-old", "session", "write", "NO_CHANGES_DETECTED", 60);
+        f.post("git status");
+        f.post("chain-home run --mode write");
+        assert_eq!(f.state().pending_workers.len(), 1);
+    }
+
+    #[test]
+    fn no_reply_and_retry_exhaustion_preserve_pending_verification() {
+        for (audit, pending) in [(true, false), (false, true), (true, true)] {
+            let mut f = Fixture::new();
+            f.cfg.stop_gate_max_retry = 1;
+            if audit {
+                f.post("chain-home run --mode write");
+                f.worker("ORCH-write", "session", "write", "CHANGES_DETECTED", 0);
+                f.post("git diff");
+            }
+            if pending {
+                f.post("chain-home run --mode write");
+            }
+            for allow in [" NO_REPLY ", "[Chain Home Status]"] {
+                assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+                assert_eq!(f.stop(allow), json!({"decision":""}));
+                let state = f.state();
+                assert_eq!(state.stop_retries, 0);
+                assert_eq!(state.needs_audit, audit);
+                assert_eq!(state.audit_workdirs.len(), usize::from(audit));
+                assert_eq!(state.git_checked, audit);
+                assert_eq!(state.pending_workers.len(), usize::from(pending));
+            }
+            assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+            if pending {
+                f.worker("ORCH-next", "session", "write", "INTERRUPTED", 0);
+            }
+            f.post("git diff && cargo test && chain-home static-audit");
+            assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+            let state = f.state();
+            assert!(!state.needs_audit && state.pending_workers.is_empty());
+        }
     }
 
     #[test]
@@ -1024,6 +1310,9 @@ mod tests {
             events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
             ["stop_blocked_report", "stop_gate_max_retry"]
         );
+        assert_eq!(f.state().stop_retries, 0);
+        assert_eq!(f.stop("answer")["decision"], "continue");
+        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
         assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 

@@ -1,5 +1,5 @@
 use crate::{
-    config::{load_config, ChainHomeConfig},
+    config::{load_config, load_global_config, ChainHomeConfig, ProtectedPathConfig},
     paths::{find_git_root, is_path_equal_or_inside, resolve_path},
 };
 use serde::Serialize;
@@ -31,8 +31,20 @@ impl ClassificationResult {
     }
 }
 
-pub(crate) fn protected(path: &Path, base: Option<&Path>, config: &ChainHomeConfig) -> bool {
-    config.protected_paths.iter().any(|p| {
+pub(crate) fn combined_protected_paths(
+    cfg: &ChainHomeConfig,
+) -> io::Result<Vec<ProtectedPathConfig>> {
+    let mut paths = load_global_config()?.protected_paths;
+    for entry in &cfg.protected_paths {
+        if !paths.contains(entry) {
+            paths.push(entry.clone());
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn protected(path: &Path, base: Option<&Path>, paths: &[ProtectedPathConfig]) -> bool {
+    paths.iter().any(|p| {
         let parent = resolve_path(&p.path, base);
         !p.path.is_empty()
             && is_path_equal_or_inside(path, &parent)
@@ -59,7 +71,7 @@ pub fn classify_path(
         project: None,
         reason: "unmanaged".into(),
         repo_root: root.clone(),
-        worker_blocked_protected_path: protected(&path, base, config),
+        worker_blocked_protected_path: protected(&path, base, &config.protected_paths),
         resolved_path: path.clone(),
     };
     if allow_bot_home_mapping {

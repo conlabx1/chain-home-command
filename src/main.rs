@@ -1,17 +1,21 @@
 use chain_home_command::{
     automerge::evaluate_automerge,
-    config::load_config,
+    config::{load_config, load_config_with_repo_toml},
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
     paths::{find_git_root, resolve_path},
     runner::{self, RunArgs},
     selftest,
-    static_audit::{evaluate_static_audit, DiffOptions},
+    static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
     status,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 #[derive(Parser)]
 #[command(
@@ -139,6 +143,8 @@ enum Commands {
         run_id: Option<String>,
         #[arg(long)]
         mode: Option<String>,
+        #[arg(long, value_name = "DIR", help = "토큰을 사용할 작업 디렉터리")]
+        workdir: Option<String>,
         #[arg(conflicts_with = "run_id")]
         positional_id: Option<String>,
         #[arg(conflicts_with = "mode")]
@@ -198,16 +204,22 @@ impl AuditArgs {
     fn run(&self, automatic: bool) -> io::Result<bool> {
         let dir = resolve_path(&self.path, None);
         let repo = find_git_root(&dir);
-        let mut cfg = load_config(repo.as_deref())?;
+        let options = DiffOptions {
+            base_ref: self.base.clone(),
+            cached: self.cached,
+        };
+        let mut cfg = match repo.as_deref() {
+            Some(root) if self.cached || automatic => {
+                let toml = repo_toml_at(root, &options)?.unwrap_or_default();
+                load_config_with_repo_toml(Some(root), Some(&toml))?
+            }
+            root => load_config(root)?,
+        };
         cfg.static_audit.new_md &= !self.allow_new_md;
         cfg.static_audit.forbidden_style &= !self.allow_style;
         cfg.static_audit.workaround_comment &= !self.allow_workaround;
         cfg.static_audit.test_weakening &= !self.allow_test_weakening;
         cfg.static_audit.branding_injection &= !self.allow_branding;
-        let options = DiffOptions {
-            base_ref: self.base.clone(),
-            cached: self.cached,
-        };
         let root: PathBuf = repo.unwrap_or(dir);
         if automatic {
             let r = evaluate_automerge(&root, &options, &cfg)?;
@@ -347,6 +359,7 @@ fn run() -> io::Result<i32> {
             action,
             run_id,
             mode,
+            workdir,
             positional_id,
             positional_mode,
         } => {
@@ -357,6 +370,7 @@ fn run() -> io::Result<i32> {
                 matches!(action, TokenAction::Issue),
                 &id,
                 mode.or(positional_mode).as_deref().unwrap_or("write"),
+                workdir.as_deref().map(Path::new),
             )?;
         }
     }

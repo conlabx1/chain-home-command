@@ -1,8 +1,9 @@
 use super::Run;
 use crate::{
+    child_env::{clean_with_credentials, PROVIDER_KEYS},
     config::EngineConfig,
     http_api::credential,
-    ledger::{issue_leaf_token, revoke_leaf_token},
+    ledger::{issue_leaf_token_for, revoke_leaf_token},
 };
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -15,6 +16,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(any(windows, test))]
+fn windows_candidates(path: PathBuf, extensions: &str) -> Vec<PathBuf> {
+    if path.extension().is_some() {
+        return vec![path];
+    }
+    extensions
+        .split(';')
+        .map(|ext| ext.trim().to_ascii_uppercase())
+        .filter(|ext| matches!(ext.as_str(), ".EXE" | ".COM" | ".CMD" | ".BAT"))
+        .map(|ext| path.with_extension(&ext[1..]))
+        .collect()
+}
 
 pub(super) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
     if cmd.is_empty() {
@@ -29,20 +43,11 @@ pub(super) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
             .collect()
     };
     #[cfg(windows)]
+    let extensions = env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.COM;.CMD;.BAT".into());
+    #[cfg(windows)]
     let candidates: Vec<_> = candidates
         .into_iter()
-        .flat_map(|p| {
-            let mut paths = vec![p.clone()];
-            if p.extension().is_none() {
-                for ext in env::var("PATHEXT")
-                    .unwrap_or_else(|_| ".EXE;.COM;.CMD;.BAT".into())
-                    .split(';')
-                {
-                    paths.push(p.with_extension(ext.trim_start_matches('.')));
-                }
-            }
-            paths
-        })
+        .flat_map(|p| windows_candidates(p, &extensions))
         .collect();
     candidates.into_iter().find(|p| {
         let Ok(meta) = fs::metadata(p) else {
@@ -77,6 +82,25 @@ pub(super) struct Output {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+fn allowed_keys<'a>(cmd: &Path, engine: &'a EngineConfig) -> Vec<&'a str> {
+    let stem = cmd
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let mut keys = match stem.as_str() {
+        "codex" => vec!["OPENAI_API_KEY"],
+        "claude" => vec!["ANTHROPIC_API_KEY"],
+        "gemini" => vec!["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        _ => vec![],
+    };
+    if !engine.secret_env.is_empty() {
+        keys.push(&engine.secret_env);
+    }
+    keys.retain(|key| !engine.unset_env.iter().any(|s| s.eq_ignore_ascii_case(key)));
+    keys
 }
 
 const AGY_STREAM_JSON_THRESHOLD: usize = 8192;
@@ -199,7 +223,6 @@ impl Invocation<'_> {
             .ok_or_else(|| io::Error::other("worker executable unavailable"))?;
         let mut command = Command::new(&cmd);
         command.current_dir(self.dir);
-        crate::child_env::clean(&mut command, &engine.unset_env);
         let mut prompt_file = self.prompt_file.map(Path::to_owned);
         if prompt_file.is_none()
             && engine
@@ -217,37 +240,33 @@ impl Invocation<'_> {
         let id = run.id();
         let prepared = prepare_cli(self, engine, &id, prompt_file.as_deref())?;
         command.args(&prepared.argv);
-        let mut secrets = Vec::new();
+        let mut secrets: Vec<_> = PROVIDER_KEYS
+            .into_iter()
+            .chain([engine.api_key_env.as_str(), engine.secret_env.as_str()])
+            .filter_map(|name| env::var(name).ok())
+            .collect();
+        let keys = allowed_keys(&cmd, engine);
         if !engine.secret_cmd.is_empty() {
             if engine.secret_env.is_empty() {
                 return Err(io::Error::other("secret_env is required for secret_cmd"));
             }
-            let secret = credential("", &engine.secret_cmd, self.dir, &engine.unset_env)?;
-            command.env(&engine.secret_env, &secret);
-            secrets.push(secret);
-        } else if let Ok(secret) = env::var(&engine.secret_env) {
-            secrets.push(secret);
-        }
-        for name in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            &engine.api_key_env,
-        ] {
-            if let Ok(key) = env::var(name) {
-                secrets.push(key);
+            if keys.contains(&engine.secret_env.as_str()) {
+                let secret = credential("", &engine.secret_cmd, self.dir, &engine.unset_env)?;
+                command.env(&engine.secret_env, &secret);
+                secrets.push(secret);
             }
         }
+        clean_with_credentials(&mut command, &engine.unset_env, &keys);
         command.env("CHAIN_HOME_RUN_ID", &id);
         let leaf = self.mode == "write"
-            && (engine.leaf_token
+            && (engine.leaf_token.unwrap_or(false)
                 || cmd
                     .file_stem()
                     .is_some_and(|s| s.eq_ignore_ascii_case("agy")));
         let mut state = run.lock();
         if leaf {
             command.env("CHAIN_HOME_STATE_DIR", &state.dir);
-            let token = issue_leaf_token(&state.dir, &id, self.mode)?;
+            let token = issue_leaf_token_for(&state.dir, &id, self.mode, Some(self.dir))?;
             command.env("CHAIN_HOME_LEAF_TOKEN", &token);
             secrets.push(token);
         }
@@ -267,54 +286,13 @@ impl Invocation<'_> {
             .spawn()?;
         state.pid = Some(child.id());
         drop(state);
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let writer = child.stdin.take().zip(prepared.stdin.as_deref());
-        let started = Instant::now();
-        let (status, out, err) = thread::scope(|scope| -> io::Result<_> {
-            let output = scope.spawn(move || {
-                let mut data = Vec::new();
-                stdout.read_to_end(&mut data).map(|_| data)
-            });
-            let errors = scope.spawn(move || {
-                let mut data = Vec::new();
-                stderr.read_to_end(&mut data).map(|_| data)
-            });
-            let input =
-                scope.spawn(move || writer.map(|(mut w, input)| w.write_all(input)).transpose());
-            let mut timed_out = false;
-            let exit = loop {
-                if let Some(status) = child.try_wait()? {
-                    break status;
-                }
-                if engine
-                    .timeout_sec
-                    .is_some_and(|secs| started.elapsed() >= Duration::from_secs(secs))
-                {
-                    kill_tree(child.id());
-                    let _ = child.kill();
-                    timed_out = true;
-                    break child.wait()?;
-                }
-                thread::sleep(Duration::from_millis(20));
-            };
-            let code = if timed_out {
-                124
-            } else {
-                exit.code().unwrap_or(130)
-            };
-            if let Err(e) = input.join().unwrap() {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    return Err(e);
-                }
-            }
-            Ok((code, output.join().unwrap()?, errors.join().unwrap()?))
-        })?;
+        let (status, out, err) = collect_output(&mut child, prepared.stdin, engine.timeout_sec)?;
         let mut state = run.lock();
         state.pid = None;
         if leaf {
             revoke_leaf_token(&state.dir, &id)?;
         }
+        secrets.sort_by_key(|key| std::cmp::Reverse(key.len()));
         let redact = |mut s: String| {
             for key in secrets.iter().filter(|k| !k.is_empty()) {
                 s = s.replace(key, "[REDACTED]");
@@ -339,9 +317,135 @@ impl Invocation<'_> {
     }
 }
 
+fn collect_output(
+    child: &mut std::process::Child,
+    stdin: Option<Vec<u8>>,
+    timeout_sec: Option<u64>,
+) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    fn reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut data = Vec::new();
+            pipe.read_to_end(&mut data).map(|_| data)
+        })
+    }
+    let started = Instant::now();
+    let expired = || timeout_sec.is_some_and(|s| started.elapsed() >= Duration::from_secs(s));
+    let output = reader(child.stdout.take().unwrap());
+    let errors = reader(child.stderr.take().unwrap());
+    let input = child
+        .stdin
+        .take()
+        .zip(stdin)
+        .map(|(mut pipe, data)| thread::spawn(move || pipe.write_all(&data)));
+    let finished = || {
+        output.is_finished()
+            && errors.is_finished()
+            && input.as_ref().is_none_or(thread::JoinHandle::is_finished)
+    };
+    let drain = |respect_timeout: bool| {
+        let start = Instant::now();
+        while !finished()
+            && start.elapsed() < Duration::from_millis(300)
+            && !(respect_timeout && expired())
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        finished()
+    };
+    let mut timed_out = false;
+    let exit = loop {
+        if let Some(status) = child.try_wait()? {
+            if !drain(true) {
+                timed_out = expired();
+                kill_tree(child.id());
+            }
+            break status;
+        }
+        if expired() {
+            kill_tree(child.id());
+            let _ = child.kill();
+            timed_out = true;
+            break child.wait()?;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    // A detached descendant can keep a pipe open even after the process group exits.
+    if !drain(false) {
+        return Ok((
+            if timed_out { 124 } else { 2 },
+            vec![],
+            b"worker pipes remained open\n".to_vec(),
+        ));
+    }
+    let code = if timed_out {
+        124
+    } else {
+        exit.code().unwrap_or(130)
+    };
+    if let Some(input) = input {
+        if let Err(e) = input.join().unwrap() {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                return Err(e);
+            }
+        }
+    }
+    Ok((code, output.join().unwrap()?, errors.join().unwrap()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_selected_by_stem_and_explicit_secret() {
+        let mut engine = EngineConfig::default();
+        assert_eq!(
+            allowed_keys(Path::new("bin/codex.exe"), &engine),
+            ["OPENAI_API_KEY"]
+        );
+        assert_eq!(
+            allowed_keys(Path::new("Claude.CMD"), &engine),
+            ["ANTHROPIC_API_KEY"]
+        );
+        assert_eq!(
+            allowed_keys(Path::new("gemini"), &engine),
+            ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+        );
+        assert!(allowed_keys(Path::new("custom"), &engine).is_empty());
+        engine.secret_env = "XAI_API_KEY".into();
+        engine.unset_env = vec!["ANTHROPIC_API_KEY".into()];
+        assert_eq!(allowed_keys(Path::new("claude"), &engine), ["XAI_API_KEY"]);
+        engine.unset_env.push(engine.secret_env.clone());
+        assert!(allowed_keys(Path::new("claude"), &engine).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn executable_skips_an_extensionless_shim() {
+        let tmp = crate::test_support::TempDir::new();
+        let shim = tmp.0.join("cli");
+        let batch = shim.with_extension("CMD");
+        fs::write(&shim, "shim").unwrap();
+        fs::write(&batch, "batch").unwrap();
+        assert_eq!(
+            executable(shim.to_str().unwrap(), &tmp.0),
+            Some(batch.clone())
+        );
+        assert_eq!(executable(batch.to_str().unwrap(), &tmp.0), Some(batch));
+    }
+
+    #[test]
+    fn windows_candidates_preserve_explicit_names_and_filter_path_extensions() {
+        let extensions = ".cmd;;.exe;.js;.COM;.BAT;";
+        assert_eq!(
+            windows_candidates("cli".into(), extensions),
+            ["cli.CMD", "cli.EXE", "cli.COM", "cli.BAT"].map(PathBuf::from)
+        );
+        assert_eq!(
+            windows_candidates("cli.exe".into(), extensions),
+            [PathBuf::from("cli.exe")]
+        );
+    }
 
     fn prepare(engine: &str, mode: &str, prompt: &str) -> PreparedCli {
         let invocation = Invocation {

@@ -2,6 +2,8 @@
 
 기본 `lite` 모드는 모델이나 API 키 없이 `static-audit`으로 Git 변경분을 0토큰으로 검사하고, `check-automerge`로 조건부 자동 머지 가능 여부를 판정합니다.
 
+머지 전에는 같은 변경분으로 `./check` 또는 CI에서 프로젝트 테스트를 실행하세요.
+
 `full` 모드의 가드 훅은 관리 대상 저장소에서 AI의 직접 수정을 막고 쓰기 작업을 워커에게 맡깁니다.
 
 `run`은 워커를 실행하고 실제 파일 변경 여부와 실행 ID를 장부에 기록합니다.
@@ -18,9 +20,9 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 1.1.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 1.1.1`을 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
-| Rust | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 1.2.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 1.2.1`을 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
 두 설치 스크립트는 기본으로 최신 릴리스를 받아 SHA-256을 확인합니다.
@@ -31,6 +33,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 gh attestation verify chain-home-<target>.tar.gz --repo conlabx1/chain-home-command
 gh attestation verify "$(command -v chain-home)" --repo conlabx1/chain-home-command
 ```
+
+업그레이드 후 `chain-home init --mode full`을 다시 실행하면 선택한 호스트의 훅 실행 파일이 자동으로 갱신됩니다. `--force`는 필요 없으며 내용이 같은 파일은 그대로 둡니다.
 
 ## 상황별 30초 시작
 
@@ -118,17 +122,19 @@ jobs:
 
 기본 검사는 HEAD와 현재 작업 트리를 비교하고 미추적 파일도 확인합니다. `--cached`는 인덱스에 스테이징된 내용만 읽습니다. 새 파일은 `git add` 이후 포함되며, 그 뒤에 수정한 내용은 다시 스테이징할 때 포함됩니다.
 
+`--cached`를 쓰면 두 명령 모두 Git 인덱스의 `.chain-home.toml`을 적용합니다. 이 옵션이 없으면 `static-audit`은 작업 트리의 설정을, `check-automerge`는 비교 기준의 설정을 사용합니다. 인덱스나 비교 기준에 설정이 없으면 전역 설정만 적용합니다.
+
 `--base origin/main`은 HEAD와 대상 브랜치의 공통 조상(merge-base)을 자동으로 찾습니다. `--base A...B`는 A와 B의 공통 조상을 기준으로 현재 작업 트리(`--cached` 사용 시 인덱스)를 검사합니다. 빈 쪽은 HEAD입니다. 트리 ID를 직접 주거나 단일 기준 브랜치와 공통 조상이 없으면 지정한 트리를 기준으로 삼습니다.
 
 | 기본 규칙 | 검사 대상 | 이번 실행에서 허용 |
 | --- | --- | --- |
 | `new_md` | 허용한 경로 접두사 밖에 추가된 Markdown 파일 | `--allow-new-md` |
-| `forbidden_style` | 산문에 추가된 굵은 서식과 긴 대시 | `--allow-style` |
+| `forbidden_style` | 문서와 소스 주석에 추가된 굵은 서식과 긴 대시 | `--allow-style` |
 | `workaround_comment` | 임시 조치 주석, 지연값 0인 타이머 호출 | `--allow-workaround` |
 | `test_weakening` | 테스트 건너뛰기와 항상 참인 단언문 | `--allow-test-weakening` |
 | `branding_injection` | AI 저작 표시와 상투적인 면책 문구 | `--allow-branding` |
 
-다섯 규칙은 기본으로 켜져 있습니다. `[static_audit]`에서 규칙 값을 `false`로 지정하면 이후 실행에도 적용됩니다. 새 Markdown은 기본으로 `docs/verification/` 아래에서 허용합니다. 사용자 정의 정규식은 추가된 줄에서 검사하며 `path_pattern`으로 파일 범위를 정할 수 있습니다.
+다섯 규칙은 기본으로 켜져 있습니다. 기본 규칙을 끄려면 사용자 설정 파일의 `[static_audit]`에서 해당 값을 `false`로 지정하세요. 새 Markdown은 기본으로 `docs/verification/` 아래에서 허용합니다. 사용자 정의 정규식은 추가된 줄에서 검사하며 `path_pattern`으로 파일 범위를 정할 수 있습니다.
 
 ```toml
 [static_audit]
@@ -147,9 +153,13 @@ message = "검토 전 디버그 출력을 제거하세요"
 <details>
 <summary>자동 머지 판정 기준과 종료 코드</summary>
 
-`chain-home check-automerge . --base main`은 정적 감사 통과, 변경 파일 5개 이하, 추가·삭제 합계 200줄 이하를 요구합니다. 고위험 경로나 새 고위험 심볼이 있어도 수동 검토로 판정합니다. 위험 경로에는 인증, 결제, 패키지 매니페스트, GitHub 워크플로가 포함되며 이름을 바꾼 파일은 이전 경로와 새 경로를 모두 확인합니다.
+`chain-home check-automerge . --base main`의 기본 통과 조건은 정적 감사 통과, 변경 파일 5개 이하, 추가·삭제 합계 200줄 이하입니다. 고위험 경로나 새 고위험 심볼이 있으면 수동 검토가 필요합니다. 위험 경로에는 가드 설정과 마커, 인증, 결제, 패키지 매니페스트, GitHub 워크플로가 포함됩니다. 파일 이름이 바뀌면 이전 경로와 새 경로를 모두 확인합니다.
 
-`[automerge]`에서 `max_files`, `max_lines`와 위험 패턴을 조정할 수 있습니다. 명령은 판정만 출력합니다. 두 검사 모두 통과 시 종료 코드 0, 위반 또는 수동 검토 시 1, 실행 오류 시 2를 반환합니다.
+바이너리와 512 KiB 초과 파일은 정적 감사에서 내용을 건너뜁니다. 이런 파일이 있거나 검증 템플릿을 한 번에 4개 이상 추가하면 `MANUAL_REVIEW_REQUIRED`로 판정합니다.
+
+`ELIGIBLE`은 변경분 검사 통과를 뜻합니다. 이 명령은 테스트를 실행하거나 머지하지 않습니다. 머지 전에는 같은 변경분에 대해 `./check` 또는 CI의 프로젝트 테스트도 통과했는지 확인하세요.
+
+`[automerge]`에서 `max_files`, `max_lines`와 위험 패턴을 조정할 수 있습니다. 두 검사 모두 통과 시 종료 코드 0, 위반 또는 수동 검토 시 1, 실행 오류 시 2를 반환합니다.
 
 </details>
 
@@ -172,7 +182,9 @@ chain-home status --limit 5
 
 HTTP 쓰기 작업은 엔진을 직접 선택하고 `--mode write --apply-patch`를 사용합니다. 워커가 반환한 unified diff는 `git apply --check`를 통과한 뒤 적용됩니다.
 
-가드 설정은 기본값, 플러그인의 선택적 `projects.json`, `~/.config/chain-home/config.toml`, 같은 디렉터리의 `local.toml`, 저장소 루트의 `.chain-home.toml` 순서로 읽습니다. 뒤의 파일이 앞의 값을 재정의하고 `local.toml`은 프로젝트 목록과 규칙을 확장할 수 있습니다. 사용자 설정 디렉터리는 `CHAIN_HOME_CONFIG_DIR`로, 그 상위 디렉터리는 `XDG_CONFIG_HOME`으로 지정합니다. 엔진 정의와 자격 증명 명령은 사용자 `config.toml`과 `local.toml`에서만 읽습니다.
+가드 설정은 기본값, 플러그인의 선택적 `projects.json`, `~/.config/chain-home/config.toml`, 같은 디렉터리의 `local.toml`, 저장소 루트의 `.chain-home.toml` 순서로 읽습니다. 사용자 설정인 `local.toml`은 프로젝트 목록과 규칙을 확장할 수 있습니다. 저장소의 `.chain-home.toml`은 검사 추가나 변경 규모 상한 축소처럼 규칙을 강화하는 설정만 적용합니다. 전역 규칙이나 사용자 규칙을 끄거나 완화할 수 없습니다.
+
+사용자 설정 디렉터리는 `CHAIN_HOME_CONFIG_DIR`로, 그 상위 디렉터리는 `XDG_CONFIG_HOME`으로 지정합니다. 엔진 정의와 자격 증명 명령은 사용자 `config.toml`과 `local.toml`에서만 읽습니다.
 
 다음은 사용자 설정 예시입니다. `secret_cmd`가 `pass`에서 읽은 키 한 줄을 CLI 자식 프로세스의 `secret_env`에 전달합니다.
 
@@ -204,7 +216,7 @@ limit_pattern = "(?i)rate limit|quota"
 | --- | --- |
 | `chain-home hook EVENT [--host HOST]` | 표준 입력으로 호스트 이벤트 JSON을 받습니다. 호스트는 `auto`, `claude`, `antigravity`입니다. |
 | `chain-home record-worker --event worker_start --run-id ID` | 외부 워커 시작을 기록합니다. 종료 시 `--event worker_run --change-verdict VERDICT`로 결과를 기록합니다. |
-| `chain-home leaf-token issue --run-id ID --mode write` | 하위 워커 토큰을 발급합니다. `leaf-token revoke --run-id ID`로 회수합니다. |
+| `chain-home leaf-token issue --run-id ID --mode write --workdir .` | 현재 디렉터리와 하위 경로로 제한한 쓰기 토큰을 발급합니다. `leaf-token revoke --run-id ID`로 회수합니다. |
 | `chain-home resolve-path PATH` | 홈 디렉터리, 상대 경로와 기존 심볼릭 링크를 해석합니다. |
 | `chain-home --self-test` | 임시 저장소에서 분류, 훅, 감사, 자동 머지 판정, 초기화와 장부를 검사합니다. |
 

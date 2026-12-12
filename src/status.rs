@@ -2,7 +2,7 @@ use crate::{
     classifier::classify_configured,
     config::state_dir_path,
     ledger::{
-        append_event, issue_leaf_token, now, read_events, revoke_leaf_token, LedgerEvent,
+        append_event, issue_leaf_token_for, now, read_events, revoke_leaf_token, LedgerEvent,
         WorkerRunSummary,
     },
     paths::resolve_path,
@@ -35,6 +35,14 @@ pub(crate) struct Status {
     recent: Vec<LedgerEvent>,
 }
 
+fn change_category(worker: &WorkerRunSummary) -> &str {
+    match worker.change_verdict.as_str() {
+        "PROTECTED_PATH_VIOLATION" if worker.mode == "readonly" => "UNEXPECTED_CHANGES_IN_READONLY",
+        "PROTECTED_PATH_VIOLATION" => "CHANGES_DETECTED",
+        verdict => verdict,
+    }
+}
+
 pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
     let events = read_events(dir)?;
     let completed: Vec<_> = events
@@ -45,13 +53,13 @@ pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
     let count = |verdict: &str| {
         completed
             .iter()
-            .filter(|w| w.change_verdict == verdict)
+            .filter(|w| change_category(w) == verdict)
             .count()
     };
     let seconds = |verdict: &str| {
         completed
             .iter()
-            .filter(|w| w.change_verdict == verdict)
+            .filter(|w| change_category(w) == verdict)
             .map(|w| w.duration_sec)
             .sum()
     };
@@ -167,6 +175,7 @@ pub fn run_record_worker(event_name: &str, mut worker: WorkerRunSummary) -> io::
             verdict,
             "CHANGES_DETECTED"
                 | "UNEXPECTED_CHANGES_IN_READONLY"
+                | "PROTECTED_PATH_VIOLATION"
                 | "NO_CHANGES_DETECTED"
                 | "NOT_GIT_REPO"
                 | "INTERRUPTED"
@@ -192,9 +201,17 @@ pub fn run_record_worker(event_name: &str, mut worker: WorkerRunSummary) -> io::
     print_json(&event)
 }
 
-pub fn run_leaf_token(issue: bool, run_id: &str, mode: &str) -> io::Result<()> {
+pub fn run_leaf_token(
+    issue: bool,
+    run_id: &str,
+    mode: &str,
+    workdir: Option<&Path>,
+) -> io::Result<()> {
     if issue {
-        println!("{}", issue_leaf_token(&state_dir_path(), run_id, mode)?);
+        println!(
+            "{}",
+            issue_leaf_token_for(&state_dir_path(), run_id, mode, workdir)?
+        );
     } else {
         revoke_leaf_token(&state_dir_path(), run_id)?;
     }

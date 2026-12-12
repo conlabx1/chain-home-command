@@ -39,8 +39,27 @@ jobs:
               if json.loads(Path(path).read_text())["version"] != version:
                   raise SystemExit(f"{path} version differs from tag")
 
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup default stable
+          rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: bash -n install.sh
+      - run: bash -n scripts/pii-scan.sh
+      - run: ./scripts/pii-scan.sh
+
   build:
-    needs: version
+    needs: [version, verify]
     permissions:
       contents: read
       id-token: write

@@ -1,4 +1,8 @@
-use crate::{config::EngineConfig, paths::home_dir};
+use crate::{
+    classifier::protected,
+    config::{EngineConfig, ProtectedPathConfig},
+    paths::{find_git_root, home_dir, is_path_equal_or_inside, resolve_path},
+};
 use serde_json::{json, Value};
 use std::{
     env,
@@ -72,7 +76,7 @@ pub(crate) fn credential(
         .split_first()
         .ok_or_else(|| io::Error::other("credential unavailable"))?;
     let mut command = Command::new(expand(cmd));
-    crate::child_env::clean(&mut command, unset);
+    crate::child_env::clean_with_credentials(&mut command, unset, &[]);
     let output = command
         .args(args.iter().map(expand))
         .current_dir(dir)
@@ -88,13 +92,21 @@ pub(crate) fn credential(
 }
 
 pub fn ready(engine: &EngineConfig, dir: &Path) -> bool {
-    credential(
-        &engine.api_key_env,
-        &engine.api_key_cmd,
-        dir,
-        &engine.unset_env,
-    )
-    .is_ok()
+    matches!(
+        engine.provider.as_str(),
+        "openai" | "openai-compatible" | "anthropic" | "gemini"
+    ) && !engine.endpoint.trim().is_empty()
+        && engine
+            .model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty())
+        && credential(
+            &engine.api_key_env,
+            &engine.api_key_cmd,
+            dir,
+            &engine.unset_env,
+        )
+        .is_ok()
 }
 
 fn extract_patch(text: &str) -> io::Result<String> {
@@ -116,6 +128,193 @@ fn extract_patch(text: &str) -> io::Result<String> {
         return Err(io::Error::other("expected a complete fenced unified diff"));
     }
     Ok(patch)
+}
+
+fn invalid_path() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid patch path")
+}
+
+fn quoted_path(text: &str) -> io::Result<(String, &str)> {
+    let mut bytes = text.strip_prefix('"').ok_or_else(invalid_path)?.bytes();
+    let mut path = Vec::new();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => {
+                let rest = &text[text.len() - bytes.len()..];
+                return Ok((String::from_utf8(path).map_err(|_| invalid_path())?, rest));
+            }
+            b'\\' => path.push(match bytes.next().ok_or_else(invalid_path)? {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => b'\r',
+                c @ (b'"' | b'\\') => c,
+                c @ b'0'..=b'3' => {
+                    let mut value = c - b'0';
+                    for _ in 0..2 {
+                        let digit = bytes
+                            .next()
+                            .filter(|c| matches!(c, b'0'..=b'7'))
+                            .ok_or_else(invalid_path)?;
+                        value = value * 8 + (digit - b'0');
+                    }
+                    value
+                }
+                _ => return Err(invalid_path()),
+            }),
+            _ => path.push(b),
+        }
+    }
+    Err(invalid_path())
+}
+
+fn patch_path(text: &str) -> io::Result<String> {
+    if text.starts_with('"') {
+        let (path, tail) = quoted_path(text)?;
+        if !tail.is_empty() {
+            return Err(invalid_path());
+        }
+        Ok(path)
+    } else {
+        Ok(text.into())
+    }
+}
+
+fn git_pair(text: &str) -> io::Result<(String, String)> {
+    let (left, right) = if text.starts_with('"') {
+        quoted_path(text)?
+    } else {
+        // Git leaves spaces unquoted. Reject ambiguous boundaries.
+        let mut splits = text.match_indices(' ').map(|(i, _)| i).filter(|i| {
+            let suffix = &text[i + 1..];
+            suffix.starts_with("b/") || suffix.starts_with('"')
+        });
+        let i = splits.next().ok_or_else(invalid_path)?;
+        if splits.next().is_some() {
+            return Err(invalid_path());
+        }
+        (text[..i].to_owned(), &text[i..])
+    };
+    Ok((
+        left,
+        patch_path(right.strip_prefix(' ').ok_or_else(invalid_path)?)?,
+    ))
+}
+
+fn hunk_size(header: &str) -> io::Result<(usize, usize)> {
+    let mut fields = header.split_whitespace();
+    let mut count = |sign: char| {
+        let range = fields
+            .next()
+            .and_then(|s| s.strip_prefix(sign))
+            .ok_or_else(invalid_path)?;
+        let (start, size) = range.split_once(',').unwrap_or((range, "1"));
+        start.parse::<usize>().map_err(|_| invalid_path())?;
+        size.parse::<usize>().map_err(|_| invalid_path())
+    };
+    let sizes = (count('-')?, count('+')?);
+    if fields.next() != Some("@@") {
+        return Err(invalid_path());
+    }
+    Ok(sizes)
+}
+
+fn check_patch_paths(dir: &Path, patch: &str, paths: &[ProtectedPathConfig]) -> io::Result<()> {
+    let root = find_git_root(dir).unwrap_or_else(|| resolve_path(".", Some(dir)));
+    let check = |raw: &str, prefix: &str| -> io::Result<()> {
+        let path = raw.strip_prefix(prefix).ok_or_else(invalid_path)?;
+        if path.is_empty()
+            || path.contains(['\0', '\\', ':'])
+            || path.starts_with('/')
+            || path
+                .split('/')
+                .any(|s| s == ".." || s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git"))
+        {
+            return Err(invalid_path());
+        }
+        let full = root.join(path);
+        let resolved = resolve_path(&full.to_string_lossy(), None);
+        if !is_path_equal_or_inside(&resolved, &root)
+            || resolved
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+            || protected(&resolved, Some(dir), paths)
+            || protected(&resolved, Some(&root), paths)
+            || protected(&resolved, None, paths)
+            || protected(&full, Some(&root), paths)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "protected patch path",
+            ));
+        }
+        Ok(())
+    };
+    let mut saw_path = false;
+    let mut hunks_allowed = false;
+    let (mut old, mut new) = (0usize, 0usize);
+    for line in patch.lines() {
+        if old > 0 || new > 0 {
+            match line.as_bytes().first() {
+                Some(b'\\') => continue,
+                Some(b'+' | b'-' | b' ') | None => (),
+                _ => return Err(invalid_path()),
+            }
+            if !line.starts_with('+') {
+                old = old.checked_sub(1).ok_or_else(invalid_path)?;
+            }
+            if !line.starts_with('-') {
+                new = new.checked_sub(1).ok_or_else(invalid_path)?;
+            }
+            continue;
+        }
+        if let Some(hunk) = line.strip_prefix("@@ ") {
+            if !hunks_allowed {
+                return Err(invalid_path());
+            }
+            (old, new) = hunk_size(hunk)?;
+            continue;
+        }
+        if line.starts_with("\\ ") {
+            continue;
+        }
+        hunks_allowed = line.starts_with("+++ ");
+        if let Some(pair) = line.strip_prefix("diff --git ") {
+            let (left, right) = git_pair(pair)?;
+            check(&left, "a/")?;
+            check(&right, "b/")?;
+            saw_path = true;
+        } else if let Some(field) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            let path = patch_path(field.split('\t').next().unwrap_or_default())?;
+            if path != "/dev/null" {
+                check(&path, if line.starts_with('-') { "a/" } else { "b/" })?;
+                saw_path = true;
+            }
+        } else if let Some(field) = [
+            "rename from ",
+            "rename to ",
+            "rename old ",
+            "rename new ",
+            "copy from ",
+            "copy to ",
+        ]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        {
+            check(&patch_path(field)?, "")?;
+            saw_path = true;
+        }
+    }
+    if !saw_path || old != 0 || new != 0 {
+        return Err(invalid_path());
+    }
+    Ok(())
 }
 
 fn apply(dir: &Path, patch: &str, check: bool) -> io::Result<()> {
@@ -162,6 +361,7 @@ pub fn execute(
     prompt: &str,
     model: &str,
     apply_patch: bool,
+    protected_paths: &[ProtectedPathConfig],
 ) -> io::Result<String> {
     let write = mode == "write";
     if write && !apply_patch {
@@ -190,7 +390,7 @@ pub fn execute(
     let data: Value = response
         .into_json()
         .map_err(|_| io::Error::other("invalid HTTP response JSON"))?;
-    response_text(&data, &engine.provider, write, dir, &key)
+    response_text(&data, &engine.provider, write, dir, &key, protected_paths)
 }
 
 fn request(
@@ -260,6 +460,7 @@ fn response_text(
     write: bool,
     dir: &Path,
     key: &str,
+    protected_paths: &[ProtectedPathConfig],
 ) -> io::Result<String> {
     let text = match provider {
         "anthropic" => parts(&data["content"]),
@@ -277,6 +478,7 @@ fn response_text(
             return Err(io::Error::other("provider response contains credential"));
         }
         let patch = extract_patch(&text)?;
+        check_patch_paths(dir, &patch, protected_paths)?;
         apply(dir, &patch, true)?;
         apply(dir, &patch, false)?;
         Ok("Patch applied".into())

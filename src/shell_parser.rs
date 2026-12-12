@@ -1,7 +1,8 @@
 use crate::{
-    classifier::classify_path,
+    classifier::{classify_path, protected},
     config::ChainHomeConfig,
     paths::{home_dir, resolve_path},
+    runner::CLIS,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -286,7 +287,7 @@ impl Lexer {
                         )
                         && self.chars[self.pos..]
                             .iter()
-                            .find(|v| !matches!(**v, ' ' | '\t'))
+                            .find(|&&v| !matches!(v, ' ' | '\t'))
                             .is_some_and(|v| !";&|)\n".contains(*v))
                     {
                         // A leading ampersand is the PowerShell call operator, not a job separator.
@@ -400,6 +401,13 @@ fn powershell_args(args: &[String]) -> (Vec<(String, &str)>, Vec<&str>) {
 
 fn powershell_write_targets<'a>(cmd: &str, args: &'a [String]) -> Option<Vec<&'a str>> {
     let (named, positional) = powershell_args(args);
+    // Shared aliases with Unix options need file_command's operand and target-directory rules.
+    if matches!(cmd, "cp" | "mv" | "rm")
+        && named.is_empty()
+        && args.iter().any(|arg| arg.starts_with('-'))
+    {
+        return None;
+    }
     let flags = |names: &[&str]| -> Vec<&'a str> {
         named
             .iter()
@@ -525,15 +533,39 @@ pub fn is_simple_cli_query(args: &[String]) -> bool {
     let a: Vec<_> = args.iter().map(String::as_str).collect();
     matches!(
         a.as_slice(),
-        ["--version" | "-v" | "-V" | "--help" | "-h"]
+        ["--version" | "-v" | "-V" | "--help" | "-h" | "models" | "whoami"]
             | ["login" | "auth", "status"]
             | ["plugin" | "plugins" | "mcp", "list"]
     )
 }
 
+fn agy_plugin_query(args: &[&str]) -> bool {
+    matches!(
+        args,
+        ["plugin", "--help" | "-h"]
+            | [
+                "plugin",
+                "validate" | "list" | "check" | "show" | "info" | "status" | "inspect",
+                ..
+            ]
+    ) && !args.iter().any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("-p" | "--print" | "--prompt" | "--mode")
+        )
+    })
+}
+
+fn control_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "{" | "}" | "!" | "then" | "do" | "else" | "elif" | "if" | "while" | "until"
+    )
+}
+
 fn unwrap_command<'a>(mut words: &'a [String], ctx: &mut Context) -> &'a [String] {
     while let Some((first, args)) = words.split_first() {
-        if first == "&" {
+        if first == "&" || control_prefix(first) {
             words = args;
             continue;
         }
@@ -602,8 +634,20 @@ fn unwrap_command<'a>(mut words: &'a [String], ctx: &mut Context) -> &'a [String
     words
 }
 
-fn test_command(cmd: &str, args: &[String]) -> bool {
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+fn skips_verification(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "--help" | "-h" | "--version" | "-V" | "--list" | "--list-tests" | "--no-run"
+        )
+    })
+}
+
+fn test_command(cmd: &str, args: &[&str]) -> bool {
+    let args = args.split(|s| *s == "--").next().unwrap_or_default();
+    if skips_verification(args) {
+        return false;
+    }
     let action = args.first().copied().unwrap_or("");
     let common = |s: &str| {
         matches!(
@@ -611,13 +655,7 @@ fn test_command(cmd: &str, args: &[String]) -> bool {
             "test" | "check" | "typecheck" | "lint" | "build" | "verify"
         )
     };
-    if args
-        .iter()
-        .any(|s| matches!(*s, "--self-test" | "--selftest"))
-    {
-        return true;
-    }
-    match cmd.to_ascii_lowercase().as_str() {
+    match cmd {
         "swift" | "bazel" => matches!(action, "test" | "build"),
         "dotnet" => action.eq_ignore_ascii_case("test") || action.eq_ignore_ascii_case("build"),
         "cargo" => matches!(action, "test" | "check" | "clippy"),
@@ -641,21 +679,26 @@ fn test_command(cmd: &str, args: &[String]) -> bool {
             .iter()
             .any(|s| matches!(*s, "test" | "check" | "verify")),
         "go" => action == "test",
-        "agy" => args.starts_with(&["plugin", "validate"]),
+        "agy" => args.starts_with(&["plugin", "validate"]) && agy_plugin_query(args),
         _ => false,
     }
 }
 
 static PY_WRITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"['"][rwaxbt+]*[wax+][rwaxbt+]*['"]|\b(?:write_text|write_bytes|shutil\.copy(?:2|file|tree)?|os\.(?:replace|rename|remove))\s*\("#).unwrap()
+    Regex::new(concat!(
+        r#"(?x)(?:\bopen\s*\(\s*(?:[rbu]*['"][^'"]*['"]|[^,;\n]+)\s*,|\.open\s*\(|\bmode\s*=)"#,
+        r#"\s*['"](?:[bt+]*[wax][bt+]*|[rbt]*\+[rbt]*)['"]"#,
+        r#"|\b(?:write_text|write_bytes|shutil\.copy\w*|os\.(?:replace|rename|remove|unlink))\s*\("#,
+    )).unwrap()
 });
 static PY_TARGET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?x)(?:\bopen\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*,\s*(?:mode\s*=\s*)?['"][waxrbt+]*[wax+][waxrbt+]*['"]"#,
         r#"|\bPath\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*\)\s*\.\s*write_(?:text|bytes)\s*\("#,
-        r#"|os\.remove\s*\(\s*[rbu]*['"]([^'"]+)['"]"#,
+        r#"|\bPath\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*\)\s*\.open\s*\(\s*(?:mode\s*=\s*)?['"][rwaxbt+]*[wax+][rwaxbt+]*['"]"#,
+        r#"|os\.(?:remove|unlink)\s*\(\s*[rbu]*['"]([^'"]+)['"]"#,
         r#"|os\.(?:replace|rename)\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*,\s*[rbu]*['"]([^'"]+)['"]"#,
-        r#"|(?:shutil\.copy(?:2|file|tree)?|os\.(?:replace|rename))\s*\([^,]+,\s*[rbu]*['"]([^'"]+)['"])"#
+        r#"|(?:shutil\.copy\w*|os\.(?:replace|rename))\s*\([^,]+,\s*[rbu]*['"]([^'"]+)['"])"#
     )).unwrap()
 });
 static PY_ARGV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sys\.argv\[(\d+)\]").unwrap());
@@ -663,8 +706,16 @@ static PY_ARGV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sys\.argv\[(\d+)
 struct Inspector<'a> {
     result: ShellCommandInspection,
     config: &'a ChainHomeConfig,
+    base: &'a Path,
+    attest: bool,
 }
 impl Inspector<'_> {
+    fn check(&mut self, kind: CheckKind, dir: PathBuf) {
+        if self.attest {
+            self.result.checks.push((kind, dir));
+        }
+    }
+
     fn write(&mut self, path: &str, ctx: &Context) {
         if path.is_empty()
             || path == "/dev/null"
@@ -672,6 +723,7 @@ impl Inspector<'_> {
         {
             return;
         }
+        self.result.checks.clear();
         let resolved = resolve_path(path, Some(&ctx.cwd));
         if !self.result.shell_write_targets.contains(&resolved) {
             self.result.shell_write_targets.push(resolved);
@@ -684,9 +736,10 @@ impl Inspector<'_> {
                 Part::Var(k) => ctx.vars.get(k).cloned().unwrap_or_else(|| format!("${k}")),
                 Part::Command(command) => {
                     if depth < 4 {
-                        let prior = self.result.checks.len();
+                        let prior = self.attest;
+                        self.attest = false;
                         self.inspect(command, &mut ctx.clone(), depth + 1);
-                        self.result.checks.truncate(prior);
+                        self.attest = prior;
                     }
                     mktemp_value(command, ctx).unwrap_or_else(|| format!("$({command})"))
                 }
@@ -717,11 +770,11 @@ impl Inspector<'_> {
         {
             match token {
                 Token::Break(_) | Token::GroupStart | Token::GroupEnd => {
-                    let prior = self.result.checks.len();
+                    let prior = self.attest;
+                    self.attest &=
+                        !conditional && last_reset.is_none_or(|boundary| start > boundary);
                     self.segment(&segment, ctx, depth);
-                    if conditional || last_reset.is_some_and(|boundary| start <= boundary) {
-                        self.result.checks.truncate(prior);
-                    }
+                    self.attest = prior;
                     if let Token::Break(op) = token {
                         conditional = op == Separator::Or;
                     }
@@ -762,6 +815,8 @@ impl Inspector<'_> {
                         if op.ends_with("<<<") {
                             bodies.push(s);
                         }
+                    } else if words.is_empty() && control_prefix(&s) {
+                        self.attest &= s != "!";
                     } else {
                         if words
                             .iter()
@@ -799,7 +854,15 @@ impl Inspector<'_> {
                 .find(|s| s.as_str() != "--")
                 .map(String::as_str)
                 .unwrap_or("~");
-            ctx.cwd = resolve_path(path, Some(&ctx.cwd));
+            let path = if path == "-" {
+                &ctx.vars["OLDPWD"]
+            } else {
+                path
+            };
+            let next = resolve_path(path, Some(&ctx.cwd));
+            ctx.vars
+                .insert("OLDPWD".into(), ctx.cwd.to_string_lossy().into_owned());
+            ctx.cwd = next;
             ctx.vars
                 .insert("PWD".into(), ctx.cwd.to_string_lossy().into_owned());
             return;
@@ -848,14 +911,219 @@ impl Inspector<'_> {
         self.command(cmd, args, &local, &bodies);
     }
 
+    fn file_command(&mut self, cmd: &str, args: &[&str], ctx: &Context) {
+        let mut paths = Vec::new();
+        let mut target = None;
+        let mut directory = None;
+        let mut args = args.iter().copied();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                paths.extend(args);
+                break;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                paths.push(arg);
+                continue;
+            }
+            if cmd == "patch" && matches!(arg, "--dry-run" | "--check") {
+                return;
+            }
+            let (key, attached) = if arg.starts_with("--") {
+                arg.split_once('=')
+                    .map_or((arg, None), |(k, v)| (k, Some(v)))
+            } else {
+                let takes_value = match cmd {
+                    "touch" => "rtdA",
+                    "cp" | "mv" => "tS",
+                    "patch" => "diopFrBDVYz",
+                    _ => "",
+                };
+                let Some(i) = arg.find(|c| takes_value.contains(c)) else {
+                    continue;
+                };
+                let suffix = &arg[i + 1..];
+                (&arg[i..=i], (!suffix.is_empty()).then_some(suffix))
+            };
+            let mut value = || attached.or_else(|| args.next());
+            match (cmd, key) {
+                ("cp" | "mv", "t" | "--target-directory") | ("patch", "o" | "--output") => {
+                    target = value()
+                }
+                ("patch", "d" | "--directory") => directory = value(),
+                ("touch", "r" | "t" | "d" | "A" | "--reference" | "--date")
+                | ("cp" | "mv", "S" | "--suffix")
+                | (
+                    "patch",
+                    "i" | "p" | "F" | "r" | "B" | "D" | "V" | "Y" | "z" | "--input" | "--strip"
+                    | "--fuzz" | "--reject-file" | "--prefix" | "--ifdef" | "--version-control"
+                    | "--basename-prefix" | "--suffix",
+                ) => {
+                    value();
+                }
+                _ => (),
+            }
+        }
+        match cmd {
+            "cp" => {
+                if let Some(dest) = target.or_else(|| paths.pop()) {
+                    self.write(dest, ctx);
+                }
+            }
+            "patch" => {
+                let mut patch_ctx = ctx.clone();
+                if let Some(dir) = directory {
+                    patch_ctx.cwd = resolve_path(dir, Some(&ctx.cwd));
+                }
+                self.write(
+                    target.or_else(|| paths.first().copied()).unwrap_or("."),
+                    &patch_ctx,
+                );
+            }
+            _ => {
+                for path in paths.into_iter().chain(target) {
+                    self.write(path, ctx);
+                }
+            }
+        }
+    }
+
+    fn git_command(&mut self, args: &[&str], ctx: &Context) {
+        let mut git_ctx = ctx.clone();
+        let mut args = args.iter();
+        let mut work_tree = None;
+        let action = loop {
+            match args.next().copied() {
+                Some("-C") => {
+                    if let Some(path) = args.next() {
+                        git_ctx.cwd = resolve_path(path, Some(&git_ctx.cwd));
+                    }
+                }
+                Some("--work-tree") => work_tree = args.next().copied(),
+                Some("-c" | "--git-dir" | "--namespace" | "--config-env") => {
+                    args.next();
+                }
+                Some(s) if s.starts_with("-C") => {
+                    git_ctx.cwd = resolve_path(&s[2..], Some(&git_ctx.cwd));
+                }
+                Some(s) if s.starts_with("--work-tree=") => {
+                    work_tree = s.strip_prefix("--work-tree=")
+                }
+                Some(s) if s.starts_with('-') => (),
+                Some(s) => break s,
+                None => return,
+            }
+        };
+        if let Some(path) = work_tree {
+            git_ctx.cwd = resolve_path(path, Some(&git_ctx.cwd));
+        }
+        let args = args.as_slice();
+        let (options, explicit_paths) = match args.iter().position(|s| *s == "--") {
+            Some(i) => (&args[..i], Some(&args[i + 1..])),
+            None => (args, None),
+        };
+        match action {
+            "diff" | "status" => {
+                self.result.has_git_diff_or_status = true;
+                self.check(CheckKind::Git, git_ctx.cwd);
+                return;
+            }
+            "apply" => {
+                if !options
+                    .iter()
+                    .any(|s| matches!(*s, "--check" | "--stat" | "--summary" | "--numstat"))
+                {
+                    self.write(".", &git_ctx);
+                }
+                return;
+            }
+            "reset" => {
+                if options.contains(&"--hard") {
+                    self.write(".", &git_ctx);
+                }
+                return;
+            }
+            "checkout" | "restore" | "clean" | "rm" | "mv" | "switch" => (),
+            _ => return,
+        }
+        let valued = match action {
+            "checkout" => "bB",
+            "restore" => "s",
+            "clean" => "e",
+            _ => "",
+        };
+        let mut paths = Vec::new();
+        let mut short = String::new();
+        let mut iter = options.iter().copied();
+        while let Some(arg) = iter.next() {
+            if arg.starts_with("--") {
+                if matches!(
+                    arg,
+                    "--source" | "--exclude" | "--orphan" | "--conflict" | "--pathspec-from-file"
+                ) {
+                    iter.next();
+                }
+            } else if let Some(flags) = arg.strip_prefix('-') {
+                for (i, flag) in flags.char_indices() {
+                    short.push(flag);
+                    if valued.contains(flag) {
+                        if i + 1 == flags.len() {
+                            iter.next();
+                        }
+                        break;
+                    }
+                }
+            } else {
+                paths.push(arg);
+            }
+        }
+        let force = short.contains('f') || options.contains(&"--force");
+        let dry_run = short.contains('n') || options.contains(&"--dry-run");
+        let staged = short.contains('S') || options.contains(&"--staged");
+        let worktree = short.contains('W') || options.contains(&"--worktree");
+        let new_branch = short.contains(['b', 'B']) || options.contains(&"--orphan");
+        let path_file = options
+            .iter()
+            .any(|s| s.starts_with("--pathspec-from-file"));
+        match action {
+            "checkout" => {
+                if force || path_file || explicit_paths.is_some() {
+                    paths.clear();
+                } else if new_branch || paths.is_empty() {
+                    return;
+                }
+            }
+            "switch" if force || options.contains(&"--discard-changes") => paths.clear(),
+            "restore" if !staged || worktree => (),
+            "clean" if force && !dry_run => (),
+            "rm" | "mv" if !dry_run => (),
+            _ => return,
+        }
+        paths.extend_from_slice(explicit_paths.unwrap_or_default());
+        if paths.is_empty() {
+            self.write(".", &git_ctx);
+        }
+        for path in paths {
+            self.write(path, &git_ctx);
+        }
+    }
+
     fn command(&mut self, cmd: &str, args: &[String], ctx: &Context, bodies: &[&str]) {
         let names: Vec<_> = args.iter().map(String::as_str).collect();
         if matches!(cmd, "echo" | "printf") {
             return;
         }
-        if test_command(cmd, args) {
+        let lowercase = cmd.to_ascii_lowercase();
+        if test_command(&lowercase, &names) {
             self.result.has_test_command = true;
-            self.result.checks.push((CheckKind::Test, ctx.cwd.clone()));
+            // A test runner can receive its own query flags after the CLI separator.
+            if !skips_verification(&names) {
+                self.check(CheckKind::Test, ctx.cwd.clone());
+            }
+        } else if cmd == "run-worker.sh"
+            && matches!(names.as_slice(), ["--self-test" | "--selftest"])
+        {
+            // The wrapper diagnostic is visible to callers but cannot certify the project.
+            self.result.has_test_command = true;
         }
         let guard = matches!(cmd, "chain-home" | "chain-home-guard" | "orch-guard");
         let orca = cmd == "orca" && names.starts_with(&["orchestration", "worker-start"]);
@@ -882,13 +1150,22 @@ impl Inspector<'_> {
                 .or_else(|| positional.map(|p| p[1].as_str()))
                 .unwrap_or("readonly")
                 .to_owned();
+            if mode != "readonly" {
+                self.result.checks.clear();
+            }
             self.result.detected_worker_mode = Some(mode.clone());
             self.result.detected_worker_workdir = Some(workdir.clone());
             self.result
                 .detected_worker_calls
                 .push(WorkerCallHint { mode, workdir });
         }
-        if guard && names.first() == Some(&"static-audit") && !query {
+        if guard
+            && names.first() == Some(&"static-audit")
+            && !query
+            && !names.iter().any(|arg| {
+                arg.starts_with("--allow-") || matches!(*arg, "--cached" | "--help" | "-h")
+            })
+        {
             self.result.has_static_audit_command = true;
             let mut options = names[1..].iter().copied();
             let mut path = ".";
@@ -908,74 +1185,88 @@ impl Inspector<'_> {
                     _ => (),
                 }
             }
-            self.result
-                .checks
-                .push((CheckKind::Static, resolve_path(path, Some(&ctx.cwd))));
+            self.check(CheckKind::Static, resolve_path(path, Some(&ctx.cwd)));
         }
-        if cmd.eq_ignore_ascii_case("codex") || cmd.eq_ignore_ascii_case("claude") {
+        if CLIS.contains(&lowercase.as_str()) {
             let target = resolve_path(
                 argument(args, &["-C", "--cd", "--cwd", "--workdir"]).unwrap_or("."),
                 Some(&ctx.cwd),
             );
             let classification = classify_path(&target.to_string_lossy(), None, self.config, false);
-            let blocked = !is_simple_cli_query(args)
-                && (classification.enforced || classification.worker_blocked_protected_path);
+            let query = is_simple_cli_query(args) || lowercase == "agy" && agy_plugin_query(&names);
+            let blocked = !query
+                && (classification.enforced
+                    || classification.worker_blocked_protected_path
+                    || [
+                        Some(self.base),
+                        classification.repo_root.as_deref(),
+                        Some(&ctx.cwd),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|root| protected(&target, Some(root), &self.config.protected_paths)));
             if blocked || !self.result.raw_worker_blocked {
-                self.result.raw_worker_engine = Some(cmd.to_ascii_lowercase());
+                self.result.raw_worker_engine = Some(lowercase);
                 self.result.raw_worker_target_dir = Some(target);
             }
             self.result.raw_worker_blocked |= blocked;
+            return;
         }
-        if let Some(targets) = powershell_write_targets(&cmd.to_ascii_lowercase(), args) {
+        let cmd = lowercase.as_str();
+        if let Some(targets) = powershell_write_targets(cmd, args) {
             for target in targets {
                 self.write(target, ctx);
             }
+            return;
         }
         match cmd {
-            "tee" => {
-                for file in args.iter().filter(|s| !s.starts_with('-')) {
-                    self.write(file, ctx);
+            "tee" | "touch" | "cp" | "mv" | "rm" | "unlink" | "patch" => {
+                self.file_command(cmd, &names, ctx)
+            }
+            "dd" => {
+                for path in names.iter().filter_map(|s| s.strip_prefix("of=")) {
+                    self.write(path, ctx);
                 }
             }
-            "git" => {
-                let mut git_ctx = ctx.clone();
-                let mut i = 0;
-                while i < args.len() && args[i].starts_with('-') {
-                    let key = &args[i];
-                    i += 1;
-                    if matches!(key.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
-                        if key == "-C" {
-                            if let Some(p) = args.get(i) {
-                                git_ctx.cwd = resolve_path(p, Some(&git_ctx.cwd));
-                            }
-                        }
-                        i = (i + 1).min(args.len());
-                    }
-                }
-                let action = args.get(i).map(String::as_str);
-                if matches!(action, Some("diff" | "status")) {
-                    self.result.has_git_diff_or_status = true;
-                    self.result
-                        .checks
-                        .push((CheckKind::Git, git_ctx.cwd.clone()));
-                }
-                if action == Some("apply")
-                    && !args[i + 1..].iter().any(|s| {
-                        matches!(s.as_str(), "--check" | "--stat" | "--summary" | "--numstat")
-                    })
-                {
-                    self.write(".", &git_ctx);
-                }
-            }
+            "git" => self.git_command(&names, ctx),
             "sed" | "perl" => {
                 let mut inplace = false;
                 let mut expression = false;
+                let mut options = true;
                 let mut files = vec![];
                 let mut i = 0;
                 while i < args.len() {
                     let a = &args[i];
                     i += 1;
-                    if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i') {
+                    if !options || !a.starts_with('-') {
+                        if expression {
+                            files.push(a);
+                        } else {
+                            expression = true;
+                        }
+                        continue;
+                    }
+                    if a == "--" {
+                        options = false;
+                        continue;
+                    }
+                    if matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file")
+                        || cmd == "perl" && !a.starts_with("--") && a.ends_with('e')
+                    {
+                        expression = true;
+                        i += 1;
+                    } else if a.starts_with("-e")
+                        || a.starts_with("-f")
+                        || a.starts_with("--expression=")
+                        || a.starts_with("--file=")
+                    {
+                        expression = true;
+                        continue;
+                    }
+                    if a == "--in-place"
+                        || a.starts_with("--in-place=")
+                        || !a.starts_with("--") && a[1..].contains('i')
+                    {
                         inplace = true;
                         if cmd == "sed"
                             && a == "-i"
@@ -984,21 +1275,6 @@ impl Inspector<'_> {
                                 .is_some_and(|s| s.is_empty() || s.starts_with('.'))
                         {
                             i += 1;
-                        }
-                    }
-                    if a == "-e"
-                        || a == "-f"
-                        || (cmd == "perl" && a.starts_with('-') && a.ends_with('e'))
-                    {
-                        expression = true;
-                        i = (i + 1).min(args.len());
-                    } else if a.starts_with("-e") || a.starts_with("-f") {
-                        expression = true;
-                    } else if !a.starts_with('-') {
-                        if expression {
-                            files.push(a);
-                        } else {
-                            expression = true;
                         }
                     }
                 }
@@ -1065,10 +1341,13 @@ pub fn inspect_shell_command(
                 .into_owned(),
         ),
         ("PWD".into(), cwd.to_string_lossy().into_owned()),
+        ("OLDPWD".into(), cwd.to_string_lossy().into_owned()),
     ]);
     let mut inspector = Inspector {
         result: Default::default(),
         config,
+        base,
+        attest: true,
     };
     inspector.inspect(script, &mut Context { cwd, vars }, 0);
     inspector.result
@@ -1235,6 +1514,9 @@ mod tests {
             ("Copy-Item src.txt dst.txt", vec!["dst.txt"]),
             ("cpi -Path src.txt dst.txt", vec!["dst.txt"]),
             ("cp src.txt -Destination dst.txt", vec!["dst.txt"]),
+            ("cp -Destination:dst.txt -Path src.txt", vec!["dst.txt"]),
+            ("mv -Path:a.txt -Destination:b.txt", vec!["a.txt", "b.txt"]),
+            ("rm -LiteralPath:a.txt -Force", vec!["a.txt"]),
             ("Copy-Item -Path src.txt", vec!["."]),
             ("Copy-Item src.txt", vec!["."]),
             ("Move-Item old.txt new.txt", vec!["old.txt", "new.txt"]),
@@ -1316,6 +1598,339 @@ mod tests {
             let r = inspect(script, &tmp.0);
             assert!(r.has_test_command, "{script}");
             assert!(r.checks.is_empty(), "{script}");
+        }
+    }
+
+    #[test]
+    fn raw_cli_detection_covers_all_engines_and_compound_prefixes() {
+        let tmp = TempDir::new();
+        for engine in CLIS {
+            for query in [
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+                "models",
+                "auth status",
+                "whoami",
+            ] {
+                let r = inspect(&format!("{engine} {query}"), &tmp.0);
+                assert_eq!(r.raw_worker_engine.as_deref(), Some(engine));
+                assert!(!r.raw_worker_blocked, "{engine} {query}");
+            }
+            for script in [
+                format!("{{ {engine} exec x; }}"),
+                format!("if true; then {engine} exec x; fi"),
+                format!("if false; then true; elif {engine} -p x; then true; fi"),
+                format!("if false; then true; else ! time {engine} --prompt task; fi"),
+                format!("while true; do {engine} task; done"),
+                format!("for f in a b; do {engine} -p task; done"),
+                format!("case x in x) {engine} -p task ;; esac"),
+                format!("(cd sub && {engine} -p task)"),
+                format!(
+                    "pwsh -Command \"& {}.EXE -p task\"",
+                    engine.to_ascii_uppercase()
+                ),
+                format!("{engine} --help task"),
+            ] {
+                assert!(inspect(&script, &tmp.0).raw_worker_blocked, "{script}");
+            }
+        }
+        for script in [
+            "agy plugin validate",
+            "agy plugin validate .",
+            "agy plugin list",
+            "agy plugin info name",
+            "pwsh -Command \"& AGY.EXE plugin validate .\"",
+        ] {
+            assert!(!inspect(script, &tmp.0).raw_worker_blocked, "{script}");
+        }
+        for script in [
+            "agy --print prompt",
+            "agy plugin install name",
+            "agy plugin validate --prompt task",
+            "gemini -p x",
+        ] {
+            assert!(inspect(script, &tmp.0).raw_worker_blocked, "{script}");
+        }
+        let mut cfg = ChainHomeConfig {
+            exempt_paths: vec![],
+            ..Default::default()
+        };
+        cfg.protected_paths
+            .push(crate::config::ProtectedPathConfig {
+                path: "private".into(),
+                allow_exceptions: vec!["public".into()],
+            });
+        tmp.git(&["init", "-q"]);
+        for engine in CLIS {
+            let run =
+                |dir| inspect_shell_command(&format!("cd {dir} && {engine} -p x"), &tmp.0, &cfg);
+            assert!(run("private").raw_worker_blocked);
+            assert!(!run("private/public").raw_worker_blocked);
+        }
+    }
+
+    #[test]
+    fn compound_writes_and_directory_history_respect_subshell_scope() {
+        let tmp = TempDir::new();
+        let r = inspect(
+            r#"{ echo x > f; }; for f in *; do sed -i "" s/a/b/ "$f"; done"#,
+            &tmp.0,
+        );
+        assert_eq!(
+            r.shell_write_targets,
+            ["f", "$f"].map(|p| resolve_path(p, Some(&tmp.0)))
+        );
+        let script = r#"echo 1 > "$OLDPWD/before"; (cd /tmp && echo x > "$OLDPWD/src/a"); { cd sub && touch "$OLDPWD/b"; }; cd next && touch "$OLDPWD/c"; cd - && touch d"#;
+        assert_eq!(
+            inspect(script, &tmp.0).shell_write_targets,
+            ["before", "src/a", "b", "sub/c", "sub/d"].map(|p| resolve_path(p, Some(&tmp.0)))
+        );
+        let group = r#"{ ROOT="$PWD"; cd /tmp && touch "$ROOT/file"; }"#;
+        assert_eq!(
+            inspect(group, &tmp.0).shell_write_targets,
+            [resolve_path("file", Some(&tmp.0))]
+        );
+    }
+
+    #[test]
+    fn file_commands_only_mark_written_operands() {
+        let tmp = TempDir::new();
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "touch .no-chain-home .no-legacy-orchestrate src/a",
+                &[".no-chain-home", ".no-legacy-orchestrate", "src/a"],
+            ),
+            (
+                "touch --reference from -r file -t 01230000 -d yesterday -- -file",
+                &["-file"],
+            ),
+            ("touch -arref --date=now --reference=other out", &["out"]),
+            ("cp -a from dest", &["dest"]),
+            ("cp -rt target src/a src/b", &["target"]),
+            ("cp --target-directory=target a b", &["target"]),
+            ("mv --target-directory dest a b", &["a", "b", "dest"]),
+            ("mv -tother a b", &["a", "b", "other"]),
+            ("mv -f old new", &["old", "new"]),
+            ("rm -rf a b -- -c; unlink d", &["a", "b", "-c", "d"]),
+            ("dd if=input of='output file' bs=4", &["output file"]),
+            ("dd if=input of=/dev/null", &[]),
+            ("patch -p 1 -i update.patch", &["."]),
+            ("patch -i changes.diff -d sub -o result", &["sub/result"]),
+            ("patch --directory=sub --input=update.patch", &["sub"]),
+            ("patch src/file changes.patch", &["src/file"]),
+            ("patch --dry-run -i diff", &[]),
+            (
+                "sed --in-place=.old --expression 's/x/y/' -- -a b",
+                &["-a", "b"],
+            ),
+            ("perl --in-place -pe 's/a/b/' file", &["file"]),
+            (
+                "sed --in-place 's/a/b/' f; perl --in-place=.bak -pe 's/c/d/' g",
+                &["f", "g"],
+            ),
+        ];
+        for &(script, paths) in cases {
+            assert_eq!(
+                inspect(script, &tmp.0).shell_write_targets,
+                paths
+                    .iter()
+                    .map(|p| resolve_path(p, Some(&tmp.0)))
+                    .collect::<Vec<_>>(),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_mutations_follow_the_worktree_and_explicit_paths() {
+        let tmp = TempDir::new();
+        for (cmd, dest) in [
+            ("checkout HEAD -- src/a", "src/a"),
+            ("checkout -- src/a", "src/a"),
+            ("checkout src/a", "src/a"),
+            ("checkout -f", "."),
+            ("switch --discard-changes branch", "."),
+            ("restore -s HEAD -- src/a", "src/a"),
+            ("restore -sSOURCE src/a", "src/a"),
+            ("restore --staged --worktree src/a", "src/a"),
+            ("restore -SW src/a", "src/a"),
+            ("reset --hard HEAD", "."),
+            ("clean -fdx", "."),
+            ("clean -f -eignored dir", "dir"),
+            ("clean --force -- src", "src"),
+            ("rm -r -- dir", "dir"),
+        ] {
+            assert_eq!(
+                inspect(&format!("git -C sub {cmd}"), &tmp.0).shell_write_targets,
+                [resolve_path(&format!("sub/{dest}"), Some(&tmp.0))],
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            inspect("git --work-tree=sub mv old new", &tmp.0).shell_write_targets,
+            ["sub/old", "sub/new"].map(|p| resolve_path(p, Some(&tmp.0)))
+        );
+        for cmd in [
+            "checkout -b newbranch",
+            "checkout -bfeature",
+            "checkout -b newbranch main",
+            "switch topic",
+            "branch",
+            "restore --staged -- f",
+            "restore -S f",
+            "reset --soft HEAD",
+            "clean -nfd",
+            "clean -n",
+            "rm --dry-run src/a",
+        ] {
+            assert!(
+                inspect(&format!("git {cmd}"), &tmp.0)
+                    .shell_write_targets
+                    .is_empty(),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_checks_after_the_last_mutation_count() {
+        let tmp = TempDir::new();
+        let checks = "git status && cargo test && chain-home static-audit";
+        for cmd in [
+            "chain-home run --mode write . p",
+            "chain-home run codex write . prompt",
+            "orca orchestration worker-start --mode write",
+            "run-worker.sh --mode write",
+            "echo ok > f",
+            "touch f",
+            "git reset --hard",
+            "echo $(touch f && cargo test)",
+            "pwsh -Command \"& Set-Content -Path f -Value x\"",
+            "PowerShell.EXE -c cp -Path src -Destination dst",
+        ] {
+            let script = format!("{checks} && {cmd}");
+            assert!(inspect(&script, &tmp.0).checks.is_empty(), "{script}");
+        }
+        assert!(inspect(&format!("touch f && {checks} && touch f"), &tmp.0)
+            .checks
+            .is_empty());
+        let r = inspect(&format!("{checks} && touch f && ./check"), &tmp.0);
+        assert!(matches!(r.checks.as_slice(), [(CheckKind::Test, _)]));
+        let r = inspect(
+            r#"dotnet test && pwsh -c "Set-Content f x && & .\check.ps1""#,
+            &tmp.0,
+        );
+        assert!(matches!(r.checks.as_slice(), [(CheckKind::Test, _)]));
+        assert_eq!(r.shell_write_targets, [resolve_path("f", Some(&tmp.0))]);
+        for cmd in [
+            "chain-home run --mode readonly",
+            "chain-home run --mode write --help",
+        ] {
+            assert_eq!(
+                inspect(&format!("{checks} && {cmd}"), &tmp.0).checks.len(),
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn help_and_partial_checks_cannot_attest_to_a_full_verification() {
+        let tmp = TempDir::new();
+        for cmd in [
+            "true --self-test",
+            "true --selftest",
+            "chain-home --self-test",
+            "chain-home --selftest",
+            "! cargo test",
+        ] {
+            assert!(inspect(cmd, &tmp.0).checks.is_empty(), "{cmd}");
+        }
+        for cmd in [
+            "cargo test",
+            "pytest",
+            "npm test",
+            "swift test",
+            "python3 -m pytest",
+            "./check",
+            "check",
+            "verify.sh",
+            "agy plugin validate",
+            "dotnet build",
+            "dotnet test",
+            r"& .\verify.ps1",
+        ] {
+            assert!(
+                matches!(
+                    inspect(cmd, &tmp.0).checks.as_slice(),
+                    [(CheckKind::Test, _)]
+                ),
+                "{cmd}"
+            );
+            for flag in ["--help", "-h", "--version", "-V", "--list", "--no-run"] {
+                let script = format!("{cmd} {flag}");
+                let r = inspect(&script, &tmp.0);
+                assert!(!r.has_test_command && r.checks.is_empty(), "{script}");
+            }
+        }
+        assert!(inspect("cargo test -- --list", &tmp.0).has_test_command);
+        for cmd in [
+            "cargo test -- --list",
+            "dotnet test --list-tests",
+            "pwsh -c \"dotnet test --list-tests\"",
+        ] {
+            assert!(inspect(cmd, &tmp.0).checks.is_empty(), "{cmd}");
+        }
+        for flag in [
+            "--allow-new-md",
+            "--allow-style",
+            "--allow-forbidden-style",
+            "--allow-workaround",
+            "--allow-workaround-comment",
+            "--allow-test-weakening",
+            "--allow-branding",
+            "--allow-branding-injection",
+            "--cached",
+            "--help",
+            "-h",
+        ] {
+            let script = format!("chain-home static-audit . {flag}");
+            let r = inspect(&script, &tmp.0);
+            assert!(
+                !r.has_static_audit_command && r.checks.is_empty(),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_mode_like_strings_only_count_in_write_calls() {
+        let tmp = TempDir::new();
+        for code in [
+            "print('bar')",
+            "print('raw')",
+            "print('w')",
+            "open('bar')",
+            "io.open('bar')",
+            "open('raw', 'rb')",
+        ] {
+            let script = format!("python3 -c \"{code}\"");
+            assert!(
+                inspect(&script, &tmp.0).shell_write_targets.is_empty(),
+                "{script}"
+            );
+        }
+        let script = r#"python3 -c "open('a', mode='r+'); os.unlink('b'); Path('c').open('wb'); shutil.copymode('c','d')""#;
+        assert_eq!(
+            inspect(script, &tmp.0).shell_write_targets,
+            ["a", "b", "c", "d"].map(|p| resolve_path(p, Some(&tmp.0)))
+        );
+        for code in ["open(name, 'w')", "p.open('a')", "open(name, mode='rb+')"] {
+            assert_eq!(
+                inspect(&format!("python3 -c \"{code}\""), &tmp.0).shell_write_targets,
+                [resolve_path(".", Some(&tmp.0))]
+            );
         }
     }
 

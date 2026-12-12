@@ -100,6 +100,10 @@ impl Default for AutoMergeConfig {
             max_files: 5,
             max_lines: 200,
             high_risk_paths: strings(&[
+                ".chain-home.toml",
+                ".chain-home",
+                ".no-chain-home",
+                "-orchestrate",
                 ".env",
                 "sendguard",
                 "sender",
@@ -176,7 +180,7 @@ pub struct EngineConfig {
     #[serde(default)]
     pub api_key_cmd: Vec<String>,
     #[serde(default)]
-    pub leaf_token: bool,
+    pub leaf_token: Option<bool>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -230,7 +234,6 @@ fn plugin_layout(dir: &Path) -> bool {
     ["plugin.json", "hooks.json", "projects.json"]
         .iter()
         .any(|f| dir.join(f).is_file())
-        || dir.join("state").is_dir()
 }
 
 fn installed_root(exe: &Path) -> Option<PathBuf> {
@@ -247,7 +250,7 @@ pub fn plugin_root_path() -> PathBuf {
     env_path("CHAIN_HOME_PLUGIN_ROOT")
         .or_else(|| env_path("PLUGIN_ROOT"))
         .or_else(|| env::current_exe().ok().and_then(|p| installed_root(&p)))
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| home_dir()))
+        .unwrap_or_else(config_dir_path)
 }
 
 pub fn config_dir_path() -> PathBuf {
@@ -393,30 +396,152 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
     }
 }
 
+// Repository settings are untrusted. Omitted fields must leave the user policy intact.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RepoLayer {
+    protected_paths: Vec<ProtectedPathConfig>,
+    auto_detect: RepoAutoDetect,
+    static_audit: RepoStaticAudit,
+    automerge: RepoAutoMerge,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RepoAutoDetect {
+    enabled: bool,
+    min_git_tracked_files: Option<usize>,
+    marker_files: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RepoStaticAudit {
+    new_md: bool,
+    forbidden_style: bool,
+    workaround_comment: bool,
+    test_weakening: bool,
+    branding_injection: bool,
+    custom_rules: Vec<CustomAuditRule>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RepoAutoMerge {
+    max_files: Option<usize>,
+    max_lines: Option<usize>,
+    extra_high_risk_paths: Vec<String>,
+    extra_high_risk_symbols: Vec<String>,
+}
+
+fn extend_unique(dst: &mut Vec<String>, src: Vec<String>) {
+    for value in src {
+        if !dst.contains(&value) {
+            dst.push(value);
+        }
+    }
+}
+
+fn merge_repo(cfg: &mut ChainHomeConfig, path: &Path, data: &str) -> io::Result<()> {
+    let layer: RepoLayer = parse_toml(path, data)?;
+    for entry in layer.protected_paths {
+        if let Some(global) = cfg
+            .protected_paths
+            .iter_mut()
+            .find(|p| p.path == entry.path)
+        {
+            // An existing rule may only lose exceptions.
+            if entry
+                .allow_exceptions
+                .iter()
+                .all(|e| global.allow_exceptions.contains(e))
+            {
+                global
+                    .allow_exceptions
+                    .retain(|e| entry.allow_exceptions.contains(e));
+            }
+        } else {
+            cfg.protected_paths.push(entry);
+        }
+    }
+    let auto = &mut cfg.auto_detect;
+    auto.enabled |= layer.auto_detect.enabled;
+    if let Some(min) = layer.auto_detect.min_git_tracked_files {
+        auto.min_git_tracked_files = auto.min_git_tracked_files.min(min.max(1));
+    }
+    extend_unique(&mut auto.marker_files, layer.auto_detect.marker_files);
+
+    let audit = &mut cfg.static_audit;
+    let src = layer.static_audit;
+    audit.new_md |= src.new_md;
+    audit.forbidden_style |= src.forbidden_style;
+    audit.workaround_comment |= src.workaround_comment;
+    audit.test_weakening |= src.test_weakening;
+    audit.branding_injection |= src.branding_injection;
+    for rule in src.custom_rules {
+        if let Some(old) = audit.custom_rules.iter_mut().find(|r| r.id == rule.id) {
+            // Removing a path restriction provably broadens an unchanged pattern.
+            if old.pattern == rule.pattern && rule.path_pattern.is_none() {
+                old.path_pattern = None;
+            }
+        } else {
+            audit.custom_rules.push(rule);
+        }
+    }
+
+    let limits = &mut cfg.automerge;
+    let src = layer.automerge;
+    if let Some(max) = src.max_files {
+        limits.max_files = limits.max_files.min(max);
+    }
+    if let Some(max) = src.max_lines {
+        limits.max_lines = limits.max_lines.min(max);
+    }
+    extend_unique(&mut limits.extra_high_risk_paths, src.extra_high_risk_paths);
+    extend_unique(
+        &mut limits.extra_high_risk_symbols,
+        src.extra_high_risk_symbols,
+    );
+    Ok(())
+}
+
+fn read_layer(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, data: &str) -> io::Result<T> {
+    toml::from_str(data).map_err(|err| {
+        let line = err.span().map_or(1, |span| {
+            1 + data.as_bytes()[..span.start]
+                .iter()
+                .filter(|b| b == &&b'\n')
+                .count()
+        });
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: invalid TOML at line {line}", path.display()),
+        )
+    })
+}
+
 pub(crate) fn load_from(
     plugin: &Path,
     dir: &Path,
     repo: Option<&Path>,
 ) -> io::Result<ChainHomeConfig> {
-    let mut settings = serde_json::to_value(ChainHomeConfig::default())?;
-    apply_layers(
-        &mut settings,
-        vec![
-            (plugin.join("projects.json"), false),
-            (dir.join("config.toml"), false),
-            (dir.join("local.toml"), true),
-        ],
-    )?;
-    let global_protected =
-        serde_json::from_value::<ChainHomeConfig>(settings.clone())?.protected_paths;
+    let mut cfg = load_layers(vec![
+        (plugin.join("projects.json"), false),
+        (dir.join("config.toml"), false),
+        (dir.join("local.toml"), true),
+    ])?;
     if let Some(repo) = repo {
-        apply_layers(&mut settings, vec![(repo.join(".chain-home.toml"), false)])?;
-    }
-    let mut cfg: ChainHomeConfig = serde_json::from_value(settings)?;
-    // 저장소 설정은 전역 보호 경로를 지우거나 약화할 수 없다
-    for entry in global_protected {
-        if !cfg.protected_paths.contains(&entry) {
-            cfg.protected_paths.push(entry);
+        let path = repo.join(".chain-home.toml");
+        if let Some(data) = read_layer(&path)? {
+            merge_repo(&mut cfg, &path, &data)?;
         }
     }
     Ok(cfg)
@@ -433,16 +558,9 @@ pub(crate) fn load_engine_config() -> io::Result<BTreeMap<String, EngineConfig>>
 
 fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     let mut settings = serde_json::to_value(ChainHomeConfig::default())?;
-    apply_layers(&mut settings, files)?;
-    Ok(serde_json::from_value(settings)?)
-}
-
-fn apply_layers(settings: &mut Value, files: Vec<(PathBuf, bool)>) -> io::Result<()> {
     for (path, extend) in files {
-        let data = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        let Some(data) = read_layer(&path)? else {
+            continue;
         };
         let invalid = |msg: String| {
             io::Error::new(
@@ -453,29 +571,37 @@ fn apply_layers(settings: &mut Value, files: Vec<(PathBuf, bool)>) -> io::Result
         let layer = if path.extension().is_some_and(|x| x == "json") {
             legacy(serde_json::from_str(&data).map_err(|e| invalid(e.to_string()))?)
         } else {
-            serde_json::to_value(toml::from_str::<toml::Value>(&data).map_err(|err| {
-                let line = err
-                    .span()
-                    .map(|span| {
-                        1 + data.as_bytes()[..span.start]
-                            .iter()
-                            .filter(|b| b == &&b'\n')
-                            .count()
-                    })
-                    .unwrap_or(1)
-                    .max(1);
-                invalid(format!("invalid TOML at line {line}"))
-            })?)?
+            serde_json::to_value(parse_toml::<toml::Value>(&path, &data)?)?
         };
-        merge(settings, layer, extend);
+        merge(&mut settings, layer, extend);
         serde_json::from_value::<ChainHomeConfig>(settings.clone())
             .map_err(|_| invalid("invalid configuration field".into()))?;
     }
-    Ok(())
+    Ok(serde_json::from_value(settings)?)
 }
 
 pub fn load_config(repo: Option<&Path>) -> io::Result<ChainHomeConfig> {
     load_from(&plugin_root_path(), &config_dir_path(), repo)
+}
+
+pub fn load_global_config() -> io::Result<ChainHomeConfig> {
+    load_config(None)
+}
+
+/// Pass an empty string for a missing snapshot file. None reads the working tree.
+pub fn load_config_with_repo_toml(
+    repo: Option<&Path>,
+    repo_toml: Option<&str>,
+) -> io::Result<ChainHomeConfig> {
+    let Some(data) = repo_toml else {
+        return load_config(repo);
+    };
+    let mut cfg = load_global_config()?;
+    let path = repo
+        .unwrap_or_else(|| Path::new(""))
+        .join(".chain-home.toml");
+    merge_repo(&mut cfg, &path, data)?;
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -492,7 +618,15 @@ mod tests {
         assert!(cfg.static_audit.allowed_new_md_prefixes.is_empty());
         assert_eq!(cfg.engines["actor"].api_key_cmd, ["cmd", "new"]);
         assert_eq!(cfg.engines["actor"].max_tokens, Some(42));
-        assert!(cfg.engines["actor"].leaf_token);
+        assert_eq!(cfg.engines["actor"].leaf_token, Some(true));
+        fs::write(
+            dir.0.join("local.toml"),
+            "[engines.actor]\nleaf_token=false",
+        )
+        .unwrap();
+        let cfg = load_from(&dir.0, &dir.0, None).unwrap();
+        assert_eq!(cfg.engines["actor"].leaf_token, Some(false));
+        assert_eq!(EngineConfig::default().leaf_token, None);
     }
 
     #[test]
@@ -507,7 +641,7 @@ mod tests {
         fs::write(tmp.0.join("local.toml"), "[registered_projects.sample]\npaths=['/two']\n[auto_detect]\nmin_git_tracked_files = 9").unwrap();
         fs::write(
             tmp.0.join(".chain-home.toml"),
-            "[auto_detect]\nmin_git_tracked_files = 4",
+            "[auto_detect]\nmin_git_tracked_files = 4\n[registered_projects.sample]\npaths=['/three']",
         )
         .unwrap();
         let cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
@@ -519,6 +653,170 @@ mod tests {
         assert_eq!(cfg.workspaces_roots, ["/trees"]);
         assert!(!cfg.static_audit.new_md);
         assert!(cfg.static_audit.test_weakening);
+    }
+
+    #[test]
+    fn repo_cannot_relax_or_replace_user_policy() {
+        let tmp = TempDir::new();
+        fs::write(
+            tmp.0.join("config.toml"),
+            r#"
+exempt_paths = ["sandbox"]
+workspaces_roots = ["trees"]
+protected_paths = [{path = "private", allow_exceptions = ["shared"]}]
+stop_gate_max_retry = 2
+[registered_projects.app]
+paths = ["src"]
+[bot_home_projects]
+bot = "app"
+[engines.actor]
+command = "tool"
+leaf_token = true
+[static_audit]
+custom_rules = [{id = "local", pattern = "checked", message = "denied"}]
+[automerge]
+extra_high_risk_paths = ["sensitive"]
+extra_high_risk_symbols = ["critical"]
+"#,
+        )
+        .unwrap();
+        let global = load_from(&tmp.0, &tmp.0, None).unwrap();
+        fs::write(tmp.0.join(".chain-home.toml"), r#"
+exempt_paths = ["."]
+workspaces_roots = []
+protected_paths = [{path = "private", allow_exceptions = ["."]}]
+stop_gate_max_retry = 500
+[registered_projects.app]
+paths = []
+[bot_home_projects]
+bot = "different"
+[engines.actor]
+command = "other"
+leaf_token = false
+[engines.injected]
+command = "other"
+[auto_detect]
+enabled = false
+min_git_tracked_files = 10000
+marker_files = []
+opt_out_marker_files = ["Cargo.toml"]
+[static_audit]
+new_md = false
+allowed_new_md_prefixes = ["docs/"]
+forbidden_style = false
+workaround_comment = false
+test_weakening = false
+branding_injection = false
+custom_rules = [{id = "local", pattern = "weaker"}, {id = "local", pattern = "checked", path_pattern = "one"}]
+[automerge]
+max_files = 10000
+max_lines = 10000
+high_risk_paths = []
+high_risk_symbols = []
+extra_high_risk_paths = []
+extra_high_risk_symbols = []
+"#).unwrap();
+        let merged = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+        assert_eq!(
+            serde_json::to_value(merged).unwrap(),
+            serde_json::to_value(global).unwrap()
+        );
+    }
+
+    #[test]
+    fn repo_can_only_add_checks_or_tighten_limits() {
+        let tmp = TempDir::new();
+        fs::write(
+            tmp.0.join("local.toml"),
+            r#"
+[auto_detect]
+enabled = false
+marker_files = ["user"]
+[static_audit]
+new_md = false
+forbidden_style = false
+workaround_comment = false
+test_weakening = false
+branding_injection = false
+custom_rules = [{id = "local", pattern = "check", path_pattern = "src", message = "detail"}]
+[automerge]
+extra_high_risk_paths = ["user"]
+extra_high_risk_symbols = ["old"]
+"#,
+        )
+        .unwrap();
+        let path = tmp.0.join(".chain-home.toml");
+        fs::write(
+            &path,
+            r#"
+[auto_detect]
+enabled = true
+min_git_tracked_files = 0
+marker_files = ["repo", "user", "repo"]
+[static_audit]
+new_md = true
+forbidden_style = true
+workaround_comment = true
+test_weakening = true
+branding_injection = true
+custom_rules = [{id = "local", pattern = "check"}, {id = "new", pattern = "more"}]
+[automerge]
+max_files = 2
+max_lines = 0
+extra_high_risk_paths = ["user", "repo", "repo"]
+extra_high_risk_symbols = ["new", "new", "old"]
+"#,
+        )
+        .unwrap();
+        let mut cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+        assert!(cfg.auto_detect.enabled);
+        assert_eq!(cfg.auto_detect.min_git_tracked_files, 1);
+        assert_eq!(
+            cfg.auto_detect.marker_files,
+            [".chain-home", "user", "repo"]
+        );
+        let audit = &cfg.static_audit;
+        assert!(audit.new_md && audit.forbidden_style && audit.workaround_comment);
+        assert!(audit.test_weakening && audit.branding_injection);
+        assert_eq!(audit.custom_rules.len(), 2);
+        assert_eq!(audit.custom_rules[0].id, "local");
+        assert_eq!(audit.custom_rules[0].message, "detail");
+        assert_eq!(audit.custom_rules[0].path_pattern, None);
+        assert_eq!(audit.custom_rules[1].pattern, "more");
+        assert_eq!(cfg.automerge.max_files, 2);
+        assert_eq!(cfg.automerge.max_lines, 0);
+        assert_eq!(cfg.automerge.extra_high_risk_paths, ["user", "repo"]);
+        assert_eq!(cfg.automerge.extra_high_risk_symbols, ["old", "new"]);
+        cfg.auto_detect.min_git_tracked_files = 0;
+        let before = serde_json::to_value(&cfg).unwrap();
+        merge_repo(
+            &mut cfg,
+            &path,
+            "[auto_detect]\nmin_git_tracked_files=10\n[static_audit]\ncustom_rules=[]",
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), before);
+        assert!(merge_repo(&mut cfg, &path, "[automerge]\nmax_lines=-1")
+            .unwrap_err()
+            .to_string()
+            .contains(".chain-home.toml"));
+    }
+
+    #[test]
+    fn guard_configuration_and_markers_require_review() {
+        let paths = AutoMergeConfig::default().high_risk_paths;
+        for file in [
+            ".chain-home.toml",
+            ".chain-home",
+            ".no-chain-home",
+            ".legacy-orchestrate",
+            ".no-legacy-orchestrate",
+        ] {
+            assert!(
+                paths.iter().any(|p| !p.is_empty() && file.contains(p)),
+                "{file}"
+            );
+        }
     }
 
     #[test]
@@ -591,16 +889,19 @@ args = ["read","more"]
             (
                 "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one','two','three']\n[[protected_paths]]\npath = 'extra'\n",
                 vec![
-                    ProtectedPathConfig {
-                        path: "area".into(),
-                        allow_exceptions: strings(&["one", "two", "three"]),
-                    },
+                    global.clone(),
                     ProtectedPathConfig {
                         path: "extra".into(),
                         allow_exceptions: vec![],
                     },
-                    global.clone(),
                 ],
+            ),
+            (
+                "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one']\n",
+                vec![ProtectedPathConfig {
+                    path: "area".into(),
+                    allow_exceptions: strings(&["one"]),
+                }],
             ),
         ] {
             fs::write(repo.0.join(".chain-home.toml"), layer).unwrap();
@@ -618,6 +919,8 @@ args = ["read","more"]
         let tmp = TempDir::new();
         assert!(installed_root(&tmp.0.join("bin/tool")).is_none());
         fs::create_dir(tmp.0.join("state")).unwrap();
+        assert!(installed_root(&tmp.0.join("bin/tool")).is_none());
+        fs::write(tmp.0.join("hooks.json"), "{}").unwrap();
         assert_eq!(installed_root(&tmp.0.join("bin/tool")), Some(tmp.0.clone()));
         assert!(installed_root(&tmp.0.join("other/tool")).is_none());
         fs::write(tmp.0.join("local.toml"), "x=[").unwrap();

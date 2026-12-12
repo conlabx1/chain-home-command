@@ -1,5 +1,55 @@
 # Changelog
 
+## [1.2.1] - 2026-12-12
+
+### Fixed
+
+1. 훅이 셸 그룹, 서브셸, 조건문과 반복문 안의 파일 변경 및 워커 호출을 감지합니다.
+2. 디렉터리를 옮긴 뒤에도 `$OLDPWD`와 `cd -`가 가리키는 위치를 추적합니다.
+3. `python -c`의 읽기와 문자열 출력을 파일 쓰기와 구분하고, 파일 명령과 Git 명령이 실제로 바꾸는 경로를 확인합니다.
+4. 같은 명령에서 마지막 쓰기 이후에 실행한 검사만 인정합니다. 도움말, 자체 진단, 목록 조회, 테스트 실행 생략, 일부 규칙을 끈 감사와 스테이징 전용 감사는 전체 검증에서 제외합니다.
+5. 쓰기 도구가 실패하거나 쓰기 워커가 중단되면 감사 대기를 유지합니다. 재검사에 실패하면 해당 검사의 이전 통과 기록을 취소합니다.
+6. 워커 완료 기록이 도구 응답보다 먼저 도착해도 한 번만 연결합니다. 이전 작업이나 다른 세션의 기록이 새 작업을 완료 처리하지 않도록 수정했습니다.
+7. `NO_REPLY`와 재시도 한도 도달 후에도 미완료 검증을 보존합니다. 등록된 하위 디렉터리의 감사는 유지하고 관리 대상에서 빠진 경로의 기록은 정리합니다.
+8. 장부를 읽을 때 손상된 줄을 건너뛰고, 마지막 줄에 줄바꿈이 없으면 새 기록을 추가하기 전에 줄을 구분합니다.
+9. 워커 종료 후 하위 프로세스가 입출력 파이프를 계속 잡고 있을 때 대기 시간을 제한하고 프로세스 트리를 종료합니다.
+10. Windows에서 `PATHEXT`의 실행 가능 확장자를 선별합니다. 파일을 열 때는 디스크의 이름을 보존하고 경계를 비교할 때는 유니코드 정규화를 적용합니다.
+11. `forbidden_style`은 문서와 소스 주석을 검사합니다. 코드 표현식과 기존 Markdown 코드 블록 안의 변경은 제외합니다.
+12. 정적 감사가 추가 인자와 여러 줄에 걸친 지연 시간 0의 `setTimeout` 호출을 감지하고, `#[cfg(test)]` 블록 경계를 따라 테스트 약화를 확인합니다.
+
+### Changed
+
+1. 소스 빌드에 Rust 1.89 이상이 필요합니다.
+2. `init --mode full`이 `--force` 없이도 내용이 달라진 훅 실행 파일을 갱신합니다. 작은 저장소와 자동 감지를 끈 저장소에는 훅 활성화 방법을 안내합니다.
+3. 동시에 초기화할 때 Claude 설정과 `AGENTS.md`를 파일 잠금 안에서 읽고 병합합니다.
+4. `check-automerge`는 바이너리, 512 KiB 초과 파일, 검증 템플릿 일괄 도입을 수동 검토로 분류합니다. 두 언어의 README와 검증 템플릿에 `./check` 또는 CI로 프로젝트 테스트를 별도 확인하는 절차를 명시했습니다.
+5. CI와 릴리스에서 `Cargo.lock`을 적용합니다. 릴리스 빌드는 버전 확인, 포맷, Clippy, 테스트, 셸 구문 검사, 개인정보 검사를 모두 통과한 뒤 시작합니다.
+
+### Security
+
+1. 저장소 `.chain-home.toml`은 사용자 정책과 보호 경로를 강화하는 설정만 적용합니다. 가드 설정과 마커 변경은 수동 검토 대상입니다.
+2. `--cached`는 Git 인덱스에서, 일반 `check-automerge`는 비교 기준에서 정책을 읽습니다. 브랜치가 갈라진 경우 공통 조상을 기준으로 변경분을 계산합니다.
+3. 현재 디렉터리나 `state` 폴더만으로 플러그인 설치 위치를 판단하지 않습니다.
+4. 관리 대상과 보호 경로에서 `codex`, `claude`, `agy`, `gemini`의 직접 작업 실행을 차단합니다. 훅은 셸 명령과 개별 파일 인자에 같은 전역 보호 규칙을 적용합니다.
+5. 워커별로 필요한 제공자 인증 정보만 전달하고 출력에서 키와 토큰을 가립니다. 엔진 설정에서 `leaf_token` 생략과 명시적인 비활성화를 구분합니다.
+6. 워커 쓰기 토큰은 작업 디렉터리 안의 대상에만 유효합니다. `leaf-tokens`에 해시만 저장하고 상수 시간으로 비교합니다. 기존 `active_workers` 기록은 조회와 폐기만 지원합니다.
+7. 저장소별로 읽기 워커는 잠금을 공유하고 쓰기 워커는 단독으로 실행합니다.
+8. `--prompt-file`을 읽기 전에 보호 경로와 심볼릭 링크 대상을 확인합니다.
+9. HTTP 엔진의 준비 상태를 확인하고, 패치 적용 전에 인용된 경로와 이름 변경 전후의 경로를 포함해 전체 패치를 검사합니다.
+10. 워커가 보호 파일을 변경하면 실행을 실패로 처리하고 `PROTECTED_PATH_VIOLATION`을 장부와 통계에 반영합니다. 읽기 전용 워커도 감사를 거쳐야 합니다.
+11. 개인정보 검사는 Git 인덱스에 저장된 파일 내용과 심볼릭 링크 문자열을 읽습니다. 스테이징 후 작업 트리를 수정해도 검사 결과가 바뀌지 않습니다.
+
+### English
+
+1. Hooks track compound shell commands, directory changes, Python file operations and direct calls to all four worker CLIs. Only successful full checks after the last write count as evidence.
+2. Failed writes, interruptions, early or stale worker reports, `NO_REPLY` and exhausted retries preserve outstanding checks for the correct project. The ledger skips malformed lines and separates new entries from an unterminated last line.
+3. Worker shutdown bounds the wait for open pipes. Windows executable lookup filters `PATHEXT`, and path checks compare Unicode equivalents while retaining on-disk names.
+4. Static audits check prose and source comments, respect existing Markdown fences, and recognize zero-delay timers and Rust test blocks. Binary and oversized files require manual review. Run project tests separately with `./check` or CI.
+5. Source builds require Rust 1.89 or later. Full initialization refreshes stale hook binaries without `--force`, explains how to enable hooks, and locks concurrent settings and rules merges.
+6. Repository policy can only tighten global settings. Staged checks use the index, and merge checks use the comparison baseline. Guard markers require review, and plugin discovery requires an installation marker.
+7. Workers use scoped credentials, redacted output, hashed tokens bound to their working directory, and shared read or exclusive write locks. The runner checks prompt files and HTTP patch paths and records protected changes as `PROTECTED_PATH_VIOLATION`.
+8. CI and release jobs use the lockfile. Release builds wait for version checks, formatting, Clippy, tests, shell syntax and privacy checks. The privacy scan reads staged blobs, including symlink text.
+
 ## [1.2.0] - 2026-12-12
 
 ### Added

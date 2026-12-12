@@ -17,18 +17,26 @@ scan_stream() {
         awk -F '[/\\\\]' '$NF != "example" { hit = 1 } END { if (hit) print "match" }'
 }
 
-git ls-files -z | (
+git ls-files -s -z | (
     result=0
-    while IFS= read -r -d '' path; do
-        if [[ -L $path ]]; then
-            hit=$(readlink "./$path" | scan_stream)
-        elif [[ -f $path ]]; then
-            hit=$(scan_stream < "./$path")
-        else
-            printf 'Cannot scan tracked entry: %q\n' "$path" >&2
-            result=1
-            continue
+    while IFS= read -r -d '' entry; do
+        mode=${entry%% *}
+        path=${entry#*$'\t'}
+        # Keep a numeric filename prefix from selecting a different index stage.
+        if [[ $path == [0-3]:* ]]; then
+            path="./$path"
         fi
+        case "$mode" in
+            100644|100755|120000)
+                # A symlink blob contains the link text, never the target file.
+                hit=$(git cat-file blob ":$path" | scan_stream)
+                ;;
+            *)
+                printf 'Cannot scan tracked entry: %q\n' "$path" >&2
+                result=1
+                continue
+                ;;
+        esac
         if [[ -n $hit ]]; then
             printf 'Privacy match in %q\n' "$path" >&2
             result=1

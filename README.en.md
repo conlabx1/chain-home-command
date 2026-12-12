@@ -2,6 +2,8 @@
 
 The default `lite` mode checks Git diffs locally with zero model tokens (`static-audit`) and evaluates conditional merge eligibility (`check-automerge`), without requiring any model or API key.
 
+Before merging, run project tests on the same changes with `./check` or CI.
+
 In `full` mode, guard hooks block direct AI edits in managed repositories and route write tasks through a worker.
 
 `run` executes the worker and records its run ID and actual file changes in the ledger.
@@ -18,9 +20,9 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 1.1.1 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 1.1.1`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
-| Rust | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 1.2.1 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 1.2.1`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
 Both installer scripts download the latest release by default and verify its SHA-256.
@@ -31,6 +33,8 @@ Both installer scripts download the latest release by default and verify its SHA
 gh attestation verify chain-home-<target>.tar.gz --repo conlabx1/chain-home-command
 gh attestation verify "$(command -v chain-home)" --repo conlabx1/chain-home-command
 ```
+
+After an upgrade, rerun `chain-home init --mode full` to update the selected hosts’ hook binaries automatically. It leaves identical binaries untouched and requires no `--force` flag.
 
 ## 30-second recipes
 
@@ -118,17 +122,19 @@ jobs:
 
 By default, the audit compares the working tree with HEAD and includes untracked files. `--cached` reads the staged contents from the index. A new file is included after `git add`. Later edits to that file are included the next time you stage it.
 
+With `--cached`, both commands load `.chain-home.toml` from the Git index. Otherwise, `static-audit` uses the working tree and `check-automerge` uses the comparison baseline. If the selected snapshot has no policy file, only global settings apply.
+
 `--base origin/main` finds the common ancestor (merge base) of HEAD and the target branch. `--base A...B` uses the common ancestor of A and B as the baseline for the current working tree, or for the index with `--cached`. An omitted endpoint defaults to HEAD. If you supply a tree ID or a single branch with no common ancestor, the audit uses the specified tree.
 
 | Default rule | What it checks | Allow for one run |
 | --- | --- | --- |
 | `new_md` | New Markdown files outside allowed path prefixes | `--allow-new-md` |
-| `forbidden_style` | Added bold markup and long dashes in prose | `--allow-style` |
+| `forbidden_style` | Added bold markup and long dashes in prose and source comments | `--allow-style` |
 | `workaround_comment` | Comments marking temporary fixes and zero-delay timer calls | `--allow-workaround` |
 | `test_weakening` | Skipped tests and assertions that always pass | `--allow-test-weakening` |
 | `branding_injection` | AI attribution and stock disclaimers | `--allow-branding` |
 
-All five rules are enabled by default. To disable one across runs, set its key to `false` in `[static_audit]`. New Markdown is allowed under `docs/verification/` by default. Custom regex rules match added lines. Use `path_pattern` to limit a rule to particular files.
+All five rules are enabled by default. To disable one across runs, set its key to `false` in the `[static_audit]` section of your user configuration. New Markdown is allowed under `docs/verification/` by default. Custom regex rules match added lines. Use `path_pattern` to limit a rule to particular files.
 
 ```toml
 [static_audit]
@@ -147,9 +153,13 @@ message = "Remove debug output before review"
 <details>
 <summary>Merge eligibility and exit codes</summary>
 
-`chain-home check-automerge . --base main` requires a passing static audit, at most 5 changed files, and at most 200 added plus deleted lines. A high-risk path or a newly added high-risk symbol also requires manual review. Risky paths include authentication, payments, package manifests, and GitHub workflows. For renames the check covers both the old and new paths.
+By default, `chain-home check-automerge . --base main` requires a passing static audit, at most 5 changed files, and at most 200 added plus deleted lines. A high-risk path or a newly added high-risk symbol requires manual review. Risky paths include guard settings and markers, authentication, payments, package manifests, and GitHub workflows. For renames the check covers both the old and new paths.
 
-Use `[automerge]` to adjust `max_files`, `max_lines`, and the risk patterns. The command only reports a decision. Both checks exit with 0 for a pass, 1 for findings or manual review, and 2 for an execution error.
+The static audit skips the contents of binaries and files larger than 512 KiB. The merge check returns `MANUAL_REVIEW_REQUIRED` for these files and for changes that add at least 4 verification templates at once.
+
+`ELIGIBLE` means the diff passed these checks. The command neither runs project tests nor merges changes. Before merging, also confirm that `./check` or CI passed for the same changes.
+
+Use `[automerge]` to adjust `max_files`, `max_lines`, and the risk patterns. Both checks exit with 0 for a pass, 1 for findings or manual review, and 2 for an execution error.
 
 </details>
 
@@ -172,7 +182,9 @@ chain-home status --limit 5
 
 For HTTP writes, select the engine explicitly and use `--mode write --apply-patch`. The runner validates the unified diff returned by the worker with `git apply --check` before applying it.
 
-Guard settings load in order from built-in defaults, the optional plugin `projects.json`, `~/.config/chain-home/config.toml`, `local.toml` in the same directory, and `.chain-home.toml` at the repository root. Later layers override earlier values. The local layer can extend project lists and rules. Set `CHAIN_HOME_CONFIG_DIR` to choose the user configuration directory, or `XDG_CONFIG_HOME` to select its parent. The worker registry reads engine definitions and credential commands only from the user's `config.toml` and `local.toml`.
+Guard settings load in order from built-in defaults, the optional plugin `projects.json`, `~/.config/chain-home/config.toml`, `local.toml` in the same directory, and `.chain-home.toml` at the repository root. The user’s `local.toml` can extend project lists and rules. The repository’s `.chain-home.toml` can only strengthen rules, for example by adding checks or lowering size limits. It cannot disable or relax global or user rules.
+
+Set `CHAIN_HOME_CONFIG_DIR` to choose the user configuration directory, or `XDG_CONFIG_HOME` to select its parent. The worker registry reads engine definitions and credential commands only from the user's `config.toml` and `local.toml`.
 
 In this user configuration, `secret_cmd` reads one line from `pass` and supplies it to the CLI child process in `secret_env`.
 
@@ -204,7 +216,7 @@ The runner tries `fallback_engine` when standard output or error matches the con
 | --- | --- |
 | `chain-home hook EVENT [--host HOST]` | Read host event JSON on standard input. Choose `auto`, `claude`, or `antigravity`. |
 | `chain-home record-worker --event worker_start --run-id ID` | Record an external worker's start. Use `--event worker_run --change-verdict VERDICT` for its result. |
-| `chain-home leaf-token issue --run-id ID --mode write` | Issue a leaf worker token. Revoke it with `leaf-token revoke --run-id ID`. |
+| `chain-home leaf-token issue --run-id ID --mode write --workdir .` | Issue a write token scoped to the current directory and its descendants. Revoke it with `leaf-token revoke --run-id ID`. |
 | `chain-home resolve-path PATH` | Resolve home directories, relative paths, and existing symlinks. |
 | `chain-home --self-test` | Exercise classification, hooks, audit, merge checks, initialization, and ledger in a temporary repository. |
 
