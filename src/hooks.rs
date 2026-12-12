@@ -5,7 +5,7 @@ use crate::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
         AuditProgress, LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
     },
-    paths::{find_git_root, resolve_path},
+    paths::{find_git_root, is_path_equal_or_inside, resolve_path},
     shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
 };
 use clap::ValueEnum;
@@ -206,9 +206,15 @@ fn audit_root(dir: &Path) -> PathBuf {
     find_git_root(dir).unwrap_or_else(|| resolve_path(".", Some(dir)))
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    is_path_equal_or_inside(a, b) && is_path_equal_or_inside(b, a)
+}
+
 fn require_audit(s: &mut SessionState, dir: &Path, trigger_path: &Path) {
+    let root = audit_root(dir);
+    s.audit_workdirs.retain(|k, _| !same_path(k, &root));
     s.audit_workdirs.insert(
-        audit_root(dir),
+        root,
         AuditProgress {
             classified_path: trigger_path.to_string_lossy().into_owned(),
             ..Default::default()
@@ -221,6 +227,23 @@ fn require_audit(s: &mut SessionState, dir: &Path, trigger_path: &Path) {
 }
 
 fn reconcile_audit_workdirs(s: &mut SessionState, cfg: &ChainHomeConfig) {
+    for (path, progress) in std::mem::take(&mut s.audit_workdirs) {
+        let root = audit_root(&path);
+        if let Some((_, entry)) = s
+            .audit_workdirs
+            .iter_mut()
+            .find(|(k, _)| same_path(k, &root))
+        {
+            entry.git_checked |= progress.git_checked;
+            entry.tests_checked |= progress.tests_checked;
+            entry.static_checked |= progress.static_checked;
+            if entry.classified_path.is_empty() {
+                entry.classified_path = progress.classified_path;
+            }
+        } else {
+            s.audit_workdirs.insert(root, progress);
+        }
+    }
     let enforced = |path: &str| {
         let c = classify_path(path, None, cfg, false);
         c.enforced && !c.exempt
@@ -426,10 +449,10 @@ impl Call {
         if self.tool_name.is_empty() {
             return;
         }
-        s.activity += 1;
         for target in self.write_targets() {
             let c = classify_path(&target.to_string_lossy(), None, cfg, false);
             if c.enforced && !c.exempt {
+                s.activity += 1;
                 require_audit(
                     s,
                     c.repo_root.as_deref().unwrap_or(&c.resolved_path),
@@ -438,6 +461,7 @@ impl Call {
             }
         }
         for call in &self.shell.detected_worker_calls {
+            s.activity += 1;
             let record = OrcaWorkerRecord {
                 mode: call.mode.clone(),
                 workdir: call.workdir.to_string_lossy().into_owned(),
@@ -469,11 +493,17 @@ impl Call {
                     CheckKind::Test => s.tests_checked = success,
                     CheckKind::Static => s.static_checked = success,
                 }
-            } else if let Some(e) = s.audit_workdirs.get_mut(&audit_root(dir)) {
-                match kind {
-                    CheckKind::Git => e.git_checked = success,
-                    CheckKind::Test => e.tests_checked = success,
-                    CheckKind::Static => e.static_checked = success,
+            } else {
+                let root = audit_root(dir);
+                for (k, entry) in s.audit_workdirs.iter_mut() {
+                    if !same_path(k, &root) {
+                        continue;
+                    }
+                    match kind {
+                        CheckKind::Git => entry.git_checked = success,
+                        CheckKind::Test => entry.tests_checked = success,
+                        CheckKind::Static => entry.static_checked = success,
+                    }
                 }
             }
         }
@@ -482,25 +512,33 @@ impl Call {
 
 static RUN_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bORCH-[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b").unwrap());
-fn stop_gate(s: &SessionState, text: &str) -> Option<(&'static str, &'static str)> {
+fn stop_gate(
+    s: &SessionState,
+    events: &[LedgerEvent],
+    text: &str,
+) -> Option<(&'static str, &'static str)> {
     if text.trim() == "NO_REPLY" {
         return None;
     }
-    if RUN_ID
-        .find_iter(text)
-        .any(|id| !s.workers.iter().any(|w| w.run_id == id.as_str()))
-    {
+    for token in RUN_ID.find_iter(text) {
+        let id = token.as_str();
+        if s.workers.iter().any(|w| w.run_id == id)
+            || events
+                .iter()
+                .any(|e| !e.worker.run_id.is_empty() && e.worker.run_id == id)
+        {
+            continue;
+        }
         return Some((
             "stop_blocked_report",
             "The report contains an unverified worker run ID.",
         ));
     }
-    if s.activity == 0 && !s.needs_audit && s.pending_workers.is_empty() {
+    let pending_write = s.pending_workers.iter().any(|p| p.mode == "write");
+    if s.activity == 0 && !s.needs_audit && !pending_write {
         return None;
     }
-    if s.pending_workers.iter().any(|p| p.mode == "write")
-        || s.needs_audit && !(s.git_checked && s.tests_checked)
-    {
+    if pending_write || s.needs_audit && !(s.git_checked && s.tests_checked) {
         return Some((
             "stop_blocked_audit",
             "Verify worker completion, inspect git diff or status, and run project tests.",
@@ -589,7 +627,16 @@ pub fn handle_hook_with_global(
                 "blocked_shell_edit"
             };
             if !id.is_empty() {
+                let blocks_managed = raw
+                    || enforced
+                    || call.write_targets().any(|p| {
+                        let c = classify_path(&p.to_string_lossy(), None, cfg, false);
+                        c.enforced && !c.exempt
+                    });
                 update_session(dir, id, |s| {
+                    if blocks_managed {
+                        s.activity += 1;
+                    }
                     if raw {
                         s.blocked_raw_worker += 1;
                     } else {
@@ -643,7 +690,11 @@ pub fn handle_hook_with_global(
         ));
     }
     update_session(dir, id, |s| {
-        if !managed && s.activity == 0 && !s.needs_audit && s.pending_workers.is_empty() {
+        if !managed
+            && s.activity == 0
+            && !s.needs_audit
+            && !s.pending_workers.iter().any(|p| p.mode == "write")
+        {
             return Ok(host.decision(event, None));
         }
         s.conversation_id = id.into();
@@ -665,7 +716,7 @@ pub fn handle_hook_with_global(
         sync_workers(s, &events, now(), cfg);
         reconcile_audit_workdirs(s, cfg);
         let text = response_text(payload)?;
-        if let Some((kind, reason)) = stop_gate(s, &text) {
+        if let Some((kind, reason)) = stop_gate(s, &events, &text) {
             let exhausted = s.stop_retries >= cfg.stop_gate_max_retry;
             append_event(
                 dir,
@@ -689,6 +740,9 @@ pub fn handle_hook_with_global(
                 return Ok(host.decision(event, Some(reason)));
             }
             s.stop_retries = 0;
+            if !s.needs_audit && !s.pending_workers.iter().any(|p| p.mode == "write") {
+                s.activity = 0;
+            }
             return Ok(host.decision(event, None));
         }
         if text.trim() == "NO_REPLY"
@@ -821,6 +875,9 @@ mod tests {
         f.tmp.git(&["init", "-q"]);
         f.cfg.registered_projects.clear();
         f.cfg
+            .exempt_paths
+            .push(f.tmp.0.join("private").to_string_lossy().into_owned());
+        f.cfg
             .protected_paths
             .push(crate::config::ProtectedPathConfig {
                 path: "private".into(),
@@ -851,6 +908,40 @@ mod tests {
             command("chain-home run --workdir private --mode write")["reason"],
             "The worker directory is protected."
         );
+        assert_eq!(f.state().activity, 0);
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
+        assert_eq!(command("cd private && codex exec task")["decision"], "deny");
+        assert_eq!(
+            f.stop("answer")["reason"],
+            "Include the Chain Home status report."
+        );
+    }
+
+    #[test]
+    fn read_only_tools_do_not_require_status_report() {
+        let f = Fixture::new();
+        f.tmp.git(&["init", "-q"]);
+        for name in ["read_file", "update_steps"] {
+            f.send(HookEvent::PostToolUse, json!({"toolCall":{"name":name}}));
+        }
+        for cmd in ["git diff", "git status", "gh issue view 1", "cargo test"] {
+            f.post(cmd);
+        }
+        assert_eq!(f.state().activity, 0);
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
+
+        let report_required = || {
+            assert_eq!(
+                f.stop("answer"),
+                json!({"decision":"continue","reason":"Include the Chain Home status report."})
+            );
+            assert_eq!(f.stop("[Chain Home 현황]"), json!({"decision":""}));
+        };
+        let edit = json!({"toolCall":{"name":"edit_file","args":{"path":"src/lib.rs"}}});
+        assert_eq!(f.send(HookEvent::PreToolUse, edit)["decision"], "deny");
+        report_required();
+        f.post("chain-home run --mode readonly");
+        report_required();
     }
 
     #[test]
@@ -928,9 +1019,53 @@ mod tests {
             json!({"tool_name":"Write","tool_input":{"file_path":outside.0.join("settings")}}),
         );
         let s = f.state();
+        assert_eq!(s.activity, 2);
         assert_eq!(s.audit_workdirs.keys().collect::<Vec<_>>(), [&repo]);
         assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
         assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn audit_workdirs_deduplicate_unicode_equivalent_paths() {
+        let f = Fixture::new();
+        let base = audit_root(&f.tmp.0);
+        let nfc = base.join("café");
+        let nfd = base.join("cafe\u{301}");
+        let file = nfd.join("src/lib.rs");
+        update_session(&f.tmp.0, "session", |s| {
+            let mut previous = AuditProgress {
+                git_checked: true,
+                tests_checked: true,
+                static_checked: true,
+                ..Default::default()
+            };
+            s.audit_workdirs.insert(nfc.clone(), previous.clone());
+            require_audit(s, &nfd, &file);
+            assert_eq!(s.audit_workdirs.len(), 1);
+            let fresh = s.audit_workdirs.get_mut(&nfd).unwrap();
+            assert!(!fresh.git_checked && !fresh.tests_checked && !fresh.static_checked);
+            assert_eq!(Path::new(&fresh.classified_path), file);
+
+            // Older sessions may have saved different checks under each spelling.
+            fresh.tests_checked = true;
+            previous.tests_checked = false;
+            previous.classified_path = std::mem::take(&mut fresh.classified_path);
+            s.audit_workdirs.insert(nfc.clone(), previous);
+            reconcile_audit_workdirs(s, &f.cfg);
+            assert_eq!(s.audit_workdirs.len(), 1);
+            assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
+            let merged = s.audit_workdirs.values().next().unwrap();
+            assert_eq!(Path::new(&merged.classified_path), file);
+
+            require_audit(s, &nfc, &file);
+            Ok(())
+        })
+        .unwrap();
+        f.post("cd cafe\u{301} && git diff && cargo test && chain-home static-audit");
+        let s = f.state();
+        assert_eq!(s.audit_workdirs.len(), 1);
+        assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
+        assert_eq!(f.stop("[Chain Home 현황]"), json!({"decision":""}));
     }
 
     #[test]
@@ -1119,11 +1254,6 @@ mod tests {
         .unwrap();
         f.worker("ORCH-other", "separate", "write", "CHANGES_DETECTED", 0);
         f.worker("ORCH-old", "", "write", "CHANGES_DETECTED", 601);
-        f.worker("ORCH-valid", "", "write", "NO_CHANGES_DETECTED", 598);
-        assert_eq!(
-            f.stop("[Chain Home 현황] ORCH-valid"),
-            json!({"decision":""})
-        );
         assert_eq!(
             f.stop("[Chain Home Status] ORCH-other")["decision"],
             "continue"
@@ -1132,7 +1262,46 @@ mod tests {
             f.stop("[Chain Home Status] ORCH-old")["decision"],
             "continue"
         );
+        assert_eq!(f.state().pending_workers.len(), 1);
+        assert_eq!(
+            read_events(&f.tmp.0).unwrap().last().unwrap().event,
+            "stop_blocked_audit"
+        );
+
+        f.worker("ORCH-valid", "", "write", "NO_CHANGES_DETECTED", 598);
+        assert_eq!(
+            f.stop("[Chain Home 현황] ORCH-valid"),
+            json!({"decision":""})
+        );
+        assert_eq!(
+            f.stop("[Chain Home Status] ORCH-other ORCH-old"),
+            json!({"decision":""})
+        );
+        let s = f.state();
+        assert_eq!(s.workers.len(), 1);
+        assert_eq!(s.workers[0].run_id, "ORCH-valid");
+        assert_eq!(stop_gate(&s, &[], "[Chain Home Status] ORCH-valid"), None);
         assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
+    }
+
+    #[test]
+    fn run_ids_recorded_in_ledger_are_accepted_across_sessions() {
+        let f = Fixture::new();
+        f.worker("ORCH-real-123", "subagent", "write", "CHANGES_DETECTED", 0);
+        assert!(f.state().workers.is_empty());
+        assert_eq!(
+            f.stop("[Chain Home 현황] ORCH-real-123"),
+            json!({"decision":""})
+        );
+        assert!(f.state().workers.is_empty());
+        assert_eq!(
+            f.stop("[Chain Home 현황] ORCH-real-123 ORCH-fake-999"),
+            json!({"decision":"continue","reason":"The report contains an unverified worker run ID."})
+        );
+        assert_eq!(
+            read_events(&f.tmp.0).unwrap().last().unwrap().event,
+            "stop_blocked_report"
+        );
     }
 
     #[test]
@@ -1297,7 +1466,7 @@ mod tests {
     fn reports_retries_and_idle_exemptions() {
         let mut f = Fixture::new();
         f.cfg.stop_gate_max_retry = 1;
-        f.post("git diff");
+        f.post("chain-home run --mode readonly");
         assert_eq!(
             f.send(HookEvent::Stop, json!({"fullyIdle":false})),
             json!({"decision":""})
@@ -1310,7 +1479,12 @@ mod tests {
             events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
             ["stop_blocked_report", "stop_gate_max_retry"]
         );
-        assert_eq!(f.state().stop_retries, 0);
+        let s = f.state();
+        assert_eq!(s.stop_retries, 0);
+        assert_eq!(s.activity, 0);
+        assert_eq!(s.pending_workers[0].mode, "readonly");
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
+        f.post("chain-home run --mode readonly");
         assert_eq!(f.stop("answer")["decision"], "continue");
         assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
         assert_eq!(f.stop("answer"), json!({"decision":""}));
@@ -1338,6 +1512,11 @@ mod tests {
                 assert_eq!(decide(name, &f.tmp.0, allowed), Value::Null, "{name}");
             }
         }
+        assert_eq!(f.state().activity, 2);
+        assert_eq!(
+            f.stop("answer")["reason"],
+            "Include the Chain Home status report."
+        );
     }
 
     #[test]

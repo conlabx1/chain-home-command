@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.3] - 2026-12-12
+
+### Fixed
+
+1. macOS에서 같은 경로가 NFC와 NFD로 따로 저장돼 검사를 마친 뒤에도 `Stop` 훅이 답변을 차단하던 문제를 수정했습니다. 기존 검사 결과는 합치고 새로 수정한 경로의 검사는 초기화합니다.
+2. 조회와 테스트만 실행한 경우에는 현황 보고를 요구하지 않습니다. 보고 재시도 한도에 도달한 뒤에도 미완료 감사와 쓰기 워커는 계속 추적하며, 남아 있는 읽기 전용 워커 기록만으로 다음 답변을 차단하지 않습니다.
+3. 다른 세션이나 하위 에이전트가 `ledger.jsonl`에 기록한 워커 실행 ID를 보고에 사용할 수 있습니다. 현재 세션과 장부 어디에도 없는 ID는 계속 차단합니다.
+
+### English
+
+1. Fixed a `Stop` block on macOS when the same path appeared in both NFC and NFD forms. The hook merges existing check results and resets them on the next write to that path.
+2. Turns limited to queries and tests no longer require a status report. After the report retry limit, the hook still tracks outstanding audits and write workers. A pending read-only worker alone no longer blocks the next reply.
+3. Reports can cite worker run IDs recorded in `ledger.jsonl` by other sessions or subagents. The hook still blocks IDs missing from both the current session and the ledger.
+
 ## [1.2.2] - 2026-12-12
 
 ### Fixed
