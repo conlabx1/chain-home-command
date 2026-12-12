@@ -1279,9 +1279,14 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
         )
     };
     let plan = preview();
+    let settings_hint = Path::new("~").join(".claude").join("settings.json");
     assert!(
         plan.contains("예정")
-            && plan.contains("기존 ~/.claude/settings.json 사용자 설정은 보존됩니다.")
+            && plan.contains(settings.to_str().unwrap())
+            && plan.contains(&format!(
+                "기존 {} 사용자 설정은 보존됩니다.",
+                settings_hint.display()
+            ))
     );
     assert!(
         plan.contains("AGENTS.md 규칙 블록 추가")
@@ -1296,7 +1301,8 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
     assert!(!f.repo().join("docs").exists());
     assert!(!home.join(".agents").exists());
     assert!(!home.join(".gemini").exists());
-    assert!(!f.0.join("settings/bin").exists());
+    let settings_bin = f.0.join("settings").join("bin");
+    assert!(!settings_bin.exists());
     stdout(&f.run(&args), 0);
     let content = fs::read(&settings).unwrap();
     let value: Value = serde_json::from_slice(&content).unwrap();
@@ -1321,13 +1327,18 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
             .any(|line| line.trim_start() == format!("{name}: {installed}")));
     }
     let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
-    assert!(f.0.join("settings/bin").join(&binary).is_file());
-    assert!(home
-        .join(".gemini/config/plugins/chain-home/bin")
+    assert!(settings_bin.join(&binary).is_file());
+    let gemini = home.join(".gemini").join("config");
+    assert!(gemini
+        .join("plugins")
+        .join("chain-home")
+        .join("bin")
         .join(&binary)
         .is_file());
-    assert!(home
-        .join(".gemini/config/skills/orchestrate/SKILL.md")
+    assert!(gemini
+        .join("skills")
+        .join("orchestrate")
+        .join("SKILL.md")
         .is_file());
     let agents = f.repo().join("AGENTS.md");
     let first = fs::read(&agents).unwrap();
@@ -1349,19 +1360,23 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
 #[test]
 fn init_can_skip_scaffold_and_start_with_auto_detect_disabled() {
     let f = Sandbox::new();
-    stdout(
+    let installed = stdout(
         &f.run(&["init", "--no-scaffold", "--opt-in", "--host", "claude"]),
         0,
     );
     assert!(!f.repo().join("docs").exists());
     assert_eq!(
-        fs::read_to_string(f.0.join("settings/config.toml")).unwrap(),
+        fs::read_to_string(f.0.join("settings").join("config.toml")).unwrap(),
         "[auto_detect]\nenabled = false\n"
     );
-    assert!(f
-        .0
-        .join("home/.claude/skills/orchestrate/SKILL.md")
-        .is_file());
+    let skill =
+        f.0.join("home")
+            .join(".claude")
+            .join("skills")
+            .join("orchestrate")
+            .join("SKILL.md");
+    assert!(installed.contains(skill.to_str().unwrap()));
+    assert!(skill.is_file());
 }
 
 #[test]
@@ -1369,10 +1384,18 @@ fn full_init_replaces_stale_hook_binaries_without_force() {
     let f = Sandbox::new();
     let name = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
     let binaries = [
-        f.0.join("settings/bin").join(&name),
-        f.0.join("home")
-            .join(".gemini/config/plugins/chain-home/bin")
-            .join(&name),
+        f.0.join("settings").join("bin").join(&name),
+        [
+            "home",
+            ".gemini",
+            "config",
+            "plugins",
+            "chain-home",
+            "bin",
+            name.as_str(),
+        ]
+        .into_iter()
+        .fold(f.0.clone(), |p, s| p.join(s)),
     ];
     let args = ["init", "--mode", "full"];
     for path in &binaries {

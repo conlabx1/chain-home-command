@@ -147,10 +147,16 @@ fn install(
     result.map(|()| true)
 }
 
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(base.to_path_buf(), |path, part| path.join(part))
+}
+
 pub fn scaffold(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
+    let verification = join_rel(dir, "docs/verification");
     for (name, content) in TEMPLATES {
         install(
-            &dir.join("docs/verification").join(name),
+            &verification.join(name),
             content.as_bytes(),
             force,
             dry,
@@ -346,7 +352,8 @@ impl Layout {
         let InitOptions { force, dry, .. } = options;
         let selected = |h| host == TargetHost::All || host == h;
         let full = mode == Mode::Full;
-        let settings = self.home.join(".claude/settings.json");
+        let settings_rel = ".claude/settings.json";
+        let settings = join_rel(&self.home, settings_rel);
         let agents = target.join("AGENTS.md");
         let claude_bin = self
             .config
@@ -378,8 +385,9 @@ impl Layout {
             (TargetHost::Antigravity, ".gemini/config/skills"),
         ] {
             if selected(h) {
+                let skills = join_rel(&self.home, dir);
                 install(
-                    &self.home.join(dir).join("orchestrate/SKILL.md"),
+                    &join_rel(&skills, "orchestrate/SKILL.md"),
                     SKILL.as_bytes(),
                     force,
                     dry,
@@ -394,7 +402,10 @@ impl Layout {
                 for (name, cmd) in claude_hooks(&claude_bin) {
                     println!("  {name}: {cmd}");
                 }
-                println!("기존 ~/.claude/settings.json 사용자 설정은 보존됩니다.");
+                println!(
+                    "기존 {} 사용자 설정은 보존됩니다.",
+                    join_rel(Path::new("~"), settings_rel).display()
+                );
             }
         }
         if let Some(data) = &agents_data {
@@ -407,24 +418,23 @@ impl Layout {
             )?;
             install(&agents, data.as_bytes(), true, dry, false)?;
         }
+        let plugin = join_rel(&self.home, ".gemini/config/plugins/chain-home");
         if full && selected(TargetHost::Antigravity) {
-            let dir = self.home.join(".gemini/config/plugins/chain-home");
             for (name, data) in PLUGIN {
                 let data = if name == "hooks.json" {
                     antigravity_hooks(data)
                 } else {
                     data.to_owned()
                 };
-                install(&dir.join(name), data.as_bytes(), force, dry, false)?;
+                install(&join_rel(&plugin, name), data.as_bytes(), force, dry, false)?;
             }
-            let bin = dir
+            let bin = plugin
                 .join("bin")
                 .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
             install(&bin, &fs::read(&self.executable)?, true, dry, true)?;
         }
         if full && agents_data.is_none() {
             if let Some(root) = find_git_root(target) {
-                let plugin = self.home.join(".gemini/config/plugins/chain-home");
                 let cfg = load_from(&plugin, &self.config, Some(&root))?;
                 let classification = classify_path(&target.to_string_lossy(), None, &cfg, false);
                 if !classification.enforced && !classification.exempt {
@@ -450,6 +460,16 @@ mod tests {
     use crate::test_support::TempDir;
 
     #[test]
+    fn join_rel_uses_native_separators() {
+        let base = Path::new("home");
+        let expected = base.join(".claude").join("skills").join("orchestrate");
+        assert_eq!(
+            join_rel(base, ".claude/skills/orchestrate").as_os_str(),
+            expected.as_os_str()
+        );
+    }
+
+    #[test]
     fn agents_section_strips_frontmatter_and_uses_lf() {
         assert_eq!(
             rule_body("---\r\ntrigger: always_on\r\n---\r\n\r\n# Chain Home\r\nline\r\n"),
@@ -469,7 +489,7 @@ mod tests {
         scaffold(&tmp.0, false, true).unwrap();
         assert!(!tmp.0.join("docs").exists());
         scaffold(&tmp.0, false, false).unwrap();
-        let dir = tmp.0.join("docs/verification");
+        let dir = tmp.0.join("docs").join("verification");
         assert_eq!(dir.read_dir().unwrap().count(), 5);
         let file = dir.join("README.md");
         fs::write(&file, "existing").unwrap();
@@ -510,10 +530,7 @@ mod tests {
         let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
         let installed = [
             layout.config.join("bin").join(&binary),
-            layout
-                .home
-                .join(".gemini/config/plugins/chain-home/bin")
-                .join(&binary),
+            join_rel(&layout.home, ".gemini/config/plugins/chain-home/bin").join(&binary),
         ];
         fs::write(&layout.executable, "updated").unwrap();
         full(true);
@@ -556,7 +573,7 @@ mod tests {
         let exe = tmp.0.join("binary");
         fs::write(&exe, "binary").unwrap();
         let layout = Layout {
-            config: home.join(".config/chain-home"),
+            config: home.join(".config").join("chain-home"),
             home: home.clone(),
             executable: exe,
         };
@@ -564,11 +581,11 @@ mod tests {
             .init(Mode::Lite, TargetHost::Codex, &target, false, false)
             .unwrap();
         assert!(layout.config.join("config.toml").is_file());
-        assert!(home.join(".agents/skills/orchestrate/SKILL.md").is_file());
+        assert!(join_rel(&home, ".agents/skills/orchestrate/SKILL.md").is_file());
         assert!(!home.join(".claude").exists());
         assert!(!target.join("AGENTS.md").exists());
         fs::create_dir_all(home.join(".claude")).unwrap();
-        let settings = home.join(".claude/settings.json");
+        let settings = home.join(".claude").join("settings.json");
         fs::write(&settings,r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}}"#).unwrap();
         let agents = target.join("AGENTS.md");
 
@@ -580,14 +597,17 @@ mod tests {
         };
         full();
         let first = fs::read(&settings).unwrap();
-        let manifest = home.join(".gemini/config/plugins/chain-home");
+        let manifest = join_rel(&home, ".gemini/config/plugins/chain-home");
         for (name, expected) in PLUGIN {
             let expected = if name == "hooks.json" {
                 antigravity_hooks(expected)
             } else {
                 expected.to_owned()
             };
-            assert_eq!(fs::read_to_string(manifest.join(name)).unwrap(), expected);
+            assert_eq!(
+                fs::read_to_string(join_rel(&manifest, name)).unwrap(),
+                expected
+            );
         }
         let v: Value = serde_json::from_slice(&first).unwrap();
         assert_eq!(v["theme"], "dark");
@@ -606,7 +626,7 @@ mod tests {
         let exe = tmp.0.join("binary");
         fs::write(&exe, "binary").unwrap();
         let layout = |name: &str| Layout {
-            config: tmp.0.join(name).join(".config/chain-home"),
+            config: tmp.0.join(name).join(".config").join("chain-home"),
             home: tmp.0.join(name),
             executable: exe.clone(),
         };
@@ -619,7 +639,7 @@ mod tests {
             .init(Mode::Lite, TargetHost::Claude, &repo, false, false)
             .unwrap();
         assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
-        assert!(repo.join("docs/verification/README.md").is_file());
+        assert!(join_rel(&repo, "docs/verification/README.md").is_file());
 
         let custom = layout("custom");
         let repo = tmp.0.join("custom-repo");
@@ -633,10 +653,7 @@ mod tests {
             .unwrap();
         assert_eq!(config(&custom), "[auto_detect]\nenabled = false\n");
         assert!(!repo.join("docs").exists());
-        assert!(custom
-            .home
-            .join(".claude/skills/orchestrate/SKILL.md")
-            .is_file());
+        assert!(join_rel(&custom.home, ".claude/skills/orchestrate/SKILL.md").is_file());
 
         defaults
             .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
@@ -652,7 +669,7 @@ mod tests {
         let exe = tmp.0.join("binary");
         fs::write(&exe, "binary").unwrap();
         let layout = Layout {
-            config: home.join(".config/chain-home"),
+            config: home.join(".config").join("chain-home"),
             home: home.clone(),
             executable: exe,
         };
@@ -665,8 +682,11 @@ mod tests {
                 false,
             )
             .unwrap();
-        let text =
-            fs::read_to_string(home.join(".gemini/config/plugins/chain-home/hooks.json")).unwrap();
+        let text = fs::read_to_string(join_rel(
+            &home,
+            ".gemini/config/plugins/chain-home/hooks.json",
+        ))
+        .unwrap();
         let hooks = serde_json::from_str::<Value>(&text).unwrap();
         let guard = &hooks["chain-home-guard"];
         let prefix = if cfg!(windows) {

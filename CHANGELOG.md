@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.2] - 2026-12-12
+
+### Fixed
+
+Windows에서 `init` 미리보기와 설치 결과에 슬래시와 역슬래시가 섞이던 문제를 수정했습니다. 검증 문서, 설정, 스킬, 플러그인과 훅 실행 파일의 경로를 역슬래시로 표시합니다.
+
+### English
+
+Fixed mixed path separators in `init` previews and installation output on Windows. Paths for verification documents, settings, skills, plugins and hook binaries now use backslashes throughout.
+
 ## [1.2.1] - 2026-12-12
 
 ### Fixed
