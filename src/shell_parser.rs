@@ -542,7 +542,8 @@ pub fn is_simple_cli_query(args: &[String]) -> bool {
 fn agy_plugin_query(args: &[&str]) -> bool {
     matches!(
         args,
-        ["plugin", "--help" | "-h"]
+        ["usage", ..]
+            | ["plugin", "--help" | "-h"]
             | [
                 "plugin",
                 "validate" | "list" | "check" | "show" | "info" | "status" | "inspect",
@@ -1641,6 +1642,8 @@ mod tests {
             "agy plugin validate .",
             "agy plugin list",
             "agy plugin info name",
+            "agy usage",
+            "agy usage --json",
             "pwsh -Command \"& AGY.EXE plugin validate .\"",
         ] {
             assert!(!inspect(script, &tmp.0).raw_worker_blocked, "{script}");
@@ -1649,6 +1652,10 @@ mod tests {
             "agy --print prompt",
             "agy plugin install name",
             "agy plugin validate --prompt task",
+            "agy usage --json -p task",
+            "agy usage --mode=plan",
+            "agy usage --prompt task",
+            "agy usage --print=task",
             "gemini -p x",
         ] {
             assert!(inspect(script, &tmp.0).raw_worker_blocked, "{script}");

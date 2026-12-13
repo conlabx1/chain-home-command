@@ -12,14 +12,17 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
+    s.parse()
+        .ok()
+        .or_else(|| DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp()))
+}
+
 fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     let value = Value::deserialize(d)?;
     let number = match value {
         Value::Number(n) => n.as_i64(),
-        Value::String(s) => s
-            .parse()
-            .ok()
-            .or_else(|| DateTime::parse_from_rfc3339(&s).ok().map(|t| t.timestamp())),
+        Value::String(s) => parse_timestamp(&s),
         Value::Null => Some(0),
         _ => None,
     }
@@ -142,6 +145,22 @@ pub struct LedgerEvent {
     #[serde(flatten)]
     pub worker: WorkerRunSummary,
     pub detail: Value,
+}
+
+impl LedgerEvent {
+    pub(crate) fn is_completion(&self) -> bool {
+        self.event != "worker_start"
+            && (matches!(
+                self.event.as_str(),
+                "worker_end"
+                    | "worker_finish"
+                    | "worker_finished"
+                    | "worker_complete"
+                    | "worker_completed"
+                    | "worker_recorded"
+                    | "worker_run"
+            ) || (!self.worker.change_verdict.is_empty() && !self.event.starts_with("stop_")))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

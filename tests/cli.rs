@@ -17,20 +17,25 @@ impl Sandbox {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = chain_home_command::paths::resolve_path(&root.to_string_lossy(), None);
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(root.join("repo"))
-            .args(["init", "-q"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        Self(root)
+        let sandbox = Self(root);
+        stdout(
+            &sandbox
+                .isolated("git")
+                .args(["init", "-q"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        sandbox
     }
     fn repo(&self) -> PathBuf {
         self.0.join("repo")
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_chain-home"));
+        self.isolated(env!("CARGO_BIN_EXE_chain-home"))
+    }
+    fn isolated(&self, executable: &str) -> Command {
+        let mut command = Command::new(executable);
         command
             .current_dir(self.repo())
             .env("HOME", self.0.join("home"))
@@ -38,9 +43,24 @@ impl Sandbox {
             .env("CHAIN_HOME_PLUGIN_ROOT", self.0.join("plugin"))
             .env("CHAIN_HOME_CONFIG_DIR", self.0.join("settings"))
             .env("CHAIN_HOME_STATE_DIR", self.0.join("state"))
+            .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
+            .env("CHAIN_HOME_CODEX_HOME", self.0.join("codex"))
+            .env("CHAIN_HOME_CLAUDE_HOME", self.0.join("claude"))
+            .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("CHAIN_HOME_RUN_ID")
             .env_remove("CHAIN_HOME_LEAF_TOKEN");
         command
+    }
+    fn prepend_path(&self, executable: &str, first: &Path) -> Command {
+        let mut cmd = self.isolated(executable);
+        let paths = std::env::join_paths(
+            std::iter::once(first.to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        cmd.env("PATH", paths);
+        cmd
     }
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
@@ -92,7 +112,7 @@ mod guard {
         .unwrap();
         fs::write(
             f.0.join("settings/config.toml"),
-            "stop_gate_max_retry = 1\n",
+            "stop_gate_max_retry = 1\ndirect_edit_guard = true\nstop_gate_mode = 'once'\n",
         )
         .unwrap();
         f
@@ -174,6 +194,7 @@ mod guard {
             );
         }
         for script in [
+            "agy usage --json",
             "agy plugin validate .",
             "agy plugin list",
             "gemini models",
@@ -207,9 +228,9 @@ mod guard {
         assert_eq!(state["staticChecked"], false);
         post("./check && chain-home static-audit --cached");
         assert_eq!(session(&f)["testsChecked"], true);
-        assert_eq!(stop(&f, "[Chain Home Status]")["decision"], "block");
+        assert_eq!(stop(&f, "done")["decision"], "block");
         post("chain-home static-audit . --json");
-        assert_eq!(stop(&f, "[Chain Home Status]"), json!({}));
+        assert_eq!(stop(&f, "done"), json!({}));
         assert_eq!(session(&f)["needsAudit"], false);
     }
 
@@ -229,7 +250,7 @@ mod guard {
         assert_eq!(s["pendingWorkers"][0]["mode"], "write");
         assert_eq!(s["workers"], json!([]));
         complete(&f, ".", "INTERRUPTED");
-        let report = "[Chain Home Status] ORCH-write";
+        let report = "ORCH-write";
         for text in ["NO_REPLY", report] {
             assert_eq!(stop(&f, report)["decision"], "block");
             assert_eq!(stop(&f, text), json!({}));
@@ -272,9 +293,9 @@ mod guard {
             s["auditWorkdirs"][f.repo().to_str().unwrap()]["classifiedPath"],
             json!(f.repo().join("service"))
         );
-        assert_eq!(stop(&f, "[Chain Home Status]")["decision"], "block");
+        assert_eq!(stop(&f, "done")["decision"], "block");
         shell(&f, "PostToolUse", "./check && chain-home static-audit", 0);
-        assert_eq!(stop(&f, "[Chain Home Status]"), json!({}));
+        assert_eq!(stop(&f, "done"), json!({}));
         assert_eq!(session(&f)["auditWorkdirs"], json!({}));
         shell(&f, "PostToolUse", start, 0);
         assert_eq!(session(&f)["pendingWorkers"].as_array().unwrap().len(), 1);
@@ -362,6 +383,7 @@ fn help_lists_everyday_commands_and_internal_commands_still_run() {
     let help = stdout(&f.run(&["--help"]), 0);
     for (name, description) in [
         ("init", "가드·스킬 설치"),
+        ("quota", "풀별 잔여 한도"),
         ("static-audit", "5종 금지 패턴 검사"),
         ("run", "워커 실행 및 변경 판정·장부 기록"),
         ("status", "차단 건수와 최근 장부 조회"),
@@ -418,8 +440,47 @@ fn init_without_mode_previews_lite_installation() {
 }
 
 #[test]
+fn init_pre_commit_audits_the_index_and_keeps_custom_hooks() {
+    let f = Sandbox::new();
+    let args = ["init", "--pre-commit", "--no-scaffold"];
+    let path = f.repo().join(".git/hooks/pre-commit");
+    stdout(
+        &f.command().args(args).arg("--dry-run").output().unwrap(),
+        0,
+    );
+    assert!(!path.exists());
+    stdout(&f.run(&args), 0);
+    let script = fs::read_to_string(&path).unwrap();
+    assert!(script.contains("# CHAIN-HOME-PRE-COMMIT"));
+    let bin = Path::new(env!("CARGO_BIN_EXE_chain-home"))
+        .parent()
+        .unwrap();
+    let git = |args: &[&str]| f.prepend_path("git", bin).args(args).output().unwrap();
+    let check = || git(&["hook", "run", "pre-commit"]);
+    let added = f.repo().join("untracked.md");
+    fs::write(&added, "input").unwrap();
+    assert!(check().status.success());
+    stdout(&git(&["add", "untracked.md"]), 0);
+    fs::remove_file(added).unwrap();
+    let failed = check();
+    assert_eq!(failed.status.code(), Some(1));
+    let console = [failed.stdout, failed.stderr].concat();
+    assert!(String::from_utf8_lossy(&console).contains("[STATIC-DIFF-AUDIT] FAIL"));
+    fs::write(&path, "other").unwrap();
+    assert!(stdout(&f.run(&args), 0).contains("기존 pre-commit 훅을 유지합니다."));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+    stdout(&f.command().args(args).arg("--force").output().unwrap(), 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), script);
+}
+
+#[test]
 fn environment_precedence_and_real_hook_transactions() {
     let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "direct_edit_guard=true\nstop_gate_mode='once'",
+    )
+    .unwrap();
     let repo = f.repo();
     let plugin = f.0.join("plugin");
     fs::write(
@@ -454,10 +515,18 @@ fn environment_precedence_and_real_hook_transactions() {
         hook(cmd, "PreToolUse", &payload)
     };
     assert_eq!(allowed(), json!({}));
+    let unverified =
+        json!({"cwd":repo, "session_id":"session","last_assistant_message":"ORCH-missing"});
+    let mut leaf = f.command();
+    leaf.env("CHAIN_HOME_RUN_ID", "ORCH-sample")
+        .env("CHAIN_HOME_LEAF_TOKEN", token.trim());
+    assert_eq!(hook(leaf, "Stop", &unverified), json!({}));
+    assert!(!f.0.join("state/sessions/session.json").exists());
     stdout(
         &f.run(&["leaf-token", "revoke", "--run-id", "ORCH-sample"]),
         0,
     );
+    assert_eq!(hook(f.command(), "Stop", &unverified)["decision"], "block");
     assert_eq!(
         allowed()["hookSpecificOutput"]["permissionDecision"],
         "deny"
@@ -476,7 +545,7 @@ fn environment_precedence_and_real_hook_transactions() {
         ]),
         0,
     );
-    let report = json!({"cwd":repo,"session_id":"session","last_assistant_message":"[Chain Home Status] ORCH-sample"});
+    let report = json!({"cwd":repo,"session_id":"session","last_assistant_message":"ORCH-sample"});
     assert_eq!(hook(f.command(), "Stop", &report), json!({}));
     let status: Value =
         serde_json::from_str(&stdout(&f.run(&["status", "--json", "--limit", "1"]), 0)).unwrap();
@@ -534,7 +603,11 @@ fn issued_token_is_limited_to_its_workdir_for_each_hook_target() {
     for path in [f.repo(), other.clone()] {
         fs::write(path.join(".chain-home"), "").unwrap();
     }
-    fs::write(f.0.join("settings/config.toml"), "exempt_paths=[]").unwrap();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "exempt_paths=[]\ndirect_edit_guard=true",
+    )
+    .unwrap();
     let token = stdout(
         &f.run(&["leaf-token", "issue", "run.1", "write", "--workdir", "."]),
         0,
@@ -715,19 +788,23 @@ fn positional_tokens_and_legacy_events_are_visible_in_both_status_formats() {
 }
 
 #[cfg(unix)]
+fn shell_tool(path: PathBuf, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[cfg(unix)]
 mod runner {
     use super::*;
     use std::{
-        os::unix::fs::PermissionsExt,
         thread,
         time::{Duration, Instant},
     };
 
     fn tool(f: &Sandbox, name: &str, body: &str) -> PathBuf {
-        let path = f.0.join(name);
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path
+        shell_tool(f.0.join(name), body)
     }
     fn config(f: &Sandbox, text: String) {
         fs::write(f.0.join("settings/config.toml"), text).unwrap();
@@ -1226,13 +1303,15 @@ api_key_env='FIXTURE_HTTP_KEY'
             .unwrap();
         let text = stdout(&out, 0);
         assert!(!text.contains("opaque-fixture-value"));
-        assert!(!text.contains("fixture-model") && !text.contains("127.0.0.1"));
+        assert!(!text.contains("FIXTURE_HTTP_KEY") && !text.contains("127.0.0.1"));
         let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
         assert!(rows
             .iter()
             .any(|r| r["name"] == "incomplete" && r["available"] == false));
         assert!(rows.iter().any(|r| r["name"] == "review"
             && r["available"] == true
+            && r["model"] == "fixture-model"
+            && r["provider_pool"] == "openai-compatible"
             && r["fallback_engine"] == "worker"));
         let out = f
             .command()
@@ -1311,21 +1390,11 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
         .as_str()
         .unwrap();
     assert!(cmd.contains("hook PreToolUse --host claude"));
-    for (name, event) in [
-        ("SessionStart", "SessionStart"),
-        ("UserPromptSubmit", "PreInvocation"),
-        ("PreToolUse", "PreToolUse"),
-        ("PostToolUse", "PostToolUse"),
-        ("Stop", "Stop"),
-    ] {
-        let installed = value["hooks"][name][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        assert!(installed.ends_with(&format!(" hook {event} --host claude")));
-        assert!(plan
-            .lines()
-            .any(|line| line.trim_start() == format!("{name}: {installed}")));
-    }
+    assert_eq!(value["hooks"].as_object().unwrap().len(), 1);
+    assert!(cmd.ends_with(" hook PreToolUse --host claude"));
+    assert!(plan
+        .lines()
+        .any(|line| line.trim_start() == format!("PreToolUse: {cmd}")));
     let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
     assert!(settings_bin.join(&binary).is_file());
     let gemini = home.join(".gemini").join("config");
@@ -1578,3 +1647,6 @@ fn untracked_binary_and_oversized_files_each_require_manual_review() {
         assert!(stdout(&f.run(&["static-audit"]), 0).contains("PASS"));
     }
 }
+
+#[path = "cli/quota.rs"]
+mod quota;

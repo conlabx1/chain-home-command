@@ -1,4 +1,4 @@
-mod process;
+pub(crate) mod process;
 mod tree;
 
 use crate::{
@@ -7,12 +7,16 @@ use crate::{
     http_api,
     ledger::{append_event, now, revoke_leaf_token, LedgerEvent, WorkerRunSummary},
     paths::{find_git_root, resolve_path},
+    quota::{self, TierCandidate},
     static_audit::{evaluate_static_audit, DiffOptions},
     status::print_json,
 };
 use chrono::Utc;
 use clap::Args;
-use process::{executable, Invocation, Output};
+pub(crate) use process::{
+    claude_error_limits, collect_output, executable, process_group, ClaudeRateLimitEvent,
+};
+use process::{Invocation, Output};
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -32,6 +36,12 @@ pub(crate) const CLIS: [&str; 4] = ["codex", "claude", "agy", "gemini"];
 pub struct RunArgs {
     #[arg(long, help = "워커 엔진 이름 또는 별칭(auto는 자동 선택)")]
     engine: Option<String>,
+    #[arg(
+        long,
+        value_name = "lite|fast|deep|security",
+        help = "잔여 한도와 최근 사용량으로 등급 내 엔진 자동 선택"
+    )]
+    tier: Option<String>,
     #[arg(long, help = "워커 모드: readonly(검토) 또는 write(수정)")]
     mode: Option<String>,
     #[arg(long, help = "워커를 실행할 작업 디렉터리")]
@@ -50,7 +60,12 @@ pub struct RunArgs {
     conversation_id: Option<String>,
     #[arg(long, help = "워커에서 사용할 모델 이름")]
     model: Option<String>,
-    #[arg(num_args=4, value_names=["ENGINE","MODE","WORKDIR","PROMPT_FILE"], conflicts_with_all=["engine","mode","workdir","prompt","prompt_file"], help = "엔진, 모드, 작업 디렉터리, 프롬프트 파일을 순서대로 지정")]
+    #[arg(
+        num_args = 4,
+        value_names = ["ENGINE", "MODE", "WORKDIR", "PROMPT_FILE"],
+        conflicts_with_all = ["engine", "tier", "mode", "workdir", "prompt", "prompt_file"],
+        help = "엔진, 모드, 작업 디렉터리, 프롬프트 파일을 순서대로 지정"
+    )]
     positional: Vec<String>,
 }
 
@@ -189,13 +204,50 @@ impl Engines {
                 .filter(|name| !defaults.contains(name));
             for name in defaults.iter().copied().chain(custom) {
                 let e = &self.entries[name];
-                if e.kind == kind && Self::ready(e, dir) {
+                if e.kind == kind && e.tier != "security" && Self::ready(e, dir) {
                     return Ok(name);
                 }
             }
         }
         Err(io::Error::other("no available worker engine"))
     }
+    fn route(
+        &self,
+        tier: &str,
+        mode: &str,
+        dir: &Path,
+        patch: bool,
+    ) -> io::Result<Vec<TierCandidate>> {
+        let pools = quota::inspect_pools(&state_dir_path(), dir, &self.entries, false)?;
+        if !self.entries.values().any(|e| e.tier == tier) {
+            if tier == "security" {
+                return Err(io::Error::other("no security tier engine configured"));
+            }
+            let name = self.auto(mode, dir)?;
+            return Ok(vec![TierCandidate::from_engine(
+                name,
+                &self.entries[name],
+                &pools,
+            )]);
+        }
+        let ready: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tier == tier && e.supports_mode(mode, patch) && Self::ready(e, dir))
+            .map(|(n, e)| (n.as_str(), e))
+            .collect();
+        let ranked = quota::select_tier_candidates(tier, mode, patch, &ready, &pools)?;
+        if ranked.is_empty() {
+            return Err(io::Error::other(format!(
+                "no ready {tier} tier engine for {mode} mode"
+            )));
+        }
+        Ok(ranked)
+    }
+}
+
+pub(crate) fn engine_entries() -> io::Result<BTreeMap<String, EngineConfig>> {
+    Ok(Engines::new(&load_engine_config()?)?.entries)
 }
 
 pub fn engines(json: bool) -> io::Result<()> {
@@ -206,18 +258,31 @@ pub fn engines(json: bool) -> io::Result<()> {
         available: bool,
         aliases: &'a [String],
         fallback_engine: &'a str,
+        model: &'a str,
+        tier: &'a str,
+        provider_pool: String,
+        remaining_percent: Option<f64>,
+        in_cooldown: bool,
     }
     let dir = env::current_dir()?;
-    let registry = Engines::new(&load_engine_config()?)?;
-    let rows: Vec<_> = registry
-        .entries
+    let entries = engine_entries()?;
+    let pools = quota::inspect_pools(&state_dir_path(), &dir, &entries, false).unwrap_or_default();
+    let rows: Vec<_> = entries
         .iter()
-        .map(|(name, e)| Row {
-            name,
-            kind: &e.kind,
-            available: Engines::ready(e, &dir),
-            aliases: &e.aliases,
-            fallback_engine: &e.fallback_engine,
+        .map(|(name, e)| {
+            let candidate = TierCandidate::from_engine(name, e, &pools);
+            Row {
+                name,
+                kind: &e.kind,
+                available: Engines::ready(e, &dir),
+                aliases: &e.aliases,
+                fallback_engine: &e.fallback_engine,
+                model: e.model.as_deref().unwrap_or_default(),
+                tier: &e.tier,
+                provider_pool: candidate.pool,
+                remaining_percent: candidate.remaining_percent,
+                in_cooldown: candidate.in_cooldown,
+            }
         })
         .collect();
     if json {
@@ -225,10 +290,15 @@ pub fn engines(json: bool) -> io::Result<()> {
     }
     for r in rows {
         println!(
-            "{} ({}) {}  별칭 {}  폴백 {}",
+            "{} ({}) {}  모델 {}  등급 {}  풀 {}  잔여 {}  대기 {}  별칭 {}  폴백 {}",
             r.name,
             r.kind,
             r.available,
+            r.model,
+            r.tier,
+            r.provider_pool,
+            quota::percent(r.remaining_percent),
+            r.in_cooldown,
             r.aliases.join(", "),
             r.fallback_engine
         );
@@ -354,20 +424,38 @@ fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
     Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
 }
 
+const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
+
+fn limit_hit(engine: &EngineConfig, output: &Output, routed: bool) -> io::Result<bool> {
+    let pattern = if output.code == 0 {
+        &engine.fallback_on_exit0_pattern
+    } else if routed && engine.limit_pattern.is_empty() {
+        RATE_LIMIT_PATTERN
+    } else {
+        &engine.limit_pattern
+    };
+    Ok(matches_output(pattern, output)?
+        || output
+            .rate_limit_events
+            .iter()
+            .any(ClaudeRateLimitEvent::rejected))
+}
+
 fn attempts(
     registry: &Engines,
-    mut name: String,
+    tier_queue: &[TierCandidate],
     request: &Invocation<'_>,
     patch: bool,
     run: &Run,
     protected_paths: &[ProtectedPathConfig],
 ) -> io::Result<i32> {
+    let state_dir = run.lock().dir.clone();
+    let mut name = request.engine;
     let mut seen = BTreeSet::new();
+    let routed = !tier_queue.is_empty();
     loop {
-        let (canonical, engine) = registry.resolve(&name)?;
-        if !seen.insert(canonical.to_string()) {
-            return Err(io::Error::other("worker fallback cycle"));
-        }
+        let (canonical, engine) = registry.resolve(name)?;
+        seen.insert(canonical.to_string());
         run.lock().worker.engine = canonical.into();
         let model = if request.model.is_empty() {
             engine.model.as_deref().unwrap_or_default()
@@ -375,11 +463,6 @@ fn attempts(
             request.model
         };
         let output = if engine.kind == "http" {
-            if request.mode == "write" && !patch {
-                return Err(io::Error::other(
-                    "--apply-patch is required for HTTP write mode",
-                ));
-            }
             match http_api::execute(
                 engine,
                 request.mode,
@@ -392,24 +475,19 @@ fn attempts(
                 Ok(text) => Output {
                     code: 0,
                     stdout: text + "\n",
-                    stderr: String::new(),
+                    ..Default::default()
                 },
                 Err(e) => Output {
                     code: 2,
-                    stdout: String::new(),
                     stderr: format!("{e}\n"),
+                    ..Default::default()
                 },
             }
         } else {
             let mut engine = engine.clone();
             if CLIS.contains(&canonical)
                 && !model.is_empty()
-                && !engine
-                    .args
-                    .iter()
-                    .chain(&engine.args_readonly)
-                    .chain(&engine.args_write)
-                    .any(|s| s.contains("{model}"))
+                && !engine.args_for(request.mode).any(|s| s.contains("{model}"))
             {
                 engine.args.extend(["--model".into(), model.into()]);
             }
@@ -422,24 +500,47 @@ fn attempts(
         };
         print!("{}", output.stdout);
         eprint!("{}", output.stderr);
-        if engine.fallback_engine.is_empty()
-            || !matches_output(
-                if output.code == 0 {
-                    &engine.fallback_on_exit0_pattern
-                } else {
-                    &engine.limit_pattern
-                },
-                &output,
-            )?
-        {
+        let pool = engine.effective_pool(canonical);
+        if !output.rate_limit_events.is_empty() {
+            quota::record_claude_stream_events(&state_dir, &pool, &output.rate_limit_events)?;
+        }
+        if !limit_hit(engine, &output, routed)? {
             return Ok(output.code);
         }
-        let (next, _) = registry.resolve(&engine.fallback_engine)?;
-        if seen.contains(next) {
-            return Err(io::Error::other("worker fallback cycle"));
+        let time = now();
+        let events = &output.rate_limit_events;
+        let future_reset = |e: &ClaudeRateLimitEvent| e.resets_at.filter(|t| *t > time);
+        let reset = events
+            .iter()
+            .filter(|e| e.rejected())
+            .filter_map(future_reset)
+            .max()
+            .or_else(|| events.iter().filter_map(future_reset).min());
+        quota::record_limit_hit(&state_dir, &pool, reset, "limit hit during worker run")?;
+        let mut next = None;
+        if !engine.fallback_engine.is_empty() {
+            let (target, e) = registry.resolve(&engine.fallback_engine)?;
+            if seen.contains(target) {
+                if !routed {
+                    return Err(io::Error::other("worker fallback cycle"));
+                }
+            } else if !routed
+                || ((engine.tier == "security") == (e.tier == "security")
+                    && e.supports_mode(request.mode, patch))
+            {
+                next = Some(target);
+            }
         }
+        let Some(next) = next.or_else(|| {
+            tier_queue
+                .iter()
+                .find(|c| !seen.contains(&c.engine))
+                .map(|c| c.engine.as_str())
+        }) else {
+            return Ok(output.code);
+        };
         println!("[ORCH-FALLBACK] {canonical} -> {next}");
-        name = next.into();
+        name = next;
     }
 }
 
@@ -462,11 +563,22 @@ fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result<fs::File> 
 }
 
 pub fn run(args: RunArgs) -> io::Result<i32> {
+    if args.tier.is_some() && args.engine.as_deref().is_some_and(|e| e != "auto") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot combine --tier with an explicit --engine",
+        ));
+    }
     let mut pos = args.positional.into_iter();
     let required = |s: Option<String>, message| {
         s.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, message))
     };
-    let name = required(args.engine.or_else(|| pos.next()), "missing engine")?;
+    let name = if let Some(tier) = args.tier.as_deref() {
+        quota::validate_tier(tier)?;
+        "auto".into()
+    } else {
+        required(args.engine.or_else(|| pos.next()), "missing engine")?
+    };
     let mode = required(args.mode.or_else(|| pos.next()), "missing mode")?;
     if !matches!(mode.as_str(), "readonly" | "write") {
         return Err(io::Error::other("invalid worker mode"));
@@ -503,13 +615,27 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         return Err(io::Error::other("prompt file is protected"));
     }
     let registry = Engines::new(&load_engine_config()?)?;
-    let name = if name == "auto" {
+    let tier_queue = args
+        .tier
+        .as_deref()
+        .map(|tier| registry.route(tier, &mode, &dir, args.apply_patch))
+        .transpose()?
+        .unwrap_or_default();
+    let name = if let (Some(tier), Some(first)) = (&args.tier, tier_queue.first()) {
+        println!(
+            "[ORCH-ROUTE] tier={tier} engine={} pool={} remaining={}",
+            first.engine,
+            first.pool,
+            quota::percent(first.remaining_percent)
+        );
+        &first.engine
+    } else if name == "auto" {
         registry.auto(&mode, &dir)?
     } else {
         &name
     };
     let (name, engine) = registry.resolve(name)?;
-    if engine.kind == "http" && mode == "write" && !args.apply_patch {
+    if !engine.supports_mode(&mode, args.apply_patch) {
         return Err(io::Error::other(
             "--apply-patch is required for HTTP write mode",
         ));
@@ -562,7 +688,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     };
     let mut result = attempts(
         &registry,
-        name.into(),
+        &tier_queue,
         &req,
         args.apply_patch,
         &run,

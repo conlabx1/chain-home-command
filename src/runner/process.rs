@@ -30,7 +30,7 @@ fn windows_candidates(path: PathBuf, extensions: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-pub(super) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
+pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
     if cmd.is_empty() {
         return None;
     }
@@ -78,10 +78,55 @@ pub(super) fn kill_tree(pid: u32) {
         .status();
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeRateLimitEvent {
+    pub rate_limit_type: String,
+    pub status: String,
+    pub utilization: Option<f64>,
+    pub resets_at: Option<i64>,
+}
+
+impl ClaudeRateLimitEvent {
+    pub(crate) fn rejected(&self) -> bool {
+        self.status == "rejected"
+    }
+
+    fn parse(info: &Value) -> Option<Self> {
+        info.as_object()?;
+        Some(Self {
+            rate_limit_type: info["rateLimitType"].as_str().unwrap_or_default().into(),
+            status: info["status"].as_str().unwrap_or_default().into(),
+            utilization: info["utilization"].as_f64(),
+            resets_at: info["resetsAt"].as_i64(),
+        })
+    }
+}
+
+pub(crate) fn claude_error_limits(
+    frame: &Value,
+) -> impl Iterator<Item = ClaudeRateLimitEvent> + '_ {
+    let params = &frame["apiErrorParams"];
+    [
+        &params["rate_limit_info"],
+        &params["rate_limit_info"]["quotaLimits"],
+        &params["quotaLimits"],
+        &frame["quotaLimits"],
+    ]
+    .into_iter()
+    .flat_map(|value| {
+        value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice)
+    })
+    .filter_map(ClaudeRateLimitEvent::parse)
+}
+
+#[derive(Default)]
 pub(super) struct Output {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub rate_limit_events: Vec<ClaudeRateLimitEvent>,
 }
 
 fn allowed_keys<'a>(cmd: &Path, engine: &'a EngineConfig) -> Vec<&'a str> {
@@ -129,25 +174,18 @@ fn prepare_cli(
     if !matches!(engine.prompt_via.as_str(), "" | "arg" | "stdin") {
         return Err(io::Error::other("invalid prompt_via"));
     }
-    let mut args: Vec<&str> = engine
-        .args
-        .iter()
-        .chain(if invocation.mode == "write" {
-            &engine.args_write
-        } else {
-            &engine.args_readonly
-        })
-        .map(String::as_str)
-        .collect();
+    let mut args: Vec<_> = engine.args_for(invocation.mode).collect();
     // Long prompts do not fit on a command line, so agy reads them from stdin as NDJSON.
-    let stream_json = invocation.engine == "agy"
-        && invocation.prompt.len() > AGY_STREAM_JSON_THRESHOLD
-        && args.windows(2).any(|w| w == ["--print", "{prompt}"]);
-    if stream_json {
-        let i = args
-            .windows(2)
-            .position(|w| w == ["--print", "{prompt}"])
-            .unwrap();
+    let agy = invocation.engine.eq_ignore_ascii_case("agy")
+        || Path::new(&engine.command)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("agy"));
+    let print = args
+        .windows(2)
+        .position(|w| w == ["--print", "{prompt}"] || w == ["-p", "{prompt}"])
+        .filter(|_| agy && invocation.prompt.len() > AGY_STREAM_JSON_THRESHOLD);
+    let stream_json = print.is_some();
+    if let Some(i) = print {
         drop(args.splice(
             i..i + 2,
             [
@@ -217,6 +255,49 @@ fn extract_stream_json_response(stdout: &str) -> Option<String> {
         .next_back()
 }
 
+fn extract_claude_stream_json(stdout: &str) -> (Option<String>, Vec<ClaudeRateLimitEvent>) {
+    let mut result = None;
+    let mut blocks = Vec::new();
+    let mut events = Vec::new();
+    for frame in stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        match frame["type"].as_str() {
+            Some("rate_limit_event") => {
+                events.extend(ClaudeRateLimitEvent::parse(&frame["rate_limit_info"]))
+            }
+            Some("assistant") => {
+                events.extend(claude_error_limits(&frame));
+                if let Some(content) = frame["message"]["content"].as_array() {
+                    blocks.extend(
+                        content
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            Some("result") => result = frame["result"].as_str().map(str::to_owned),
+            _ => (),
+        }
+    }
+    (
+        result.or_else(|| (!blocks.is_empty()).then(|| blocks.join("\n"))),
+        events,
+    )
+}
+
+pub(crate) fn process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
 impl Invocation<'_> {
     pub fn cli(&self, engine: &EngineConfig, run: &Run) -> io::Result<Output> {
         let cmd = executable(&engine.command, self.dir)
@@ -226,13 +307,7 @@ impl Invocation<'_> {
         let mut prompt_file = self.prompt_file.map(Path::to_owned);
         if prompt_file.is_none()
             && engine
-                .args
-                .iter()
-                .chain(if self.mode == "write" {
-                    &engine.args_write
-                } else {
-                    &engine.args_readonly
-                })
+                .args_for(self.mode)
                 .any(|s| s.contains("{prompt_file}"))
         {
             prompt_file = Some(run.prompt_file(self.prompt)?);
@@ -270,11 +345,7 @@ impl Invocation<'_> {
             command.env("CHAIN_HOME_LEAF_TOKEN", &token);
             secrets.push(token);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
+        process_group(&mut command);
         let mut child = command
             .stdin(if prepared.stdin.is_some() {
                 Stdio::piped()
@@ -300,16 +371,32 @@ impl Invocation<'_> {
             s
         };
         let mut stdout = String::from_utf8_lossy(&out).into_owned();
-        if prepared.stream_json {
-            // Redaction runs after extraction so JSON-escaped secrets cannot slip through.
-            if let Some(response) = extract_stream_json_response(&stdout) {
-                stdout = response;
-            }
+        let claude_stream = cmd
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("claude"))
+            && (prepared
+                .argv
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+                || prepared
+                    .argv
+                    .iter()
+                    .any(|arg| arg == "--output-format=stream-json"));
+        let (response, rate_limit_events) = if claude_stream {
+            extract_claude_stream_json(&stdout)
+        } else if prepared.stream_json {
+            (extract_stream_json_response(&stdout), vec![])
+        } else {
+            (None, vec![])
+        };
+        if let Some(text) = response {
+            stdout = text;
             if !stdout.is_empty() && !stdout.ends_with('\n') {
                 stdout.push('\n');
             }
         }
         Ok(Output {
+            rate_limit_events,
             code: status,
             stdout: redact(stdout),
             stderr: redact(String::from_utf8_lossy(&err).into_owned()),
@@ -317,7 +404,7 @@ impl Invocation<'_> {
     }
 }
 
-fn collect_output(
+pub(crate) fn collect_output(
     child: &mut std::process::Child,
     stdin: Option<Vec<u8>>,
     timeout_sec: Option<u64>,
@@ -503,6 +590,57 @@ mod tests {
         }
         let long = "p".repeat(AGY_STREAM_JSON_THRESHOLD + 1);
         assert!(!prepare("gemini", "readonly", &long).stream_json);
+    }
+
+    #[test]
+    fn agy_alias_accepts_both_print_flags_for_long_prompts() {
+        let prompt = "q".repeat(AGY_STREAM_JSON_THRESHOLD + 1);
+        let invocation = Invocation {
+            engine: "alias",
+            mode: "readonly",
+            dir: Path::new("."),
+            prompt: &prompt,
+            prompt_file: None,
+            model: "",
+        };
+        for flag in ["--print", "-p"] {
+            let cfg = EngineConfig {
+                command: "bin/AGY.exe".into(),
+                args: vec![flag.into(), "{prompt}".into()],
+                ..Default::default()
+            };
+            let prepared = prepare_cli(&invocation, &cfg, "id", None).unwrap();
+            assert_eq!(
+                prepared.argv,
+                [
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json"
+                ]
+            );
+            let message: Value = serde_json::from_slice(&prepared.stdin.unwrap()).unwrap();
+            assert_eq!(message["message"]["content"], prompt);
+        }
+    }
+
+    #[test]
+    fn claude_results_take_precedence_over_text_without_dropping_events() {
+        let frames = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","utilization":0.5,"resetsAt":500}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"first"},{"type":"thinking","text":"internal"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"second"}]},"apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":400}}}"#;
+        let (text, events) = extract_claude_stream_json(frames);
+        assert_eq!(text.as_deref(), Some("first\nsecond"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].rate_limit_type, "seven_day");
+        assert_eq!(events[0].utilization, Some(0.5));
+        assert_eq!(events[1].status, "rejected");
+        assert_eq!(events[1].resets_at, Some(400));
+        let result = r#"{"type":"result","result":"final"}"#;
+        let (text, all) = extract_claude_stream_json(&format!("{frames}\n{result}"));
+        assert_eq!(text.as_deref(), Some("final"));
+        assert_eq!(all, events);
+        assert_eq!(extract_claude_stream_json("plain text"), (None, vec![]));
     }
 
     #[test]

@@ -96,7 +96,14 @@ fn install(
     executable: bool,
 ) -> io::Result<bool> {
     if let Some(existing) = read(path)? {
-        if !replace || existing == content {
+        #[cfg(unix)]
+        let needs_exec = {
+            use std::os::unix::fs::PermissionsExt;
+            executable && fs::metadata(path)?.permissions().mode() & 0o100 == 0
+        };
+        #[cfg(not(unix))]
+        let needs_exec = false;
+        if !replace || (existing == content && !needs_exec) {
             return Ok(false);
         }
     }
@@ -166,6 +173,10 @@ pub fn scaffold(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn sh_quote(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
 fn command_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     #[cfg(windows)]
@@ -174,21 +185,56 @@ fn command_path(path: &Path) -> String {
     }
     #[cfg(not(windows))]
     {
-        format!("'{}'", path.replace('\'', r"'\''"))
+        sh_quote(&path)
     }
 }
 
-fn claude_hooks(executable: &Path) -> impl Iterator<Item = (&'static str, String)> {
+fn claude_hooks(executable: &Path) -> [(&'static str, String); 1] {
     let bin = command_path(executable);
-    [
-        ("SessionStart", "SessionStart"),
-        ("UserPromptSubmit", "PreInvocation"),
-        ("PreToolUse", "PreToolUse"),
-        ("PostToolUse", "PostToolUse"),
-        ("Stop", "Stop"),
-    ]
-    .into_iter()
-    .map(move |(name, event)| (name, format!("{bin} hook {event} --host claude")))
+    [("PreToolUse", format!("{bin} hook PreToolUse --host claude"))]
+}
+
+fn install_pre_commit(target: &Path, executable: &Path, force: bool, dry: bool) -> io::Result<()> {
+    const MARKER: &str = "# CHAIN-HOME-PRE-COMMIT";
+    let root = find_git_root(target)
+        .ok_or_else(|| io::Error::other("Git 저장소에서만 pre-commit 훅을 설치할 수 있습니다."))?;
+    let result = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["rev-parse", "--git-path", "hooks"])
+        .output()?;
+    let dir = std::str::from_utf8(&result.stdout)
+        .map_err(io::Error::other)?
+        .trim_end_matches(['\r', '\n']);
+    if !result.status.success() || dir.is_empty() {
+        return Err(io::Error::other("Git 훅 디렉터리를 찾을 수 없습니다."));
+    }
+    let path = root.join(dir).join("pre-commit");
+    let existing = read(&path)?;
+    if !force
+        && existing
+            .as_ref()
+            .is_some_and(|bytes| !String::from_utf8_lossy(bytes).contains(MARKER))
+    {
+        println!("기존 pre-commit 훅을 유지합니다. 커밋 전 검사를 연결하려면 'chain-home static-audit --cached .' 를 추가하세요.");
+        return Ok(());
+    }
+    let bin = executable.to_string_lossy();
+    #[cfg(windows)]
+    let bin = bin.replace('\\', "/");
+    let fallback = sh_quote(&bin);
+    let audit = "static-audit --cached .";
+    let script = format!(
+        "#!/bin/sh
+{MARKER}
+if command -v chain-home >/dev/null 2>&1; then
+  exec chain-home {audit}
+fi
+exec {fallback} {audit}
+"
+    );
+    install(&path, script.as_bytes(), existing.is_some(), dry, true)?;
+    Ok(())
 }
 
 fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<Vec<u8>> {
@@ -284,6 +330,7 @@ pub struct InitOptions {
     pub dry: bool,
     pub no_scaffold: bool,
     pub opt_in: bool,
+    pub pre_commit: bool,
 }
 
 pub struct Layout {
@@ -365,6 +412,9 @@ impl Layout {
         let agents_data = (full && selected(TargetHost::Codex))
             .then(|| agents_section(read(&agents)?, dry))
             .transpose()?;
+        if options.pre_commit {
+            install_pre_commit(target, &self.executable, force, dry)?;
+        }
         install(
             &self.config.join("config.toml"),
             if options.opt_in {
@@ -611,7 +661,12 @@ mod tests {
         }
         let v: Value = serde_json::from_slice(&first).unwrap();
         assert_eq!(v["theme"], "dark");
-        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v["hooks"]["Stop"],
+            json!([{"hooks":[{"type":"command","command":"other"}]}])
+        );
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         let before = fs::read_to_string(&agents).unwrap() + "after\n";
         fs::write(&agents, &before).unwrap();
         full();
@@ -694,17 +749,42 @@ mod tests {
         } else {
             "./bin/chain-home hook "
         };
-        for (event, pointer) in [
-            ("SessionStart", "/0/command"),
-            ("PreInvocation", "/0/command"),
-            ("PreToolUse", "/0/hooks/0/command"),
-            ("PostToolUse", "/0/hooks/0/command"),
-            ("Stop", "/0/command"),
-        ] {
-            assert_eq!(
-                guard[event].pointer(pointer).and_then(Value::as_str),
-                Some(format!("{prefix}{event}").as_str())
-            );
+        assert_eq!(guard.as_object().unwrap().len(), 2);
+        assert_eq!(guard["enabled"], true);
+        assert_eq!(
+            guard["PreToolUse"][0]["hooks"][0]["command"],
+            format!("{prefix}PreToolUse")
+        );
+    }
+
+    #[test]
+    fn pre_commit_respects_git_hook_path_preview_and_force() {
+        let tmp = TempDir::new();
+        let exe = tmp.0.join("bin's folder/chain-home");
+        let apply = |force, dry| install_pre_commit(&tmp.0, &exe, force, dry);
+        assert!(apply(false, true).is_err());
+        tmp.git(&["init", "-q"]);
+        tmp.git(&["config", "core.hooksPath", "custom hooks"]);
+        let path = tmp.0.join("custom hooks/pre-commit");
+        apply(false, true).unwrap();
+        assert!(!path.exists());
+        apply(false, false).unwrap();
+        let script = fs::read_to_string(&path).unwrap();
+        assert!(script.starts_with("#!/bin/sh\n# CHAIN-HOME-PRE-COMMIT\n"));
+        assert!(script.contains(r"bin'\''s folder/chain-home' static-audit --cached ."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let can_execute = || fs::metadata(&path).unwrap().permissions().mode() & 0o100 != 0;
+            assert!(can_execute());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            apply(false, false).unwrap();
+            assert!(can_execute());
         }
+        fs::write(&path, "custom").unwrap();
+        apply(false, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "custom");
+        apply(true, false).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), script);
     }
 }

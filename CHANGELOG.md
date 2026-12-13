@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.0.0] - 2026-12-14
+
+### Changed
+
+1. 기본 설정에서 직접 수정을 허용하고 종료 검사를 끕니다. 전체 설치는 PreToolUse만 등록하며 보호 경로와 관리 대상의 워커 직접 호출을 계속 검사합니다.
+2. 종료 검사를 선택하면 확인되지 않은 실행 ID와 완료되지 않은 쓰기 검증에 한해 한 번만 재시도를 요청합니다. 별도 보고 제목은 필요하지 않습니다. 저장소 설정으로 훅 정책이나 엔진을 바꿀 수 없습니다.
+
+### Added
+
+1. `chain-home quota`에서 기본 풀 4개의 잔여량, 초기화 시각과 최근 실행 횟수를 조회하고 수동으로 설정하거나 지울 수 있습니다. Codex 세션, Antigravity 사용량, Claude 거부 기록과 스트림을 반영합니다.
+2. `run --tier`가 등급과 잔여량에 따라 엔진을 선택하고 한도에 도달하면 대기 시간을 기록한 뒤 다음 후보를 실행합니다. 보안 등급은 전용 엔진을 사용합니다.
+3. `init --pre-commit`이 Git의 훅 경로에 스테이징 검사를 연결합니다. 기존 사용자 훅은 기본적으로 유지합니다.
+
+### English
+
+1. Direct edits are enabled and the stop gate is off by default. Full installations register only PreToolUse. Protected paths and raw worker checks remain active. The optional stop gate allows one retry and needs no report heading.
+2. Added four core quota pools, local session and stream detection, cached Antigravity usage, manual overrides, and per-pool run counts. The tier router ranks available engines and records cooldowns before retrying. Security requires a dedicated engine.
+3. Added `init --pre-commit` for staged changes. It respects the Git hooks directory and preserves custom hooks unless forced.
+
 ## [1.2.3] - 2026-12-12
 
 ### Fixed

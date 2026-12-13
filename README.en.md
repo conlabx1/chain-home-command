@@ -1,16 +1,8 @@
-# Chain Home Command
+# Chain Home Command 2.0.0
 
-The default `lite` mode checks Git diffs locally with zero model tokens (`static-audit`) and evaluates conditional merge eligibility (`check-automerge`), without requiring any model or API key.
+Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
-Before merging, run project tests on the same changes with `./check` or CI.
-
-In `full` mode, guard hooks block direct AI edits in managed repositories and route write tasks through a worker.
-
-`run` executes the worker and records its run ID and actual file changes in the ledger.
-
-```text
-Request -> Guard (PreToolUse) -> Worker (run) -> Zero-token check (static-audit) -> Report
-```
+Direct edits are enabled and the stop gate is off by default. Fresh full installations register only `PreToolUse`. It still blocks writes and worker launches in protected paths and direct worker CLI calls in managed projects.
 
 [한국어 문서](README.md)
 
@@ -20,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 1.2.3 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 1.2.3`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.0.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.0.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -66,22 +58,17 @@ chain-home init --mode full --host antigravity
 chain-home check .
 ```
 
-This installs the plugin and its hooks. In managed projects, Claude and Antigravity check writes and worker calls and require audit evidence before the session can finish.
+The plugin registers `PreToolUse` and allows read-only queries such as `agy usage --json`. Older hook registrations can remain after an upgrade.
 
-The `Stop` hook skips the status report when a turn only reads files, runs `git diff` or runs tests. Include `[Chain Home Status]` in the reply if you edit a managed file, the hook blocks a managed edit, or you call a worker, even in read-only mode.
-
-### D. Add Codex rules, a pre-commit check, and a PR check
+### D. Add Codex rules and check staged changes
 
 ```sh
 chain-home init --mode full --host codex
+chain-home init --pre-commit --dry-run
+chain-home init --pre-commit
 ```
 
-Codex merges a rules block into `AGENTS.md` and installs `.chain-home.toml`. To check what will go into a commit, save the following as `.git/hooks/pre-commit` and run `chmod +x .git/hooks/pre-commit`. If you already have a hook, add `chain-home static-audit --cached || exit $?` to it.
-
-```sh
-#!/bin/sh
-exec chain-home static-audit --cached
-```
+Codex setup merges the rules into `AGENTS.md` and installs `.chain-home.toml`. The optional `--pre-commit` flag also works in `lite` mode. It uses the Git hooks directory and runs `chain-home static-audit --cached .` on staged changes. It preserves a custom hook unless you pass `--force`. To keep your existing hook, add `chain-home static-audit --cached . || exit $?` to it.
 
 This GitHub Actions example checks PRs against `main`. It checks out the PR head with full history so Git can find the common ancestor.
 
@@ -111,11 +98,66 @@ jobs:
 | `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. `--no-scaffold` skips the `docs/verification/` templates, and `--opt-in` creates a new `config.toml` with auto detection disabled. |
 | `static-audit [PATH]` | Check a diff before committing. `--json` reports the file, line, and rule for each finding. |
 | `check-automerge [PATH]` | Check merge eligibility and see why a change needs manual review. Alias: `automerge`. |
-| `run` | Start a worker with `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |
+| `run` | Start a worker with `--tier` or `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |
 | `status [--limit N] [--json]` | See worker statistics across the ledger, the share of runs with no changes, blocked actions, and recent events. |
 | `check [PATH] [--json]` | See whether the guard applies to a path and why. |
-| `engines [--json]` | List available CLI and HTTP engines, aliases, and fallbacks. |
+| `engines [--json]` | List engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
+| `quota status [--json] [--refresh]` | Inspect quota, reset times, and run counts over five hours and seven days. |
 | `scaffold [DIR]` | Create four verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
+
+## Tiers and quota pools
+
+```sh
+chain-home quota
+chain-home quota status --json --refresh
+chain-home engines
+chain-home run --tier fast --mode readonly --workdir . --prompt "Review the current diff."
+```
+
+Four core pools track usage without spending model tokens. `openai` reads five-hour and weekly limits from Codex sessions. `agy-gemini` and `agy-3p` use `agy usage --json`. `anthropic` uses Claude session rejections and live stream events. Mythos and Fable use the separate `anthropic-mythos` pool. Missing readings appear as `unknown`.
+
+The Antigravity probe times out after five seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
+
+The following example configures engines in `~/.config/chain-home/config.toml`.
+
+```toml
+[engines.codex]
+tier = "fast"
+quota_threshold = 80
+priority = 0
+
+[engines.claude]
+tier = "fast"
+args = ["-p", "--verbose", "--output-format", "stream-json"]
+
+[engines.agy]
+tier = "deep"
+provider_pool = "agy-gemini"
+```
+
+1. Unconfigured `lite`, `fast`, and `deep` tiers use `auto`. The `security` tier requires a dedicated engine. Reserve `claude-mythos` for security audits and difficult vulnerability fixes.
+2. The router ranks ready engines in a tier by remaining quota and recent runs. Usage at or above `quota_threshold` (80 by default) moves an engine behind healthy candidates. Lower `priority` values improve its score. Empty pools and pools in cooldown are excluded.
+3. `[ORCH-ROUTE]` shows the selection. When a worker hits a limit, its pool enters cooldown until reset or for 30 minutes if the reset is unknown. The runner tries the configured `fallback_engine` first, then other candidates in the tier. `[ORCH-FALLBACK]` shows each switch. If all candidates are blocked, check the listed pools and reset times.
+
+```sh
+chain-home quota set openai 35 --until 2030-01-01T00:00:00Z --note "reserved"
+chain-home quota clear openai
+chain-home quota clear --all
+```
+
+Use a remaining percentage from 0 to 100 and an optional expiry in Unix seconds or RFC3339 format. Clearing stored entries allows local readings to appear again.
+
+## Opt into strict mode
+
+Place these keys before the first table in your user `config.toml` or `local.toml`. Repository `.chain-home.toml` files cannot change hook policy or worker engines.
+
+```toml
+direct_edit_guard = true
+stop_gate_mode = "once"
+stop_gate_max_retry = 1
+```
+
+The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
 
 ## Details
 
@@ -132,7 +174,7 @@ With `--cached`, both commands load `.chain-home.toml` from the Git index. Other
 | --- | --- | --- |
 | `new_md` | New Markdown files outside allowed path prefixes | `--allow-new-md` |
 | `forbidden_style` | Added bold markup and long dashes in prose and source comments | `--allow-style` |
-| `workaround_comment` | Comments marking temporary fixes and zero-delay timer calls | `--allow-workaround` |
+| `workaround_comment` | Comments describing workarounds and zero-delay timer calls | `--allow-workaround` |
 | `test_weakening` | Skipped tests and assertions that always pass | `--allow-test-weakening` |
 | `branding_injection` | AI attribution and stock disclaimers | `--allow-branding` |
 
@@ -182,7 +224,7 @@ chain-home status --limit 5
 | `anthropic-api` | `ANTHROPIC_API_KEY` |
 | `gemini-api` | `GEMINI_API_KEY` |
 
-For HTTP writes, select the engine explicitly and use `--mode write --apply-patch`. The runner validates the unified diff returned by the worker with `git apply --check` before applying it.
+For HTTP writes, use `--mode write --apply-patch`. The runner validates the unified diff returned by the worker with `git apply --check` before applying it.
 
 Guard settings load in order from built-in defaults, the optional plugin `projects.json`, `~/.config/chain-home/config.toml`, `local.toml` in the same directory, and `.chain-home.toml` at the repository root. The user’s `local.toml` can extend project lists and rules. The repository’s `.chain-home.toml` can only strengthen rules, for example by adding checks or lowering size limits. It cannot disable or relax global or user rules.
 
@@ -220,7 +262,7 @@ The runner tries `fallback_engine` when standard output or error matches the con
 | `chain-home record-worker --event worker_start --run-id ID` | Record an external worker's start. Use `--event worker_run --change-verdict VERDICT` for its result. |
 | `chain-home leaf-token issue --run-id ID --mode write --workdir .` | Issue a write token scoped to the current directory and its descendants. Revoke it with `leaf-token revoke --run-id ID`. |
 | `chain-home resolve-path PATH` | Resolve home directories, relative paths, and existing symlinks. |
-| `chain-home --self-test` | Exercise classification, hooks, audit, merge checks, initialization, and ledger in a temporary repository. |
+| `chain-home --self-test` | Exercise default and strict modes, audits, tier selection, hook installation, and the ledger in an isolated repository. |
 
 </details>
 

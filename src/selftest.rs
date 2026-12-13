@@ -1,11 +1,12 @@
 use crate::{
     automerge::evaluate_automerge,
     classifier::classify_path,
-    config::ChainHomeConfig,
+    config::{ChainHomeConfig, EngineConfig},
     hooks::{handle_hook, HookEvent, Host},
-    init::{Layout, Mode, TargetHost},
-    ledger::{append_event, LedgerEvent, WorkerRunSummary},
+    init::{InitOptions, Layout, Mode, TargetHost},
+    ledger::{append_event, now, LedgerEvent, WorkerRunSummary},
     paths::resolve_path,
+    quota::{record_limit_hit, select_tier_candidates, QuotaStore},
     shell_parser::inspect_shell_command,
     static_audit::evaluate_static_audit,
     status::status,
@@ -69,6 +70,39 @@ fn suite(tmp: &Path) -> io::Result<()> {
         classify_path(".", Some(&repo), &cfg, false).enforced,
     )?;
     let dir = tmp.join("state");
+    let edit = json!({"cwd": repo, "session_id":"defaults", "tool_name":"Edit","tool_input":{"file_path":"src/a"}});
+    let stop =
+        json!({"cwd": repo, "session_id":"defaults","last_assistant_message":"ORCH-unknown"});
+    verify(
+        "lightweight defaults",
+        !cfg.direct_edit_guard
+            && cfg.stop_gate_mode == "off"
+            && cfg.stop_gate_max_retry == 1
+            && handle_hook(HookEvent::PreToolUse, Host::Claude, &edit, &cfg, &dir)? == json!({})
+            && handle_hook(HookEvent::Stop, Host::Claude, &stop, &cfg, &dir)? == json!({})
+            && !dir.exists(),
+    )?;
+    let strict = ChainHomeConfig {
+        direct_edit_guard: true,
+        stop_gate_mode: "once".into(),
+        ..cfg.clone()
+    };
+    verify(
+        "strict guard",
+        handle_hook(HookEvent::PreToolUse, Host::Claude, &edit, &strict, &dir)?
+            ["hookSpecificOutput"]["permissionDecision"]
+            == "deny"
+            && handle_hook(
+                HookEvent::Stop,
+                Host::Claude,
+                &json!({"cwd":repo, "session_id":"defaults","last_assistant_message":"done"}),
+                &strict,
+                &dir,
+            )? == json!({})
+            && handle_hook(HookEvent::Stop, Host::Claude, &stop, &strict, &dir)?["decision"]
+                == "block"
+            && handle_hook(HookEvent::Stop, Host::Claude, &stop, &strict, &dir)? == json!({}),
+    )?;
     let payload = json!({"cwd":repo,"conversationId":"selftest"});
     let start = |host| handle_hook(HookEvent::SessionStart, host, &payload, &cfg, &dir);
     verify(
@@ -84,7 +118,52 @@ fn suite(tmp: &Path) -> io::Result<()> {
         config: tmp.join("config"),
         executable: env::current_exe()?,
     };
-    layout.init(Mode::Lite, TargetHost::Claude, &repo, false, false)?;
+    let hooks = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["config", "--local", "core.hooksPath", ".git/hooks"])
+        .status()?;
+    verify("local hooks directory", hooks.success())?;
+    let install = || {
+        layout.init_with_options(
+            Mode::Lite,
+            TargetHost::Claude,
+            &repo,
+            InitOptions {
+                pre_commit: true,
+                ..Default::default()
+            },
+        )
+    };
+    install()?;
+    let hook = repo.join(".git/hooks/pre-commit");
+    verify(
+        "pre-commit",
+        fs::read_to_string(&hook)?.contains("chain-home static-audit --cached ."),
+    )?;
+    fs::write(&hook, "custom hook")?;
+    install()?;
+    verify(
+        "preserve custom hook",
+        fs::read_to_string(hook)? == "custom hook",
+    )?;
+    record_limit_hit(&dir, "openai", None, "self-test")?;
+    let pools = QuotaStore::load(&dir)?.statuses(&Default::default(), &dir, now())?;
+    let engine = EngineConfig {
+        tier: "fast".into(),
+        ..Default::default()
+    };
+    let candidates = select_tier_candidates(
+        "fast",
+        "readonly",
+        false,
+        &[("openai", &engine), ("anthropic", &engine)],
+        &pools,
+    )?;
+    verify(
+        "quota and tier routing",
+        pools["openai"].in_cooldown && candidates.len() == 1 && candidates[0].engine == "anthropic",
+    )?;
     verify(
         "init and scaffold",
         repo.join("docs/verification/verify-cli.contract.md")

@@ -187,21 +187,6 @@ fn response_text(payload: &Value) -> io::Result<String> {
     Ok(result)
 }
 
-fn completion(e: &LedgerEvent) -> bool {
-    !e.worker.run_id.is_empty()
-        && e.event != "worker_start"
-        && (matches!(
-            e.event.as_str(),
-            "worker_end"
-                | "worker_finish"
-                | "worker_finished"
-                | "worker_complete"
-                | "worker_completed"
-                | "worker_recorded"
-                | "worker_run"
-        ) || (!e.worker.change_verdict.is_empty() && !e.event.starts_with("stop_")))
-}
-
 fn audit_root(dir: &Path) -> PathBuf {
     find_git_root(dir).unwrap_or_else(|| resolve_path(".", Some(dir)))
 }
@@ -262,7 +247,10 @@ fn reconcile_audit_workdirs(s: &mut SessionState, cfg: &ChainHomeConfig) {
 }
 
 fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64, cfg: &ChainHomeConfig) {
-    for e in events.iter().filter(|e| completion(e)) {
+    for e in events
+        .iter()
+        .filter(|e| !e.worker.run_id.is_empty() && e.is_completion())
+    {
         let w = &e.worker;
         if s.workers.iter().any(|prev| prev.run_id == w.run_id) {
             continue;
@@ -438,7 +426,7 @@ impl Call {
             if c.worker_blocked_protected_path {
                 return Some("The write target is protected.");
             }
-            if c.enforced && !is_verified_leaf_worker(dir, Some(path)) {
+            if cfg.direct_edit_guard && c.enforced && !is_verified_leaf_worker(dir, Some(path)) {
                 return Some("Use chain-home run (or ./bin/chain-home run) with --mode write for changes in this project.");
             }
         }
@@ -550,19 +538,6 @@ fn stop_gate(
             "Run chain-home static-audit and resolve its findings.",
         ));
     }
-    if ![
-        "[Chain Home 현황]",
-        "[오케스트레이션 현황]",
-        "[Chain Home Status]",
-    ]
-    .iter()
-    .any(|heading| text.contains(heading))
-    {
-        return Some((
-            "stop_blocked_report",
-            "Include the Chain Home status report.",
-        ));
-    }
     None
 }
 
@@ -600,7 +575,11 @@ pub fn handle_hook_with_global(
 ) -> io::Result<Value> {
     let host = host.detect(payload);
     let base = workspace(payload);
-    if event == HookEvent::Stop && payload["fullyIdle"] == false {
+    if event == HookEvent::Stop
+        && (cfg.stop_gate_mode == "off"
+            || payload["fullyIdle"] == false
+            || is_verified_leaf_worker(dir, Some(&base)))
+    {
         return Ok(host.decision(event, None));
     }
     // Apply the same global boundaries to shell inspection and every write target.
@@ -681,7 +660,8 @@ pub fn handle_hook_with_global(
         {
             return Ok(json!({}));
         }
-        return Ok(host.context(event,"Use chain-home run (or ./bin/chain-home run) for project changes. Verify completed work and include a Chain Home status report."));
+        let context = "Use chain-home run --tier <lite|fast|deep|security> for multi-file or review tasks, and run static-audit after edits.";
+        return Ok(host.context(event, context));
     }
     if id.is_empty() {
         return Err(io::Error::new(
@@ -717,7 +697,8 @@ pub fn handle_hook_with_global(
         reconcile_audit_workdirs(s, cfg);
         let text = response_text(payload)?;
         if let Some((kind, reason)) = stop_gate(s, &events, &text) {
-            let exhausted = s.stop_retries >= cfg.stop_gate_max_retry;
+            let max_retry = cfg.stop_gate_max_retry.min(1);
+            let exhausted = s.stop_retries >= max_retry;
             append_event(
                 dir,
                 &LedgerEvent {
@@ -781,6 +762,8 @@ mod tests {
         fn new() -> Self {
             let tmp = TempDir::new();
             let mut cfg = ChainHomeConfig {
+                direct_edit_guard: true,
+                stop_gate_mode: "once".into(),
                 exempt_paths: vec![],
                 ..Default::default()
             };
@@ -831,6 +814,35 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn lightweight_guard_keeps_worker_and_path_protection_without_stop_state() {
+        let mut f = Fixture::new();
+        let defaults = ChainHomeConfig::default();
+        f.cfg.direct_edit_guard = defaults.direct_edit_guard;
+        f.cfg.stop_gate_mode = defaults.stop_gate_mode;
+        f.cfg.protected_paths.push(ProtectedPathConfig {
+            path: "vault".into(),
+            ..Default::default()
+        });
+        let edit = |path: &str| {
+            f.send(
+                HookEvent::PreToolUse,
+                json!({"tool_name":"Edit","tool_input":{"file_path":path}}),
+            )
+        };
+        assert_eq!(edit("file"), Value::Null);
+        assert_eq!(f.stop("ORCH-unverified"), json!({"decision":""}));
+        assert!(!f.tmp.0.join("sessions").exists());
+        assert_eq!(edit("vault/key")["decision"], "deny");
+        assert_eq!(
+            f.send(
+                HookEvent::PreToolUse,
+                json!({"tool_name":"Bash","tool_input":{"command":"codex exec x"}})
+            )["decision"],
+            "deny"
+        );
     }
 
     #[test]
@@ -911,10 +923,7 @@ mod tests {
         assert_eq!(f.state().activity, 0);
         assert_eq!(f.stop("answer"), json!({"decision":""}));
         assert_eq!(command("cd private && codex exec task")["decision"], "deny");
-        assert_eq!(
-            f.stop("answer")["reason"],
-            "Include the Chain Home status report."
-        );
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
     #[test]
@@ -930,18 +939,11 @@ mod tests {
         assert_eq!(f.state().activity, 0);
         assert_eq!(f.stop("answer"), json!({"decision":""}));
 
-        let report_required = || {
-            assert_eq!(
-                f.stop("answer"),
-                json!({"decision":"continue","reason":"Include the Chain Home status report."})
-            );
-            assert_eq!(f.stop("[Chain Home 현황]"), json!({"decision":""}));
-        };
         let edit = json!({"toolCall":{"name":"edit_file","args":{"path":"src/lib.rs"}}});
         assert_eq!(f.send(HookEvent::PreToolUse, edit)["decision"], "deny");
-        report_required();
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
         f.post("chain-home run --mode readonly");
-        report_required();
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
     #[test]
@@ -955,20 +957,16 @@ mod tests {
             "UNEXPECTED_CHANGES_IN_READONLY",
             0,
         );
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-001")["decision"],
-            "continue"
-        );
+        assert_eq!(f.stop("ORCH-001")["decision"], "continue");
+        assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
         f.post("git diff");
         f.send(HookEvent::PostToolUse,json!({"error":"exit 1","toolCall":{"name":"run_command","args":{"CommandLine":"cargo test"}}}));
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
+        assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
         f.post("cargo test");
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
         f.post("chain-home static-audit");
-        assert_eq!(
-            f.stop("[오케스트레이션 현황] ORCH-001"),
-            json!({"decision":""})
-        );
+        assert_eq!(f.stop("ORCH-001"), json!({"decision":""}));
         assert_eq!(f.stop("answer"), json!({"decision":""}));
         let events = read_events(&f.tmp.0).unwrap();
         assert_eq!(events.last().unwrap().event, "stop_blocked_static_audit");
@@ -984,10 +982,7 @@ mod tests {
             "PROTECTED_PATH_VIOLATION",
             0,
         );
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-run")["decision"],
-            "continue"
-        );
+        assert_eq!(f.stop("ORCH-run")["decision"], "continue");
         assert!(f.state().needs_audit);
     }
 
@@ -1008,10 +1003,11 @@ mod tests {
             HookEvent::PostToolUse,
             json!({"tool_name":"Edit","tool_input":{"cwd":outside.0,"file_path":repo.join("src/lib.rs")}}),
         );
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
+        assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
         f.post("git diff && cargo test && chain-home static-audit");
         f.post("tee scratch/output src/lib.rs");
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
         f.post("git diff && cargo test && chain-home static-audit");
         f.post("echo ok > scratch/output");
         f.send(
@@ -1022,7 +1018,7 @@ mod tests {
         assert_eq!(s.activity, 2);
         assert_eq!(s.audit_workdirs.keys().collect::<Vec<_>>(), [&repo]);
         assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
-        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
     #[test]
@@ -1065,7 +1061,7 @@ mod tests {
         let s = f.state();
         assert_eq!(s.audit_workdirs.len(), 1);
         assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
-        assert_eq!(f.stop("[Chain Home 현황]"), json!({"decision":""}));
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
     #[test]
@@ -1084,10 +1080,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-run"),
-            json!({"decision":""})
-        );
+        assert_eq!(f.stop("ORCH-run"), json!({"decision":""}));
     }
 
     #[test]
@@ -1104,15 +1097,12 @@ mod tests {
         let s = f.state();
         assert!(s.audit_workdirs.is_empty() && s.needs_audit);
         assert!(s.pending_workers[0].timestamp > 0);
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
         f.worker("ORCH-run", "session", "write", "NO_CHANGES_DETECTED", 0);
         f.post("git status");
         let s = f.state();
         assert!(s.audit_workdirs.is_empty() && !s.needs_audit);
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-run"),
-            json!({"decision":""})
-        );
+        assert_eq!(f.stop("ORCH-run"), json!({"decision":""}));
     }
 
     #[test]
@@ -1139,7 +1129,7 @@ mod tests {
         fail("chain-home run --mode write . p");
         assert_eq!(f.state().pending_workers.len(), 1);
         f.worker("ORCH-run", "session", "write", "INTERRUPTED", 0);
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
         let state = f.state();
         assert!(state.pending_workers.is_empty() && state.needs_audit);
         assert!(!state.git_checked && !state.tests_checked && !state.static_checked);
@@ -1166,7 +1156,7 @@ mod tests {
             service.join("src/a")
         );
         f.post("git diff && cargo test && chain-home static-audit");
-        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
         f.post("chain-home run --mode write --workdir service");
         append_event(
             &f.tmp.0,
@@ -1185,7 +1175,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
         let state = f.state();
         assert!(state.needs_audit && state.pending_workers.is_empty());
         assert_eq!(
@@ -1193,7 +1183,7 @@ mod tests {
             service
         );
         f.post("git diff && cargo test && chain-home static-audit");
-        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
         assert!(f.state().audit_workdirs.is_empty());
     }
 
@@ -1254,14 +1244,9 @@ mod tests {
         .unwrap();
         f.worker("ORCH-other", "separate", "write", "CHANGES_DETECTED", 0);
         f.worker("ORCH-old", "", "write", "CHANGES_DETECTED", 601);
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-other")["decision"],
-            "continue"
-        );
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-old")["decision"],
-            "continue"
-        );
+        assert_eq!(f.stop("ORCH-other")["decision"], "continue");
+        assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
+        assert_eq!(f.stop("ORCH-old")["decision"], "continue");
         assert_eq!(f.state().pending_workers.len(), 1);
         assert_eq!(
             read_events(&f.tmp.0).unwrap().last().unwrap().event,
@@ -1269,18 +1254,12 @@ mod tests {
         );
 
         f.worker("ORCH-valid", "", "write", "NO_CHANGES_DETECTED", 598);
-        assert_eq!(
-            f.stop("[Chain Home 현황] ORCH-valid"),
-            json!({"decision":""})
-        );
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-other ORCH-old"),
-            json!({"decision":""})
-        );
+        assert_eq!(f.stop("ORCH-valid"), json!({"decision":""}));
+        assert_eq!(f.stop("ORCH-other ORCH-old"), json!({"decision":""}));
         let s = f.state();
         assert_eq!(s.workers.len(), 1);
         assert_eq!(s.workers[0].run_id, "ORCH-valid");
-        assert_eq!(stop_gate(&s, &[], "[Chain Home Status] ORCH-valid"), None);
+        assert_eq!(stop_gate(&s, &[], "ORCH-valid"), None);
         assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
     }
 
@@ -1289,13 +1268,10 @@ mod tests {
         let f = Fixture::new();
         f.worker("ORCH-real-123", "subagent", "write", "CHANGES_DETECTED", 0);
         assert!(f.state().workers.is_empty());
-        assert_eq!(
-            f.stop("[Chain Home 현황] ORCH-real-123"),
-            json!({"decision":""})
-        );
+        assert_eq!(f.stop("ORCH-real-123"), json!({"decision":""}));
         assert!(f.state().workers.is_empty());
         assert_eq!(
-            f.stop("[Chain Home 현황] ORCH-real-123 ORCH-fake-999"),
+            f.stop("ORCH-real-123 ORCH-fake-999"),
             json!({"decision":"continue","reason":"The report contains an unverified worker run ID."})
         );
         assert_eq!(
@@ -1362,7 +1338,7 @@ mod tests {
         let f = Fixture::new();
         f.post("git status");
         f.worker("ORCH-first", "session", "write", "NO_CHANGES_DETECTED", 0);
-        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
         f.worker("ORCH-old", "session", "write", "NO_CHANGES_DETECTED", 60);
         f.post("git status");
         f.post("chain-home run --mode write");
@@ -1382,8 +1358,8 @@ mod tests {
             if pending {
                 f.post("chain-home run --mode write");
             }
-            for allow in [" NO_REPLY ", "[Chain Home Status]"] {
-                assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+            for allow in [" NO_REPLY ", "answer"] {
+                assert_eq!(f.stop("answer")["decision"], "continue");
                 assert_eq!(f.stop(allow), json!({"decision":""}));
                 let state = f.state();
                 assert_eq!(state.stop_retries, 0);
@@ -1392,12 +1368,12 @@ mod tests {
                 assert_eq!(state.git_checked, audit);
                 assert_eq!(state.pending_workers.len(), usize::from(pending));
             }
-            assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+            assert_eq!(f.stop("answer")["decision"], "continue");
             if pending {
                 f.worker("ORCH-next", "session", "write", "INTERRUPTED", 0);
             }
             f.post("git diff && cargo test && chain-home static-audit");
-            assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+            assert_eq!(f.stop("answer"), json!({"decision":""}));
             let state = f.state();
             assert!(!state.needs_audit && state.pending_workers.is_empty());
         }
@@ -1408,16 +1384,17 @@ mod tests {
         let f = Fixture::new();
         f.worker("ORCH-run", "session", "write", "CHANGES_DETECTED", 0);
         f.post("cd elsewhere && git status && cargo test && chain-home static-audit");
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
+        assert_eq!(f.stop("NO_REPLY"), json!({"decision":""}));
         f.post("git diff && cargo test && chain-home static-audit");
         f.send(HookEvent::PostToolUse, json!({"error":"exit 1","toolCall":{"name":"run_command","args":{"CommandLine":"chain-home static-audit"}}}));
-        assert_eq!(f.stop("[Chain Home Status]")["decision"], "continue");
+        assert_eq!(f.stop("answer")["decision"], "continue");
         assert_eq!(
             read_events(&f.tmp.0).unwrap().last().unwrap().event,
             "stop_blocked_static_audit"
         );
         f.post("chain-home static-audit");
-        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
     #[test]
@@ -1425,9 +1402,9 @@ mod tests {
         let f = Fixture::new();
         let path = f.tmp.0.join("transcript.jsonl");
         let lines = [
-            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"[Chain Home Status]"}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"answer"}),
             json!({"type":"USER_INPUT","content":"new turn"}),
-            json!({"type":"GENERIC","source":"MODEL","content":"[Chain Home Status]"}),
+            json!({"type":"GENERIC","source":"MODEL","content":"answer"}),
         ];
         let write = |lines: &[Value]| {
             std::fs::write(
@@ -1444,9 +1421,9 @@ mod tests {
         let payload = json!({"transcriptPath":path});
         assert_eq!(response_text(&payload).unwrap(), "");
         write(&[
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"[Chain Home Status]"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]}}),
         ]);
-        assert_eq!(response_text(&payload).unwrap(), "[Chain Home Status]");
+        assert_eq!(response_text(&payload).unwrap(), "answer");
     }
 
     #[test]
@@ -1456,22 +1433,19 @@ mod tests {
         f.send(HookEvent::PostToolUse, call.clone());
         f.worker("ORCH-run", "session", "write", "NO_CHANGES_DETECTED", 0);
         f.send(HookEvent::PostToolUse, call);
-        assert_eq!(
-            f.stop("[Chain Home Status] ORCH-run"),
-            json!({"decision":""})
-        );
+        assert_eq!(f.stop("ORCH-run"), json!({"decision":""}));
     }
 
     #[test]
     fn reports_retries_and_idle_exemptions() {
         let mut f = Fixture::new();
-        f.cfg.stop_gate_max_retry = 1;
+        f.cfg.stop_gate_max_retry = 8;
         f.post("chain-home run --mode readonly");
         assert_eq!(
             f.send(HookEvent::Stop, json!({"fullyIdle":false})),
             json!({"decision":""})
         );
-        let stop = json!({"session_id":"session","last_assistant_message":"answer"});
+        let stop = json!({"session_id":"session","last_assistant_message":"ORCH-missing"});
         assert_eq!(f.send(HookEvent::Stop, stop.clone())["decision"], "block");
         assert_eq!(f.send(HookEvent::Stop, stop), json!({}));
         let events = read_events(&f.tmp.0).unwrap();
@@ -1485,8 +1459,8 @@ mod tests {
         assert_eq!(s.pending_workers[0].mode, "readonly");
         assert_eq!(f.stop("answer"), json!({"decision":""}));
         f.post("chain-home run --mode readonly");
-        assert_eq!(f.stop("answer")["decision"], "continue");
-        assert_eq!(f.stop("[Chain Home Status]"), json!({"decision":""}));
+        assert_eq!(f.stop("ORCH-missing")["decision"], "continue");
+        assert_eq!(f.stop("no worker result"), json!({"decision":""}));
         assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
@@ -1513,10 +1487,7 @@ mod tests {
             }
         }
         assert_eq!(f.state().activity, 2);
-        assert_eq!(
-            f.stop("answer")["reason"],
-            "Include the Chain Home status report."
-        );
+        assert_eq!(f.stop("answer"), json!({"decision":""}));
     }
 
     #[test]

@@ -1,0 +1,536 @@
+use super::*;
+use chain_home_command::{ledger::now, quota::AGY_CACHE_TTL_SEC};
+use std::time::Instant;
+
+fn mock(f: &Sandbox, name: &str, unix: &str, windows: &str) -> PathBuf {
+    let dir = f.0.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    #[cfg(windows)]
+    {
+        let _ = unix;
+        let cmd = file.with_extension("cmd");
+        fs::write(&cmd, format!("@echo off\r\n{windows}\r\n")).unwrap();
+        cmd
+    }
+    #[cfg(unix)]
+    {
+        let _ = windows;
+        shell_tool(file, unix)
+    }
+}
+
+fn with_mocks(f: &Sandbox) -> Command {
+    f.prepend_path(env!("CARGO_BIN_EXE_chain-home"), &f.0.join("bin"))
+}
+
+fn json_output(out: Output) -> Value {
+    serde_json::from_str(&stdout(&out, 0)).unwrap()
+}
+
+fn status(f: &Sandbox) -> Value {
+    json_output(f.run(&["quota", "status", "--json"]))
+}
+
+fn quota_store(f: &Sandbox) -> Value {
+    serde_json::from_slice(&fs::read(f.0.join("state/quota.json")).unwrap()).unwrap()
+}
+
+fn set(f: &Sandbox, pool: &str, remaining: &str) {
+    stdout(
+        &f.run(&[
+            "quota",
+            "set",
+            pool,
+            remaining,
+            "--until",
+            "2099-01-01T00:00:00Z",
+            "--note",
+            "reserved",
+        ]),
+        0,
+    );
+}
+
+fn run_tier(f: &Sandbox, tier: &str) -> Output {
+    run_worker(f, &["--tier", tier])
+}
+
+fn run_worker(f: &Sandbox, args: &[&str]) -> Output {
+    with_mocks(f)
+        .arg("run")
+        .args(args)
+        .args(["--mode", "readonly", "--workdir", ".", "--prompt", "review"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn quota_commands_override_sessions_validate_and_clear() {
+    let f = Sandbox::new();
+    let sessions = f.0.join("codex/sessions");
+    let projects = f.0.join("claude/projects/site");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&projects).unwrap();
+    let future = now() + 300;
+    let snapshot = json!({"rate_limits":{"primary":{
+        "used_percent":21,"window_minutes":300,"resets_at":future
+    }}});
+    let rejection = json!({"error":"rate_limit","apiErrorParams":{
+        "rate_limit_info":{"status":"rejected","resetsAt":future}
+    }});
+    fs::write(sessions.join("rollout-id.jsonl"), snapshot.to_string()).unwrap();
+    fs::write(projects.join("id.jsonl"), rejection.to_string()).unwrap();
+    assert!(stdout(&f.run(&["quota"]), 0).contains("79%"));
+    assert_eq!(status(&f)["anthropic"]["cooldownUntil"], future);
+    assert!(!f.0.join("state/quota.json").exists());
+    set(&f, "openai", "73");
+    set(&f, "anthropic", "0");
+    let saved = status(&f);
+    assert_eq!(saved["openai"]["source"], "manual");
+    assert_eq!(saved["openai"]["note"], "reserved");
+    assert_eq!(saved["openai"]["usedPercent"], 27.0);
+    assert_eq!(saved["anthropic"]["inCooldown"], true);
+    assert_eq!(saved["anthropic"]["resetsAt"], 4070908800_i64);
+    for args in [
+        vec!["quota", "set", "a", "101"],
+        vec!["quota", "set", "a", "NaN"],
+        vec!["quota", "set", "a", "5", "--until", "invalid"],
+        vec!["quota", "clear"],
+        vec!["quota", "clear", "openai", "--all"],
+    ] {
+        stdout(&f.run(&args), 2);
+    }
+    stdout(&f.run(&["quota", "clear", "openai"]), 0);
+    let current = status(&f);
+    assert_eq!(current["openai"]["source"], "codex-session");
+    assert_eq!(current["openai"]["remainingPercent"], 79.0);
+    assert_eq!(current["anthropic"]["source"], "manual");
+    stdout(
+        &f.run(&["quota", "set", "anthropic", "12", "--until", "1"]),
+        0,
+    );
+    assert_eq!(status(&f)["anthropic"]["source"], "claude-session");
+    stdout(&f.run(&["quota", "clear", "--all"]), 0);
+    assert_eq!(quota_store(&f), json!({"pools":{}}));
+}
+
+fn probe(f: &Sandbox, refresh: bool) -> Value {
+    let mut cmd = with_mocks(f);
+    cmd.env_remove("CHAIN_HOME_DISABLE_AGY_PROBE")
+        .args(["quota", "status", "--json"]);
+    if refresh {
+        cmd.arg("--refresh");
+    }
+    json_output(cmd.output().unwrap())
+}
+
+fn mock_agy(f: &Sandbox) {
+    mock(
+        f,
+        "agy",
+        r#"test "$1" = usage
+test "$2" = --json
+echo call >> "$HOME/calls"
+cat "$HOME/usage""#,
+        r#"if not "%~1"=="usage" exit /b 1
+if not "%~2"=="--json" exit /b 1
+echo call >> "%HOME%\calls"
+type "%HOME%\usage""#,
+    );
+}
+
+#[test]
+fn agy_manual_quota_survives_probes_until_cleared() {
+    let f = Sandbox::new();
+    mock_agy(&f);
+    let usage = json!({"command":{"data":{"groups":[
+        {"name":"Gemini","buckets":[{"remaining_fraction":0.8}]}
+    ]}}});
+    fs::write(f.0.join("home/usage"), usage.to_string()).unwrap();
+    stdout(&f.run(&["quota", "set", "agy-gemini", "35"]), 0);
+    let manual = &quota_store(&f)["pools"]["agy-gemini"];
+    for args in [&["quota"][..], &["quota", "--refresh"]] {
+        let out = with_mocks(&f)
+            .env_remove("CHAIN_HOME_DISABLE_AGY_PROBE")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let pool = &json_output(out)["agy-gemini"];
+        assert_eq!(pool["source"], "manual");
+        assert_eq!(pool["remainingPercent"], 35.0);
+        assert_eq!(&quota_store(&f)["pools"]["agy-gemini"], manual);
+    }
+    let calls = fs::read_to_string(f.0.join("home/calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    stdout(&f.run(&["quota", "clear", "agy-gemini"]), 0);
+    assert!(quota_store(&f)["pools"].get("agy-gemini").is_none());
+    let pool = &probe(&f, false)["agy-gemini"];
+    assert_eq!(pool["source"], "agy-usage");
+    assert_eq!(pool["remainingPercent"], 80.0);
+}
+
+#[test]
+fn agy_skips_disabled_buckets_caches_both_groups_and_refreshes() {
+    let f = Sandbox::new();
+    mock_agy(&f);
+    let usage = json!({"command":{"data":{"groups":[
+        {"name":"Gemini","buckets":[
+            {"window":"weekly","remaining_fraction":0.6,"reset_time":"2099-01-01T00:00:00Z"},
+            {"id":"gemini-pro","window":"5h","remaining_fraction":0.75,"reset_time":"2098-01-01T00:00:00Z"},
+            {"window":"5h","remaining_fraction":0.0,"disabled":true}]},
+        {"name":"other","buckets":[{"id":"3p-large","window":"weekly","remaining_fraction":1.2}]},
+        {"name":"Claude","buckets":[{"window":"5h","remaining_fraction":0.0,"reset_time":"2099-01-01T00:00:00Z"}]}
+    ]}}});
+    fs::write(f.0.join("home/usage"), usage.to_string()).unwrap();
+    let calls = f.0.join("home/calls");
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    json_output(
+        with_mocks(&f)
+            .args(["quota", "--json", "--refresh"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!calls.exists());
+    let first = probe(&f, false);
+    let gemini = &first["agy-gemini"];
+    assert_eq!(gemini["source"], "agy-usage");
+    assert_eq!(gemini["remainingPercent"], 60.0);
+    assert_eq!(gemini["fiveHourRemaining"], 75.0);
+    assert_eq!(gemini["resetsAt"], 4070908800_i64);
+    assert_eq!(gemini["inCooldown"], false);
+    assert_eq!(first["agy-3p"]["inCooldown"], true);
+    assert_eq!(first["agy-3p"]["weeklyRemaining"], 100.0);
+    assert_eq!(probe(&f, false), first);
+    assert_eq!(count(), 1);
+    probe(&f, true);
+    assert_eq!(count(), 2);
+    let path = f.0.join("state/quota.json");
+    for (field, expired) in [
+        ("updatedAt", now() - AGY_CACHE_TTL_SEC),
+        ("resetsAt", now() - 1),
+        ("cooldownUntil", now() - 1),
+    ] {
+        let mut store: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        store["pools"]["agy-3p"][field] = json!(expired);
+        fs::write(&path, store.to_string()).unwrap();
+        assert_eq!(probe(&f, false)["agy-3p"]["inCooldown"], true);
+    }
+    assert_eq!(count(), 5);
+    set(&f, "agy-gemini", "30");
+    let manual = probe(&f, true);
+    assert_eq!(manual["agy-gemini"]["remainingPercent"], 30.0);
+    assert_eq!(manual["agy-gemini"]["source"], "manual");
+    fs::write(f.0.join("home/usage"), "invalid").unwrap();
+    assert_eq!(probe(&f, true), manual);
+}
+
+#[test]
+fn agy_timeout_and_failure_leave_unknown_quota() {
+    let f = Sandbox::new();
+    mock(&f, "agy", "exit 7", "exit /b 7");
+    assert!(probe(&f, false)["agy-gemini"]["remainingPercent"].is_null());
+    mock(
+        &f,
+        "agy",
+        "exec sleep 30",
+        "powershell.exe -NoProfile -Command Start-Sleep -Seconds 30",
+    );
+    let start = Instant::now();
+    let status = probe(&f, true);
+    let elapsed = start.elapsed().as_secs();
+    assert!((5..12).contains(&elapsed), "{elapsed}");
+    assert!(status["agy-3p"]["remainingPercent"].is_null());
+    assert!(!f.0.join("state/quota.json").exists());
+}
+
+#[test]
+fn tier_rejects_explicit_engine_but_accepts_auto() {
+    let f = Sandbox::new();
+    mock(&f, "codex", "echo fast-worker", "echo fast-worker");
+    let run = |engine| run_worker(&f, &["--engine", engine, "--tier", "fast"]);
+    let conflict = run("codex");
+    stdout(&conflict, 2);
+    assert!(String::from_utf8_lossy(&conflict.stderr)
+        .contains("cannot combine --tier with an explicit --engine"));
+    assert!(stdout(&run("auto"), 0).contains("tier=fast engine=codex"));
+}
+
+#[test]
+fn tier_routes_by_remaining_and_falls_back_after_an_unconfigured_limit() {
+    let f = Sandbox::new();
+    let first = mock(
+        &f,
+        "one",
+        "echo 'HTTP/1.1 429' >&2; exit 17",
+        "echo HTTP/1.1 429 1>&2\r\nexit /b 17",
+    );
+    let second = mock(&f, "two", "echo second", "echo second");
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            r#"
+[engines.first]
+command={first:?}
+tier="fast"
+provider_pool="openai"
+model="large"
+[engines.second]
+command={second:?}
+tier="fast"
+provider_pool="anthropic"
+"#
+        ),
+    )
+    .unwrap();
+    set(&f, "openai", "73");
+    set(&f, "anthropic", "60");
+    let text = stdout(&run_tier(&f, "fast"), 0);
+    assert!(text.contains("[ORCH-ROUTE] tier=fast engine=first pool=openai remaining=73%"));
+    assert!(text.contains("[ORCH-FALLBACK] first -> second"));
+    assert!(text.contains("second"));
+    let pools = status(&f);
+    assert_eq!(pools["openai"]["inCooldown"], true);
+    assert_eq!(pools["openai"]["source"], "limit-fallback");
+    assert_eq!(pools["anthropic"]["runs5h"], 1);
+    let rows = json_output(f.run(&["engines", "--json"]));
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "first")
+        .unwrap();
+    assert_eq!(row["model"], "large");
+    assert_eq!(row["tier"], "fast");
+    assert_eq!(row["provider_pool"], "openai");
+    assert_eq!(row["remaining_percent"], 73.0);
+    assert_eq!(row["in_cooldown"], true);
+    let next = stdout(&run_tier(&f, "fast"), 0);
+    assert!(next.contains("tier=fast engine=second") && !next.contains("ORCH-FALLBACK"));
+    set(&f, "anthropic", "0");
+    let blocked = run_tier(&f, "fast");
+    stdout(&blocked, 2);
+    let msg = String::from_utf8(blocked.stderr).unwrap();
+    assert!(msg.contains("openai") && msg.contains("anthropic") && msg.contains("4070908800"));
+    fs::write(f.0.join("state/quota.json"), "invalid").unwrap();
+    assert!(json_output(f.run(&["engines", "--json"])).is_array());
+    stdout(&f.run(&["quota"]), 2);
+}
+
+#[test]
+fn empty_tier_uses_auto_and_security_never_falls_back_to_regular_engines() {
+    let f = Sandbox::new();
+    mock(&f, "codex", "echo auto-worker", "echo auto-worker");
+    let missing = run_tier(&f, "security");
+    stdout(&missing, 2);
+    assert!(String::from_utf8(missing.stderr)
+        .unwrap()
+        .contains("no security tier engine configured"));
+    stdout(&run_tier(&f, "unknown"), 2);
+    for tier in ["lite", "fast", "deep"] {
+        assert!(
+            stdout(&run_tier(&f, tier), 0).contains("engine=codex pool=openai remaining=unknown")
+        );
+    }
+    let checker = mock(
+        &f,
+        "checker",
+        "echo overloaded; exit 23",
+        "echo overloaded\r\nexit /b 23",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            r#"
+[engines.secure]
+command={checker:?}
+tier="security"
+fallback_engine="codex"
+[engines.unavailable]
+command="missing-worker-does-not-exist"
+tier="deep"
+"#
+        ),
+    )
+    .unwrap();
+    let result = stdout(&run_tier(&f, "security"), 23);
+    assert!(result.contains("engine=secure") && !result.contains("ORCH-FALLBACK"));
+    assert_eq!(status(&f)["secure"]["inCooldown"], true);
+    stdout(&run_tier(&f, "security"), 2);
+    stdout(&run_tier(&f, "deep"), 2);
+}
+
+#[test]
+fn claude_limit_hit_prefers_the_latest_rejected_window() {
+    let f = Sandbox::new();
+    let worker = mock(
+        &f,
+        "claude",
+        "cat \"$HOME/frames\"\nexit 17",
+        "type \"%HOME%\\frames\"\r\nexit /b 17",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!("[engines.review]\ncommand={worker:?}\nargs=['--output-format','stream-json']"),
+    )
+    .unwrap();
+    let time = now();
+    let event = |kind: &str, status: &str, reset: i64| {
+        json!({"type":"rate_limit_event","rate_limit_info":{
+            "rateLimitType":kind,"status":status,"resetsAt":reset
+        }})
+    };
+    let allowed = event("five_hour", "allowed", time + 60);
+    let rejected = event("seven_day", "rejected", time + 600);
+    let short = event("five_hour", "rejected", time + 60);
+    let expired = event("seven_day", "rejected", time);
+    let later = event("seven_day", "allowed", time + 900);
+    for (frames, expected) in [
+        (format!("{allowed}\n{rejected}"), time + 600),
+        (format!("{rejected}\n{short}\n{later}"), time + 600),
+        (format!("{expired}\n{later}\n{allowed}"), time + 60),
+    ] {
+        fs::write(f.0.join("home/frames"), frames).unwrap();
+        stdout(&run_worker(&f, &["--engine", "review"]), 17);
+        let pool = &quota_store(&f)["pools"]["anthropic"];
+        assert_eq!(pool["source"], "limit-fallback");
+        assert_eq!(pool["cooldownUntil"], expected);
+        assert_eq!(pool["resetsAt"], expected);
+    }
+}
+
+#[test]
+fn claude_streams_are_extracted_before_redaction_and_update_cooldown() {
+    let f = Sandbox::new();
+    let worker = mock(
+        &f,
+        "claude",
+        r#"cat "$HOME/frames""#,
+        r#"type "%HOME%\frames""#,
+    );
+    let frames = f.0.join("home/frames");
+    let future = now() + 600;
+    let secret = "value\"with-quote";
+    let event = json!({"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"allowed","utilization":0.25,"resetsAt":future}});
+    let result = json!({"type":"result","result":format!("verified {secret}")});
+    let run = || {
+        f.command()
+            .env("ANTHROPIC_API_KEY", secret)
+            .args([
+                "run",
+                "--engine",
+                "review",
+                "--mode",
+                "readonly",
+                "--workdir",
+                ".",
+                "--prompt",
+                "review",
+            ])
+            .output()
+            .unwrap()
+    };
+    for args in [
+        "['--output-format','stream-json']",
+        "['--output-format=stream-json']",
+    ] {
+        fs::write(
+            f.0.join("settings/config.toml"),
+            format!("[engines.review]\ncommand={worker:?}\nargs={args}"),
+        )
+        .unwrap();
+        fs::write(&frames, format!("{event}\n{result}\n")).unwrap();
+        let text = stdout(&run(), 0);
+        assert!(
+            text.contains("verified [REDACTED]")
+                && !text.contains("with-quote")
+                && !text.contains("rate_limit_event")
+        );
+        assert_eq!(status(&f)["anthropic"]["fiveHourRemaining"], 75.0);
+    }
+    let rejected = json!({"type":"assistant","error":"rate_limit","apiErrorParams":{"quotaLimits":{"status":"rejected","resetsAt":future}},"message":{"content":[{"type":"text","text":"busy"}]}});
+    fs::write(&frames, rejected.to_string()).unwrap();
+    assert!(stdout(&run(), 0).contains("busy"));
+    assert_eq!(status(&f)["anthropic"]["cooldownUntil"], future);
+    fs::write(frames, "plain worker output").unwrap();
+    assert!(stdout(&run(), 0).contains("plain worker output"));
+}
+
+#[test]
+fn configured_fallback_precedes_tier_queue_and_cycles_resume_at_unseen_engines() {
+    let f = Sandbox::new();
+    let first = mock(&f, "first", "echo capacity", "echo capacity");
+    let preferred = mock(
+        &f,
+        "preferred",
+        "echo limited; exit 9",
+        "echo limited\r\nexit /b 9",
+    );
+    let other = mock(&f, "other", "echo complete", "echo complete");
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            r#"
+[engines.first]
+command={first:?}
+tier="lite"
+priority=-3
+fallback_on_exit0_pattern="capacity"
+fallback_engine="alias"
+[engines.other]
+command={other:?}
+tier="lite"
+[engines.preferred]
+command={preferred:?}
+tier="lite"
+priority=5
+aliases=["alias"]
+limit_pattern="limited"
+fallback_engine="first"
+"#
+        ),
+    )
+    .unwrap();
+    let result = stdout(&run_tier(&f, "lite"), 0);
+    let switches = result
+        .lines()
+        .filter(|line| line.starts_with("[ORCH-FALLBACK]"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        switches,
+        [
+            "[ORCH-FALLBACK] first -> preferred",
+            "[ORCH-FALLBACK] preferred -> other"
+        ]
+    );
+    let pools = status(&f);
+    assert_eq!(pools["first"]["inCooldown"], true);
+    assert_eq!(pools["preferred"]["inCooldown"], true);
+    assert_eq!(pools["other"]["inCooldown"], false);
+}
+
+#[test]
+fn custom_limit_expression_takes_priority_over_default_heuristics() {
+    let f = Sandbox::new();
+    let worker = mock(
+        &f,
+        "limited",
+        "echo quota; exit 18",
+        "echo quota\r\nexit /b 18",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            r#"
+[engines.worker]
+command={worker:?}
+tier="deep"
+limit_pattern="exhausted"
+"#
+        ),
+    )
+    .unwrap();
+    assert!(stdout(&run_tier(&f, "deep"), 18).contains("engine=worker"));
+    assert_eq!(status(&f)["worker"]["inCooldown"], false);
+}

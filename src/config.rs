@@ -185,11 +185,71 @@ pub struct EngineConfig {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+    pub tier: String,
+    pub provider_pool: String,
+    pub quota_threshold: Option<u8>,
+    pub priority: i32,
     pub command: String,
     pub args: Vec<String>,
     pub model: Option<String>,
     #[serde(flatten)]
     pub options: BTreeMap<String, Value>,
+}
+
+pub(crate) const TIERS: [&str; 4] = ["lite", "fast", "deep", "security"];
+
+pub(crate) fn anthropic_pool(model: &str, canonical_name: &str) -> &'static str {
+    if model.contains("mythos")
+        || model.contains("fable")
+        || canonical_name.to_ascii_lowercase().contains("mythos")
+    {
+        "anthropic-mythos"
+    } else {
+        "anthropic"
+    }
+}
+
+impl EngineConfig {
+    pub(crate) fn supports_mode(&self, mode: &str, apply_patch: bool) -> bool {
+        self.kind != "http" || mode != "write" || apply_patch
+    }
+
+    pub(crate) fn args_for(&self, mode: &str) -> impl Iterator<Item = &str> {
+        let selected = if mode == "write" {
+            &self.args_write
+        } else {
+            &self.args_readonly
+        };
+        self.args.iter().chain(selected).map(String::as_str)
+    }
+
+    pub fn effective_pool(&self, canonical_name: &str) -> String {
+        if !self.provider_pool.is_empty() {
+            return self.provider_pool.clone();
+        }
+        if self.kind == "http" && !self.provider.is_empty() {
+            return self.provider.clone();
+        }
+        let stem = Path::new(&self.command)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.command)
+            .to_ascii_lowercase();
+        let model = self
+            .model
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match stem.as_str() {
+            "codex" => "openai",
+            "claude" => anthropic_pool(&model, canonical_name),
+            "agy" if model.contains("claude") || model.contains("gpt") => "agy-3p",
+            "agy" => "agy-gemini",
+            "gemini" => "google",
+            _ => canonical_name,
+        }
+        .to_owned()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,6 +264,8 @@ pub struct ChainHomeConfig {
     pub static_audit: StaticAuditConfig,
     pub automerge: AutoMergeConfig,
     pub engines: BTreeMap<String, EngineConfig>,
+    pub direct_edit_guard: bool,
+    pub stop_gate_mode: String,
     pub stop_gate_max_retry: u32,
 }
 
@@ -219,12 +281,14 @@ impl Default for ChainHomeConfig {
             static_audit: Default::default(),
             automerge: Default::default(),
             engines: Default::default(),
-            stop_gate_max_retry: 3,
+            direct_edit_guard: false,
+            stop_gate_mode: "off".into(),
+            stop_gate_max_retry: 1,
         }
     }
 }
 
-fn env_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -577,7 +641,20 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
         serde_json::from_value::<ChainHomeConfig>(settings.clone())
             .map_err(|_| invalid("invalid configuration field".into()))?;
     }
-    Ok(serde_json::from_value(settings)?)
+    let cfg: ChainHomeConfig = serde_json::from_value(settings)?;
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+    if !matches!(cfg.stop_gate_mode.as_str(), "off" | "once") {
+        return Err(invalid("stop_gate_mode must be 'off' or 'once'"));
+    }
+    for engine in cfg.engines.values() {
+        if !engine.tier.is_empty() && !TIERS.contains(&engine.tier.as_str()) {
+            return Err(invalid("tier must be lite, fast, deep or security"));
+        }
+        if engine.quota_threshold.is_some_and(|v| v > 100) {
+            return Err(invalid("quota_threshold must be between 0 and 100"));
+        }
+    }
+    Ok(cfg)
 }
 
 pub fn load_config(repo: Option<&Path>) -> io::Result<ChainHomeConfig> {
@@ -664,6 +741,8 @@ mod tests {
 exempt_paths = ["sandbox"]
 workspaces_roots = ["trees"]
 protected_paths = [{path = "private", allow_exceptions = ["shared"]}]
+direct_edit_guard = true
+stop_gate_mode = "once"
 stop_gate_max_retry = 2
 [registered_projects.app]
 paths = ["src"]
@@ -685,6 +764,8 @@ extra_high_risk_symbols = ["critical"]
 exempt_paths = ["."]
 workspaces_roots = []
 protected_paths = [{path = "private", allow_exceptions = ["."]}]
+direct_edit_guard = false
+stop_gate_mode = "off"
 stop_gate_max_retry = 500
 [registered_projects.app]
 paths = []
@@ -721,6 +802,65 @@ extra_high_risk_symbols = []
             serde_json::to_value(merged).unwrap(),
             serde_json::to_value(global).unwrap()
         );
+    }
+
+    #[test]
+    fn lightweight_defaults_cannot_be_overridden_by_a_repository() {
+        let tmp = TempDir::new();
+        fs::write(
+            tmp.0.join(".chain-home.toml"),
+            r#"
+direct_edit_guard = true
+stop_gate_mode = "once"
+stop_gate_max_retry = 10
+[engines.test]
+tier = "security"
+"#,
+        )
+        .unwrap();
+        let cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+        assert!(!cfg.direct_edit_guard);
+        assert_eq!(cfg.stop_gate_mode, "off");
+        assert_eq!(cfg.stop_gate_max_retry, 1);
+        assert!(cfg.engines.is_empty());
+        for invalid in [
+            "stop_gate_mode='ONCE'",
+            "[engines.e]\ntier='other'",
+            "[engines.e]\nquota_threshold=101",
+        ] {
+            fs::write(tmp.0.join("config.toml"), invalid).unwrap();
+            assert_eq!(
+                load_from(&tmp.0, &tmp.0, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn pools_follow_commands_models_and_overrides() {
+        for (cmd, model, name, pool) in [
+            ("bin/CODEX.exe", "", "test", "openai"),
+            ("Claude.CMD", "FaBle", "test", "anthropic-mythos"),
+            ("claude", "", "Mythos", "anthropic-mythos"),
+            ("claude", "other", "test", "anthropic"),
+            ("AGY", "Claude", "test", "agy-3p"),
+            ("agy", "GPT", "test", "agy-3p"),
+            ("agy", "", "test", "agy-gemini"),
+            ("gemini", "", "test", "google"),
+            ("other", "", "MyTool", "MyTool"),
+        ] {
+            let mut e = EngineConfig {
+                command: cmd.into(),
+                model: Some(model.into()),
+                ..Default::default()
+            };
+            assert_eq!(e.effective_pool(name), pool);
+            e.kind = "http".into();
+            e.provider = "vendor".into();
+            assert_eq!(e.effective_pool(name), "vendor");
+            e.provider_pool = "custom".into();
+            assert_eq!(e.effective_pool(name), "custom");
+        }
     }
 
     #[test]

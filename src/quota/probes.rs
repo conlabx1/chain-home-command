@@ -1,0 +1,298 @@
+use super::{earliest, PoolCache, QuotaStore, AGY_CACHE_TTL_SEC, AGY_PROBE_TIMEOUT_SEC};
+use crate::{child_env::clean_with_credentials, runner};
+use serde_json::Value;
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    env, fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::UNIX_EPOCH,
+};
+
+fn session_files(
+    root: &Path,
+    depth: usize,
+    prefix: &str,
+    since: i64,
+    count: usize,
+) -> Vec<(i64, PathBuf)> {
+    let mut dirs = vec![(root.to_owned(), depth)];
+    let mut files = vec![];
+    while let Some((dir, levels)) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && levels > 1 {
+                dirs.push((entry.path(), levels - 1));
+            } else if kind.is_file() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "jsonl")
+                    || !entry.file_name().to_string_lossy().starts_with(prefix)
+                {
+                    continue;
+                }
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                if modified.is_none_or(|t| t.as_secs() as i64 >= since) {
+                    files.push((Reverse(modified), path));
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+        .into_iter()
+        .take(count)
+        .map(|(Reverse(t), p)| (t.map_or(0, |d| d.as_secs() as i64), p))
+        .collect()
+}
+
+fn session_lines(path: &Path) -> impl Iterator<Item = String> {
+    fs::File::open(path)
+        .into_iter()
+        .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
+}
+
+fn reading_time(frame: &Value, modified: i64) -> i64 {
+    let timestamp = &frame["timestamp"];
+    timestamp
+        .as_i64()
+        .or_else(|| timestamp.as_str().and_then(crate::ledger::parse_timestamp))
+        .unwrap_or(modified)
+}
+
+fn codex_reading(line: &str, updated: i64, time: i64) -> Option<PoolCache> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    let limits = v
+        .pointer("/payload/rate_limits")
+        .or_else(|| v.get("rate_limits"))?;
+    let mut cache = PoolCache::new("codex-session", reading_time(&v, updated));
+    let mut present = false;
+    for key in ["primary", "secondary"] {
+        let window = &limits[key];
+        let Some(used) = window["used_percent"].as_f64() else {
+            continue;
+        };
+        present = true;
+        let reset = window["resets_at"].as_i64();
+        if reset.is_some_and(|t| t <= time) {
+            continue;
+        }
+        let weekly = window["window_minutes"]
+            .as_i64()
+            .map_or(key == "secondary", |m| m >= 1440);
+        cache.window(
+            if weekly { "weekly" } else { "5h" },
+            (100.0 - used).clamp(0.0, 100.0),
+        );
+        cache.resets_at = earliest(cache.resets_at, reset);
+    }
+    cache.cool_if_empty();
+    present.then_some(cache)
+}
+
+pub(super) fn probe_codex_sessions(codex_home: &Path, now_ts: i64) -> Option<PoolCache> {
+    for (updated, path) in session_files(&codex_home.join("sessions"), 4, "rollout-", 0, 5) {
+        let reading = session_lines(&path)
+            .filter(|line| line.contains("\"rate_limits\""))
+            .filter_map(|line| codex_reading(&line, updated, now_ts))
+            .last();
+        if let Some(cache) = reading {
+            return cache.remaining_percent.map(|_| cache);
+        }
+    }
+    None
+}
+
+pub(super) fn probe_claude_sessions(claude_home: &Path, now_ts: i64) -> Vec<(String, PoolCache)> {
+    let mut found = BTreeMap::new();
+    for (updated, path) in session_files(
+        &claude_home.join("projects"),
+        2,
+        "",
+        now_ts - 14 * 86400,
+        20,
+    ) {
+        for line in session_lines(&path) {
+            if line.contains("api-request-blob")
+                || !line.contains("rate_limit")
+                || !(line.contains("rate_limit_info") || line.contains("quotaLimits"))
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["error"] != "rate_limit" {
+                continue;
+            }
+            let Some(reset) = runner::claude_error_limits(&v)
+                .filter(runner::ClaudeRateLimitEvent::rejected)
+                .filter_map(|info| info.resets_at)
+                .filter(|&t| t > now_ts)
+                .max()
+            else {
+                continue;
+            };
+            let plan = v["apiErrorParams"]["plan_limit_line"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let name = crate::config::anthropic_pool(&plan, "");
+            let cache = found
+                .entry(name.to_owned())
+                .or_insert_with(|| PoolCache::new("claude-session", updated));
+            if cache.resets_at.is_none_or(|t| reset > t) {
+                cache.updated_at = reading_time(&v, updated);
+                cache.remaining_percent = Some(0.0);
+                cache.resets_at = Some(reset);
+                cache.cooldown_until = Some(reset);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[derive(Default)]
+struct Usage {
+    cache: PoolCache,
+    earliest: Option<i64>,
+}
+
+impl Usage {
+    fn add(&mut self, bucket: &Value, time: i64) {
+        let Some(fraction) = bucket["remaining_fraction"].as_f64() else {
+            return;
+        };
+        let reset = bucket["reset_time"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.timestamp());
+        if reset.is_some_and(|t| t <= time) {
+            return;
+        }
+        let remaining = fraction.clamp(0.0, 1.0) * 100.0;
+        self.earliest = earliest(self.earliest, reset);
+        match self.cache.remaining_percent {
+            Some(r) if remaining > r => (),
+            Some(r) if remaining == r => {
+                self.cache.resets_at = earliest(self.cache.resets_at, reset)
+            }
+            _ => self.cache.resets_at = reset,
+        }
+        self.cache
+            .window(bucket["window"].as_str().unwrap_or_default(), remaining);
+    }
+}
+
+fn agy_pool(group: &Value, bucket: &Value) -> Option<&'static str> {
+    let id = bucket["id"]
+        .as_str()
+        .or_else(|| bucket["bucket_id"].as_str())
+        .unwrap_or_default();
+    let name = group["name"]
+        .as_str()
+        .or_else(|| group["group_name"].as_str())
+        .unwrap_or_default();
+    if id.starts_with("gemini-") {
+        Some("agy-gemini")
+    } else if id.starts_with("3p-") || name.contains("Claude") || name.contains("GPT") {
+        Some("agy-3p")
+    } else if name.contains("Gemini") {
+        Some("agy-gemini")
+    } else {
+        None
+    }
+}
+
+fn apply_usage(data: &Value, store: &mut QuotaStore, time: i64) -> bool {
+    let mut readings = BTreeMap::<_, Usage>::new();
+    let Some(groups) = data["command"]["data"]["groups"].as_array() else {
+        return false;
+    };
+    for group in groups {
+        let Some(buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        for bucket in buckets {
+            if bucket["disabled"] == true {
+                continue;
+            }
+            if let Some(pool) = agy_pool(group, bucket) {
+                readings.entry(pool).or_default().add(bucket, time);
+            }
+        }
+    }
+    let mut changed = false;
+    for (pool, usage) in readings {
+        let mut cache = usage.cache;
+        if cache.remaining_percent.is_none()
+            || store.pools.get(pool).is_some_and(|s| {
+                s.active_manual(time)
+                    || (s.source == "limit-fallback" && s.cooldown_until.is_some_and(|t| t > time))
+            })
+        {
+            continue;
+        }
+        cache.source = "agy-usage".into();
+        cache.updated_at = time;
+        cache.resets_at = cache.resets_at.or(usage.earliest);
+        cache.cool_if_empty();
+        store.pools.insert(pool.into(), cache);
+        changed = true;
+    }
+    changed
+}
+
+fn agy_json(dir: &Path) -> Option<Value> {
+    let mut cmd = Command::new(runner::executable("agy", dir)?);
+    clean_with_credentials(&mut cmd, &[], &[]);
+    runner::process_group(&mut cmd);
+    let mut child = cmd
+        .current_dir(dir)
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let (0, stdout, _) =
+        runner::collect_output(&mut child, None, Some(AGY_PROBE_TIMEOUT_SEC)).ok()?
+    else {
+        return None;
+    };
+    serde_json::from_slice(&stdout).ok()
+}
+
+pub(super) fn probe_agy_usage(
+    dir: &Path,
+    store: &mut QuotaStore,
+    now_ts: i64,
+    force_refresh: bool,
+) -> bool {
+    if env::var("CHAIN_HOME_DISABLE_AGY_PROBE").ok().as_deref() == Some("1") {
+        return false;
+    }
+    if !force_refresh
+        && ["agy-gemini", "agy-3p"].iter().all(|pool| {
+            store.pools.get(*pool).is_some_and(|s| {
+                s.source == "agy-usage"
+                    && now_ts.saturating_sub(s.updated_at) < AGY_CACHE_TTL_SEC
+                    && s.resets_at.is_none_or(|t| t > now_ts)
+                    && s.cooldown_until.is_none_or(|t| t > now_ts)
+            })
+        })
+    {
+        return false;
+    }
+    agy_json(dir).is_some_and(|data| apply_usage(&data, store, now_ts))
+}

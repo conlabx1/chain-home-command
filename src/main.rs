@@ -5,6 +5,7 @@ use chain_home_command::{
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
     paths::{find_git_root, resolve_path},
+    quota,
     runner::{self, RunArgs},
     selftest,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
@@ -21,8 +22,13 @@ use std::{
 #[command(
     name = "chain-home",
     version,
-    about = "AI 코딩 문지기: 직접 수정 차단, 0토큰 정적 diff 검사, 멀티 모델 워커 실행",
-    after_help = "30초 시작:\n  chain-home init\n  chain-home init --mode full --host claude --dry-run\n  chain-home static-audit .\n  chain-home status"
+    about = "워커 등급별 잔여 한도 기반 실행과 Git 변경분 정적 검사",
+    after_help = r#"시작하기
+  chain-home init --pre-commit --dry-run
+  chain-home quota
+  chain-home engines
+  chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
+  chain-home static-audit ."#
 )]
 struct Cli {
     #[arg(
@@ -44,6 +50,8 @@ enum Commands {
         #[arg(long, help = "엔진 목록을 JSON으로 출력")]
         json: bool,
     },
+    #[command(about = "풀별 잔여 한도와 대기 시간 조회 및 수동 설정")]
+    Quota(QuotaArgs),
     #[command(about = "저장소에 4종 검증 표준 템플릿(docs/verification/) 생성")]
     Scaffold {
         #[arg(default_value = ".", help = "검증 템플릿을 설치할 저장소 경로")]
@@ -79,6 +87,8 @@ enum Commands {
         no_scaffold: bool,
         #[arg(long, help = "새 config.toml의 자동 감지를 끈 상태로 시작")]
         opt_in: bool,
+        #[arg(long, help = "커밋 전 스테이징 검사(.git/hooks/pre-commit) 안전 설치")]
+        pre_commit: bool,
     },
     #[command(hide = true, about = "호스트 훅 이벤트 처리(내부 연결용)")]
     Hook {
@@ -150,6 +160,53 @@ enum Commands {
         #[arg(conflicts_with = "mode")]
         positional_mode: Option<String>,
     },
+}
+
+#[derive(Args)]
+struct QuotaArgs {
+    #[command(subcommand)]
+    command: Option<QuotaCommand>,
+    #[arg(long, global = true, help = "조회 결과를 JSON으로 출력")]
+    json: bool,
+    #[arg(long, global = true, help = "캐시를 건너뛰고 사용량 다시 조회")]
+    refresh: bool,
+}
+
+#[derive(Subcommand)]
+enum QuotaCommand {
+    #[command(about = "풀별 사용량과 초기화 시각 조회")]
+    Status,
+    #[command(about = "풀의 잔여 비율 지정")]
+    Set {
+        pool: String,
+        remaining_percent: f64,
+        #[arg(long, value_name = "RFC3339_OR_EPOCH")]
+        until: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    #[command(about = "저장된 풀 정보 지우기")]
+    Clear {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        pool: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+impl QuotaArgs {
+    fn run(self) -> io::Result<()> {
+        match self.command.unwrap_or(QuotaCommand::Status) {
+            QuotaCommand::Status => quota::run_quota_status(self.json, self.refresh),
+            QuotaCommand::Set {
+                pool,
+                remaining_percent,
+                until,
+                note,
+            } => quota::run_quota_set(&pool, remaining_percent, until.as_deref(), note.as_deref()),
+            QuotaCommand::Clear { pool, all } => quota::run_quota_clear(pool.as_deref(), all),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -281,6 +338,7 @@ fn run() -> io::Result<i32> {
     {
         Commands::Run(args) => return runner::run(args),
         Commands::Engines { json } => runner::engines(json)?,
+        Commands::Quota(args) => args.run()?,
         Commands::Init {
             mode,
             host,
@@ -289,6 +347,7 @@ fn run() -> io::Result<i32> {
             dry_run,
             no_scaffold,
             opt_in,
+            pre_commit,
         } => Layout::current()?.init_with_options(
             mode,
             host,
@@ -298,6 +357,7 @@ fn run() -> io::Result<i32> {
                 dry: dry_run,
                 no_scaffold,
                 opt_in,
+                pre_commit,
             },
         )?,
         Commands::Scaffold {
