@@ -27,11 +27,19 @@ fn codex_uses_last_valid_snapshot_and_drops_each_expired_window() {
     assert_eq!(cache.remaining_percent, Some(0.0));
     assert_eq!(cache.five_hour_remaining, Some(0.0));
     assert_eq!(cache.weekly_remaining, Some(65.0));
+    assert_eq!(cache.five_hour_resets_at, Some(1100));
+    assert_eq!(cache.weekly_resets_at, Some(1200));
+    assert_eq!(cache.five_hour_window_sec, Some(FIVE_HOUR_WINDOW_SEC));
+    assert_eq!(cache.weekly_window_sec, Some(WEEKLY_WINDOW_SEC));
     assert_eq!(cache.resets_at, Some(1100));
     assert_eq!(cache.cooldown_until, Some(1100));
     let later = probe(1100).unwrap();
     assert_eq!(later.remaining_percent, Some(65.0));
     assert_eq!(later.five_hour_remaining, None);
+    assert_eq!(later.five_hour_resets_at, None);
+    assert_eq!(later.five_hour_window_sec, None);
+    assert_eq!(later.weekly_resets_at, Some(1200));
+    assert_eq!(later.weekly_window_sec, Some(WEEKLY_WINDOW_SEC));
     assert_eq!(later.cooldown_until, None);
     assert_eq!(later.resets_at, Some(1200));
     assert!(probe(1200).is_none());
@@ -92,6 +100,8 @@ fn stream_and_limit_hits_persist_window_values_and_expire() {
     assert_eq!(cache.remaining_percent, Some(25.0));
     assert_eq!(cache.five_hour_remaining, Some(75.0));
     assert_eq!(cache.weekly_remaining, Some(25.0));
+    assert_eq!(cache.five_hour_resets_at, Some(time + 60));
+    assert_eq!(cache.weekly_resets_at, Some(time + 100));
     assert_eq!(cache.resets_at, Some(time + 60));
     record_limit_hit(&dir.0, "anthropic", None, "busy").unwrap();
     let fallback = read();
@@ -104,6 +114,9 @@ fn stream_and_limit_hits_persist_window_values_and_expire() {
     assert_eq!(read().remaining_percent, Some(0.0));
     let expired = read().status("anthropic".into(), time + 100);
     assert!(!expired.in_cooldown);
+    assert_eq!(expired.five_hour_resets_at, None);
+    assert_eq!(expired.weekly_resets_at, None);
+    assert_eq!(expired.pace, PoolPace::default());
     assert!(expired.remaining_percent.is_none() && expired.weekly_remaining.is_none());
     events[0].status = "rejected".into();
     record_claude_stream_events(&dir.0, "anthropic", &events).unwrap();
@@ -115,6 +128,248 @@ fn stream_and_limit_hits_persist_window_values_and_expire() {
         .clone()
         .status("new".into(), limited.cooldown_until.unwrap());
     assert!(!expired.in_cooldown && expired.remaining_percent.is_none());
+}
+
+#[test]
+fn agy_expires_windows_independently_of_limiting_bucket() {
+    let mut store = QuotaStore::default();
+    let data = json!({"command":{"data":{"groups":[
+        {"name":"Gemini","buckets":[
+            {"window":"weekly","remaining_fraction":0.4,"reset_time":"1970-01-01T00:30:00Z"},
+            {"window":"5h","remaining_fraction":0.7,"reset_time":"1970-01-01T00:20:00Z"},
+            {"window":"5h","remaining_fraction":0.8,"reset_time":"1970-01-01T00:19:00Z"}
+        ]},
+        {"name":"Claude","buckets":[
+            {"window":"weekly","remaining_fraction":0.5,"reset_time":"1970-01-01T00:20:00Z"},
+            {"window":"5h","remaining_fraction":0.3,"reset_time":"1970-01-01T00:30:00Z"}
+        ]}
+    ]}}});
+    assert!(probes::apply_usage(&data, &mut store, 1000));
+    let short = store.pools.get_mut("agy-gemini").unwrap();
+    assert_eq!(short.five_hour_remaining, Some(70.0));
+    assert_eq!(short.five_hour_resets_at, Some(1140));
+    assert_eq!(short.weekly_resets_at, Some(1800));
+    assert_eq!(short.resets_at, Some(1800));
+    short.expire(1140);
+    assert_eq!(short.five_hour_remaining, None);
+    assert_eq!(short.five_hour_resets_at, None);
+    assert_eq!(short.weekly_remaining, Some(40.0));
+    assert_eq!(short.remaining_percent, Some(40.0));
+    let weekly = store.pools.get_mut("agy-3p").unwrap();
+    assert_eq!(weekly.weekly_resets_at, Some(1200));
+    assert_eq!(weekly.resets_at, Some(1800));
+    weekly.expire(1200);
+    assert_eq!(weekly.weekly_remaining, None);
+    assert_eq!(weekly.weekly_resets_at, None);
+    assert_eq!(weekly.five_hour_resets_at, Some(1800));
+    assert_eq!(weekly.five_hour_remaining, Some(30.0));
+    let mut limited_five = PoolCache::new("agy-usage", 1000);
+    limited_five.window_with_reset("5h", 20.0, Some(1140), None);
+    limited_five.window_with_reset("weekly", 60.0, Some(1800), None);
+    limited_five.resets_at = Some(1140);
+    limited_five.expire(1140);
+    assert_eq!(limited_five.five_hour_remaining, None);
+    assert_eq!(limited_five.five_hour_resets_at, None);
+    assert_eq!(limited_five.weekly_remaining, Some(60.0));
+    assert_eq!(limited_five.weekly_resets_at, Some(1800));
+    assert_eq!(limited_five.remaining_percent, Some(60.0));
+    assert_eq!(limited_five.resets_at, Some(1800));
+}
+
+#[test]
+fn stream_replaces_one_reset_and_preserves_the_other_windows_duration() {
+    let dir = TempDir::new();
+    let time = now();
+    let mut cache = PoolCache::new("claude-stream", time);
+    cache.window_with_reset("5h", 60.0, Some(time + 60), Some(3600));
+    cache.window_with_reset("weekly", 15.0, Some(time + 600), Some(86400));
+    cache.resets_at = Some(time + 60);
+    QuotaStore::update(&dir.0, |s| {
+        s.pools.insert("anthropic".into(), cache);
+    })
+    .unwrap();
+    let event = ClaudeRateLimitEvent {
+        rate_limit_type: "five_hour".into(),
+        status: "allowed".into(),
+        utilization: Some(0.25),
+        resets_at: Some(time + 300),
+    };
+    record_claude_stream_events(&dir.0, "anthropic", &[event]).unwrap();
+    let mut saved = QuotaStore::load(&dir.0).unwrap().pools["anthropic"].clone();
+    assert_eq!(saved.resets_at, Some(time + 300));
+    assert_eq!(saved.five_hour_window_sec, None);
+    assert_eq!(saved.weekly_resets_at, Some(time + 600));
+    assert_eq!(saved.weekly_window_sec, Some(86400));
+    saved.expire(time + 300);
+    assert_eq!(saved.five_hour_remaining, None);
+    assert_eq!(saved.five_hour_resets_at, None);
+    assert_eq!(saved.weekly_remaining, Some(15.0));
+    assert_eq!(saved.weekly_resets_at, Some(time + 600));
+    assert_eq!(saved.weekly_window_sec, Some(86400));
+    assert_eq!(saved.remaining_percent, Some(15.0));
+    assert_eq!(saved.resets_at, Some(time + 600));
+    assert!(
+        saved
+            .clone()
+            .status("anthropic".into(), time + 300)
+            .pace
+            .weekly_protected
+    );
+    saved.expire(time + 600);
+    assert_eq!(saved, PoolCache::new("claude-stream", saved.updated_at));
+}
+
+#[test]
+fn pace_requires_valid_elapsed_time_and_matching_window_resets() {
+    for (kind, duration, minimum) in [
+        ("5h", FIVE_HOUR_WINDOW_SEC, 1800),
+        ("weekly", WEEKLY_WINDOW_SEC, 21600),
+        ("5h", 300, 30),
+        ("weekly", 2800, 100),
+    ] {
+        let pace = |left| window_pace(kind, Some(60.0), Some(left), duration, 0);
+        assert!(pace(duration - minimum).is_some());
+        for left in [
+            -1,
+            0,
+            duration - minimum + 1,
+            duration,
+            duration + 1,
+            4070908800,
+        ] {
+            assert!(pace(left).is_none());
+        }
+    }
+    assert!(window_pace("5h", Some(90.0), Some(1), 0, 0).is_none());
+    let legacy: PoolCache = serde_json::from_value(json!({
+        "remainingPercent":60,"fiveHourRemaining":60,"weeklyRemaining":80,"resetsAt":2700
+    }))
+    .unwrap();
+    assert_eq!(compute_pool_pace("openai", &legacy, 0), PoolPace::default());
+    assert_eq!(PoolStatus::default().pace.status, "unknown");
+    let mut cache = legacy;
+    cache.weekly_resets_at = Some(4070908800);
+    assert_eq!(compute_pool_pace("openai", &cache, 0), PoolPace::default());
+    cache.five_hour_resets_at = Some(2700);
+    cache.cooldown_until = Some(3000);
+    assert_eq!(compute_pool_pace("openai", &cache, 0), PoolPace::default());
+    cache.cooldown_until = None;
+    cache.remaining_percent = Some(0.0);
+    assert_eq!(compute_pool_pace("openai", &cache, 0), PoolPace::default());
+}
+
+#[test]
+fn pace_thresholds_urgency_rounding_and_caps() {
+    let pace = |kind, remaining, left, duration| {
+        let mut cache = PoolCache::default();
+        cache.window_with_reset(kind, remaining, Some(left), duration);
+        compute_pool_pace("openai", &cache, 0)
+    };
+    let p = pace("5h", 60.0, 2700, None);
+    assert_eq!(p.status, "surplus");
+    assert_eq!(p.burn_rate, Some(0.47));
+    assert_eq!(p.slack_percent, Some(45.0));
+    assert_eq!(p.remaining_time_percent, Some(15.0));
+    assert_eq!(p.routing_adjustment, PACE_SCORE_CAP);
+    assert_eq!(pace("5h", 62.0, 9000, None).routing_adjustment, 3.6);
+    assert_eq!(pace("5h", 61.9, 9000, None).status, "balanced");
+    assert_eq!(pace("5h", 42.1, 9000, None).routing_adjustment, 0.0);
+    assert_eq!(pace("5h", 42.0, 9000, None).routing_adjustment, -3.6);
+    assert_eq!(
+        pace("5h", 10.0, 9000, None).routing_adjustment,
+        -PACE_SCORE_CAP
+    );
+    assert_eq!(pace("5h", 40.0, 3600, None).routing_adjustment, 8.0);
+    assert_eq!(pace("weekly", 70.0, 302400, None).routing_adjustment, 5.0);
+    assert_eq!(pace("weekly", 35.0, 86400, None).routing_adjustment, 8.2);
+    assert_eq!(pace("5h", 50.0, 1800, Some(3600)).status, "balanced");
+}
+
+#[test]
+fn governing_window_respects_weekly_protection_and_short_window_pace() {
+    for (short, weekly, window, status, adjustment) in [
+        (50.0, 70.0, "weekly", "surplus", 5.0),
+        (40.0, 70.0, "5h", "fast", -4.5),
+        (40.0, 30.0, "weekly", "fast", -9.0),
+        (30.0, 40.0, "weekly", "fast", -4.5),
+        (65.0, 70.0, "5h", "surplus", 4.5),
+    ] {
+        let mut cache = PoolCache::default();
+        cache.window_with_reset("5h", short, Some(9000), None);
+        cache.window_with_reset("weekly", weekly, Some(302400), None);
+        let pace = compute_pool_pace("openai", &cache, 0);
+        assert_eq!(pace.window, window);
+        assert_eq!(pace.status, status);
+        assert_eq!(pace.routing_adjustment, adjustment);
+    }
+}
+
+#[test]
+fn weekly_protection_prevents_short_window_boosts() {
+    for (remaining, reset, status, adjustment) in [
+        (20.0, None, "unknown", 0.0),
+        (20.0, Some(30240), "surplus", 0.0),
+        (15.0, Some(90720), "balanced", 0.0),
+        (60.0, Some(483840), "fast", -9.0),
+    ] {
+        let mut cache = PoolCache::default();
+        cache.window_with_reset("5h", 60.0, Some(2700), None);
+        cache.window_with_reset("weekly", remaining, reset, None);
+        let pace = compute_pool_pace("openai", &cache, 0);
+        assert!(pace.weekly_protected);
+        assert_eq!(pace.status, status);
+        assert_eq!(pace.routing_adjustment, adjustment);
+        if reset.is_some() {
+            assert_eq!(pace.window, "weekly");
+            assert!(pace_summary(&pace).ends_with("[주간 보호]"));
+        }
+    }
+}
+
+#[test]
+fn pace_changes_only_same_tier_order_and_never_security_scores() {
+    let mut short = PoolCache::default();
+    short.window_with_reset("5h", 60.0, Some(2700), None);
+    let mut weekly = PoolCache::default();
+    weekly.window_with_reset("weekly", 74.0, Some(483840), None);
+    let mut store = QuotaStore::default();
+    store.pools.insert("openai".into(), short.clone());
+    store.pools.insert("anthropic-mythos".into(), short);
+    store.pools.insert("agy-gemini".into(), weekly);
+    let pools = store
+        .statuses(&Default::default(), &TempDir::new().0, 0)
+        .unwrap();
+    assert_eq!(pools["anthropic-mythos"].pace.status, "surplus");
+    assert_eq!(pools["anthropic-mythos"].pace.routing_adjustment, 0.0);
+    let engine = |tier: &str, pool: &str| EngineConfig {
+        tier: tier.into(),
+        provider_pool: pool.into(),
+        ..Default::default()
+    };
+    let engines = [
+        ("boosted", &engine("fast", "openai")),
+        ("balanced", &engine("fast", "agy-gemini")),
+        ("unknown", &engine("fast", "anthropic")),
+        ("small", &engine("lite", "openai")),
+        ("large", &engine("deep", "openai")),
+        ("guard", &engine("security", "openai")),
+        ("guard2", &engine("security", "agy-gemini")),
+    ];
+    let select = |tier| select_tier_candidates(tier, "readonly", false, &engines, &pools).unwrap();
+    let fast = select("fast");
+    assert_eq!(
+        fast.iter().map(|c| c.engine.as_str()).collect::<Vec<_>>(),
+        ["boosted", "balanced", "unknown"]
+    );
+    assert_eq!(fast[0].pace_adjustment, 15.0);
+    assert_eq!(fast[2].pace_status, "unknown");
+    assert_eq!(fast[2].pace_adjustment, 0.0);
+    assert_eq!(select("lite").len(), 1);
+    assert_eq!(select("deep").len(), 1);
+    let security = select("security");
+    assert_eq!(security.len(), 2);
+    assert_eq!(security[0].engine, "guard2");
+    assert!(security.iter().all(|c| c.pace_adjustment == 0.0));
 }
 
 #[test]

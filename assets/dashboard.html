@@ -61,10 +61,11 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 .pool { padding:15px; display:grid; gap:10px }
 .pool h3 { font:600 13px var(--mono) }
 .amount { font-size:28px; letter-spacing:-1px; font-weight:660; line-height:1.2; color:var(--tone,var(--muted)) }
-.gauge { height:7px; border-radius:3px; background:var(--surface-2); overflow:hidden; position:relative }
-.fill { height:100%; background:var(--tone,var(--accent)); border-radius:inherit }
+.gauge { height:7px; border-radius:3px; background:var(--surface-2); overflow:visible; position:relative }
+.fill { height:100%; background:var(--tone,var(--accent)); border-radius:3px }
+.marker { position:absolute; top:-2px; bottom:-2px; width:2px; background:var(--ink); opacity:.7; border-radius:1px; transform:translateX(-1px); pointer-events:none }
 .unknown .gauge { background:repeating-linear-gradient(120deg,var(--surface-2) 0 5px,var(--border) 5px 7px) }
-.pool .meta { display:flex; gap:8px; justify-content:space-between }
+.pool .meta { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between }
 .load { border-top:1px solid var(--border); padding-top:10px }
 .strip { margin-top:10px; font-size:13px }
 .strip summary { padding:11px 16px; font-weight:600 }
@@ -144,7 +145,9 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 <main class="wrap">
   <section>
     <div class="section-title split">
-      <div class="row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 13h1M12 5v1"/></svg><h2>4대 풀 잔여 한도</h2><small>Quota Headroom</small></div>
+      <div class="row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 13h1M12 5v1"/></svg><h2>4대 풀 잔여 한도</h2><small>Quota Headroom</small>
+        <span id="paceAdvice"></span>
+      </div>
       <small id="updated"></small>
     </div>
     <div id="pools"></div>
@@ -218,6 +221,7 @@ function empty(parent, icon, title, text, example) {
 function paint(parent, value, tone) {
   const gauge = add(parent, 'div', 'gauge');
   add(gauge, 'div', 'fill ' + tone).style.width = Math.max(0, Math.min(100, value || 0)) + '%';
+  return gauge;
 }
 const current = () => embedded ? data.generatedAt : Math.floor(Date.now() / 1000);
 const timestamp = sec => new Date(sec * 1000).toLocaleString('ko-KR', {hour12:false});
@@ -250,6 +254,9 @@ function tick() {
   }
 }
 function drawPool(parent, pool) {
+  const pace = pool.pace || { status: 'unknown', routingAdjustment: 0 };
+  const known = !pool.inCooldown && pace.status && pace.status !== 'unknown';
+  const period = pace.window === '5h' ? '5시간' : '주간';
   const value = pool.remainingPercent;
   const tone = pool.inCooldown ? 'bad' : value == null ? 'unknown'
     : value > 40 ? 'good' : value > 20 ? 'warn' : 'bad';
@@ -257,13 +264,31 @@ function drawPool(parent, pool) {
   const head = add(card, 'div', 'split');
   add(head, 'h3', '', pool.pool);
   if (pool.inCooldown) badge(head, '대기 중', 'bad');
+  if (known) {
+    if (pace.status === 'surplus') badge(head, '잉여 · 적극 사용', 'blue');
+    if (pace.status === 'balanced') badge(head, '적정 페이스', 'good');
+    if (pace.status === 'fast') badge(head, '소진 빠름', 'warn');
+  }
   const amount = add(card, 'div', 'row');
   add(amount, 'span', 'amount', percent(value));
   if (value != null) add(amount, 'small', '', '잔여');
-  paint(card, value, tone);
+  const gauge = paint(card, value, tone);
+  if (known && pace.remainingTimePercent != null) {
+    const marker = add(gauge, 'span', 'marker');
+    marker.style.left = Math.max(0, Math.min(100, pace.remainingTimePercent)) + '%';
+    marker.title = '세로선은 ' + period + ' 기준 남은 시간 비율(' + percent(pace.remainingTimePercent) + '), 막대는 풀 잔여 한도입니다.';
+    gauge.title = marker.title;
+  }
   const windows = add(card, 'div', 'meta');
   add(windows, 'span', '', '5시간 ' + percent(pool.fiveHourRemaining));
   add(windows, 'span', '', '주간 ' + percent(pool.weeklyRemaining));
+  if (known && pace.burnRate != null) {
+    const summary = add(card, 'div', 'meta');
+    const slack = Math.round(pace.slackPercent);
+    const sign = slack > 0 ? '+' : '';
+    add(summary, 'span', '', `페이스 ${pace.burnRate.toFixed(2)}x (${period})`);
+    add(summary, 'span', '', `여유 ${sign}${slack}%p` + (pace.weeklyProtected ? ' · 주간 보호' : ''));
+  }
   const reset = pool.cooldownUntil || pool.resetsAt;
   const timer = add(card, 'small');
   if (reset) {
@@ -271,11 +296,21 @@ function drawPool(parent, pool) {
     add(timer, 'span').dataset.reset = reset;
     timer.title = timestamp(reset);
   } else timer.textContent = countdown(reset);
+  if (pool.fiveHourResetsAt && pool.weeklyResetsAt && pool.fiveHourResetsAt !== pool.weeklyResetsAt) {
+    timer.title = '5시간 ' + timestamp(pool.fiveHourResetsAt) + ' · 주간 ' + timestamp(pool.weeklyResetsAt);
+  }
   badge(add(card, 'div', 'load'), '5시간 ' + pool.runs5h + '회 · 7일 ' + pool.runs7d + '회');
 }
 function quotas() {
   const pools = clear('pools');
-  const order = ['openai','agy-gemini','agy-3p','anthropic','anthropic-mythos'];
+  const standard = ['openai','agy-gemini','agy-3p','anthropic'];
+  const active = data.pools.filter(p => standard.includes(p.pool) && !p.inCooldown
+    && p.pace && p.pace.status && p.pace.status !== 'unknown');
+  const fast = active.length > 0 && active.every(p => p.pace.status === 'fast');
+  const advice = byId('paceAdvice');
+  advice.className = fast ? 'badge warn' : '';
+  advice.textContent = fast ? '활성 풀 소진 빠름 · 경량 작업은 lite/fast 권장' : '';
+  const order = [...standard, 'anthropic-mythos'];
   const priority = p => order.includes(p.pool) ? order.indexOf(p.pool) : order.length;
   data.pools.slice().sort((a,b) => priority(a) - priority(b)).forEach(p => drawPool(pools,p));
   const engines = clear('engines');

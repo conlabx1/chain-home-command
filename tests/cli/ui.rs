@@ -74,6 +74,85 @@ fn worker_visible_during_execution_and_removed_on_exit() {
 }
 
 #[test]
+fn snapshot_displays_pace_and_clears_advice_when_fast_pools_change() {
+    let f = Sandbox::new();
+    let time = chain_home_command::ledger::now();
+    let sessions = f.0.join("codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let limits = json!({"rate_limits":{
+        "primary":{"used_percent":40,"window_minutes":300,"resets_at":time+2700},
+        "secondary":{"used_percent":40,"window_minutes":10080,"resets_at":time+483840}
+    }});
+    fs::write(sessions.join("rollout-pace.jsonl"), limits.to_string()).unwrap();
+    let data = json_output(f.run(&["ui", "--json"]));
+    let pool = data["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pool"] == "openai")
+        .unwrap();
+    assert_eq!(pool["fiveHourResetsAt"], time + 2700);
+    assert_eq!(pool["weeklyResetsAt"], time + 483840);
+    assert_eq!(pool["pace"]["status"], "fast");
+    assert_eq!(pool["pace"]["weeklyProtected"], true);
+    assert_eq!(pool["pace"]["routingAdjustment"], -9.0);
+    stdout(&f.run(&["ui", "--snapshot", "pace.html"]), 0);
+    let html = fs::read_to_string(f.repo().join("pace.html")).unwrap();
+    assert!(html.contains(r#"<span id="paceAdvice"></span>"#));
+    assert!(!html.contains("innerHTML") && !html.contains("setTimeout("));
+
+    // Exercise the exported script with a minimal DOM when Node is available.
+    let check = r#"
+const assert = require('node:assert/strict');
+const html = require('node:fs').readFileSync('pace.html', 'utf8');
+const element = () => ({
+  children: [], dataset: {}, style: {}, value: '',
+  append(child) { this.children.push(child); },
+  replaceChildren() { this.children = []; },
+  cloneNode: element, removeAttribute() {}, setAttribute() {}
+});
+const ids = new Map(Array.from(html.matchAll(/ id="([^"]+)"/g), m => [m[1],element()]));
+ids.get('chain-home-snapshot').textContent = html.split('type="application/json">')[1].split('</script>')[0];
+const document = {documentElement:element(), getElementById:id => ids.get(id),
+                  createElement:element, querySelectorAll:() => []};
+const matchMedia = () => ({addEventListener() {}});
+const script = html.split('<script>')[1].split('</script>')[0];
+const {data, quotas} = new Function('document', 'matchMedia', script + '\nreturn {data, quotas}')(document, matchMedia);
+const advice = ids.get('paceAdvice');
+assert.equal(advice.className, 'badge warn');
+assert.equal(advice.textContent, '활성 풀 소진 빠름 · 경량 작업은 lite/fast 권장');
+const card = ids.get('pools').children[0];
+const gauge = card.children.find(e => e.className === 'gauge');
+assert.equal(gauge.children.find(e => e.className === 'marker').style.left, '80%');
+assert(card.children.some(e => e.title && e.title.includes(' · 주간 ')));
+const labels = card.children.flatMap(e => e.children.map(c => c.textContent));
+assert(labels.includes('소진 빠름') && labels.includes('페이스 2.00x (주간)'));
+assert(labels.includes('여유 -20%p · 주간 보호'));
+const other = data.pools.find(p => p.pool === 'anthropic');
+other.pace.status = 'balanced';
+quotas();
+assert.equal(advice.className, '');
+assert.equal(advice.textContent, '');
+other.inCooldown = true;
+data.pools.find(p => p.pool === 'anthropic-mythos').pace.status = 'balanced';
+quotas();
+assert.equal(advice.className, 'badge warn');
+data.pools.find(p => p.pool === 'openai').inCooldown = true;
+quotas();
+assert.equal(advice.textContent, '');
+"#;
+    match f.isolated("node").args(["-e", check]).output() {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!("Node unavailable"),
+        Err(err) => panic!("{err}"),
+    }
+}
+
+#[test]
 fn snapshot_exports_and_command_guards() {
     let f = Sandbox::new();
     fs::write(

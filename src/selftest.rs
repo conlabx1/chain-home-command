@@ -6,7 +6,7 @@ use crate::{
     init::{InitOptions, Layout, Mode, TargetHost},
     ledger::{append_event, now, write_active_run, ActiveRunRecord, LedgerEvent, WorkerRunSummary},
     paths::resolve_path,
-    quota::{record_limit_hit, select_tier_candidates, QuotaStore},
+    quota::{compute_pool_pace, record_limit_hit, select_tier_candidates, PoolCache, QuotaStore},
     shell_parser::inspect_shell_command,
     static_audit::evaluate_static_audit,
     status::status,
@@ -149,7 +149,18 @@ fn suite(tmp: &Path) -> io::Result<()> {
         fs::read_to_string(hook)? == "custom hook",
     )?;
     record_limit_hit(&dir, "openai", None, "self-test")?;
-    let pools = QuotaStore::load(&dir)?.statuses(&Default::default(), &dir, now())?;
+    let time = now();
+    let mut store = QuotaStore::load(&dir)?;
+    let mut surplus = PoolCache::default();
+    surplus.window_with_reset("5h", 60.0, Some(time + 2700), None);
+    let pace = compute_pool_pace("agy-gemini", &surplus, time);
+    store.pools.insert("agy-gemini".into(), surplus);
+    store
+        .pools
+        .entry("anthropic".into())
+        .or_default()
+        .remaining_percent = Some(70.0);
+    let pools = store.statuses(&Default::default(), &dir, time)?;
     let engine = EngineConfig {
         tier: "fast".into(),
         ..Default::default()
@@ -158,12 +169,22 @@ fn suite(tmp: &Path) -> io::Result<()> {
         "fast",
         "readonly",
         false,
-        &[("openai", &engine), ("anthropic", &engine)],
+        &[
+            ("openai", &engine),
+            ("anthropic", &engine),
+            ("agy-gemini", &engine),
+        ],
         &pools,
     )?;
     verify(
         "quota and tier routing",
-        pools["openai"].in_cooldown && candidates.len() == 1 && candidates[0].engine == "anthropic",
+        pools["openai"].in_cooldown
+            && pace.status == "surplus"
+            && pace.routing_adjustment == 15.0
+            && candidates.len() == 2
+            && candidates[0].engine == "agy-gemini"
+            && candidates[0].pace_adjustment == pace.routing_adjustment
+            && candidates[1].engine == "anthropic",
     )?;
     verify(
         "init and scaffold",

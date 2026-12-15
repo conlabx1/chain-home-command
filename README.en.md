@@ -1,4 +1,4 @@
-# Chain Home Command 2.1.0
+# Chain Home Command 2.2.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.1.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.1.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.2.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.2.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -148,9 +148,21 @@ tier = "deep"
 provider_pool = "agy-gemini"
 ```
 
-1. Unconfigured `lite`, `fast`, and `deep` tiers use `auto`. The `security` tier requires a dedicated engine. Reserve `claude-mythos` for security audits and difficult vulnerability fixes.
-2. The router ranks ready engines in a tier by remaining quota and recent runs. Usage at or above `quota_threshold` (80 by default) moves an engine behind healthy candidates. Lower `priority` values improve its score. Empty pools and pools in cooldown are excluded.
-3. `[ORCH-ROUTE]` shows the selection. When a worker hits a limit, its pool enters cooldown until reset or for 30 minutes if the reset is unknown. The runner tries the configured `fallback_engine` first, then other candidates in the tier. `[ORCH-FALLBACK]` shows each switch. If all candidates are blocked, check the listed pools and reset times.
+1. The router stays within the requested tier. If no engine is assigned to the requested `lite`, `fast`, or `deep` tier, `auto` considers only unassigned engines. The `security` tier requires a dedicated engine. Reserve `claude-mythos` for security audits and difficult vulnerability fixes.
+2. The router ranks ready engines by remaining quota, runs in the last five hours, pace and priority. Usage at or above `quota_threshold` (80 by default) moves an engine behind healthy candidates. Lower `priority` values improve its score. Empty pools and pools in cooldown are excluded.
+3. `[ORCH-ROUTE]` on stderr shows the selection and any known pace adjustment. When a worker hits a limit, its pool enters cooldown until reset or for 30 minutes if the reset is unknown. The runner tries an eligible `fallback_engine` in the same tier first, then other candidates in that tier. `[ORCH-FALLBACK]` shows each switch.
+
+### Reading the burn rate
+
+Burn rate divides the fraction of quota used by the fraction of time elapsed. With 60% of a five-hour quota and 15% of its time left, the rate is 0.47x and slack is +45 percentage points. Slack of at least +12 points counts as surplus. A deficit of 8 points or more counts as fast. The range between them is balanced.
+
+Pace adjusts scores by up to 15 points within a tier. Weekly quota at or below 20% or a fast weekly pace blocks bonuses. The `security` tier and `anthropic-mythos` pool always receive zero adjustment. Windows with missing resets or too little elapsed time are skipped.
+
+The dashboard bar shows remaining pool quota. Its vertical marker shows the time left in the displayed window. Hover over the timer to see both reset times when they differ. If all active standard pools with known pace are fast, the dashboard suggests `lite` or `fast` for lightweight tasks. You choose whether to change tiers.
+
+`quota status --json` and `ui --json` include `fiveHourResetsAt`, `weeklyResetsAt` and `pace` for each pool. When pace is unavailable, `pace.status` is `unknown` and the adjustment is zero.
+
+### Manual quota overrides
 
 ```sh
 chain-home quota set openai 35 --until 2030-01-01T00:00:00Z --note "reserved"

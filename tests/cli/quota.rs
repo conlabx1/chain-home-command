@@ -34,6 +34,15 @@ fn run_tier(f: &Sandbox, tier: &str) -> Output {
     run_worker(f, &["--tier", tier])
 }
 
+fn route_log(output: &Output, code: i32) -> String {
+    stdout(output, code);
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|line| line.starts_with("[ORCH-ROUTE]"))
+        .expect("missing tier selection")
+        .to_owned()
+}
+
 fn run_worker(f: &Sandbox, args: &[&str]) -> Output {
     with_mocks(f)
         .arg("run")
@@ -176,6 +185,10 @@ fn agy_skips_disabled_buckets_caches_both_groups_and_refreshes() {
     assert_eq!(gemini["source"], "agy-usage");
     assert_eq!(gemini["remainingPercent"], 60.0);
     assert_eq!(gemini["fiveHourRemaining"], 75.0);
+    assert_eq!(gemini["fiveHourResetsAt"], 4039372800_i64);
+    assert_eq!(gemini["weeklyResetsAt"], 4070908800_i64);
+    assert_eq!(gemini["pace"]["status"], "unknown");
+    assert_eq!(gemini["pace"]["routingAdjustment"], 0.0);
     assert_eq!(gemini["resetsAt"], 4070908800_i64);
     assert_eq!(gemini["inCooldown"], false);
     assert_eq!(first["agy-3p"]["inCooldown"], true);
@@ -232,7 +245,7 @@ fn tier_rejects_explicit_engine_but_accepts_auto() {
     stdout(&conflict, 2);
     assert!(String::from_utf8_lossy(&conflict.stderr)
         .contains("cannot combine --tier with an explicit --engine"));
-    assert!(stdout(&run("auto"), 0).contains("tier=fast engine=codex"));
+    assert!(route_log(&run("auto"), 0).contains("tier=fast engine=codex"));
 }
 
 #[test]
@@ -264,8 +277,12 @@ provider_pool="anthropic"
     .unwrap();
     set(&f, "openai", "73");
     set(&f, "anthropic", "60");
-    let text = stdout(&run_tier(&f, "fast"), 0);
-    assert!(text.contains("[ORCH-ROUTE] tier=fast engine=first pool=openai remaining=73%"));
+    let run = run_tier(&f, "fast");
+    let text = stdout(&run, 0);
+    assert_eq!(
+        route_log(&run, 0),
+        "[ORCH-ROUTE] tier=fast engine=first pool=openai remaining=73%"
+    );
     assert!(text.contains("[ORCH-FALLBACK] first -> second"));
     assert!(text.contains("second"));
     let pools = status(&f);
@@ -284,8 +301,9 @@ provider_pool="anthropic"
     assert_eq!(row["provider_pool"], "openai");
     assert_eq!(row["remaining_percent"], 73.0);
     assert_eq!(row["in_cooldown"], true);
-    let next = stdout(&run_tier(&f, "fast"), 0);
-    assert!(next.contains("tier=fast engine=second") && !next.contains("ORCH-FALLBACK"));
+    let next = run_tier(&f, "fast");
+    assert!(route_log(&next, 0).contains("tier=fast engine=second"));
+    assert!(!stdout(&next, 0).contains("ORCH-FALLBACK"));
     set(&f, "anthropic", "0");
     let blocked = run_tier(&f, "fast");
     stdout(&blocked, 2);
@@ -307,9 +325,8 @@ fn empty_tier_uses_auto_and_security_never_falls_back_to_regular_engines() {
         .contains("no security tier engine configured"));
     stdout(&run_tier(&f, "unknown"), 2);
     for tier in ["lite", "fast", "deep"] {
-        assert!(
-            stdout(&run_tier(&f, tier), 0).contains("engine=codex pool=openai remaining=unknown")
-        );
+        assert!(route_log(&run_tier(&f, tier), 0)
+            .contains("engine=codex pool=openai remaining=unknown"));
     }
     let checker = mock(
         &f,
@@ -332,8 +349,9 @@ tier="deep"
         ),
     )
     .unwrap();
-    let result = stdout(&run_tier(&f, "security"), 23);
-    assert!(result.contains("engine=secure") && !result.contains("ORCH-FALLBACK"));
+    let result = run_tier(&f, "security");
+    assert!(route_log(&result, 23).contains("engine=secure"));
+    assert!(!stdout(&result, 23).contains("ORCH-FALLBACK"));
     assert_eq!(status(&f)["secure"]["inCooldown"], true);
     stdout(&run_tier(&f, "security"), 2);
     stdout(&run_tier(&f, "deep"), 2);
@@ -509,6 +527,104 @@ limit_pattern="exhausted"
         ),
     )
     .unwrap();
-    assert!(stdout(&run_tier(&f, "deep"), 18).contains("engine=worker"));
+    assert!(route_log(&run_tier(&f, "deep"), 18).contains("engine=worker"));
     assert_eq!(status(&f)["worker"]["inCooldown"], false);
+}
+
+#[test]
+fn surplus_routes_within_tier_and_limit_skips_cross_tier_fallbacks() {
+    let f = Sandbox::new();
+    let first = mock(
+        &f,
+        "short",
+        "echo overloaded; exit 23",
+        "echo overloaded\r\nexit /b 23",
+    );
+    let second = mock(&f, "weekly", "echo done", "echo done");
+    let other = mock(&f, "other", "exit 89", "exit /b 89");
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            r#"
+[engines.short]
+command={first:?}
+tier="fast"
+provider_pool="openai"
+fallback_engine="larger"
+[engines.weekly]
+command={second:?}
+tier="fast"
+provider_pool="agy-gemini"
+[engines.larger]
+command={other:?}
+tier="deep"
+priority=-90
+[engines.smaller]
+command={other:?}
+tier="lite"
+priority=-90
+"#
+        ),
+    )
+    .unwrap();
+    let time = now();
+    let sessions = f.0.join("codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let limits = json!({"rate_limits":{
+        "primary":{"used_percent":40,"window_minutes":300,"resets_at":time+2700},
+        "secondary":{"used_percent":10,"window_minutes":10080,"resets_at":time+483840}
+    }});
+    fs::write(sessions.join("rollout-pace.jsonl"), limits.to_string()).unwrap();
+    fs::create_dir_all(f.0.join("state")).unwrap();
+    fs::write(
+        f.0.join("state/quota.json"),
+        json!({"pools":{"agy-gemini":{
+            "remainingPercent":74,"weeklyRemaining":74,"weeklyResetsAt":time+483840
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let pools = status(&f);
+    let pool = &pools["openai"];
+    assert_eq!(pool["fiveHourResetsAt"], time + 2700);
+    assert_eq!(pool["weeklyResetsAt"], time + 483840);
+    assert_eq!(pool["pace"]["window"], "5h");
+    assert_eq!(pool["pace"]["status"], "surplus");
+    assert_eq!(pool["pace"]["routingAdjustment"], 15.0);
+    assert_eq!(pools["agy-gemini"]["pace"]["status"], "balanced");
+    assert!(stdout(&f.run(&["quota", "status"]), 0).contains("페이스 잉여(0.47x, 여유 +"));
+    let run = run_tier(&f, "fast");
+    assert_eq!(
+        route_log(&run, 0),
+        "[ORCH-ROUTE] tier=fast engine=short pool=openai remaining=60% pace=surplus(+15.0)"
+    );
+    assert!(stdout(&run, 0).contains("[ORCH-FALLBACK] short -> weekly"));
+}
+
+#[test]
+fn empty_tier_and_configured_fallback_never_switch_to_assigned_tiers() {
+    let f = Sandbox::new();
+    mock(&f, "codex", "exit 89", "exit /b 89");
+    mock(
+        &f,
+        "claude",
+        "echo overloaded; exit 23",
+        "echo overloaded\r\nexit /b 23",
+    );
+    mock(&f, "agy", "echo neutral", "echo neutral");
+    fs::write(
+        f.0.join("settings/config.toml"),
+        r#"
+[engines.codex]
+tier="lite"
+[engines.claude]
+tier="deep"
+fallback_engine="codex"
+"#,
+    )
+    .unwrap();
+    assert!(route_log(&run_tier(&f, "fast"), 0).contains("engine=agy"));
+    let run = run_tier(&f, "deep");
+    assert!(route_log(&run, 23).contains("engine=claude"));
+    assert!(!stdout(&run, 23).contains("ORCH-FALLBACK"));
 }

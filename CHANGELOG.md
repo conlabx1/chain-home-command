@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.2.0] - 2026-12-15
+
+### Changed
+
+1. 5시간과 주간 한도의 초기화 시각을 따로 추적합니다. 같은 등급 안에서 소진 속도에 따라 최대 15점을 가감하며, 주간 잔여율이 20% 이하이거나 주간 소진이 빠르면 가점을 주지 않습니다. 보안 등급의 점수는 그대로 유지합니다.
+2. `quota`와 대시보드에 소진 배율과 여유를 표시합니다. 대시보드의 경량 작업 권장은 안내만 제공하며, 자동 선택과 한도 도달 후 전환 모두 다른 등급의 엔진을 선택하지 않습니다.
+3. `[ORCH-ROUTE]`를 표준 오류로 출력하고 페이스를 계산할 수 있으면 상태와 적용 점수를 덧붙입니다.
+
+### English
+
+1. Track five-hour and weekly resets separately. Burn rate adjusts scores by up to 15 points within a tier. Weekly quota at or below 20% or a fast weekly pace blocks bonuses. Security scores stay unchanged.
+2. Show burn rate and slack in `quota` and the dashboard. Lightweight task suggestions are advisory. Automatic selection and fallback never switch tiers.
+3. Write `[ORCH-ROUTE]` to stderr and append the pace and applied adjustment when known.
+
 ## [2.1.0] - 2026-12-15
 
 ### Added
@@ -193,7 +207,7 @@ CI와 Release 워크플로에서 Node 24 기반 액션(`actions/checkout@v7`, `a
 ### English
 
 1. Switched GitHub Actions macOS runners to `macos-latest` to restore macOS CI and release builds.
-2. Configured `core.autocrlf=false` in temporary HTTP patch test repositories to avoid CRLF mismatches on Windows.
+2. Configured `core.autocrlf=false` in isolated HTTP patch test repositories to avoid CRLF mismatches on Windows.
 
 ## [1.0.0] - 2026-12-11
 

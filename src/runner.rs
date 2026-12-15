@@ -192,7 +192,7 @@ impl Engines {
             executable(&engine.command, dir).is_some()
         }
     }
-    fn auto(&self, mode: &str, dir: &Path) -> io::Result<&str> {
+    fn auto(&self, mode: &str, dir: &Path, untiered_only: bool) -> io::Result<&str> {
         for (kind, defaults) in [
             ("cli", CLIS.as_slice()),
             ("http", http_api::BUILTINS.as_slice()),
@@ -207,7 +207,11 @@ impl Engines {
                 .filter(|name| !defaults.contains(name));
             for name in defaults.iter().copied().chain(custom) {
                 let e = &self.entries[name];
-                if e.kind == kind && e.tier != "security" && Self::ready(e, dir) {
+                if e.kind == kind
+                    && e.tier != "security"
+                    && (!untiered_only || e.tier.is_empty())
+                    && Self::ready(e, dir)
+                {
                     return Ok(name);
                 }
             }
@@ -226,12 +230,10 @@ impl Engines {
             if tier == "security" {
                 return Err(io::Error::other("no security tier engine configured"));
             }
-            let name = self.auto(mode, dir)?;
-            return Ok(vec![TierCandidate::from_engine(
-                name,
-                &self.entries[name],
-                &pools,
-            )]);
+            let name = self.auto(mode, dir, true)?;
+            let mut candidate = TierCandidate::from_engine(name, &self.entries[name], &pools);
+            candidate.pace_adjustment = 0.0;
+            return Ok(vec![candidate]);
         }
         let ready: Vec<_> = self
             .entries
@@ -596,9 +598,8 @@ fn attempts(
                 if !routed {
                     return Err(io::Error::other("worker fallback cycle"));
                 }
-            } else if !routed
-                || ((engine.tier == "security") == (e.tier == "security")
-                    && e.supports_mode(request.mode, patch))
+            } else if engine.tier == e.tier
+                && (!routed || tier_queue.iter().any(|c| c.engine == target))
             {
                 next = Some(target);
             }
@@ -694,15 +695,21 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         .transpose()?
         .unwrap_or_default();
     let name = if let (Some(tier), Some(first)) = (&args.tier, tier_queue.first()) {
-        println!(
-            "[ORCH-ROUTE] tier={tier} engine={} pool={} remaining={}",
+        let pace = if !first.pace_status.is_empty() && first.pace_status != "unknown" {
+            format!(" pace={}({:+.1})", first.pace_status, first.pace_adjustment)
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "[ORCH-ROUTE] tier={tier} engine={} pool={} remaining={}{}",
             first.engine,
             first.pool,
-            quota::percent(first.remaining_percent)
+            quota::percent(first.remaining_percent),
+            pace
         );
         &first.engine
     } else if name == "auto" {
-        registry.auto(&mode, &dir)?
+        registry.auto(&mode, &dir, false)?
     } else {
         &name
     };

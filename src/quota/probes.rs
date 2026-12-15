@@ -87,12 +87,13 @@ fn codex_reading(line: &str, updated: i64, time: i64) -> Option<PoolCache> {
         if reset.is_some_and(|t| t <= time) {
             continue;
         }
-        let weekly = window["window_minutes"]
-            .as_i64()
-            .map_or(key == "secondary", |m| m >= 1440);
-        cache.window(
+        let minutes = window["window_minutes"].as_i64();
+        let weekly = minutes.map_or(key == "secondary", |m| m >= 1440);
+        cache.window_with_reset(
             if weekly { "weekly" } else { "5h" },
             (100.0 - used).clamp(0.0, 100.0),
+            reset,
+            minutes.filter(|&m| m > 0).and_then(|m| m.checked_mul(60)),
         );
         cache.resets_at = earliest(cache.resets_at, reset);
     }
@@ -189,8 +190,12 @@ impl Usage {
             }
             _ => self.cache.resets_at = reset,
         }
-        self.cache
-            .window(bucket["window"].as_str().unwrap_or_default(), remaining);
+        self.cache.window_with_reset(
+            bucket["window"].as_str().unwrap_or_default(),
+            remaining,
+            reset,
+            None,
+        );
     }
 }
 
@@ -214,7 +219,7 @@ fn agy_pool(group: &Value, bucket: &Value) -> Option<&'static str> {
     }
 }
 
-fn apply_usage(data: &Value, store: &mut QuotaStore, time: i64) -> bool {
+pub(super) fn apply_usage(data: &Value, store: &mut QuotaStore, time: i64) -> bool {
     let mut readings = BTreeMap::<_, Usage>::new();
     let Some(groups) = data["command"]["data"]["groups"].as_array() else {
         return false;
