@@ -27,11 +27,15 @@ fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
         _ => None,
     }
     .ok_or_else(|| de::Error::custom("invalid timestamp"))?;
-    Ok(if number > 100_000_000_000 {
+    Ok(epoch_seconds(number))
+}
+
+pub(crate) fn epoch_seconds(number: i64) -> i64 {
+    if number > 100_000_000_000 {
         number / 1000
     } else {
         number
-    })
+    }
 }
 
 fn optional_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -48,6 +52,95 @@ fn file_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
         Value::Null => Ok(Vec::new()),
         value => serde_json::from_value(value).map_err(de::Error::custom),
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ActiveRunRecord {
+    pub run_id: String,
+    pub conversation_id: String,
+    pub engine: String,
+    pub model: String,
+    pub tier: String,
+    pub provider_pool: String,
+    pub mode: String,
+    pub workdir: String,
+    pub branch: String,
+    pub pid: u32,
+    pub child_pid: Option<u32>,
+    pub started_at: i64,
+}
+
+pub fn write_active_run(dir: &Path, record: &ActiveRunRecord) -> io::Result<()> {
+    let path = record_path(&dir.join("active-runs"), &record.run_id)?;
+    atomic_json(&path, record)
+}
+
+pub fn remove_active_run(dir: &Path, run_id: &str) -> io::Result<()> {
+    remove_if_present(&record_path(&dir.join("active-runs"), run_id)?)
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&format!(r#""{pid}""#)))
+    }
+}
+
+pub fn read_active_runs(
+    dir: &Path,
+    completed_ids: &BTreeSet<String>,
+) -> io::Result<Vec<ActiveRunRecord>> {
+    let entries = match fs::read_dir(dir.join("active-runs")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut runs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let Ok(record) = serde_json::from_slice::<ActiveRunRecord>(&data) else {
+            continue;
+        };
+        if completed_ids.contains(&record.run_id) || !process_alive(record.pid) {
+            let _ = fs::remove_file(&path);
+        } else {
+            runs.push(record);
+        }
+    }
+    runs.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then(a.run_id.cmp(&b.run_id))
+    });
+    Ok(runs)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -485,6 +578,41 @@ pub fn is_verified_leaf_worker(state_dir: &Path, target: Option<&Path>) -> bool 
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn active_runs_prune_stale_entries_and_keep_live_order() {
+        let dir = TempDir::new();
+        let completed = BTreeSet::from(["done".to_owned()]);
+        let read = || read_active_runs(&dir.0, &completed).unwrap();
+        assert!(read().is_empty());
+        assert!(!process_alive(0));
+        let pid = std::process::id();
+        for (id, pid, time) in [
+            ("b", pid, 1),
+            ("a", pid, 1),
+            ("new", pid, 2),
+            ("done", pid, 3),
+            ("dead", 999_999_999, 4),
+        ] {
+            let record = ActiveRunRecord {
+                run_id: id.into(),
+                pid,
+                started_at: time,
+                ..Default::default()
+            };
+            write_active_run(&dir.0, &record).unwrap();
+        }
+        let active = dir.0.join("active-runs");
+        fs::write(active.join("bad.json"), "{").unwrap();
+        let ids: Vec<_> = read().into_iter().map(|r| r.run_id).collect();
+        assert_eq!(ids, ["new", "a", "b"]);
+        assert!(!active.join("dead.json").exists());
+        assert!(!active.join("done.json").exists());
+        remove_active_run(&dir.0, "a").unwrap();
+        remove_active_run(&dir.0, "a").unwrap();
+        assert_eq!(read().len(), 2);
+        assert!(remove_active_run(&dir.0, "../a").is_err());
+    }
 
     #[test]
     fn older_audit_progress_round_trips_without_new_empty_fields() {

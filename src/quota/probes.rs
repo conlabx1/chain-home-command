@@ -8,7 +8,7 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 fn session_files(
@@ -265,9 +265,8 @@ fn agy_json(dir: &Path) -> Option<Value> {
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let (0, stdout, _) =
-        runner::collect_output(&mut child, None, Some(AGY_PROBE_TIMEOUT_SEC)).ok()?
-    else {
+    let timeout = Duration::from_secs(AGY_PROBE_TIMEOUT_SEC);
+    let (0, stdout, _) = runner::collect_output(&mut child, None, Some(timeout)).ok()? else {
         return None;
     };
     serde_json::from_slice(&stdout).ok()

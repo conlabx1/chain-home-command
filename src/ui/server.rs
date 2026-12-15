@@ -1,0 +1,263 @@
+use super::{orca, UiArgs, DASHBOARD};
+use std::{
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+const HEADER_LIMIT: usize = 8192;
+const MAX_CLIENTS: usize = 16;
+const CACHE_TTL: Duration = Duration::from_secs(3);
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
+const JSON: &str = "application/json; charset=utf-8";
+
+pub(super) fn validate_loopback_host(host: &str) -> io::Result<&'static str> {
+    match host.to_ascii_lowercase().as_str() {
+        "localhost" | "127.0.0.1" => Ok("127.0.0.1"),
+        "::1" | "[::1]" => Ok("::1"),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ui server only binds to loopback addresses",
+        )),
+    }
+}
+
+fn valid_authority(value: &str) -> bool {
+    let (host, port) = match value.rsplit_once(':') {
+        Some((host, port)) if !value.ends_with(']') => (host, Some(port)),
+        _ => (value, None),
+    };
+    host != "::1"
+        && validate_loopback_host(host).is_ok()
+        && port.is_none_or(|s| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok())
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Route {
+    Home,
+    Snapshot(bool),
+    Health,
+}
+
+pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
+    let mut lines = header.lines();
+    let mut request = lines.next().unwrap_or_default().split_ascii_whitespace();
+    let method = request.next().ok_or("400 Bad Request")?;
+    let target = request.next().ok_or("400 Bad Request")?;
+    if !matches!(request.next(), Some("HTTP/1.0" | "HTTP/1.1")) || request.next().is_some() {
+        return Err("400 Bad Request");
+    }
+    let mut hosts = lines
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"));
+    let valid = hosts
+        .next()
+        .is_some_and(|(_, value)| valid_authority(value.trim()));
+    if !valid || hosts.next().is_some() {
+        return Err("403 Forbidden");
+    }
+    if !matches!(method, "GET" | "HEAD") {
+        return Err("405 Method Not Allowed");
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let route = match path {
+        "/" => Route::Home,
+        "/health" => Route::Health,
+        "/api/snapshot" => Route::Snapshot(query.split('&').any(|pair| pair == "refresh=1")),
+        _ => return Err("404 Not Found"),
+    };
+    Ok((route, method == "HEAD"))
+}
+
+pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
+    let mut buf = [0; HEADER_LIMIT];
+    let mut len: usize = 0;
+    let start = Instant::now();
+    while len < buf.len() && start.elapsed() < TIMEOUT {
+        let n = stream.read(&mut buf[len..])?;
+        if n == 0 {
+            break;
+        }
+        let offset = len.saturating_sub(3);
+        len += n;
+        for i in offset..len {
+            let rest = &buf[i..len];
+            if rest.starts_with(b"\r\n\r\n") || rest.starts_with(b"\n\n") {
+                return String::from_utf8(buf[..i].to_vec())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid request headers",
+    ))
+}
+
+pub(super) fn respond(
+    stream: &mut impl Write,
+    status: &str,
+    mime: &str,
+    body: &[u8],
+    head: bool,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+         Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    if !head {
+        stream.write_all(body)?;
+    }
+    Ok(())
+}
+
+fn reject(stream: &mut TcpStream, status: &str) -> io::Result<()> {
+    respond(stream, status, "text/plain; charset=utf-8", &[], false)
+}
+
+struct Server {
+    args: UiArgs,
+    dir: PathBuf,
+    cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
+    refresh: AtomicBool,
+    clients: AtomicUsize,
+}
+
+impl Server {
+    fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, data)) = cache.as_ref() {
+            if !refresh && at.elapsed() < CACHE_TTL {
+                return data.clone();
+            }
+        }
+        let data = orca::inspect(&self.dir, self.args.no_orca);
+        *cache = Some((Instant::now(), data.clone()));
+        data
+    }
+
+    fn snapshot(&self, force: bool) -> io::Result<Vec<u8>> {
+        let refresh = self.refresh.swap(false, Ordering::Relaxed) || force;
+        let data = self.args.collect(&self.dir, refresh, self.orca(refresh))?;
+        Ok(serde_json::to_vec(&data)?)
+    }
+
+    fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
+        let header = match read_header(&mut stream) {
+            Ok(header) => header,
+            Err(_) => return reject(&mut stream, "400 Bad Request"),
+        };
+        let (route, head) = match route(&header) {
+            Ok(request) => request,
+            Err(status) => return reject(&mut stream, status),
+        };
+        let data;
+        let (mime, body) = match route {
+            Route::Home => ("text/html; charset=utf-8", DASHBOARD.as_bytes()),
+            Route::Health => (JSON, br#"{"ok":true}"#.as_slice()),
+            Route::Snapshot(refresh) => {
+                data = match self.snapshot(refresh) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("chain-home: {e}");
+                        return reject(&mut stream, "500 Internal Server Error");
+                    }
+                };
+                (JSON, data.as_slice())
+            }
+        };
+        respond(&mut stream, "200 OK", mime, body, head)
+    }
+}
+
+struct Client(Arc<Server>);
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn accept(server: &Arc<Server>, mut stream: TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let client = Client(Arc::clone(server));
+    if server.clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
+        return reject(&mut stream, "503 Service Unavailable");
+    }
+    thread::Builder::new().spawn(move || {
+        let _ = client.0.handle(stream);
+    })?;
+    Ok(())
+}
+
+fn open_browser(url: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = Command::new("xdg-open");
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", ""]);
+        cmd
+    };
+    let mut child = cmd.arg(url).spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
+    let bind_host = validate_loopback_host(&args.host)?;
+    let listener = TcpListener::bind((bind_host, args.port))?;
+    let local_addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&shutdown);
+    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
+    let url = format!("http://{local_addr}");
+    println!("Chain Home UI: {url}");
+    io::stdout().flush()?;
+    if args.open {
+        if let Err(e) = open_browser(&url) {
+            eprintln!("chain-home: {e}");
+        }
+    }
+    let server = Arc::new(Server {
+        refresh: AtomicBool::new(args.refresh),
+        args,
+        dir,
+        cache: Mutex::new(None),
+        clients: AtomicUsize::new(0),
+    });
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Err(e) = accept(&server, stream) {
+                    eprintln!("chain-home: {e}");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}

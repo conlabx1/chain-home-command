@@ -1,4 +1,4 @@
-# Chain Home Command 2.0.0
+# Chain Home Command 2.1.0
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.0.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.0.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.1.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.1.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -99,11 +99,24 @@ jobs:
 | `static-audit [PATH]` | 커밋 전 변경분을 검사합니다. `--json`은 파일, 줄 번호와 위반 규칙을 출력합니다. |
 | `check-automerge [PATH]` | 자동 머지 대상인지, 수동 검토가 필요하면 그 이유가 무엇인지 확인합니다. 별칭은 `automerge`입니다. |
 | `run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`와 `--prompt` 또는 `--prompt-file`을 지정해 워커를 실행합니다. |
+| `ui` | 로컬 대시보드에서 풀별 한도, 워커, 마일스톤과 최근 실행 장부를 확인합니다. |
 | `status [--limit N] [--json]` | 장부 전체의 실행 통계, 무변경률, 차단 건수와 최근 이벤트를 확인합니다. |
 | `check [PATH] [--json]` | 해당 경로에 가드를 적용하는지 확인하고 판정 이유를 읽습니다. |
 | `engines [--json]` | 엔진별 모델, 등급, 사용량 풀, 잔여율, 대기 여부와 폴백을 확인합니다. |
 | `quota status [--json] [--refresh]` | 풀별 잔여량, 초기화 시각과 5시간 및 7일간 실행 횟수를 조회합니다. |
 | `scaffold [DIR]` | `docs/verification/`에 검증 템플릿 4종과 안내서를 생성합니다. `--force`는 기존 템플릿 교체, `--dry-run`은 미리보기입니다. [템플릿 안내서](templates/verification-standard/README.md) |
+
+## 로컬 대시보드
+
+`chain-home ui --open`은 루프백 서버를 시작하고 브라우저를 엽니다. 화면은 3초마다 갱신됩니다. 기본 포트 7420을 사용 중이면 `--port 0`으로 빈 포트를 선택하세요. Ctrl+C로 종료합니다.
+
+`chain-home ui --snapshot out.html`은 새 파일에 오프라인 화면을 저장하고, `chain-home ui --json`은 같은 시점의 데이터를 출력합니다. Orca 작업과 메시지를 제외하려면 `--no-orca`를 붙이세요. 내보낸 파일에는 작업 경로와 실행 기록이 포함됩니다.
+
+저장소 루트, 작업 디렉터리 또는 등록한 프로젝트에 선택 사항인 `.chain-home-milestones.json`을 두세요. `progress`를 생략하면 완료한 단계의 비율로 계산합니다.
+
+```json
+{"project":"Demo","milestones":[{"title":"Release","steps":[{"label":"Build","done":true},{"label":"Review","done":false}]}]}
+```
 
 ## 등급과 사용량 풀
 

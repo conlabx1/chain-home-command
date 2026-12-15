@@ -355,11 +355,15 @@ impl Invocation<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        state.pid = Some(child.id());
+        state.track_child(Some(child.id()));
         drop(state);
-        let (status, out, err) = collect_output(&mut child, prepared.stdin, engine.timeout_sec)?;
+        let (status, out, err) = collect_output(
+            &mut child,
+            prepared.stdin,
+            engine.timeout_sec.map(Duration::from_secs),
+        )?;
         let mut state = run.lock();
-        state.pid = None;
+        state.track_child(None);
         if leaf {
             revoke_leaf_token(&state.dir, &id)?;
         }
@@ -407,7 +411,7 @@ impl Invocation<'_> {
 pub(crate) fn collect_output(
     child: &mut std::process::Child,
     stdin: Option<Vec<u8>>,
-    timeout_sec: Option<u64>,
+    timeout: Option<Duration>,
 ) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
     fn reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
         thread::spawn(move || {
@@ -416,7 +420,7 @@ pub(crate) fn collect_output(
         })
     }
     let started = Instant::now();
-    let expired = || timeout_sec.is_some_and(|s| started.elapsed() >= Duration::from_secs(s));
+    let expired = || timeout.is_some_and(|limit| started.elapsed() >= limit);
     let output = reader(child.stdout.take().unwrap());
     let errors = reader(child.stderr.take().unwrap());
     let input = child

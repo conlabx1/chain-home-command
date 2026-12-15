@@ -8,7 +8,7 @@ use crate::{
     paths::resolve_path,
 };
 use serde::Serialize;
-use std::{io, path::Path};
+use std::{collections::BTreeSet, io, path::Path};
 
 pub fn print_json(value: &impl Serialize) -> io::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -18,21 +18,23 @@ pub fn print_json(value: &impl Serialize) -> io::Result<()> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
-    total_events: usize,
-    completed_workers: usize,
-    changed_workers: usize,
-    unchanged_workers: usize,
-    readonly_workers: usize,
-    interrupted_workers: usize,
-    unexpected_changes: usize,
-    blocked_stops: usize,
-    hook_blocks: usize,
-    duration_sec: f64,
-    changed_sec: f64,
-    unchanged_sec: f64,
-    readonly_sec: f64,
-    interrupted_sec: f64,
-    recent: Vec<LedgerEvent>,
+    pub(crate) total_events: usize,
+    pub(crate) completed_workers: usize,
+    pub(crate) changed_workers: usize,
+    pub(crate) unchanged_workers: usize,
+    pub(crate) readonly_workers: usize,
+    pub(crate) interrupted_workers: usize,
+    pub(crate) unexpected_changes: usize,
+    pub(crate) blocked_stops: usize,
+    pub(crate) hook_blocks: usize,
+    pub(crate) duration_sec: f64,
+    pub(crate) changed_sec: f64,
+    pub(crate) unchanged_sec: f64,
+    pub(crate) readonly_sec: f64,
+    pub(crate) interrupted_sec: f64,
+    pub(crate) recent: Vec<LedgerEvent>,
+    #[serde(skip)]
+    pub(crate) completed_ids: BTreeSet<String>,
 }
 
 fn change_category(worker: &WorkerRunSummary) -> &str {
@@ -89,6 +91,11 @@ pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
             .sum(),
         interrupted_sec: seconds("INTERRUPTED"),
         duration_sec: completed.iter().map(|w| w.duration_sec).sum(),
+        completed_ids: events
+            .iter()
+            .filter(|e| e.is_completion())
+            .map(|e| e.worker.run_id.clone())
+            .collect(),
         recent: events.into_iter().rev().take(limit).collect(),
     })
 }

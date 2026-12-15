@@ -1,4 +1,4 @@
-# Chain Home Command 2.0.0
+# Chain Home Command 2.1.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.0.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.0.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.1.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.1.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -99,11 +99,24 @@ jobs:
 | `static-audit [PATH]` | Check a diff before committing. `--json` reports the file, line, and rule for each finding. |
 | `check-automerge [PATH]` | Check merge eligibility and see why a change needs manual review. Alias: `automerge`. |
 | `run` | Start a worker with `--tier` or `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |
+| `ui` | View quotas, workers, milestones and recent runs on the local dashboard. |
 | `status [--limit N] [--json]` | See worker statistics across the ledger, the share of runs with no changes, blocked actions, and recent events. |
 | `check [PATH] [--json]` | See whether the guard applies to a path and why. |
 | `engines [--json]` | List engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
 | `quota status [--json] [--refresh]` | Inspect quota, reset times, and run counts over five hours and seven days. |
 | `scaffold [DIR]` | Create four verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
+
+## Local dashboard
+
+Run `chain-home ui --open` to start the loopback server and open the dashboard. It refreshes every three seconds. If port 7420 is busy, add `--port 0` to choose a free port. Press Ctrl+C to stop.
+
+Use `chain-home ui --snapshot out.html` to create a new offline file or `chain-home ui --json` to print the data. Add `--no-orca` to omit Orca tasks and messages. Exports include local paths and run history.
+
+Optionally place `.chain-home-milestones.json` in the repository root, working directory or a registered project. Omit `progress` to calculate it from completed steps.
+
+```json
+{"project":"Demo","milestones":[{"title":"Release","steps":[{"label":"Build","done":true},{"label":"Review","done":false}]}]}
+```
 
 ## Tiers and quota pools
 

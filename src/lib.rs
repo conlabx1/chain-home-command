@@ -16,3 +16,4 @@ pub mod runner;
 pub mod selftest;
 #[cfg(test)]
 mod test_support;
+pub mod ui;

@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0] - 2026-12-15
+
+### Added
+
+1. `chain-home ui`에서 풀별 잔여 한도, 엔진 등급, 실행 중인 워커와 최근 장부를 확인할 수 있습니다. JSON 출력과 오프라인 HTML 저장을 지원합니다.
+2. `.chain-home-milestones.json`의 진행률과 Orca 워크트리 및 진행 항목을 표시합니다. `--no-orca`로 연동을 끌 수 있습니다.
+
+### English
+
+1. Added `chain-home ui` with live quota, engine, worker and ledger views, JSON output and standalone HTML export.
+2. Added optional project milestones and Orca worktrees and items. Use `--no-orca` to disable the integration.
+
 ## [2.0.0] - 2026-12-14
 
 ### Changed

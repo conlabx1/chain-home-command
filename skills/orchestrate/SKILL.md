@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker by tier and remaining quota, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.0.0
+# Chain Home Command 2.1.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -12,6 +12,8 @@ description: Select a worker by tier and remaining quota, verify changes, and in
 ```sh
 chain-home quota
 chain-home engines
+chain-home ui
+chain-home ui --snapshot out.html
 chain-home run --tier fast --mode readonly --workdir . --prompt "변경분 검토"
 chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 ```

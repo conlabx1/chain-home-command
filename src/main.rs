@@ -9,7 +9,7 @@ use chain_home_command::{
     runner::{self, RunArgs},
     selftest,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
-    status,
+    status, ui,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -25,6 +25,7 @@ use std::{
     about = "워커 등급별 잔여 한도 기반 실행과 Git 변경분 정적 검사",
     after_help = r#"시작하기
   chain-home init --pre-commit --dry-run
+  chain-home ui --open
   chain-home quota
   chain-home engines
   chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
@@ -45,6 +46,11 @@ struct Cli {
 enum Commands {
     #[command(about = "Codex·Claude·Gemini·HTTP API 워커 실행 및 변경 판정·장부 기록")]
     Run(RunArgs),
+    #[command(
+        visible_alias = "dashboard",
+        about = "로컬 웹 비주얼라이저 서버 실행 또는 HTML 스냅샷·JSON 내보내기"
+    )]
+    Ui(ui::UiArgs),
     #[command(about = "사용 가능한 CLI·HTTP 엔진 목록, 별칭, 폴백 확인")]
     Engines {
         #[arg(long, help = "엔진 목록을 JSON으로 출력")]
@@ -337,6 +343,7 @@ fn run() -> io::Result<i32> {
         .ok_or_else(|| io::Error::other("choose a subcommand or --self-test"))?
     {
         Commands::Run(args) => return runner::run(args),
+        Commands::Ui(args) => ui::run_ui(args)?,
         Commands::Engines { json } => runner::engines(json)?,
         Commands::Quota(args) => args.run()?,
         Commands::Init {

@@ -5,7 +5,7 @@ use crate::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
         AuditProgress, LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
     },
-    paths::{find_git_root, is_path_equal_or_inside, resolve_path},
+    paths::{find_git_root, resolve_path, same_path},
     shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
 };
 use clap::ValueEnum;
@@ -189,10 +189,6 @@ fn response_text(payload: &Value) -> io::Result<String> {
 
 fn audit_root(dir: &Path) -> PathBuf {
     find_git_root(dir).unwrap_or_else(|| resolve_path(".", Some(dir)))
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    is_path_equal_or_inside(a, b) && is_path_equal_or_inside(b, a)
 }
 
 fn require_audit(s: &mut SessionState, dir: &Path, trigger_path: &Path) {

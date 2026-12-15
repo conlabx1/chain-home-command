@@ -1,0 +1,210 @@
+mod milestones;
+mod orca;
+mod server;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    config::{load_config, state_dir_path},
+    ledger::{now, read_active_runs, ActiveRunRecord, LedgerEvent},
+    paths::{find_git_root, resolve_path},
+    quota::{self, PoolStatus},
+    runner::{self, EngineRow},
+    status,
+};
+use clap::Args;
+use orca::OrcaSnapshot;
+use serde::Serialize;
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+const DASHBOARD: &str = include_str!("../assets/dashboard.html");
+const MARKER: &str = "<!-- CHAIN_HOME_SNAPSHOT_JSON -->";
+
+#[derive(Args)]
+pub struct UiArgs {
+    #[arg(
+        long,
+        default_value = "127.0.0.1",
+        help = "바인딩할 루프백 호스트(127.0.0.1, ::1, localhost만 허용)"
+    )]
+    host: String,
+    #[arg(
+        long,
+        default_value_t = 7420,
+        help = "수신 포트(0이면 빈 포트 자동 할당)"
+    )]
+    port: u16,
+    #[arg(long, default_value = ".", help = "기준 저장소 또는 작업 디렉터리")]
+    workdir: String,
+    #[arg(long, default_value_t = 40, help = "최근 장부 항목 최대 표시 수")]
+    limit: usize,
+    #[arg(long, help = "서버를 시작하고 기본 브라우저 열기")]
+    open: bool,
+    #[arg(long, help = "Orca CLI 자동 연동 비활성화")]
+    no_orca: bool,
+    #[arg(long, help = "외부 쿼터 프로브를 포함해 즉시 새로고침")]
+    refresh: bool,
+    #[arg(
+        long,
+        conflicts_with = "snapshot",
+        help = "대시보드 스냅샷을 JSON으로 출력하고 종료"
+    )]
+    json: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "json",
+        help = "단독 실행 가능한 오프라인 HTML 파일로 저장하고 종료"
+    )]
+    snapshot: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardSummary {
+    total_events: usize,
+    completed_workers: usize,
+    changed_workers: usize,
+    unchanged_workers: usize,
+    readonly_workers: usize,
+    interrupted_workers: usize,
+    unexpected_changes: usize,
+    blocked_stops: usize,
+    hook_blocks: usize,
+    duration_sec: f64,
+    active_workers: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DashboardSnapshot {
+    version: &'static str,
+    generated_at: i64,
+    mode: &'static str,
+    workdir: PathBuf,
+    summary: DashboardSummary,
+    pools: Vec<PoolStatus>,
+    engines: Vec<EngineRow>,
+    active_runs: Vec<ActiveRunRecord>,
+    milestones: Vec<milestones::Board>,
+    orca: OrcaSnapshot,
+    recent: Vec<LedgerEvent>,
+}
+
+#[derive(Default)]
+pub(crate) struct SnapshotOptions {
+    live: bool,
+    refresh: Option<bool>,
+    orca: OrcaSnapshot,
+}
+
+pub(crate) fn collect_snapshot(
+    workdir: &Path,
+    state_dir: &Path,
+    limit: usize,
+    options: SnapshotOptions,
+) -> io::Result<DashboardSnapshot> {
+    let (cfg, mut pools, engines) = if let Some(refresh) = options.refresh {
+        let cfg = load_config(find_git_root(workdir).as_deref())?;
+        let mut rows = runner::engine_list(workdir)?;
+        let pools = runner::inspect_engine_pools(state_dir, workdir, &mut rows, refresh)?;
+        (cfg, pools, rows)
+    } else {
+        let pools =
+            quota::QuotaStore::load(state_dir)?.statuses(&Default::default(), state_dir, now())?;
+        (Default::default(), pools, Vec::new())
+    };
+    let mythos = "anthropic-mythos";
+    pools.entry(mythos.into()).or_insert_with(|| PoolStatus {
+        pool: mythos.into(),
+        ..Default::default()
+    });
+    let s = status::status(state_dir, limit)?;
+    let active_runs = read_active_runs(state_dir, &s.completed_ids)?;
+    let milestones = milestones::discover(workdir, &cfg)?;
+    Ok(DashboardSnapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        generated_at: now(),
+        mode: if options.live { "live" } else { "snapshot" },
+        workdir: workdir.to_owned(),
+        summary: DashboardSummary {
+            total_events: s.total_events,
+            completed_workers: s.completed_workers,
+            changed_workers: s.changed_workers,
+            unchanged_workers: s.unchanged_workers,
+            readonly_workers: s.readonly_workers,
+            interrupted_workers: s.interrupted_workers,
+            unexpected_changes: s.unexpected_changes,
+            blocked_stops: s.blocked_stops,
+            hook_blocks: s.hook_blocks,
+            duration_sec: s.duration_sec,
+            active_workers: active_runs.len(),
+        },
+        pools: pools.into_values().collect(),
+        engines,
+        active_runs,
+        milestones,
+        orca: options.orca,
+        recent: s.recent,
+    })
+}
+
+impl UiArgs {
+    fn collect(
+        &self,
+        dir: &Path,
+        refresh: bool,
+        orca: OrcaSnapshot,
+    ) -> io::Result<DashboardSnapshot> {
+        collect_snapshot(
+            dir,
+            &state_dir_path(),
+            self.limit,
+            SnapshotOptions {
+                live: !self.json && self.snapshot.is_none(),
+                refresh: Some(refresh),
+                orca,
+            },
+        )
+    }
+}
+
+pub(crate) fn render_snapshot_html(snapshot: &DashboardSnapshot) -> io::Result<String> {
+    let (head, tail) = DASHBOARD
+        .split_once(MARKER)
+        .ok_or_else(|| io::Error::other("missing dashboard snapshot marker"))?;
+    let json = serde_json::to_string(snapshot)?
+        .replace('<', r"\u003c")
+        .replace('>', r"\u003e")
+        .replace('&', r"\u0026")
+        .replace('\u{2028}', r"\u2028")
+        .replace('\u{2029}', r"\u2029");
+    Ok(format!(
+        r#"{head}<script id="chain-home-snapshot" type="application/json">{json}</script>{tail}"#
+    ))
+}
+
+pub fn run_ui(args: UiArgs) -> io::Result<()> {
+    let dir = resolve_path(&args.workdir, None);
+    if !dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ui directory unavailable",
+        ));
+    }
+    if !args.json && args.snapshot.is_none() {
+        return server::serve(args, dir);
+    }
+    let snapshot = args.collect(&dir, args.refresh, orca::inspect(&dir, args.no_orca))?;
+    if let Some(path) = args.snapshot {
+        let html = render_snapshot_html(&snapshot)?;
+        let mut file = fs::File::create_new(path)?;
+        file.write_all(html.as_bytes())
+    } else {
+        status::print_json(&snapshot)
+    }
+}

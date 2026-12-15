@@ -4,12 +4,13 @@ use crate::{
     config::{ChainHomeConfig, EngineConfig},
     hooks::{handle_hook, HookEvent, Host},
     init::{InitOptions, Layout, Mode, TargetHost},
-    ledger::{append_event, now, LedgerEvent, WorkerRunSummary},
+    ledger::{append_event, now, write_active_run, ActiveRunRecord, LedgerEvent, WorkerRunSummary},
     paths::resolve_path,
     quota::{record_limit_hit, select_tier_candidates, QuotaStore},
     shell_parser::inspect_shell_command,
     static_audit::evaluate_static_audit,
     status::status,
+    ui,
 };
 use serde_json::json;
 use std::{
@@ -188,6 +189,30 @@ fn suite(tmp: &Path) -> io::Result<()> {
     verify(
         "ledger and status",
         serde_json::to_value(status(&dir, 1)?)?["unchangedWorkers"] == 1,
+    )?;
+    fs::write(
+        repo.join(".chain-home-milestones.json"),
+        r#"{"milestones":[{"title":"check </script>","progress":50}]}"#,
+    )?;
+    write_active_run(
+        &dir,
+        &ActiveRunRecord {
+            run_id: "ui-test".into(),
+            pid: std::process::id(),
+            started_at: now(),
+            ..Default::default()
+        },
+    )?;
+    let snapshot = ui::collect_snapshot(&repo, &dir, 1, Default::default())?;
+    let html = ui::render_snapshot_html(&snapshot)?;
+    let data = serde_json::to_value(snapshot)?;
+    verify(
+        "ui snapshot",
+        data["activeRuns"][0]["runId"] == "ui-test"
+            && data["milestones"][0]["milestones"][0]["progress"] == 50
+            && html.contains(r#"<script id="chain-home-snapshot""#)
+            && html.contains(r"check \u003c/script\u003e")
+            && !html.contains("check </script>"),
     )?;
     Ok(())
 }

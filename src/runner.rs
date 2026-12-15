@@ -5,7 +5,10 @@ use crate::{
     classifier::{combined_protected_paths, protected},
     config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
     http_api,
-    ledger::{append_event, now, revoke_leaf_token, LedgerEvent, WorkerRunSummary},
+    ledger::{
+        append_event, now, remove_active_run, revoke_leaf_token, write_active_run, ActiveRunRecord,
+        LedgerEvent, WorkerRunSummary,
+    },
     paths::{find_git_root, resolve_path},
     quota::{self, TierCandidate},
     static_audit::{evaluate_static_audit, DiffOptions},
@@ -250,41 +253,68 @@ pub(crate) fn engine_entries() -> io::Result<BTreeMap<String, EngineConfig>> {
     Ok(Engines::new(&load_engine_config()?)?.entries)
 }
 
-pub fn engines(json: bool) -> io::Result<()> {
-    #[derive(Serialize)]
-    struct Row<'a> {
-        name: &'a str,
-        kind: &'a str,
-        available: bool,
-        aliases: &'a [String],
-        fallback_engine: &'a str,
-        model: &'a str,
-        tier: &'a str,
-        provider_pool: String,
-        remaining_percent: Option<f64>,
-        in_cooldown: bool,
-    }
-    let dir = env::current_dir()?;
-    let entries = engine_entries()?;
-    let pools = quota::inspect_pools(&state_dir_path(), &dir, &entries, false).unwrap_or_default();
-    let rows: Vec<_> = entries
+#[derive(Serialize)]
+pub(crate) struct EngineRow {
+    name: String,
+    kind: String,
+    available: bool,
+    aliases: Vec<String>,
+    fallback_engine: String,
+    model: String,
+    tier: String,
+    provider_pool: String,
+    remaining_percent: Option<f64>,
+    in_cooldown: bool,
+}
+
+pub(crate) fn engine_list(dir: &Path) -> io::Result<Vec<EngineRow>> {
+    Ok(engine_entries()?
+        .into_iter()
+        .map(|(name, e)| EngineRow {
+            available: Engines::ready(&e, dir),
+            provider_pool: e.effective_pool(&name),
+            name,
+            kind: e.kind,
+            aliases: e.aliases,
+            fallback_engine: e.fallback_engine,
+            model: e.model.unwrap_or_default(),
+            tier: e.tier,
+            remaining_percent: None,
+            in_cooldown: false,
+        })
+        .collect())
+}
+
+pub(crate) fn inspect_engine_pools(
+    state_dir: &Path,
+    dir: &Path,
+    rows: &mut [EngineRow],
+    refresh: bool,
+) -> io::Result<BTreeMap<String, quota::PoolStatus>> {
+    let entries = rows
         .iter()
-        .map(|(name, e)| {
-            let candidate = TierCandidate::from_engine(name, e, &pools);
-            Row {
-                name,
-                kind: &e.kind,
-                available: Engines::ready(e, &dir),
-                aliases: &e.aliases,
-                fallback_engine: &e.fallback_engine,
-                model: e.model.as_deref().unwrap_or_default(),
-                tier: &e.tier,
-                provider_pool: candidate.pool,
-                remaining_percent: candidate.remaining_percent,
-                in_cooldown: candidate.in_cooldown,
-            }
+        .map(|row| {
+            let engine = EngineConfig {
+                provider_pool: row.provider_pool.clone(),
+                ..Default::default()
+            };
+            (row.name.clone(), engine)
         })
         .collect();
+    let pools = quota::inspect_pools(state_dir, dir, &entries, refresh)?;
+    for row in rows {
+        if let Some(pool) = pools.get(&row.provider_pool) {
+            row.remaining_percent = pool.remaining_percent;
+            row.in_cooldown = pool.in_cooldown;
+        }
+    }
+    Ok(pools)
+}
+
+pub fn engines(json: bool) -> io::Result<()> {
+    let dir = env::current_dir()?;
+    let mut rows = engine_list(&dir)?;
+    let _ = inspect_engine_pools(&state_dir_path(), &dir, &mut rows, false);
     if json {
         return print_json(&rows);
     }
@@ -309,16 +339,24 @@ pub fn engines(json: bool) -> io::Result<()> {
 struct Active {
     dir: PathBuf,
     worker: WorkerRunSummary,
+    active_record: ActiveRunRecord,
     started: Instant,
     pending: bool,
     pid: Option<u32>,
     temp: Option<PathBuf>,
 }
 impl Active {
+    fn track_child(&mut self, pid: Option<u32>) {
+        self.pid = pid;
+        self.active_record.child_pid = pid;
+        let _ = write_active_run(&self.dir, &self.active_record);
+    }
+
     fn cleanup(&mut self) -> io::Result<()> {
         if let Some(pid) = self.pid.take() {
             process::kill_tree(pid);
         }
+        let _ = remove_active_run(&self.dir, &self.worker.run_id);
         if let Some(p) = self.temp.take() {
             fs::remove_file(p)?;
         }
@@ -354,10 +392,39 @@ impl Run {
     fn id(&self) -> String {
         self.lock().worker.run_id.clone()
     }
-    fn start(worker: WorkerRunSummary) -> io::Result<Self> {
+    fn update_active(&self, engine: &str, model: &str, pool: &str, child_pid: Option<u32>) {
+        let mut state = self.lock();
+        state.worker.engine = engine.into();
+        state.active_record.engine = engine.into();
+        state.active_record.model = model.into();
+        state.active_record.provider_pool = pool.into();
+        state.track_child(child_pid);
+    }
+
+    fn start(
+        worker: WorkerRunSummary,
+        tier: &str,
+        engine: &EngineConfig,
+        model: &str,
+    ) -> io::Result<Self> {
+        let active_record = ActiveRunRecord {
+            run_id: worker.run_id.clone(),
+            conversation_id: worker.conversation_id.clone(),
+            engine: worker.engine.clone(),
+            model: selected_model(engine, model).into(),
+            tier: tier.into(),
+            provider_pool: engine.effective_pool(&worker.engine),
+            mode: worker.mode.clone(),
+            workdir: worker.workdir.clone(),
+            branch: worker.branch.clone(),
+            pid: std::process::id(),
+            child_pid: None,
+            started_at: worker.timestamp,
+        };
         let active = Arc::new(Mutex::new(Active {
             dir: state_dir_path(),
             worker,
+            active_record,
             started: Instant::now(),
             pending: false,
             pid: None,
@@ -383,6 +450,7 @@ impl Run {
             let mut s = run.lock();
             s.event("worker_start")?;
             s.pending = true;
+            s.track_child(None);
         }
         Ok(run)
     }
@@ -441,6 +509,14 @@ fn limit_hit(engine: &EngineConfig, output: &Output, routed: bool) -> io::Result
             .any(ClaudeRateLimitEvent::rejected))
 }
 
+fn selected_model<'a>(engine: &'a EngineConfig, requested: &'a str) -> &'a str {
+    if requested.is_empty() {
+        engine.model.as_deref().unwrap_or_default()
+    } else {
+        requested
+    }
+}
+
 fn attempts(
     registry: &Engines,
     tier_queue: &[TierCandidate],
@@ -456,12 +532,9 @@ fn attempts(
     loop {
         let (canonical, engine) = registry.resolve(name)?;
         seen.insert(canonical.to_string());
-        run.lock().worker.engine = canonical.into();
-        let model = if request.model.is_empty() {
-            engine.model.as_deref().unwrap_or_default()
-        } else {
-            request.model
-        };
+        let model = selected_model(engine, request.model);
+        let pool = engine.effective_pool(canonical);
+        run.update_active(canonical, model, &pool, None);
         let output = if engine.kind == "http" {
             match http_api::execute(
                 engine,
@@ -500,7 +573,6 @@ fn attempts(
         };
         print!("{}", output.stdout);
         eprint!("{}", output.stderr);
-        let pool = engine.effective_pool(canonical);
         if !output.rate_limit_events.is_empty() {
             quota::record_claude_stream_events(&state_dir, &pool, &output.rate_limit_events)?;
         }
@@ -665,15 +737,22 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             .find(|s| !s.is_empty())
         })
         .unwrap_or_default();
-    let run = Run::start(WorkerRunSummary {
+    let model = args.model.as_deref().unwrap_or_default();
+    let worker = WorkerRunSummary {
         run_id: id.clone(),
         conversation_id: conversation,
         mode: mode.clone(),
         workdir: dir.to_string_lossy().into(),
         engine: name.into(),
         timestamp: now(),
+        branch: before
+            .as_ref()
+            .map(|tree| tree.branch.clone())
+            .unwrap_or_default(),
         ..Default::default()
-    })?;
+    };
+    let tier = args.tier.as_deref().unwrap_or(&engine.tier);
+    let run = Run::start(worker, tier, engine, model)?;
     println!(
         "[PRE-STATUS] {}\n[ORCH-RUN-ID] {id}",
         before.as_ref().map_or("NOT_GIT_REPO", |s| &s.hash)
@@ -684,7 +763,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         prompt: &prompt,
         mode: &mode,
         prompt_file: prompt_file.as_deref(),
-        model: args.model.as_deref().unwrap_or_default(),
+        model,
     };
     let mut result = attempts(
         &registry,

@@ -1,0 +1,298 @@
+use super::*;
+use chain_home_command::ledger::{process_alive, read_active_runs};
+use std::{
+    io::{BufRead, BufReader, Read},
+    net::TcpStream,
+    process::Child,
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn worker_visible_during_execution_and_removed_on_exit() {
+    let f = Sandbox::new();
+    let tool = mock(
+        &f,
+        "actor",
+        "for i in 1 2 3 4 5 6 7 8; do test ! -f ../finish || exit 0; sleep 1; done; exit 1",
+        "for /L %%i in (1,1,8) do (\r\nif exist ..\\finish exit /b 0\r\nping -n 2 127.0.0.1 >nul\r\n)\r\nexit /b 1",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!("[engines.actor]\ncommand={tool:?}\ntier='fast'\nprovider_pool='demo'\n"),
+    )
+    .unwrap();
+    let mut worker = Process(
+        f.command()
+            .args([
+                "run",
+                "--engine",
+                "actor",
+                "--mode",
+                "readonly",
+                "--model",
+                "sample",
+                "--workdir",
+                ".",
+                "--prompt",
+                "review",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let state = f.0.join("state");
+    let start = Instant::now();
+    let record = loop {
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert!(worker.0.try_wait().unwrap().is_none());
+        let runs = read_active_runs(&state, &Default::default()).unwrap();
+        if let Some(record) = runs.into_iter().find(|row| row.child_pid.is_some()) {
+            break record;
+        }
+        thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(record.pid, worker.0.id());
+    assert!(process_alive(record.child_pid.unwrap()));
+    assert_eq!(record.model, "sample");
+    assert_eq!(record.provider_pool, "demo");
+    assert_eq!(record.tier, "fast");
+    let data = json_output(f.run(&["ui", "--json"]));
+    assert_eq!(data["activeRuns"][0], json!(record));
+    fs::write(f.0.join("finish"), "").unwrap();
+    assert!(worker.0.wait().unwrap().success());
+    assert_eq!(fs::read_dir(state.join("active-runs")).unwrap().count(), 0);
+}
+
+#[test]
+fn snapshot_exports_and_command_guards() {
+    let f = Sandbox::new();
+    fs::write(
+        f.repo().join(".chain-home-milestones.json"),
+        json!({"milestones":[{"title":"</script>","steps":[{"done":true},{}]}]}).to_string(),
+    )
+    .unwrap();
+    let json = json_output(f.run(&["dashboard", "--json", "--limit", "0"]));
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["mode"], "snapshot");
+    assert!(json["generatedAt"].is_i64());
+    assert!(json["summary"]["completedWorkers"].is_u64());
+    assert_eq!(json["orca"]["available"], false);
+    assert_eq!(json["milestones"][0]["milestones"][0]["progress"], 50);
+    for key in ["pools", "engines", "recent", "activeRuns"] {
+        assert!(json[key].is_array(), "{key}");
+    }
+    let out = f.repo().join("out.html");
+    stdout(&f.run(&["ui", "--snapshot", "out.html"]), 0);
+    let html = fs::read_to_string(&out).unwrap();
+    assert!(html.contains(r#"<script id="chain-home-snapshot" type="application/json">"#));
+    assert!(html.contains(r"\u003c/script\u003e"));
+    assert!(!html.contains("<!-- CHAIN_HOME_SNAPSHOT_JSON -->"));
+    let audit = json_output(f.run(&["static-audit", ".", "--json"]));
+    assert_eq!(audit["passed"], true);
+    stdout(&f.run(&["ui", "--json", "--snapshot", "out.html"]), 2);
+    assert_eq!(fs::read_to_string(out).unwrap(), html);
+    let error = f.run(&["ui", "--host", "0.0.0.0"]);
+    stdout(&error, 2);
+    assert!(String::from_utf8_lossy(&error.stderr).contains("only binds to loopback"));
+}
+
+fn orca_command(f: &Sandbox, path: &Path) -> Command {
+    let mut cmd = f.command();
+    cmd.env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
+        .env("ORCA_CLI_COMMAND", path)
+        .env("ORCA_SESSION", "fixture")
+        .env("OPENAI_API_KEY", "not-for-orca")
+        .args(["ui", "--json"]);
+    cmd
+}
+
+#[test]
+fn orca_worktrees_and_items_with_explicit_binary() {
+    let f = Sandbox::new();
+    let trees = json!({"result":{"worktrees":[{
+        "workspaceKind":"git","repo":"demo-repo","bot":"desk","branch":"refs/heads/main",
+        "linkedPR":{"url":"https://example.test/42","number":42,"title":"review"},
+        "agents":[{"agentType":"codex","state":"working","taskTitle":"Check",
+            "toolName":"cargo","stateStartedAt":1699999000000i64,"updatedAt":1700000000000i64,"prompt":"one  two"}]
+    }]}});
+    let items = json!({"result":{"botName":"desk","items":[{
+        "number":8,"title":"ship","status":"needs_you","wait":{"note":"review"},
+        "question":{"prompt":"Ready?"},"links":[{"kind":"dispatch"},{"kind":"other"}]
+    }]}});
+    let unix = format!(
+        r#"test "$ORCA_SESSION" = fixture
+if printenv OPENAI_API_KEY; then exit 1; fi
+case "$*" in
+  "worktree ps --since 24h --limit 40 --json") echo '{trees}' ;;
+  "bot item list --bot desk --limit 15 --json") echo '{items}' ;;
+  *) exit 1 ;;
+esac"#
+    );
+    let windows = format!(
+        r#"if not "%ORCA_SESSION%"=="fixture" exit /b 1
+if defined OPENAI_API_KEY exit /b 1
+if "%1"=="worktree" echo {trees}
+if "%2"=="item" echo {items}"#
+    );
+    let binary = mock(&f, "orca-test", &unix, &windows);
+    let data = json_output(orca_command(&f, &binary).output().unwrap());
+    let orca = &data["orca"];
+    assert_eq!(orca["available"], true);
+    let tree = &orca["worktrees"][0];
+    assert_eq!(tree["project"], "demo-repo");
+    assert_eq!(tree["branch"], "main");
+    assert_eq!(tree["linkedPR"]["number"], 42);
+    assert_eq!(tree["agents"][0]["summary"], "one two");
+    assert_eq!(tree["agents"][0]["startedAt"], 1699999000);
+    assert_eq!(tree["agents"][0]["updatedAt"], 1700000000);
+    let item = &orca["items"][0];
+    assert_eq!(item["botName"], "desk");
+    assert_eq!(item["dispatchCount"], 1);
+    assert_eq!(item["wait"], "review");
+    assert_eq!(item["question"], "Ready?");
+    let off = json_output(orca_command(&f, &binary).arg("--no-orca").output().unwrap());
+    assert_eq!(off["orca"]["available"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn bot_discovery_deduplicates_skips_paused_and_caps_queries() {
+    let f = Sandbox::new();
+    let script = r#"case "$*" in
+  "worktree ps --since 24h --limit 40 --json")
+    echo '{"result":{"worktrees":[]}}' ;;
+  "bot list --json")
+    echo '{"result":{"bots":[{"name":"skip","paused":true},{"name":"a"},{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"},{"name":"e"},{"name":"f"},{"name":"g"}]}}' ;;
+  "bot item list --bot "*)
+    echo "$5" >> calls
+    echo '{"result":{"items":[]}}' ;;
+  *) exit 1 ;;
+esac"#;
+    let tool = shell_tool(f.0.join("bots"), script);
+    let data = json_output(orca_command(&f, &tool).output().unwrap());
+    assert_eq!(data["orca"]["available"], true);
+    let calls = fs::read_to_string(f.repo().join("calls")).unwrap();
+    assert_eq!(calls, "a\nb\nc\nd\ne\nf\n");
+}
+
+#[test]
+fn both_global_and_repository_protections_apply_to_boards() {
+    let f = Sandbox::new();
+    let private = f.0.join("private");
+    fs::create_dir(&private).unwrap();
+    for dir in [f.repo(), private.clone()] {
+        fs::write(dir.join(".chain-home-milestones.json"), "{}").unwrap();
+    }
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!("[registered_projects.other]\npaths=[{private:?}]\n[[protected_paths]]\npath={private:?}"),
+    )
+    .unwrap();
+    let first = json_output(f.run(&["ui", "--json"]));
+    assert_eq!(first["milestones"].as_array().unwrap().len(), 1);
+    fs::write(
+        f.repo().join(".chain-home.toml"),
+        "[[protected_paths]]\npath='.chain-home-milestones.json'",
+    )
+    .unwrap();
+    let second = json_output(f.run(&["ui", "--json"]));
+    assert_eq!(second["milestones"], json!([]));
+}
+
+#[test]
+fn unavailable_or_slow_orca_does_not_prevent_export() {
+    let f = Sandbox::new();
+    let unavailable = |path: &Path| {
+        let json = json_output(orca_command(&f, path).output().unwrap());
+        assert_eq!(json["orca"]["available"], false);
+        assert_eq!(json["orca"]["items"], json!([]));
+    };
+    unavailable(&f.0.join("missing"));
+    unavailable(&mock(&f, "fail", "exit 7", "exit /b 7"));
+    unavailable(&mock(&f, "invalid", "echo bad", "echo bad"));
+    let slow = mock(&f, "slow", "sleep 20", "ping -n 21 127.0.0.1 >nul");
+    let start = Instant::now();
+    unavailable(&slow);
+    assert!(start.elapsed() < Duration::from_secs(12));
+}
+
+fn request(addr: &str, method: &str, path: &str, host: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    (headers.into(), body.into())
+}
+
+#[test]
+fn live_server_routes_security_headers_and_shutdown() {
+    let f = Sandbox::new();
+    let mut server = Process(
+        f.command()
+            .args(["ui", "--host", "127.0.0.1", "--port", "0", "--no-orca"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line.trim().strip_prefix("Chain Home UI: http://").unwrap();
+    assert!(addr.starts_with("127.0.0.1:"));
+    let (headers, html) = request(addr, "GET", "/", addr);
+    assert!(headers.starts_with("HTTP/1.1 200 OK"));
+    for header in [
+        "Content-Security-Policy: default-src 'none'",
+        "frame-ancestors 'none'",
+        "X-Content-Type-Options: nosniff",
+        "Cache-Control: no-store",
+    ] {
+        assert!(headers.contains(header));
+    }
+    assert!(html.contains("Chain Home Control"));
+    let (headers, body) = request(addr, "GET", "/api/snapshot", addr);
+    assert!(headers.contains("application/json"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["mode"],
+        "live"
+    );
+    assert_eq!(request(addr, "GET", "/health", addr).1, r#"{"ok":true}"#);
+    assert!(request(addr, "HEAD", "/", addr).1.is_empty());
+    for (method, path, host, status) in [
+        ("GET", "/api/snapshot", "evil.example", "403"),
+        ("POST", "/api/snapshot", addr, "405"),
+        ("GET", "/other", addr, "404"),
+    ] {
+        let (headers, _) = request(addr, method, path, host);
+        assert!(headers.starts_with(&format!("HTTP/1.1 {status}")));
+    }
+    #[cfg(unix)]
+    {
+        assert!(Command::new("/bin/kill")
+            .args(["-INT", &server.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let start = Instant::now();
+        while server.0.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.0.wait().unwrap().success());
+    }
+}

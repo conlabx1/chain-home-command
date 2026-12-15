@@ -56,14 +56,14 @@ fn existing_prefix(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-pub fn resolve_path(raw: &str, base: Option<&Path>) -> PathBuf {
+pub(crate) fn absolute_path(raw: &str, base: Option<&Path>) -> PathBuf {
     let input = Path::new(raw);
     let expanded = match input.strip_prefix("~") {
         Ok(tail) => home_dir().join(tail),
         Err(_) => input.to_owned(),
     };
     let cwd = || env::current_dir().unwrap_or_else(|_| home_dir());
-    let absolute = if expanded.is_absolute() {
+    if expanded.is_absolute() {
         expanded
     } else {
         match base {
@@ -71,7 +71,11 @@ pub fn resolve_path(raw: &str, base: Option<&Path>) -> PathBuf {
             Some(dir) => cwd().join(dir).join(expanded),
             None => cwd().join(expanded),
         }
-    };
+    }
+}
+
+pub fn resolve_path(raw: &str, base: Option<&Path>) -> PathBuf {
+    let absolute = absolute_path(raw, base);
     let mut clean = PathBuf::new();
     for part in absolute.components() {
         match part {
@@ -104,6 +108,10 @@ pub fn is_path_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
             _ => cfg!(windows) && c.eq_ignore_ascii_case(p),
         }
     })
+}
+
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    is_path_equal_or_inside(a, b) && is_path_equal_or_inside(b, a)
 }
 
 pub fn find_git_root(path: &Path) -> Option<PathBuf> {

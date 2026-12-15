@@ -44,6 +44,7 @@ impl Sandbox {
             .env("CHAIN_HOME_CONFIG_DIR", self.0.join("settings"))
             .env("CHAIN_HOME_STATE_DIR", self.0.join("state"))
             .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
+            .env("CHAIN_HOME_DISABLE_ORCA_PROBE", "1")
             .env("CHAIN_HOME_CODEX_HOME", self.0.join("codex"))
             .env("CHAIN_HOME_CLAUDE_HOME", self.0.join("claude"))
             .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
@@ -787,6 +788,28 @@ fn positional_tokens_and_legacy_events_are_visible_in_both_status_formats() {
     assert_eq!(stdout(&child.wait_with_output().unwrap(), 0), "");
 }
 
+fn mock(f: &Sandbox, name: &str, unix: &str, windows: &str) -> PathBuf {
+    let dir = f.0.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    #[cfg(windows)]
+    {
+        let _ = unix;
+        let cmd = file.with_extension("cmd");
+        fs::write(&cmd, format!("@echo off\r\n{windows}\r\n")).unwrap();
+        cmd
+    }
+    #[cfg(unix)]
+    {
+        let _ = windows;
+        shell_tool(file, unix)
+    }
+}
+
+fn json_output(out: Output) -> Value {
+    serde_json::from_str(&stdout(&out, 0)).unwrap()
+}
+
 #[cfg(unix)]
 fn shell_tool(path: PathBuf, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -1268,6 +1291,8 @@ fi
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["changeVerdict"], "INTERRUPTED");
         assert_eq!(events[1]["exitCode"], 130);
+        let active = f.0.join("state/active-runs");
+        assert_eq!(active.read_dir().unwrap().count(), 0);
         assert_eq!(f.0.join("state/leaf-tokens").read_dir().unwrap().count(), 0);
     }
 
@@ -1650,3 +1675,5 @@ fn untracked_binary_and_oversized_files_each_require_manual_review() {
 
 #[path = "cli/quota.rs"]
 mod quota;
+#[path = "cli/ui.rs"]
+mod ui;

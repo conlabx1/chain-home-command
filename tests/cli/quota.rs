@@ -2,30 +2,8 @@ use super::*;
 use chain_home_command::{ledger::now, quota::AGY_CACHE_TTL_SEC};
 use std::time::Instant;
 
-fn mock(f: &Sandbox, name: &str, unix: &str, windows: &str) -> PathBuf {
-    let dir = f.0.join("bin");
-    fs::create_dir_all(&dir).unwrap();
-    let file = dir.join(name);
-    #[cfg(windows)]
-    {
-        let _ = unix;
-        let cmd = file.with_extension("cmd");
-        fs::write(&cmd, format!("@echo off\r\n{windows}\r\n")).unwrap();
-        cmd
-    }
-    #[cfg(unix)]
-    {
-        let _ = windows;
-        shell_tool(file, unix)
-    }
-}
-
 fn with_mocks(f: &Sandbox) -> Command {
     f.prepend_path(env!("CARGO_BIN_EXE_chain-home"), &f.0.join("bin"))
-}
-
-fn json_output(out: Output) -> Value {
-    serde_json::from_str(&stdout(&out, 0)).unwrap()
 }
 
 fn status(f: &Sandbox) -> Value {
