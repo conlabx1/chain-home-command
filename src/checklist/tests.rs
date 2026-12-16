@@ -482,3 +482,70 @@ fn classifier_patterns_and_store_labels_are_not_product_features() {
     write(&dir, "src/main.rs", "import StoreKit");
     assert_eq!(release(&dir)["capabilities"]["has_payments"], true);
 }
+
+#[test]
+fn error_handling_static_counts_occurrences_in_production_only() {
+    let dir = fixture(&[
+        (
+            "src/a.rs",
+            "let s = \"#[cfg(test)]\";\ninput.unwrap(); panic!(\"bad\");\n  #[cfg(test)]\nmod tests { value.unwrap(); }",
+        ),
+        ("src/b.swift", "let n = try! read() as! Int\nfatalError(\"bad\")\ncatch { }"),
+        ("src/c.ts", "catch (err) {\n}\n  // catch {}\n/* panic!( */"),
+        ("src/d.py", "except ValueError:\n    pass\n  # except: pass"),
+        ("tests/b.rs", "other.unwrap();"),
+    ]);
+    let repo = repo::Repo::load(&dir.0, None).unwrap();
+    let result = checks::run("error_handling_static", &repo);
+    assert_eq!(result.0, "DET_WARN");
+    assert_eq!(release(&dir)["items"][19]["reason"], result.1);
+    assert_eq!(
+        result.1,
+        "빈 catch 또는 except pass 3건(src/b.swift, src/c.ts), 종료 위험 지점 5건(src/a.rs, src/b.swift)"
+    );
+}
+
+#[test]
+fn code_hygiene_static_counts_all_hits_and_limits_examples() {
+    let large = "run();\n".repeat(1001);
+    let dir = fixture(&[
+        ("src/a.rs", &large),
+        ("src/b.rs", "#[allow(dead_code)]"),
+        ("src/c.js", "// eslint-disable"),
+        ("src/d.swift", "// swiftlint:disable all"),
+        ("src/e.ts", "// @ts-ignore\n// @ts-expect-error"),
+        ("src/f.py", "run()  # noqa"),
+    ]);
+    let repo = repo::Repo::load(&dir.0, None).unwrap();
+    let result = checks::run("code_hygiene_static", &repo);
+    assert_eq!(result.0, "DET_WARN");
+    assert_eq!(
+        result.1,
+        "1,000줄 초과 파일 1개(src/a.rs (1001줄)), 경고 억제 주석 6건(src/b.rs, src/c.js, src/d.swift)"
+    );
+    let r = release(&dir);
+    assert_eq!(r["items"][26]["layer"], "hybrid");
+    assert_eq!(r["items"][26]["reason"], result.1);
+}
+
+#[test]
+fn quality_checks_ignore_own_source_comments_and_inline_tests() {
+    let limit = format!(
+        "{}#[cfg(test)]\r\nmod tests {{ #[allow(dead_code)] fn t() {{ input.unwrap(); }} }}",
+        "run();\r\n".repeat(1000)
+    );
+    let dir = fixture(&[
+        ("src/checks.rs", include_str!("checks.rs")),
+        ("src/main.rs", &limit),
+        (
+            "src/app.swift",
+            "  // try! f() as! Int\n /* catch {} */\n * fatalError()\n",
+        ),
+        ("src/app.py", "# except: pass\n"),
+    ]);
+    let repo = repo::Repo::load(&dir.0, None).unwrap();
+    for id in ["error_handling_static", "code_hygiene_static"] {
+        let (status, reason) = checks::run(id, &repo);
+        assert_eq!(status, "DET_PASS", "{reason}");
+    }
+}

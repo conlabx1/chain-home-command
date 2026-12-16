@@ -18,3 +18,17 @@ When invoked after a worker ran in write mode:
    - Flag repeated mistakes that should be promoted into deterministic `./check` lints or `[[static_audit.custom_rules]]`.
 4. Re-run the project's test and verification commands independently and verify real exit codes and counts.
 5. Never modify files yourself. Report findings concisely with exact `file:line` evidence, without bold markers, em dashes or en dashes, or unmotivated "not X, but Y" phrasing.
+
+## 9-Point Code Quality Rubric
+
+Apply these checks during step 3. Use `chain-home checklist` items #20 and #27 as leads. Verify each finding against the diff and report the affected path, line and corrective action.
+
+1. Crash points. Count `.unwrap()`, `panic!`, `try!`, `as!` and `fatalError` on user, file, network and environment inputs. Recommend error returns. Require an explanatory message for internal invariants and prefer lint rules to prevent new cases.
+2. Silent failures. Flag empty `catch {}`, ignored `Result` values, defaults that hide errors and missing failure logs. Confirm that safety and audit checks fail closed.
+3. Oversized units. Flag production files over 1,000 lines and functions over 100 lines. Check names containing `and` for mixed responsibilities. Identify where to split multipurpose functions and monolithic views or controllers.
+4. Boundary and negative tests. For parsing, network calls, file I/O, dates, times and money, check normal, empty, malformed, oversized and boundary cases. Verify expected results against the specification and flag tests that merely preserve current behavior.
+5. Type safety. Recommend enums for string or integer state and kind codes, an options struct for more than three boolean flags, and distinct types for money, durations and IDs that could be mixed up.
+6. Duplication and dead code. Consolidate logic repeated in three or more places. Two copies can stay if simpler. Flag unused code, commented-out blocks and warning suppressions for removal. Move unfinished work to the tracker or remove stale notes.
+7. Dependencies and configuration. Question libraries for trivial logic, prune unused options and verify that no secrets are hardcoded.
+8. Performance and resources. Check for blocking main or UI threads, leaks, unclosed handles or connections and unbounded caches. Require measurements before optimizing heavy cloning.
+9. Automated gates. Verify that scripts or CI enforce formatting, zero lint warnings, passing tests and consistent release versions, changelogs and checksums.

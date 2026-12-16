@@ -75,7 +75,7 @@
       "release_tier": "security",
       "default_ttl_days": null,
       "path_patterns": ["schema", "valid", "parse", "input", "form", "route", "api", "cli", "args", "handler", "request", "command"],
-      "ai_prompt": "외부 입력·CLI 인자·파일 경로의 타입·범위·경로 탈출 검증이 경계에서 수행되는지 확인"
+      "ai_prompt": "외부 입력·빈 값·잘못된 형식·상한 초과 검증과 문자열 상태 대신 enum·옵션 타입화 확인"
     },
     {
       "id": 6,
@@ -300,7 +300,7 @@
       "release_tier": "fast",
       "default_ttl_days": null,
       "path_patterns": ["error", "exception", "catch", "result", "server", "api", "handler", "main"],
-      "ai_prompt": "오류 응답에 스택 트레이스·내부 경로가 노출되지 않고 예외 삼킴이나 패닉 경로가 없는지 확인"
+      "ai_prompt": "외부 입력 unwrap·panic·강제캐스팅 제거, 빈 catch·오류 삼킴 방지, 안전 측 차단·로그 확인"
     },
     {
       "id": 21,
@@ -399,13 +399,13 @@
       "domain": "performance",
       "severity": "P2",
       "applies_if": [],
-      "layer": "ai_diff",
-      "check_id": null,
+      "layer": "hybrid",
+      "check_id": "code_hygiene_static",
       "dev_tier": "lite",
       "release_tier": "fast",
       "default_ttl_days": null,
       "path_patterns": ["^src/", "^Sources/", "^app/", "^lib/", "^server/"],
-      "ai_prompt": "루프 내 N+1 조회, 불필요한 전체 복사·재렌더, 메인 스레드 블로킹 I/O가 없는지 확인"
+      "ai_prompt": "1,000줄·100줄 초과 단위 분리, 3곳 이상 중복 통합, 메인 스레드 블로킹·무제한 캐시·불필요 복제 확인"
     },
     {
       "id": 28,
@@ -510,7 +510,7 @@
       "release_tier": "none",
       "default_ttl_days": null,
       "path_patterns": ["test", "spec", "check", "src/", "Sources/"],
-      "ai_prompt": "핵심 도메인 로직 단위 테스트 파일과 실행 스크립트가 존재하고 유지되는지 확인"
+      "ai_prompt": "정상·빈 값·깨진 형식·경계 테스트 존재와 스펙 기준 검증 여부 확인"
     },
     {
       "id": 35,

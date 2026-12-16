@@ -9,6 +9,8 @@ description: 출시 전 50개 항목을 로컬에서 판정하고 변경 파일�
 2. 출시 전에는 `chain-home checklist --mode release`로 차단 사유와 경고를 먼저 읽는다. P0 정적 실패는 종료 코드 2로 차단한다. `--strict-p0`를 추가하면 검토나 오너 확인이 남은 P0도 차단한다.
 3. `chain-home checklist --mode release --format ai-brief`로 AI_NEEDED 항목의 질문과 파일만 추린다. 전체 판정과 토큰 절감 추정치는 `--format json`으로 확인한다.
 
+#20은 빈 `catch`, `except: pass`와 종료 위험 지점을, #27은 1,000줄 초과 파일과 경고 억제 지시문을 검사한다. 두 정적 검사 모두 0토큰으로 실행한다. 경고 건수와 예시 파일을 확인한 뒤 외부 입력 경로와 분리할 책임을 검토한다.
+
 ## 검토 등급
 
 검토가 필요하면 출력에 명시된 등급을 유지한다. 워커 CLI를 직접 실행하지 않는다.

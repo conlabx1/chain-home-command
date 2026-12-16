@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.3.0
+# Chain Home Command 2.3.1
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -32,6 +32,8 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 1. 개발 중에는 `chain-home checklist --mode dev --diff HEAD~1`으로 변경에 해당하는 항목을 확인한다. 출시 전에는 `chain-home checklist --mode release`로 차단 사유를 읽고 `--format ai-brief`로 추가 검토 목록을 얻는다.
 2. `launch-checklist`의 등급별 검토와 기록 절차를 따른다. 확인이 끝난 항목만 `--record-pass` 또는 `--attest`로 기록한다.
 3. `[ORCH-FALLBACK-SKIP]`은 등급이 달라 지정된 폴백을 건너뛰었다는 뜻이다. Orca 또는 agy 사용량을 반영하지 못하면 45초 동안 자동 재조회를 보류한다. `chain-home quota --refresh`는 즉시 재시도한다.
+
+`chain-home checklist`와 `diff-auditor`로 공통 코드 품질 기준 9가지를 적용한다. #20은 종료 위험과 오류 삼킴을, #27은 1,000줄 초과 파일과 경고 억제를 찾는다. 변경 검토에서는 함수 크기와 책임 분리, 경계 테스트, 상태 타입, 중복 코드, 의존성과 설정, 자원 사용, 자동 검증 절차를 확인한다.
 
 ## 결과 검증
 

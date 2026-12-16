@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.1] - 2026-12-16
+
+### Changed
+
+1. 출시 체크리스트 20번에서 빈 예외 처리와 종료 위험 지점을, 27번에서 1,000줄 초과 파일과 경고 억제 지시문을 로컬로 집계합니다. 두 검사에서 Rust 인라인 테스트를 제외합니다.
+2. 변경 검토 지침, 검증 템플릿과 기본 제공 스킬에 공통 코드 품질 기준 9가지를 반영했습니다. 입력값, 오류 처리, 코드 효율화, 단위 테스트의 검토 질문을 수정하고 저장소별 정적 감사 규칙 예시를 추가했습니다.
+
+### English
+
+1. Checklist #20 counts empty error handlers and potential crash points locally. #27 now counts files over 1,000 lines and warning suppressions. Both checks exclude inline Rust tests.
+2. The diff auditor, verification template and bundled skills share nine code quality rules. Updated the prompts for input validation, error handling, optimization and unit testing, and added optional repository audit rules.
+
 ## [2.3.0] - 2026-12-16
 
 ### Changed

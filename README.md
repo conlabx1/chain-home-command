@@ -1,4 +1,4 @@
-# Chain Home Command 2.3.0
+# Chain Home Command 2.3.1
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.3.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.3.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.3.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.3.1`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -108,7 +108,11 @@ jobs:
 
 ## 출시 전 체크리스트
 
-`chain-home checklist`는 50개 항목에서 프로젝트에 해당하는 항목을 고르고, 27개 정적 검사와 검증 이력으로 검토 범위를 좁힙니다. 기본 실행은 읽기 전용입니다. 모델을 호출하지 않으며 토큰 절감률은 추정치입니다.
+`chain-home checklist`는 50개 항목에서 프로젝트에 해당하는 항목을 고르고, 28개 정적 검사와 검증 이력으로 검토 범위를 좁힙니다. 기본 실행은 읽기 전용입니다. 모델을 호출하지 않으며 토큰 절감률은 추정치입니다.
+
+20번은 빈 `catch`, `except: pass`와 종료 위험 지점을, 27번은 1,000줄 초과 파일과 경고 억제 지시문을 0토큰으로 찾습니다. 두 검사는 테스트 파일을 제외하고 Rust 파일은 줄 시작의 첫 `#[cfg(test)]` 앞까지만 읽습니다. 경고에는 전체 건수와 예시 파일을 최대 4개 표시합니다.
+
+[변경 검토 기준](agents/diff-auditor.md)과 [검증 템플릿](templates/verification-standard/lint-boundary.checklist.md)은 경계값 테스트, 상태 타입, 자원 관리 등 9가지 기준을 공유합니다. 템플릿의 선택 규칙을 적용하면 새로 추가한 강제 변환이나 빈 예외 처리 등을 `static-audit`에서 차단할 수 있습니다.
 
 ```sh
 chain-home checklist --mode dev --diff HEAD~1

@@ -135,13 +135,17 @@ fn https_static(repo: &Repo) -> Outcome {
     'files: for f in repo.code() {
         for line in f.text.lines().map(str::trim) {
             if !line.contains("http://")
-                || ["//", "#", "/*", "*"].iter().any(|p| line.starts_with(p))
+                || is_comment(line)
                 || line.to_ascii_lowercase().contains("xmlns")
             {
                 continue;
             }
             for m in url.captures_iter(line) {
-                let host = m[1].split(['/', ':']).next().unwrap().to_ascii_lowercase();
+                let host = m[1]
+                    .split(['/', ':'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 if matches!(
                     host.as_str(),
                     "localhost"
@@ -226,7 +230,10 @@ fn sqli_static(repo: &Repo) -> Outcome {
         .code()
         .filter(|f| {
             literal.captures_iter(&f.text).any(|m| {
-                let text = m.get(2).or_else(|| m.get(3)).unwrap().as_str();
+                let Some(literal) = m.get(2).or_else(|| m.get(3)) else {
+                    return false;
+                };
+                let text = literal.as_str();
                 let Some(found) = pair.find(text) else {
                     return false;
                 };
@@ -255,6 +262,120 @@ fn sqli_static(repo: &Repo) -> Outcome {
             hits.join(", ")
         ))
     }
+}
+
+fn prod_text(file: &File) -> &str {
+    if !file.lower.ends_with(".rs") {
+        return &file.text;
+    }
+    let marker = concat!("#[cfg", "(test)]");
+    let len = file
+        .text
+        .split_inclusive('\n')
+        .take_while(|line| !line.trim_start().starts_with(marker))
+        .map(str::len)
+        .sum::<usize>();
+    &file.text[..len]
+}
+
+fn is_comment(line: &str) -> bool {
+    let line = line.trim_start();
+    ["//", "#", "/*", "*"].iter().any(|p| line.starts_with(p))
+}
+
+#[derive(Default)]
+struct Findings {
+    count: usize,
+    examples: Vec<String>,
+}
+
+impl Findings {
+    fn record(&mut self, hits: usize, example: impl FnOnce() -> String) {
+        self.count += hits;
+        if hits > 0 && self.examples.len() < 4 {
+            self.examples.push(example());
+        }
+    }
+}
+
+fn quality_result(clean: &str, groups: [(&str, &str, Findings); 2]) -> Outcome {
+    let mut notes = Vec::new();
+    for (index, (label, unit, hits)) in groups.iter().enumerate() {
+        if hits.count == 0 {
+            continue;
+        }
+        // Share four example slots, reserving up to two for the other category.
+        let reserved = groups[1 - index].2.examples.len().min(2);
+        let paths = &hits.examples[..hits.examples.len().min(4 - reserved)];
+        notes.push(format!(
+            "{label} {}{unit}({})",
+            hits.count,
+            paths.join(", ")
+        ));
+    }
+    if notes.is_empty() {
+        pass(clean)
+    } else {
+        warn(notes.join(", "))
+    }
+}
+
+fn error_handling_static(repo: &Repo) -> Outcome {
+    let silent = rx!(r"catch\s*(?:\([^)]*\))?\s*\{\s*\}|except(?:\s+[^:\n]+)?:\s*pass\b");
+    let crash = rx!(r"\.unw[r]ap\(\)|pan[i]c!\(|\btr[y]!|\ba[s]!|\bfatal[E]rror\(");
+    let mut swallowed = Findings::default();
+    let mut crashes = Findings::default();
+    for file in repo.code() {
+        let text = prod_text(file);
+        let failures = silent
+            .find_iter(text)
+            .filter(|hit| {
+                let prefix = &text[..hit.start()];
+                !is_comment(prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line))
+            })
+            .count();
+        swallowed.record(failures, || file.path.clone());
+        let points = text
+            .lines()
+            .filter(|line| !is_comment(line))
+            .map(|line| crash.find_iter(line).count())
+            .sum();
+        crashes.record(points, || file.path.clone());
+    }
+    quality_result(
+        "비테스트 코드에서 빈 catch 및 종료 위험 지점 0건",
+        [
+            ("빈 catch 또는 except pass", "건", swallowed),
+            ("종료 위험 지점", "건", crashes),
+        ],
+    )
+}
+
+fn code_hygiene_static(repo: &Repo) -> Outcome {
+    let suppression = rx!(
+        r"#\[all[o]w\(|eslint[-]disable|@ts[-]ignore|@ts[-]expect[-]error|#\s*noq[a]\b|swiftlint[:]disable"
+    );
+    let mut large = Findings::default();
+    let mut suppressed = Findings::default();
+    for file in repo.code() {
+        let text = prod_text(file);
+        let lines = text.lines().count();
+        if lines > 1000 {
+            large.record(1, || format!("{} ({}줄)", file.path, lines));
+        }
+        let hits = text
+            .lines()
+            .map(|line| suppression.find_iter(line).count())
+            .sum();
+        suppressed.record(hits, || file.path.clone());
+    }
+    quality_result(
+        "1,000줄 초과 파일 및 경고 억제 주석 0건",
+        [
+            ("1,000줄 초과 파일", "개", large),
+            ("경고 억제 주석", "건", suppressed),
+        ],
+    )
 }
 
 pub(super) fn run(id: &str, repo: &Repo) -> Outcome {
@@ -334,7 +455,7 @@ pub(super) fn run(id: &str, repo: &Repo) -> Outcome {
                 + repo
                     .code()
                     .filter(|f| {
-                        f.text.contains("#[cfg(test)]") || f.text.contains("unittest.TestCase")
+                        prod_text(f).len() != f.text.len() || f.text.contains("unittest.TestCase")
                     })
                     .count();
             if n > 0 {
@@ -455,9 +576,8 @@ pub(super) fn run(id: &str, repo: &Repo) -> Outcome {
                 ))
             }
         }
-        "error_handling_static" => {
-            pass("컴파일러/테스트 기반 기본 오류 전파(세부 경계는 diff 시 AI 점검)")
-        }
+        "error_handling_static" => error_handling_static(repo),
+        "code_hygiene_static" => code_hygiene_static(repo),
         "a11y_static" => {
             let n = repo
                 .code()
