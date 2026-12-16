@@ -13,6 +13,7 @@ use probes::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs, io, path::Path};
 
+pub const PROBE_FAILURE_BACKOFF_SEC: i64 = 45;
 pub const AGY_CACHE_TTL_SEC: i64 = 300;
 pub const AGY_PROBE_TIMEOUT_SEC: u64 = 5;
 pub const ORCA_CACHE_TTL_SEC: i64 = 300;
@@ -30,6 +31,8 @@ pub const PACE_SCORE_CAP: f64 = 15.0;
 pub struct QuotaStore {
     #[serde(default)]
     pub pools: BTreeMap<String, PoolCache>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probe_backoff_until: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -533,6 +536,18 @@ pub fn inspect_pools_with_orca(
     if agy_changed || orca_changed {
         // Do not hold the lock while waiting for the CLI or replace concurrent user edits.
         store = QuotaStore::update(state_dir, |current| {
+            for key in ["orca-claude", "agy-usage"] {
+                let old = before.probe_backoff_until.get(key);
+                let new = store.probe_backoff_until.get(key);
+                if old != new && current.probe_backoff_until.get(key) == old {
+                    if let Some(&until) = new {
+                        current.probe_backoff_until.insert(key.into(), until);
+                    } else {
+                        current.probe_backoff_until.remove(key);
+                    }
+                }
+            }
+            current.probe_backoff_until.retain(|_, until| *until > time);
             for (name, cache) in store.pools {
                 if before.pools.get(&name) != Some(&cache)
                     && current.pools.get(&name) == before.pools.get(&name)
@@ -768,8 +783,14 @@ pub fn run_quota_clear(pool: Option<&str>, all: bool) -> io::Result<()> {
     QuotaStore::update(&state_dir_path(), |store| {
         if let Some(pool) = pool {
             store.pools.remove(pool);
+            match pool {
+                "agy-gemini" | "agy-3p" => store.probe_backoff_until.remove("agy-usage"),
+                "anthropic" | "anthropic-mythos" => store.probe_backoff_until.remove("orca-claude"),
+                _ => None,
+            };
         } else {
             store.pools.clear();
+            store.probe_backoff_until.clear();
         }
     })?;
     Ok(())

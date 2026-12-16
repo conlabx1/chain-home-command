@@ -599,9 +599,12 @@ fn attempts(
                 if !routed {
                     return Err(io::Error::other("worker fallback cycle"));
                 }
-            } else if engine.tier == e.tier
-                && (!routed || tier_queue.iter().any(|c| c.engine == target))
-            {
+            } else if engine.tier != e.tier {
+                eprintln!(
+                    "[ORCH-FALLBACK-SKIP] {canonical} -> {target} (tier mismatch: {} != {})",
+                    engine.tier, e.tier
+                );
+            } else if !routed || tier_queue.iter().any(|c| c.engine == target) {
                 next = Some(target);
             }
         }

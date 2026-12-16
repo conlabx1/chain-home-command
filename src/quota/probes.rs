@@ -280,6 +280,31 @@ fn agy_json(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&stdout).ok()
 }
 
+pub(super) fn probe_with_backoff(
+    store: &mut QuotaStore,
+    key: &str,
+    now_ts: i64,
+    force_refresh: bool,
+    apply: impl FnOnce(&mut QuotaStore) -> bool,
+) -> bool {
+    if !force_refresh
+        && store
+            .probe_backoff_until
+            .get(key)
+            .is_some_and(|&until| until > now_ts)
+    {
+        return false;
+    }
+    if apply(store) {
+        store.probe_backoff_until.remove(key);
+    } else {
+        store
+            .probe_backoff_until
+            .insert(key.into(), now_ts + super::PROBE_FAILURE_BACKOFF_SEC);
+    }
+    true
+}
+
 pub(super) fn probe_agy_usage(
     dir: &Path,
     store: &mut QuotaStore,
@@ -301,7 +326,9 @@ pub(super) fn probe_agy_usage(
     {
         return false;
     }
-    agy_json(dir).is_some_and(|data| apply_usage(&data, store, now_ts))
+    probe_with_backoff(store, "agy-usage", now_ts, force_refresh, |store| {
+        agy_json(dir).is_some_and(|data| apply_usage(&data, store, now_ts))
+    })
 }
 
 fn add_orca_window(cache: &mut PoolCache, bucket: &Value, default_kind: &str, now_ts: i64) {
@@ -402,7 +429,9 @@ pub(super) fn probe_orca_claude_usage(
     {
         return false;
     }
-    let timeout = Duration::from_secs(ORCA_PROBE_TIMEOUT_SEC);
-    crate::ui::orca::query_cli(dir, &["account", "list"], timeout)
-        .is_some_and(|result| apply_orca_claude_usage(&result, store, now_ts))
+    probe_with_backoff(store, "orca-claude", now_ts, force_refresh, |store| {
+        let timeout = Duration::from_secs(ORCA_PROBE_TIMEOUT_SEC);
+        crate::ui::orca::query_cli(dir, &["account", "list"], timeout)
+            .is_some_and(|result| apply_orca_claude_usage(&result, store, now_ts))
+    })
 }

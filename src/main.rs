@@ -1,5 +1,6 @@
 use chain_home_command::{
     automerge::evaluate_automerge,
+    checklist,
     config::{load_config, load_config_with_repo_toml},
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
@@ -29,6 +30,7 @@ use std::{
   chain-home quota
   chain-home engines
   chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
+  chain-home checklist --mode dev --diff HEAD~1
   chain-home static-audit ."#
 )]
 struct Cli {
@@ -58,6 +60,8 @@ enum Commands {
     },
     #[command(about = "풀별 잔여 한도와 대기 시간 조회 및 수동 설정")]
     Quota(QuotaArgs),
+    #[command(about = "출시 전 50개 항목 검사와 변경 파일별 검토 목록 출력")]
+    Checklist(checklist::ChecklistArgs),
     #[command(about = "저장소에 4종 검증 표준 템플릿(docs/verification/) 생성")]
     Scaffold {
         #[arg(default_value = ".", help = "검증 템플릿을 설치할 저장소 경로")]
@@ -349,6 +353,7 @@ fn run() -> io::Result<i32> {
         Commands::Run(args) => return runner::run(args),
         Commands::Ui(args) => ui::run_ui(args)?,
         Commands::Engines { json } => runner::engines(json)?,
+        Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
         Commands::Quota(args) => args.run()?,
         Commands::Init {
             mode,

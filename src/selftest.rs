@@ -235,6 +235,36 @@ fn suite(tmp: &Path) -> io::Result<()> {
             && html.contains(r"check \u003c/script\u003e")
             && !html.contains("check </script>"),
     )?;
+    for (name, content) in [
+        ("Cargo.toml", "[package]"),
+        (
+            "main.rs",
+            "TcpListener::bind 127.0.0.1 validate_loopback_host ureq::post",
+        ),
+        ("dashboard.html", "<title>UI</title>"),
+        ("tests.rs", ""),
+        (".env", ""),
+    ] {
+        fs::write(repo.join(name), content)?;
+    }
+    let tracked = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "add",
+            "-f",
+            "--",
+            "Cargo.toml",
+            "main.rs",
+            "dashboard.html",
+            "tests.rs",
+            ".env",
+        ])
+        .status()?;
+    verify(
+        "checklist",
+        tracked.success() && crate::checklist::self_check(&repo)?,
+    )?;
     Ok(())
 }
 

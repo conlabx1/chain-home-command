@@ -36,7 +36,9 @@ const TEMPLATES: [(&str, &str); 5] = [
 ];
 const SKILL: &str = include_str!("../skills/orchestrate/SKILL.md");
 const RULE: &str = include_str!("../rules/orchestration.md");
-const PLUGIN: [(&str, &str); 7] = [
+const CHECKLIST: &str = include_str!("../skills/launch-checklist/SKILL.md");
+const PLUGIN: [(&str, &str); 8] = [
+    ("skills/launch-checklist/SKILL.md", CHECKLIST),
     ("skills/orchestrate/SKILL.md", SKILL),
     ("rules/orchestration.md", RULE),
     (
@@ -432,17 +434,20 @@ impl Layout {
         for (h, dir) in [
             (TargetHost::Claude, ".claude/skills"),
             (TargetHost::Codex, ".agents/skills"),
+            (TargetHost::Codex, ".codex/skills"),
             (TargetHost::Antigravity, ".gemini/config/skills"),
         ] {
             if selected(h) {
                 let skills = join_rel(&self.home, dir);
-                install(
-                    &join_rel(&skills, "orchestrate/SKILL.md"),
-                    SKILL.as_bytes(),
-                    force,
-                    dry,
-                    false,
-                )?;
+                for (name, body) in [("orchestrate", SKILL), ("launch-checklist", CHECKLIST)] {
+                    install(
+                        &skills.join(name).join("SKILL.md"),
+                        body.as_bytes(),
+                        force,
+                        dry,
+                        false,
+                    )?;
+                }
             }
         }
         if let Some(data) = settings_data {
@@ -646,6 +651,18 @@ mod tests {
                 .unwrap()
         };
         full();
+        for base in [".agents", ".codex", ".claude", ".gemini/config"] {
+            assert_eq!(
+                fs::read_to_string(
+                    join_rel(&home, base)
+                        .join("skills")
+                        .join("launch-checklist")
+                        .join("SKILL.md")
+                )
+                .unwrap(),
+                CHECKLIST
+            );
+        }
         let first = fs::read(&settings).unwrap();
         let manifest = join_rel(&home, ".gemini/config/plugins/chain-home");
         for (name, expected) in PLUGIN {

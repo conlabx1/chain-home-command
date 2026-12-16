@@ -1673,6 +1673,8 @@ fn untracked_binary_and_oversized_files_each_require_manual_review() {
     }
 }
 
+#[path = "cli/checklist.rs"]
+mod checklist;
 #[path = "cli/quota.rs"]
 mod quota;
 #[path = "cli/ui.rs"]

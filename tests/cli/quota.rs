@@ -233,7 +233,13 @@ fn agy_timeout_and_failure_leave_unknown_quota() {
     let elapsed = start.elapsed().as_secs();
     assert!((5..12).contains(&elapsed), "{elapsed}");
     assert!(status["agy-3p"]["remainingPercent"].is_null());
-    assert!(!f.0.join("state/quota.json").exists());
+    assert_eq!(quota_store(&f)["pools"], json!({}));
+    assert!(
+        quota_store(&f)["probeBackoffUntil"]["agy-usage"]
+            .as_i64()
+            .unwrap()
+            > now()
+    );
 }
 
 #[test]
@@ -598,6 +604,8 @@ priority=-90
         route_log(&run, 0),
         "[ORCH-ROUTE] tier=fast engine=short pool=openai remaining=60% pace=surplus(+15.0)"
     );
+    assert!(String::from_utf8_lossy(&run.stderr)
+        .contains("[ORCH-FALLBACK-SKIP] short -> larger (tier mismatch: fast != deep)"));
     assert!(stdout(&run, 0).contains("[ORCH-FALLBACK] short -> weekly"));
 }
 
@@ -786,4 +794,56 @@ fn engines_label_preserves_configured_provider_pool_in_json() {
         .unwrap()
         .iter()
         .any(|r| r["name"] == "example" && r["provider_pool"] == "anthropic-mythos"));
+}
+
+#[test]
+fn failed_probes_are_cached_and_refresh_retries_both() {
+    let f = Sandbox::new();
+    mock_agy(&f);
+    let binary = mock(
+        &f,
+        "orca-backoff",
+        "echo call >> orca-calls\ncat response.json",
+        "echo call >> orca-calls\r\ntype response.json",
+    );
+    let run = |refresh| {
+        let mut cmd = with_mocks(&f);
+        cmd.env_remove("CHAIN_HOME_DISABLE_AGY_PROBE")
+            .env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
+            .env("ORCA_CLI_COMMAND", &binary)
+            .args(["quota", "--json"]);
+        if refresh {
+            cmd.arg("--refresh");
+        }
+        json_output(cmd.output().unwrap())
+    };
+    let usage = f.0.join("home/usage");
+    let response = f.repo().join("response.json");
+    fs::write(&usage, "invalid input").unwrap();
+    fs::write(&response, "invalid response").unwrap();
+    let start = now();
+    run(false);
+    let saved = quota_store(&f);
+    for key in ["agy-usage", "orca-claude"] {
+        assert!(
+            (start + 45..=now() + 45).contains(&saved["probeBackoffUntil"][key].as_i64().unwrap())
+        );
+    }
+    fs::write(usage, json!({"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"remaining_fraction":0.8}]}]}}}).to_string()).unwrap();
+    fs::write(
+        response,
+        json!({"result":{"rateLimits":{"claude":{"status":"ok","session":{"usedPercent":25}}}}})
+            .to_string(),
+    )
+    .unwrap();
+    for (refresh, expected) in [(false, 1), (true, 2)] {
+        run(refresh);
+        for path in [f.0.join("home/calls"), f.repo().join("orca-calls")] {
+            assert_eq!(fs::read_to_string(path).unwrap().lines().count(), expected);
+        }
+    }
+    let saved = quota_store(&f);
+    assert!(saved.get("probeBackoffUntil").is_none());
+    assert_eq!(saved["pools"]["agy-gemini"]["source"], "agy-usage");
+    assert_eq!(saved["pools"]["anthropic"]["source"], "orca-claude");
 }

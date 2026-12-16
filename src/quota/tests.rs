@@ -632,3 +632,32 @@ fn orca_preserves_active_overrides_and_recent_stream_per_pool() {
         }
     }
 }
+
+#[test]
+fn failed_probe_expires_at_45_seconds_and_forced_success_clears_only_its_key() {
+    use probes::probe_with_backoff;
+    let mut store = QuotaStore::default();
+    for key in ["agy-usage", "orca-claude"] {
+        assert!(probe_with_backoff(&mut store, key, 100, false, |_| false));
+        assert_eq!(store.probe_backoff_until[key], 145);
+        assert!(!probe_with_backoff(
+            &mut store,
+            key,
+            144,
+            false,
+            |_| panic!()
+        ));
+        assert!(probe_with_backoff(&mut store, key, 145, false, |_| false));
+    }
+    assert!(probe_with_backoff(
+        &mut store,
+        "agy-usage",
+        146,
+        true,
+        |_| true
+    ));
+    assert_eq!(
+        serde_json::to_value(store).unwrap(),
+        json!({"pools":{},"probeBackoffUntil":{"orca-claude":190}})
+    );
+}

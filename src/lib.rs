@@ -1,4 +1,5 @@
 pub mod automerge;
+pub mod checklist;
 mod child_env;
 pub mod classifier;
 pub mod config;

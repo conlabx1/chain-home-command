@@ -18,7 +18,7 @@ const BOT_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default, Serialize)]
 pub(super) struct OrcaSnapshot {
-    available: bool,
+    pub(super) available: bool,
     worktrees: Vec<Worktree>,
     items: Vec<Item>,
 }

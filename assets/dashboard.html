@@ -159,7 +159,7 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
       <div id="workers" class="stack"></div>
     </section>
     <section class="panel">
-      <div class="heading"><svg id="flag" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4m0 0c5-5 9 4 15 0v10c-6 4-10-5-15 0"/></svg><h2>마일스톤 · 진행 항목</h2><span class="count" id="itemCount"></span><small>Milestones &amp; Items</small></div>
+      <div class="heading"><svg id="flag" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4m0 0c5-5 9 4 15 0v10c-6 4-10-5-15 0"/></svg><h2>마일스톤 · 진행 항목</h2><span class="count" id="itemCount"></span><span id="checklistSummary"></span><small>Milestones &amp; Items</small></div>
       <div id="items" class="stack"></div>
     </section>
   </div>
@@ -452,7 +452,12 @@ function items() {
       count++;
     }
   }
-  byId('itemCount').textContent = count;
+  const counter = byId('itemCount');
+  counter.textContent = count;
+  const cl = clear('checklistSummary');
+  if (data.checklist) {
+    badge(cl, '통과 기록 ' + data.checklist.recorded + ' · 오너 확인 ' + data.checklist.attestations);
+  }
   if (!target.childElementCount) {
     empty(target, 'flag', '등록된 진행 항목이 없습니다', '저장소에 .chain-home-milestones.json 파일을 추가하면 진행률을 표시합니다.',
       '{"milestones":[{"title":"릴리스 준비","progress":60}]}');

@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.3.0] - 2026-12-16
+
+### Changed
+
+1. `chain-home checklist`가 50개 출시 항목을 Rust에서 검사합니다. 프로젝트 유형, 변경 경로, 검증 커밋, 오너 확인 기한에 따라 추가 검토 대상을 추립니다. `init`으로 `launch-checklist` 스킬을 설치할 수 있습니다.
+2. 대시보드에 저장된 통과 기록과 오너 확인 건수를 표시합니다. 화면 갱신 중에 체크리스트를 다시 실행하지 않습니다.
+3. Orca와 agy 사용량 조회에 실패하면 45초간 자동 재시도를 보류합니다. 대시보드의 Orca 작업 조회도 실패 시 같은 시간을 적용합니다. 수동 새로고침은 즉시 재시도합니다.
+4. 등급이 달라 폴백을 건너뛰면 표준 오류에 `[ORCH-FALLBACK-SKIP]`과 두 등급을 표시합니다.
+
+### English
+
+1. Run the 50-item launch checklist in Rust. Project capabilities, changed paths, verified commits and expiring owner attestations narrow the review list. `init` bundles the `launch-checklist` skill.
+2. Display saved verification and attestation counts on the dashboard without running a scan during polling.
+3. Wait 45 seconds after unsuccessful Orca or agy usage probes and unavailable Orca dashboard queries. Manual refresh retries immediately.
+4. Log `[ORCH-FALLBACK-SKIP]` and both tiers to stderr when a configured fallback crosses tiers.
+
 ## [2.2.1] - 2026-12-16
 
 ### Changed

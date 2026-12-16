@@ -5,6 +5,7 @@ mod server;
 mod tests;
 
 use crate::{
+    checklist,
     config::{load_config, state_dir_path},
     ledger::{now, read_active_runs, ActiveRunRecord, LedgerEvent},
     paths::{find_git_root, resolve_path},
@@ -90,6 +91,8 @@ pub(crate) struct DashboardSnapshot {
     pools: Vec<PoolStatus>,
     engines: Vec<EngineRow>,
     active_runs: Vec<ActiveRunRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checklist: Option<checklist::ChecklistStateSummary>,
     milestones: Vec<milestones::Board>,
     orca: OrcaSnapshot,
     recent: Vec<LedgerEvent>,
@@ -154,6 +157,7 @@ pub(crate) fn collect_snapshot(
         pools: pools.into_values().collect(),
         engines,
         active_runs,
+        checklist: checklist::read_state_summary(workdir),
         milestones,
         orca: options.orca,
         recent: s.recent,

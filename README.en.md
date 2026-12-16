@@ -1,4 +1,4 @@
-# Chain Home Command 2.2.1
+# Chain Home Command 2.3.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.2.1 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.2.1`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.3.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.3.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -105,6 +105,23 @@ jobs:
 | `engines [--json]` | List engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
 | `quota status [--json] [--refresh] [--no-orca]` | Inspect quota, reset times, and run counts over five hours and seven days. |
 | `scaffold [DIR]` | Create four verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
+
+## Launch checklist
+
+`chain-home checklist` filters 50 items by project capabilities and uses 27 local checks and saved verifications to narrow review. The default command is read-only and calls no model. Token savings are estimates.
+
+```sh
+chain-home checklist --mode dev --diff HEAD~1
+chain-home checklist --mode release --format ai-brief
+chain-home checklist --mode release --strict-p0 --format json
+```
+
+1. Select a repository with `--workdir` or `--repo`. Compare the last commit with `HEAD~1`. Use `WORKTREE` to include staged, unstaged and untracked paths in review selection. Static checks in Git repositories read tracked files.
+2. `--format ai-brief` lists only items needing review. Use text or JSON for blockers. Release mode exits with code 2 on P0 static failures. `--strict-p0` also blocks unverified P0 items and missing or expired P0 attestations.
+3. After verification, save the current HEAD with `chain-home checklist --record-pass 20,27 --evidence "tests reviewed"`. Record an owner check with `chain-home checklist --attest 39 --by owner --ttl-days 90`. Related changes invalidate these records.
+4. Override the state location with `--state`. The dashboard displays counts from `docs/verification/launch-checklist-state.json` only. The `launch-checklist` skill bundled with `init` includes more examples.
+
+Unsuccessful Orca and agy usage probes pause automatic retries for 45 seconds. The dashboard reuses Orca worktree results for three seconds on success and 45 seconds on failure. Manual refresh and `--refresh` retry immediately. A fallback tier mismatch prints `[ORCH-FALLBACK-SKIP]` with both tiers to stderr.
 
 ## Local dashboard
 

@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.2.1
+# Chain Home Command 2.3.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -26,6 +26,12 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반영한다. 조회 제한은 4초이며 유효한 캐시는 5분간 사용한다. 화면의 Fable/Mythos는 JSON, 설정, 수동 변경과 라우팅에서 `anthropic-mythos`로 지정한다.
 
 `quota --no-orca`는 Orca 사용량 조회를 건너뛴다. `ui --no-orca`는 Orca 작업과 메시지 조회도 끈다. 전체 명령에서 연동을 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정한다. 자동 갱신 중에 새로고침을 누르면 현재 조회 직후 한 번 더 조회한다.
+
+## 출시 전 점검
+
+1. 개발 중에는 `chain-home checklist --mode dev --diff HEAD~1`으로 변경에 해당하는 항목을 확인한다. 출시 전에는 `chain-home checklist --mode release`로 차단 사유를 읽고 `--format ai-brief`로 추가 검토 목록을 얻는다.
+2. `launch-checklist`의 등급별 검토와 기록 절차를 따른다. 확인이 끝난 항목만 `--record-pass` 또는 `--attest`로 기록한다.
+3. `[ORCH-FALLBACK-SKIP]`은 등급이 달라 지정된 폴백을 건너뛰었다는 뜻이다. Orca 또는 agy 사용량을 반영하지 못하면 45초 동안 자동 재조회를 보류한다. `chain-home quota --refresh`는 즉시 재시도한다.
 
 ## 결과 검증
 

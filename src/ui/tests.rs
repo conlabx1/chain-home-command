@@ -240,3 +240,60 @@ fn headers_are_bounded_and_head_keeps_content_length() {
         Ok((Route::Home, false))
     );
 }
+
+#[test]
+fn server_caches_failures_longer_and_refresh_bypasses_both_ttls() {
+    use clap::Parser;
+    use std::time::{Duration, Instant};
+    #[derive(Parser)]
+    struct Options {
+        #[command(flatten)]
+        ui: UiArgs,
+    }
+    let tmp = TempDir::new();
+    let server = server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone());
+    for (available, ttl) in [(true, 3), (false, 45)] {
+        for (age, refresh, reuse) in [
+            (ttl - 1, false, true),
+            (ttl, false, false),
+            (1, true, false),
+        ] {
+            let mut data = OrcaSnapshot::default();
+            data.available = available;
+            let at = Instant::now() - Duration::from_secs(age);
+            *server.cache.lock().unwrap() = Some((at, data));
+            let result = server.orca(refresh);
+            assert_eq!(result.available, available && reuse);
+            assert_eq!(
+                server.cache.lock().unwrap().as_ref().unwrap().0 == at,
+                reuse
+            );
+        }
+    }
+}
+
+#[test]
+fn checklist_summary_skips_invalid_state_and_omits_evidence() {
+    let tmp = TempDir::new();
+    let root = tmp.0.canonicalize().unwrap();
+    let path = root.join("docs/verification/launch-checklist-state.json");
+    let snapshot = || {
+        serde_json::to_value(collect_snapshot(&root, &root, 0, Default::default()).unwrap())
+            .unwrap()
+    };
+    assert!(snapshot().get("checklist").is_none());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for invalid in ["not json", r#"{"items":{"1":false}}"#] {
+        fs::write(&path, invalid).unwrap();
+        assert!(snapshot().get("checklist").is_none());
+    }
+    fs::write(
+        &path,
+        json!({"items":{"1":{"verified_sha":"abc","evidence":"local note"}}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot()["checklist"],
+        json!({"recorded":1,"attestations":0})
+    );
+}

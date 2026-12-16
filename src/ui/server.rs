@@ -15,6 +15,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_LIMIT: usize = 8192;
 const MAX_CLIENTS: usize = 16;
+const FAILURE_CACHE_TTL: Duration = Duration::from_secs(45);
 const CACHE_TTL: Duration = Duration::from_secs(3);
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 const JSON: &str = "application/json; charset=utf-8";
@@ -127,19 +128,33 @@ fn reject(stream: &mut TcpStream, status: &str) -> io::Result<()> {
     respond(stream, status, "text/plain; charset=utf-8", &[], false)
 }
 
-struct Server {
+pub(super) struct Server {
     args: UiArgs,
     dir: PathBuf,
-    cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
+    pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     refresh: AtomicBool,
     clients: AtomicUsize,
 }
 
 impl Server {
-    fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
+    pub(super) fn new(args: UiArgs, dir: PathBuf) -> Self {
+        Server {
+            refresh: AtomicBool::new(args.refresh),
+            args,
+            dir,
+            cache: Mutex::new(None),
+            clients: AtomicUsize::new(0),
+        }
+    }
+    pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, data)) = cache.as_ref() {
-            if !refresh && at.elapsed() < CACHE_TTL {
+            let ttl = if data.available {
+                CACHE_TTL
+            } else {
+                FAILURE_CACHE_TTL
+            };
+            if !refresh && at.elapsed() < ttl {
                 return data.clone();
             }
         }
@@ -238,13 +253,7 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
             eprintln!("chain-home: {e}");
         }
     }
-    let server = Arc::new(Server {
-        refresh: AtomicBool::new(args.refresh),
-        args,
-        dir,
-        cache: Mutex::new(None),
-        clients: AtomicUsize::new(0),
-    });
+    let server = Arc::new(Server::new(args, dir));
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
