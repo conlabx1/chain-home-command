@@ -242,7 +242,9 @@ const ENVIRONMENT: &[&str] = &[
     "XDG_DATA_HOME",
 ];
 
-fn query(binary: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Option<Value> {
+pub(crate) fn query_cli(dir: &Path, args: &[&str], timeout: Duration) -> Option<Value> {
+    let name = env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into());
+    let binary = runner::executable(name.to_str()?, dir)?;
     let mut cmd = Command::new(binary);
     cmd.current_dir(dir)
         .args(args)
@@ -284,15 +286,8 @@ pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
     if disabled || env::var("CHAIN_HOME_DISABLE_ORCA_PROBE").ok().as_deref() == Some("1") {
         return OrcaSnapshot::default();
     }
-    let name = env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into());
-    let Some(binary) = name
-        .to_str()
-        .and_then(|name| runner::executable(name, workdir))
-    else {
-        return OrcaSnapshot::default();
-    };
     let args = ["worktree", "ps", "--since", "24h", "--limit", "40"];
-    let Some(result) = query(&binary, workdir, &args, TIMEOUT) else {
+    let Some(result) = query_cli(workdir, &args, TIMEOUT) else {
         return OrcaSnapshot::default();
     };
     let mut snapshot = parse_worktrees(&result);
@@ -302,7 +297,7 @@ pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
     let start = Instant::now();
     let request = |args: &[&str]| {
         let left = BOT_BUDGET.checked_sub(start.elapsed())?;
-        query(&binary, workdir, args, left.min(TIMEOUT))
+        query_cli(workdir, args, left.min(TIMEOUT))
     };
     let mut names = bots(snapshot.worktrees.iter().map(|w| w.bot.clone()));
     if names.is_empty() {

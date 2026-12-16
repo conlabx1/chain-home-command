@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.2.1] - 2026-12-16
+
+### Changed
+
+1. Orca CLI가 있으면 Claude 사용량을 조회해 일반 풀과 Fable/Mythos 풀에 각각 반영합니다. 계정 정보는 저장하지 않습니다. `quota`와 `ui`에서 `--no-orca`로 조회를 끌 수 있습니다.
+2. 화면과 CLI 텍스트에는 Fable/Mythos를 표시합니다. JSON, 설정, 라우팅에서는 `anthropic-mythos`를 유지합니다.
+3. 자동 갱신 중에도 새로고침 버튼을 활성 상태로 유지합니다. 이때 버튼을 누르면 진행 중인 조회가 끝난 뒤 한 번 더 조회합니다.
+
+### English
+
+1. When available, the Orca CLI supplies separate Claude and Fable/Mythos usage readings. Account details stay out of the cache. Use `--no-orca` with `quota` or `ui` to skip Orca queries.
+2. Show Fable/Mythos in the dashboard and CLI text. JSON, configuration and routing retain `anthropic-mythos`.
+3. Keep the refresh button enabled during background polling. A click during a poll queues one manual refresh.
+
 ## [2.2.0] - 2026-12-15
 
 ### Changed

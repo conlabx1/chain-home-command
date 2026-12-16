@@ -1,4 +1,4 @@
-# Chain Home Command 2.2.0
+# Chain Home Command 2.2.1
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.2.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.2.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.2.1 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.2.1`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -103,14 +103,14 @@ jobs:
 | `status [--limit N] [--json]` | See worker statistics across the ledger, the share of runs with no changes, blocked actions, and recent events. |
 | `check [PATH] [--json]` | See whether the guard applies to a path and why. |
 | `engines [--json]` | List engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
-| `quota status [--json] [--refresh]` | Inspect quota, reset times, and run counts over five hours and seven days. |
+| `quota status [--json] [--refresh] [--no-orca]` | Inspect quota, reset times, and run counts over five hours and seven days. |
 | `scaffold [DIR]` | Create four verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
 
 ## Local dashboard
 
-Run `chain-home ui --open` to start the loopback server and open the dashboard. It refreshes every three seconds. If port 7420 is busy, add `--port 0` to choose a free port. Press Ctrl+C to stop.
+Run `chain-home ui --open` to start the loopback server and open the dashboard. It refreshes every three seconds. Clicking refresh during a poll queues one manual refresh after the poll finishes. If port 7420 is busy, add `--port 0` to choose a free port. Press Ctrl+C to stop.
 
-Use `chain-home ui --snapshot out.html` to create a new offline file or `chain-home ui --json` to print the data. Add `--no-orca` to omit Orca tasks and messages. Exports include local paths and run history.
+Use `chain-home ui --snapshot out.html` to create a new offline file or `chain-home ui --json` to print the data. Use `ui --no-orca` to skip Orca tasks, messages and Claude usage queries. Exports include local paths and run history.
 
 Optionally place `.chain-home-milestones.json` in the repository root, working directory or a registered project. Omit `progress` to calculate it from completed steps.
 
@@ -127,7 +127,11 @@ chain-home engines
 chain-home run --tier fast --mode readonly --workdir . --prompt "Review the current diff."
 ```
 
-Four core pools track usage without spending model tokens. `openai` reads five-hour and weekly limits from Codex sessions. `agy-gemini` and `agy-3p` use `agy usage --json`. `anthropic` uses Claude session rejections and live stream events. Mythos and Fable use the separate `anthropic-mythos` pool. Missing readings appear as `unknown`.
+Four core pools track usage without spending model tokens. `openai` reads five-hour and weekly limits from Codex sessions. `agy-gemini` and `agy-3p` use `agy usage --json`. `anthropic` uses Claude session rejections and live stream events. The dashboard and text output of `quota` and `engines` label the separate pool Fable/Mythos. Use `anthropic-mythos` in JSON, TOML, `quota set`, `quota clear` and routing. Missing readings appear as `unknown`.
+
+When the Orca CLI is available, `orca account list --json` supplies session and weekly limits for both Claude pools. The cache stores quota readings without account details. The query times out after four seconds and reuses valid results for five minutes. Even with `--refresh`, active manual settings, fallback cooldowns and stream readings at least as recent as the reported Orca update take precedence.
+
+Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable.
 
 The Antigravity probe times out after five seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
 

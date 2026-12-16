@@ -1,5 +1,5 @@
 mod milestones;
-mod orca;
+pub(crate) mod orca;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -97,6 +97,7 @@ pub(crate) struct DashboardSnapshot {
 
 #[derive(Default)]
 pub(crate) struct SnapshotOptions {
+    pub(crate) disable_orca: bool,
     live: bool,
     refresh: Option<bool>,
     orca: OrcaSnapshot,
@@ -111,7 +112,13 @@ pub(crate) fn collect_snapshot(
     let (cfg, mut pools, engines) = if let Some(refresh) = options.refresh {
         let cfg = load_config(find_git_root(workdir).as_deref())?;
         let mut rows = runner::engine_list(workdir)?;
-        let pools = runner::inspect_engine_pools(state_dir, workdir, &mut rows, refresh)?;
+        let pools = runner::inspect_engine_pools(
+            state_dir,
+            workdir,
+            &mut rows,
+            refresh,
+            !options.disable_orca,
+        )?;
         (cfg, pools, rows)
     } else {
         let pools =
@@ -165,6 +172,7 @@ impl UiArgs {
             &state_dir_path(),
             self.limit,
             SnapshotOptions {
+                disable_orca: self.no_orca,
                 live: !self.json && self.snapshot.is_none(),
                 refresh: Some(refresh),
                 orca,

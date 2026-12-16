@@ -1,4 +1,7 @@
-use super::{earliest, PoolCache, QuotaStore, AGY_CACHE_TTL_SEC, AGY_PROBE_TIMEOUT_SEC};
+use super::{
+    earliest, PoolCache, QuotaStore, AGY_CACHE_TTL_SEC, AGY_PROBE_TIMEOUT_SEC, ORCA_CACHE_TTL_SEC,
+    ORCA_PROBE_TIMEOUT_SEC,
+};
 use crate::{child_env::clean_with_credentials, runner};
 use serde_json::Value;
 use std::{
@@ -299,4 +302,107 @@ pub(super) fn probe_agy_usage(
         return false;
     }
     agy_json(dir).is_some_and(|data| apply_usage(&data, store, now_ts))
+}
+
+fn add_orca_window(cache: &mut PoolCache, bucket: &Value, default_kind: &str, now_ts: i64) {
+    if !bucket.is_object() {
+        return;
+    }
+    let Some(used) = bucket["usedPercent"].as_f64().filter(|v| v.is_finite()) else {
+        return;
+    };
+    let reset = bucket["resetsAt"]
+        .as_i64()
+        .map(crate::ledger::epoch_seconds)
+        .or_else(|| {
+            bucket["resetsAt"]
+                .as_str()
+                .and_then(crate::ledger::parse_timestamp)
+        });
+    if reset.is_some_and(|t| t <= now_ts) {
+        return;
+    }
+    let minutes = bucket["windowMinutes"].as_i64().filter(|&m| m > 0);
+    let kind = if default_kind == "5h" || minutes.is_some_and(|m| m < 1440) {
+        "5h"
+    } else {
+        "weekly"
+    };
+    cache.window_with_reset(
+        kind,
+        (100.0 - used).clamp(0.0, 100.0),
+        reset,
+        minutes.and_then(|m| m.checked_mul(60)),
+    );
+    cache.resets_at = earliest(cache.resets_at, reset);
+}
+
+pub(super) fn apply_orca_claude_usage(result: &Value, store: &mut QuotaStore, now_ts: i64) -> bool {
+    let claude = &result["rateLimits"]["claude"];
+    if claude["status"].as_str() != Some("ok") {
+        return false;
+    }
+    let orca_updated_at = claude["updatedAt"]
+        .as_i64()
+        .map(crate::ledger::epoch_seconds)
+        .unwrap_or(0);
+    let mut changed = false;
+    for (pool, session, weekly) in [
+        ("anthropic", "session", "weekly"),
+        ("anthropic-mythos", "fableSession", "fableWeekly"),
+    ] {
+        let mut cache = PoolCache::new("orca-claude", now_ts);
+        add_orca_window(&mut cache, &claude[session], "5h", now_ts);
+        add_orca_window(&mut cache, &claude[weekly], "weekly", now_ts);
+        if cache.remaining_percent.is_none() {
+            continue;
+        }
+        cache.cool_if_empty();
+        if let Some(mut saved) = store.pools.get(pool).cloned() {
+            saved.expire(now_ts);
+            if saved.active_manual(now_ts)
+                || (saved.source == "limit-fallback"
+                    && saved.cooldown_until.is_some_and(|t| t > now_ts))
+                || (saved.source == "claude-stream"
+                    && orca_updated_at > 0
+                    && saved.updated_at >= orca_updated_at
+                    && (saved.remaining_percent.is_some() || saved.cooldown_until.is_some()))
+            {
+                continue;
+            }
+        }
+        store.pools.insert(pool.into(), cache);
+        changed = true;
+    }
+    changed
+}
+
+pub(super) fn probe_orca_claude_usage(
+    dir: &Path,
+    store: &mut QuotaStore,
+    now_ts: i64,
+    force_refresh: bool,
+    enabled: bool,
+) -> bool {
+    if !enabled || env::var("CHAIN_HOME_DISABLE_ORCA_PROBE").ok().as_deref() == Some("1") {
+        return false;
+    }
+    let fresh = |cache: &PoolCache| {
+        cache.source == "orca-claude"
+            && now_ts.saturating_sub(cache.updated_at) < ORCA_CACHE_TTL_SEC
+            && cache.resets_at.is_none_or(|t| t > now_ts)
+            && cache.cooldown_until.is_none_or(|t| t > now_ts)
+    };
+    if !force_refresh
+        && store.pools.get("anthropic").is_some_and(fresh)
+        && store
+            .pools
+            .get("anthropic-mythos")
+            .is_none_or(|s| s.source != "orca-claude" || fresh(s))
+    {
+        return false;
+    }
+    let timeout = Duration::from_secs(ORCA_PROBE_TIMEOUT_SEC);
+    crate::ui::orca::query_cli(dir, &["account", "list"], timeout)
+        .is_some_and(|result| apply_orca_claude_usage(&result, store, now_ts))
 }

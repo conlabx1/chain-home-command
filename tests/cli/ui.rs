@@ -106,7 +106,7 @@ fn snapshot_displays_pace_and_clears_advice_when_fast_pools_change() {
 const assert = require('node:assert/strict');
 const html = require('node:fs').readFileSync('pace.html', 'utf8');
 const element = () => ({
-  children: [], dataset: {}, style: {}, value: '',
+  children: [], dataset: {}, style: {}, value: '', disabled: false,
   append(child) { this.children.push(child); },
   replaceChildren() { this.children = []; },
   cloneNode: element, removeAttribute() {}, setAttribute() {}
@@ -117,7 +117,14 @@ const document = {documentElement:element(), getElementById:id => ids.get(id),
                   createElement:element, querySelectorAll:() => []};
 const matchMedia = () => ({addEventListener() {}});
 const script = html.split('<script>')[1].split('</script>')[0];
-const {data, quotas} = new Function('document', 'matchMedia', script + '\nreturn {data, quotas}')(document, matchMedia);
+const {data, quotas, runCard} = new Function('document', 'matchMedia', script + '\nreturn {data, quotas, runCard}')(document, matchMedia);
+assert.equal(ids.get('refresh').disabled, true);
+assert.equal(ids.get('pause').disabled, true);
+const headings = ids.get('pools').children.map(card => card.children[0].children[0].textContent);
+assert(headings.includes('Fable/Mythos') && !headings.includes('anthropic-mythos'));
+const runs = element();
+runCard(runs, {model:'test', providerPool:'anthropic-mythos'});
+assert(runs.children[0].children[1].children.some(e => e.textContent === 'test · Fable/Mythos'));
 const advice = ids.get('paceAdvice');
 assert.equal(advice.className, 'badge warn');
 assert.equal(advice.textContent, '활성 풀 소진 빠름 · 경량 작업은 lite/fast 권장');
@@ -140,6 +147,46 @@ assert.equal(advice.className, 'badge warn');
 data.pools.find(p => p.pool === 'openai').inCooldown = true;
 quotas();
 assert.equal(advice.textContent, '');
+
+async function checkLiveRefresh() {
+  ids.delete('chain-home-snapshot');
+  const refresh = element();
+  ids.set('refresh', refresh);
+  ids.set('pause', element());
+  const events = {}, intervals = {}, requests = [];
+  document.addEventListener = (name, fn) => { events[name] = fn; };
+  const every = (fn, ms) => { intervals[ms] = fn; };
+  const fetch = url => new Promise(resolve => requests.push({url, resolve}));
+  const finish = async url => {
+    assert.equal(requests.length, 1);
+    const request = requests.shift();
+    assert.equal(request.url, url);
+    request.resolve({ok:true, json:async () => data});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ids.get('status').className, 'badge good');
+  };
+  const regular = '/api/snapshot', forced = regular + '?refresh=1';
+  new Function('document', 'matchMedia', 'fetch', 'setInterval', script)(document, matchMedia, fetch, every);
+  assert.equal(refresh.disabled, false);
+  await finish(regular);
+  events.visibilitychange();
+  assert.equal(refresh.disabled, false);
+  await finish(regular);
+  refresh.onclick();
+  assert.equal(refresh.disabled, true);
+  await finish(forced);
+  assert.equal(refresh.disabled, false);
+  intervals[3000]();
+  assert.equal(refresh.disabled, false);
+  refresh.onclick();
+  assert.equal(refresh.disabled, true);
+  await finish(regular);
+  assert.equal(refresh.disabled, true);
+  await finish(forced);
+  assert.equal(refresh.disabled, false);
+  assert.equal(requests.length, 0);
+}
+checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 "#;
     match f.isolated("node").args(["-e", check]).output() {
         Ok(out) => assert!(
@@ -193,6 +240,34 @@ fn orca_command(f: &Sandbox, path: &Path) -> Command {
         .env("OPENAI_API_KEY", "not-for-orca")
         .args(["ui", "--json"]);
     cmd
+}
+
+#[test]
+fn ui_no_orca_skips_worktree_and_quota_queries_even_on_refresh() {
+    let f = Sandbox::new();
+    let result = json!({"result":{"rateLimits":{"claude":{
+        "status":"ok","session":{"usedPercent":12}
+    }}}});
+    let binary = mock(
+        &f,
+        "orca-ui",
+        &format!("echo call >> calls\ntest \"$1\" = account\necho '{result}'"),
+        &format!("echo call >> calls\r\nif not \"%~1\"==\"account\" exit /b 1\r\necho {result}"),
+    );
+    let off = json_output(
+        orca_command(&f, &binary)
+            .args(["--no-orca", "--refresh"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(off["orca"]["available"], false);
+    assert!(!f.repo().join("calls").exists());
+    let on = json_output(orca_command(&f, &binary).output().unwrap());
+    assert!(on["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["pool"] == "anthropic" && p["source"] == "orca-claude"));
 }
 
 #[test]

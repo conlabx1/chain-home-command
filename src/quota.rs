@@ -7,12 +7,16 @@ use crate::{
     runner,
     status::print_json,
 };
-use probes::{probe_agy_usage, probe_claude_sessions, probe_codex_sessions};
+use probes::{
+    probe_agy_usage, probe_claude_sessions, probe_codex_sessions, probe_orca_claude_usage,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs, io, path::Path};
 
 pub const AGY_CACHE_TTL_SEC: i64 = 300;
 pub const AGY_PROBE_TIMEOUT_SEC: u64 = 5;
+pub const ORCA_CACHE_TTL_SEC: i64 = 300;
+pub const ORCA_PROBE_TIMEOUT_SEC: u64 = 4;
 pub const DEFAULT_COOLDOWN_SEC: i64 = 1800;
 pub const DEFAULT_QUOTA_THRESHOLD: u8 = 80;
 pub const FIVE_HOUR_WINDOW_SEC: i64 = 18_000;
@@ -511,10 +515,22 @@ pub fn inspect_pools(
     engines: &BTreeMap<String, EngineConfig>,
     refresh: bool,
 ) -> io::Result<BTreeMap<String, PoolStatus>> {
+    inspect_pools_with_orca(state_dir, dir, engines, refresh, true)
+}
+
+pub fn inspect_pools_with_orca(
+    state_dir: &Path,
+    dir: &Path,
+    engines: &BTreeMap<String, EngineConfig>,
+    refresh: bool,
+    probe_orca: bool,
+) -> io::Result<BTreeMap<String, PoolStatus>> {
     let mut store = QuotaStore::load(state_dir)?;
     let time = now();
     let before = store.clone();
-    if probe_agy_usage(dir, &mut store, time, refresh) {
+    let agy_changed = probe_agy_usage(dir, &mut store, time, refresh);
+    let orca_changed = probe_orca_claude_usage(dir, &mut store, time, refresh, probe_orca);
+    if agy_changed || orca_changed {
         // Do not hold the lock while waiting for the CLI or replace concurrent user edits.
         store = QuotaStore::update(state_dir, |current| {
             for (name, cache) in store.pools {
@@ -636,6 +652,13 @@ pub fn select_tier_candidates(
     Ok(ranked.into_iter().map(|(_, _, c)| c).collect())
 }
 
+pub(crate) fn display_pool(pool: &str) -> &str {
+    match pool {
+        "anthropic-mythos" => "Fable/Mythos",
+        _ => pool,
+    }
+}
+
 pub(crate) fn percent(value: Option<f64>) -> String {
     value.map_or_else(|| "unknown".into(), |r| format!("{r:.0}%"))
 }
@@ -670,14 +693,29 @@ fn pace_summary(pace: &PoolPace) -> String {
 }
 
 pub fn run_quota_status(json: bool, refresh: bool) -> io::Result<()> {
+    run_quota_status_with_options(json, refresh, true)
+}
+
+pub fn run_quota_status_with_options(
+    json: bool,
+    refresh: bool,
+    probe_orca: bool,
+) -> io::Result<()> {
     let engines = runner::engine_entries()?;
-    let pools = inspect_pools(&state_dir_path(), &env::current_dir()?, &engines, refresh)?;
+    let pools = inspect_pools_with_orca(
+        &state_dir_path(),
+        &env::current_dir()?,
+        &engines,
+        refresh,
+        probe_orca,
+    )?;
     if json {
         return print_json(&pools);
     }
     for (name, s) in pools {
         println!(
-            "{name}  잔여 {}  5시간 {}회  7일 {}회  초기화 {}  대기 종료 {}  {} {}{}",
+            "{}  잔여 {}  5시간 {}회  7일 {}회  초기화 {}  대기 종료 {}  {} {}{}",
+            display_pool(&name),
             percent(s.remaining_percent),
             s.runs_5h,
             s.runs_7d,

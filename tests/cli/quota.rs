@@ -628,3 +628,162 @@ fallback_engine="codex"
     assert!(route_log(&run, 23).contains("engine=claude"));
     assert!(!stdout(&run, 23).contains("ORCH-FALLBACK"));
 }
+
+#[test]
+fn orca_quota_caches_both_pools_and_persists_only_usage() {
+    let f = Sandbox::new();
+    let time = now();
+    let response = json!({"ok":true,"result":{
+        "accounts":[{"email":"excluded-address","home":"excluded-path"}],
+        "rateLimits":{"claude":{
+            "status":"ok","updatedAt":time*1000,"organizationName":"excluded-name",
+            "organizationUuid":"excluded-id","usageMetadata":{"planType":"excluded-plan"},
+            "session":{"usedPercent":25,"windowMinutes":300,"resetsAt":(time+9000)*1000},
+            "weekly":{"usedPercent":10,"windowMinutes":10080,"resetsAt":time+302400},
+            "fableSession":{"usedPercent":100,"resetsAt":time+900}
+        }}
+    }});
+    fs::write(f.repo().join("response.json"), response.to_string()).unwrap();
+    let binary = mock(
+        &f,
+        "orca-quota",
+        r#"echo call >> orca-calls
+test "$*" = "account list --json"
+cat response.json"#,
+        r#"echo call >> orca-calls
+if not "%~1 %~2 %~3"=="account list --json" exit /b 1
+if not "%~4"=="" exit /b 1
+type response.json"#,
+    );
+    let run = |args: &[&str]| {
+        f.command()
+            .env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
+            .env("ORCA_CLI_COMMAND", &binary)
+            .arg("quota")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let calls = f.repo().join("orca-calls");
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    json_output(run(&["status", "--no-orca", "--refresh", "--json"]));
+    json_output(
+        f.command()
+            .env("ORCA_CLI_COMMAND", &binary)
+            .args(["quota", "--refresh", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!calls.exists());
+
+    let first = json_output(run(&["--json"]));
+    let regular = &first["anthropic"];
+    assert_eq!(regular["source"], "orca-claude");
+    assert_eq!(regular["remainingPercent"], 75.0);
+    assert_eq!(regular["fiveHourResetsAt"], time + 9000);
+    assert_eq!(regular["pace"]["window"], "5h");
+    assert_eq!(regular["pace"]["burnRate"], 0.5);
+    assert_eq!(regular["pace"]["status"], "surplus");
+    assert_eq!(first["anthropic-mythos"]["pool"], "anthropic-mythos");
+    assert_eq!(first["anthropic-mythos"]["inCooldown"], true);
+    let path = f.0.join("state/quota.json");
+    let saved = fs::read_to_string(&path).unwrap();
+    for field in [
+        "excluded",
+        "email",
+        "organization",
+        "home",
+        "accounts",
+        "usageMetadata",
+        "planType",
+    ] {
+        assert!(!saved.contains(field));
+        assert!(!first.to_string().contains(field));
+    }
+    let mut cached = quota_store(&f);
+    for pool in ["anthropic", "anthropic-mythos"] {
+        cached["pools"][pool]["updatedAt"] = json!(now() - 280);
+    }
+    fs::write(&path, cached.to_string()).unwrap();
+    let human = stdout(&run(&[]), 0);
+    assert!(human.contains("Fable/Mythos") && !human.contains("anthropic-mythos"));
+    assert_eq!(count(), 1);
+    json_output(run(&["--refresh", "--json"]));
+    assert_eq!(count(), 2);
+    for (name, field, expired) in [
+        ("anthropic", "updatedAt", now() - 300),
+        ("anthropic-mythos", "updatedAt", now() - 300),
+        ("anthropic-mythos", "resetsAt", now()),
+        ("anthropic-mythos", "cooldownUntil", now()),
+    ] {
+        let mut store = quota_store(&f);
+        store["pools"][name][field] = json!(expired);
+        fs::write(&path, store.to_string()).unwrap();
+        json_output(run(&["--json"]));
+    }
+    assert_eq!(count(), 6);
+    set(&f, "anthropic-mythos", "30");
+    assert_eq!(
+        json_output(run(&["--json"]))["anthropic-mythos"]["source"],
+        "manual"
+    );
+    stdout(&f.run(&["quota", "clear", "anthropic-mythos"]), 0);
+    assert!(json_output(run(&["--json"]))
+        .get("anthropic-mythos")
+        .is_none());
+    assert_eq!(count(), 6);
+}
+
+#[test]
+fn orca_and_agy_merge_without_replacing_concurrent_pool_edits() {
+    let f = Sandbox::new();
+    mock_agy(&f);
+    let usage = json!({"command":{"data":{"groups":[
+        {"name":"Gemini","buckets":[{"remaining_fraction":0.8}]}
+    ]}}});
+    fs::write(f.0.join("home/usage"), usage.to_string()).unwrap();
+    let response = json!({"result":{"rateLimits":{"claude":{
+        "status":"ok","session":{"usedPercent":50},"fableWeekly":{"usedPercent":15}
+    }}}});
+    let binary = mock(
+        &f,
+        "orca-merge",
+        &format!("cp edit.json ../state/quota.json\necho '{response}'"),
+        &format!("copy /y edit.json ..\\state\\quota.json >nul\r\necho {response}"),
+    );
+    set(&f, "anthropic", "29");
+    fs::write(f.repo().join("edit.json"), quota_store(&f).to_string()).unwrap();
+    stdout(&f.run(&["quota", "clear", "anthropic"]), 0);
+    json_output(
+        with_mocks(&f)
+            .env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
+            .env_remove("CHAIN_HOME_DISABLE_AGY_PROBE")
+            .env("ORCA_CLI_COMMAND", binary)
+            .args(["quota", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let saved = &quota_store(&f)["pools"];
+    assert_eq!(saved["agy-gemini"]["source"], "agy-usage");
+    assert_eq!(saved["anthropic"]["source"], "manual");
+    assert_eq!(saved["anthropic"]["remainingPercent"], 29.0);
+    assert_eq!(saved["anthropic-mythos"]["source"], "orca-claude");
+}
+
+#[test]
+fn engines_label_preserves_configured_provider_pool_in_json() {
+    let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "[engines.example]\ncommand='example'\nprovider_pool='anthropic-mythos'\n",
+    )
+    .unwrap();
+    let text = stdout(&f.run(&["engines"]), 0);
+    assert!(text.contains("Fable/Mythos") && !text.contains("anthropic-mythos"));
+    let rows = json_output(f.run(&["engines", "--json"]));
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "example" && r["provider_pool"] == "anthropic-mythos"));
+}

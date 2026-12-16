@@ -538,3 +538,97 @@ fn concurrent_updates_retain_distinct_pools() {
     });
     assert_eq!(QuotaStore::load(&dir.0).unwrap().pools.len(), 8);
 }
+
+#[test]
+fn orca_maps_only_claude_windows_and_keeps_pool_ids() {
+    let time = 1_700_000_000_i64;
+    let result = json!({
+        "accounts":[{"email":"excluded","home":"excluded"}],
+        "rateLimits":{"claude":{
+            "status":"ok","organizationName":"excluded","organizationUuid":"excluded",
+            "usageMetadata":{"note":"excluded"},"planType":"excluded",
+            "session":{"usedPercent":35.5,"resetsAt":(time+900)*1000,"windowMinutes":300},
+            "weekly":{"usedPercent":40,"resetsAt":"2099-01-01T00:00:00Z","windowMinutes":10080},
+            "fableSession":{"usedPercent":100,"resetsAt":(time+200)*1000},
+            "fableWeekly":{"usedPercent":15,"resetsAt":time+600}
+        }}
+    });
+    let mut store = QuotaStore::default();
+    assert!(probes::apply_orca_claude_usage(&result, &mut store, time));
+    assert_eq!(store.pools.len(), 2);
+    let regular = &store.pools["anthropic"];
+    assert_eq!(regular.source, "orca-claude");
+    assert_eq!(regular.updated_at, time);
+    assert_eq!(regular.remaining_percent, Some(60.0));
+    assert_eq!(regular.five_hour_remaining, Some(64.5));
+    assert_eq!(regular.five_hour_resets_at, Some(time + 900));
+    assert_eq!(regular.five_hour_window_sec, Some(FIVE_HOUR_WINDOW_SEC));
+    assert_eq!(regular.weekly_remaining, Some(60.0));
+    assert_eq!(regular.weekly_resets_at, Some(4070908800));
+    assert_eq!(regular.weekly_window_sec, Some(WEEKLY_WINDOW_SEC));
+    assert_eq!(regular.resets_at, Some(time + 900));
+    let fable = &store.pools["anthropic-mythos"];
+    assert_eq!(fable.source, "orca-claude");
+    assert_eq!(fable.five_hour_remaining, Some(0.0));
+    assert_eq!(fable.weekly_remaining, Some(85.0));
+    assert_eq!(fable.remaining_percent, Some(0.0));
+    assert_eq!(fable.cooldown_until, Some(time + 200));
+    assert!(!serde_json::to_string(&store).unwrap().contains("excluded"));
+    assert_eq!(display_pool("anthropic-mythos"), "Fable/Mythos");
+    assert_eq!(display_pool("anthropic"), "anthropic");
+}
+
+#[test]
+fn orca_skips_bad_status_invalid_and_expired_windows() {
+    let mut store = QuotaStore::default();
+    let mut result = json!({"rateLimits":{"claude":{
+        "status":"error","session":{"usedPercent":5,"resetsAt":101},
+        "weekly":null,"fableSession":"bad","fableWeekly":{"usedPercent":"100"}
+    }}});
+    assert!(!probes::apply_orca_claude_usage(&result, &mut store, 100));
+    result["rateLimits"]["claude"]["status"] = json!("ok");
+    assert!(!probes::apply_orca_claude_usage(&result, &mut store, 101));
+    assert!(store.pools.is_empty());
+    result["rateLimits"]["claude"]["weekly"] = json!({"usedPercent":-5,"windowMinutes":60});
+    assert!(probes::apply_orca_claude_usage(&result, &mut store, 101));
+    let cache = &store.pools["anthropic"];
+    assert_eq!(cache.five_hour_remaining, Some(100.0));
+    assert_eq!(cache.five_hour_window_sec, Some(3600));
+    assert_eq!(cache.weekly_remaining, None);
+    assert_eq!(store.pools.len(), 1);
+}
+
+#[test]
+fn orca_preserves_active_overrides_and_recent_stream_per_pool() {
+    let time = 1_700_000_000_i64;
+    let result = json!({"rateLimits":{"claude":{
+        "status":"ok","updatedAt":(time-10)*1000,
+        "session":{"usedPercent":50},"fableWeekly":{"usedPercent":60}
+    }}});
+    for (source, age, until, keep) in [
+        ("manual", 30, None, true),
+        ("manual", 30, Some(time), false),
+        ("limit-fallback", 30, Some(time + 1), true),
+        ("limit-fallback", 30, Some(time), false),
+        ("claude-stream", 10, None, true),
+        ("claude-stream", 9, Some(time + 1), true),
+        ("claude-stream", 9, Some(time), false),
+        ("claude-stream", 11, None, false),
+    ] {
+        let mut saved = PoolCache::new(source, time - age);
+        saved.remaining_percent = Some(0.0);
+        saved.cooldown_until = until;
+        saved.resets_at = until;
+        let mut store = QuotaStore::default();
+        store.pools.insert("anthropic-mythos".into(), saved.clone());
+        assert!(probes::apply_orca_claude_usage(&result, &mut store, time));
+        assert_eq!(store.pools["anthropic"].source, "orca-claude");
+        let actual = &store.pools["anthropic-mythos"];
+        if keep {
+            assert_eq!(actual, &saved);
+        } else {
+            assert_eq!(actual.source, "orca-claude");
+            assert_eq!(actual.remaining_percent, Some(40.0));
+        }
+    }
+}

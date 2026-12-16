@@ -174,6 +174,8 @@ struct QuotaArgs {
     command: Option<QuotaCommand>,
     #[arg(long, global = true, help = "조회 결과를 JSON으로 출력")]
     json: bool,
+    #[arg(long, global = true, help = "Orca CLI 연동 조회 끄기")]
+    no_orca: bool,
     #[arg(long, global = true, help = "캐시를 건너뛰고 사용량 다시 조회")]
     refresh: bool,
 }
@@ -203,7 +205,9 @@ enum QuotaCommand {
 impl QuotaArgs {
     fn run(self) -> io::Result<()> {
         match self.command.unwrap_or(QuotaCommand::Status) {
-            QuotaCommand::Status => quota::run_quota_status(self.json, self.refresh),
+            QuotaCommand::Status => {
+                quota::run_quota_status_with_options(self.json, self.refresh, !self.no_orca)
+            }
             QuotaCommand::Set {
                 pool,
                 remaining_percent,

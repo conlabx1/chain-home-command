@@ -179,6 +179,8 @@ const embedded = byId('chain-home-snapshot');
 const project = byId('project');
 const search = byId('search');
 const theme = matchMedia('(prefers-color-scheme: dark)');
+const poolLabel = name => name === 'anthropic-mythos' ? 'Fable/Mythos' : name;
+let pendingForce = false;
 let data, paused = false, loading = false, filter = '전체', choice = '';
 try { choice = localStorage.getItem('chain-home-theme') || ''; } catch {}
 function applyTheme() {
@@ -262,7 +264,7 @@ function drawPool(parent, pool) {
     : value > 40 ? 'good' : value > 20 ? 'warn' : 'bad';
   const card = add(parent, 'article', 'pool ' + tone);
   const head = add(card, 'div', 'split');
-  add(head, 'h3', '', pool.pool);
+  add(head, 'h3', '', poolLabel(pool.pool));
   if (pool.inCooldown) badge(head, '대기 중', 'bad');
   if (known) {
     if (pace.status === 'surplus') badge(head, '잉여 · 적극 사용', 'blue');
@@ -363,7 +365,7 @@ function runCard(parent, run) {
   add(top, 'time').dataset.start = run.startedAt;
   const info = add(card, 'div', 'row');
   badge(info, run.branch, 'mono');
-  add(info, 'span', 'mono', [run.model, run.providerPool].filter(Boolean).join(' · '));
+  add(info, 'span', 'mono', [run.model, poolLabel(run.providerPool)].filter(Boolean).join(' · '));
   add(card, 'code', '', run.workdir);
   const ids = add(card, 'div', 'split meta mono');
   add(ids, 'span', '', run.runId);
@@ -529,9 +531,16 @@ function display(snapshot) {
   statusLabel();
 }
 async function load(force = false) {
-  if (loading || embedded || (!force && (paused || document.hidden))) return;
+  if (embedded || (!force && (paused || document.hidden))) return;
+  if (loading) {
+    if (force) {
+      pendingForce = true;
+      byId('refresh').disabled = true;
+    }
+    return;
+  }
   loading = true;
-  byId('refresh').disabled = true;
+  if (force) byId('refresh').disabled = true;
   try {
     const response = await fetch('/api/snapshot' + (force ? '?refresh=1' : ''), {cache:'no-store'});
     if (!response.ok) throw Error(String(response.status));
@@ -543,7 +552,12 @@ async function load(force = false) {
     byId('status').className = 'badge bad';
   } finally {
     loading = false;
-    byId('refresh').disabled = false;
+    if (pendingForce) {
+      pendingForce = false;
+      void load(true);
+    } else if (force) {
+      byId('refresh').disabled = false;
+    }
   }
 }
 project.onchange = workspace;

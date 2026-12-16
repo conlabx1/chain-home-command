@@ -292,6 +292,7 @@ pub(crate) fn inspect_engine_pools(
     dir: &Path,
     rows: &mut [EngineRow],
     refresh: bool,
+    probe_orca: bool,
 ) -> io::Result<BTreeMap<String, quota::PoolStatus>> {
     let entries = rows
         .iter()
@@ -303,7 +304,7 @@ pub(crate) fn inspect_engine_pools(
             (row.name.clone(), engine)
         })
         .collect();
-    let pools = quota::inspect_pools(state_dir, dir, &entries, refresh)?;
+    let pools = quota::inspect_pools_with_orca(state_dir, dir, &entries, refresh, probe_orca)?;
     for row in rows {
         if let Some(pool) = pools.get(&row.provider_pool) {
             row.remaining_percent = pool.remaining_percent;
@@ -316,7 +317,7 @@ pub(crate) fn inspect_engine_pools(
 pub fn engines(json: bool) -> io::Result<()> {
     let dir = env::current_dir()?;
     let mut rows = engine_list(&dir)?;
-    let _ = inspect_engine_pools(&state_dir_path(), &dir, &mut rows, false);
+    let _ = inspect_engine_pools(&state_dir_path(), &dir, &mut rows, false, true);
     if json {
         return print_json(&rows);
     }
@@ -328,7 +329,7 @@ pub fn engines(json: bool) -> io::Result<()> {
             r.available,
             r.model,
             r.tier,
-            r.provider_pool,
+            quota::display_pool(&r.provider_pool),
             quota::percent(r.remaining_percent),
             r.in_cooldown,
             r.aliases.join(", "),
