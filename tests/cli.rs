@@ -1053,6 +1053,39 @@ command={actor:?}
     }
 
     #[test]
+    fn nested_worker_run_is_refused_without_deadlock() {
+        let f = Sandbox::new();
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_chain-home"),
+            f.0.join("nested-chain-home"),
+        )
+        .unwrap();
+        let actor = tool(
+            &f,
+            "actor",
+            r#"
+if ../nested-chain-home run --engine actor --mode write --workdir . --prompt nested; then
+    echo "nested run unexpectedly succeeded" >&2
+    exit 1
+fi
+echo "outer worker completed"
+"#,
+        );
+        config(
+            &f,
+            format!("[engines.actor]\ncommand={actor:?}\ntimeout_sec=5"),
+        );
+
+        let out = run(&f, "actor", "write");
+        assert!(stdout(&out, 0).contains("outer worker completed"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("nested chain-home run is refused"));
+        let events = records(&f);
+        let mut runs = events.iter().filter(|event| event["event"] == "worker_run");
+        assert_eq!(runs.next().unwrap()["exitCode"], 0);
+        assert!(runs.next().is_none());
+    }
+
+    #[test]
     fn parent_credentials_are_filtered_and_worker_output_is_redacted() {
         let f = Sandbox::new();
         let key = tool(

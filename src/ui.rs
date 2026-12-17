@@ -65,6 +65,7 @@ pub struct UiArgs {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 struct DashboardSummary {
     total_events: usize,
@@ -81,6 +82,7 @@ struct DashboardSummary {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Default))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DashboardSnapshot {
     version: &'static str,

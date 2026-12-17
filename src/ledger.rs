@@ -80,6 +80,13 @@ pub fn remove_active_run(dir: &Path, run_id: &str) -> io::Result<()> {
     remove_if_present(&record_path(&dir.join("active-runs"), run_id)?)
 }
 
+pub fn is_active_run_alive(dir: &Path, run_id: &str) -> bool {
+    let Ok(data) = record_path(&dir.join("active-runs"), run_id).and_then(fs::read) else {
+        return false;
+    };
+    serde_json::from_slice::<ActiveRunRecord>(&data).is_ok_and(|record| process_alive(record.pid))
+}
+
 pub fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

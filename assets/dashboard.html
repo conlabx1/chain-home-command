@@ -66,6 +66,7 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 .marker { position:absolute; top:-2px; bottom:-2px; width:2px; background:var(--ink); opacity:.7; border-radius:1px; transform:translateX(-1px); pointer-events:none }
 .unknown .gauge { background:repeating-linear-gradient(120deg,var(--surface-2) 0 5px,var(--border) 5px 7px) }
 .pool .meta { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between }
+.pool .meta .active-win { color:var(--ink); font-weight:600 }
 .load { border-top:1px solid var(--border); padding-top:10px }
 .strip { margin-top:10px; font-size:13px }
 .strip summary { padding:11px 16px; font-weight:600 }
@@ -89,6 +90,9 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 #filters { gap:4px }
 #filters button { border-radius:18px; min-height:30px; padding:4px 12px; color:var(--muted); border-color:transparent }
 #filters [aria-pressed=true] { color:var(--accent); background:var(--surface-2); border-color:var(--border) }
+.seg { display:inline-flex; align-items:center; background:var(--surface-2); border:1px solid var(--border); border-radius:18px; padding:2px; gap:2px }
+.seg button { border-radius:15px; min-height:28px; padding:3px 10px; font-size:12px; color:var(--muted); border-color:transparent; background:transparent }
+.seg [aria-pressed=true] { color:var(--accent); background:var(--surface); border-color:var(--border) }
 #search { width:min(320px,100%) }
 .line { display:grid; grid-template-columns:1.1fr 2.3fr 1.1fr 1fr 2fr .65fr .7fr; gap:12px; align-items:center; padding:11px 18px; font-size:13px }
 .line > * { min-width:0 }
@@ -121,6 +125,7 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
   .line > :nth-child(2),.line > :nth-child(5) { grid-column:1/-1 }
   .line > :nth-child(2) { grid-row:1 }
   #filters button { padding:4px 8px }
+  .seg button { padding:3px 8px; font-size:11px }
   #project { max-width:100%; width:100% }
 }
 </style>
@@ -148,7 +153,14 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
       <div class="row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 13h1M12 5v1"/></svg><h2>4대 풀 잔여 한도</h2><small>Quota Headroom</small>
         <span id="paceAdvice"></span>
       </div>
-      <small id="updated"></small>
+      <div class="row">
+        <div id="quotaWindow" class="seg" role="group" aria-label="한도 표시 기준">
+          <button type="button" data-window="auto" aria-pressed="true">자동</button>
+          <button type="button" data-window="5h" aria-pressed="false">5시간</button>
+          <button type="button" data-window="weekly" aria-pressed="false">주간</button>
+        </div>
+        <small id="updated"></small>
+      </div>
     </div>
     <div id="pools"></div>
     <details class="strip"><summary>엔진·티어 현황 <small id="ready"></small></summary><div id="engines"></div></details>
@@ -181,8 +193,41 @@ const search = byId('search');
 const theme = matchMedia('(prefers-color-scheme: dark)');
 const poolLabel = name => name === 'anthropic-mythos' ? 'Fable/Mythos' : name;
 let pendingForce = false;
-let data, paused = false, loading = false, filter = '전체', choice = '';
-try { choice = localStorage.getItem('chain-home-theme') || ''; } catch {}
+let data, paused = false, loading = false, filter = '전체';
+function readStore(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (err) {
+    console.debug('localStorage unavailable:', err);
+    return null;
+  }
+}
+function writeStore(key, val) {
+  try {
+    localStorage.setItem(key, val);
+  } catch (err) {
+    console.debug('localStorage unavailable:', err);
+  }
+}
+let choice = readStore('chain-home-theme') || '';
+const quotaWindowKey = 'chain-home-quota-window';
+const storedWindow = readStore(quotaWindowKey);
+let quotaWindow = ['auto', '5h', 'weekly'].includes(storedWindow) ? storedWindow : 'auto';
+const quotaButtons = document.querySelectorAll('#quotaWindow button[data-window]');
+function syncQuotaWindow() {
+  for (const button of quotaButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.window === quotaWindow));
+  }
+}
+syncQuotaWindow();
+for (const button of quotaButtons) {
+  button.onclick = () => {
+    quotaWindow = button.dataset.window;
+    writeStore(quotaWindowKey, quotaWindow);
+    syncQuotaWindow();
+    if (data) { quotas(); tick(); }
+  };
+}
 function applyTheme() {
   const dark = choice ? choice === 'dark' : theme.matches;
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -191,7 +236,7 @@ function applyTheme() {
 theme.addEventListener('change', applyTheme);
 byId('theme').onclick = () => {
   choice = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  try { localStorage.setItem('chain-home-theme', choice); } catch {}
+  writeStore('chain-home-theme', choice);
   applyTheme();
 };
 applyTheme();
@@ -255,12 +300,18 @@ function tick() {
     el.textContent = countdown(Number(el.dataset.reset));
   }
 }
+const quotaWindows = {
+  '5h': { label: '5시간', remaining: 'fiveHourRemaining', resetsAt: 'fiveHourResetsAt', seconds: 18000 },
+  weekly: { label: '주간', remaining: 'weeklyRemaining', resetsAt: 'weeklyResetsAt', seconds: 604800 }
+};
 function drawPool(parent, pool) {
   const pace = pool.pace || { status: 'unknown', routingAdjustment: 0 };
   const known = !pool.inCooldown && pace.status && pace.status !== 'unknown';
   const period = pace.window === '5h' ? '5시간' : '주간';
-  const value = pool.remainingPercent;
-  const tone = pool.inCooldown ? 'bad' : value == null ? 'unknown'
+  const window = quotaWindows[quotaWindow];
+  const value = window ? pool[window.remaining] : pool.remainingPercent;
+  const reset = window ? pool[window.resetsAt] : pool.cooldownUntil || pool.resetsAt;
+  const tone = !window && pool.inCooldown ? 'bad' : value == null ? 'unknown'
     : value > 40 ? 'good' : value > 20 ? 'warn' : 'bad';
   const card = add(parent, 'article', 'pool ' + tone);
   const head = add(card, 'div', 'split');
@@ -273,17 +324,25 @@ function drawPool(parent, pool) {
   }
   const amount = add(card, 'div', 'row');
   add(amount, 'span', 'amount', percent(value));
-  if (value != null) add(amount, 'small', '', '잔여');
+  if (value != null || window) add(amount, 'small', '', window ? window.label + ' 잔여' : '잔여');
   const gauge = paint(card, value, tone);
-  if (known && pace.remainingTimePercent != null) {
+  const remainingTime = window && reset ? reset - current() : 0;
+  const markerValue = window
+    ? (value != null && remainingTime > 0 ? remainingTime / window.seconds * 100 : null)
+    : (known ? pace.remainingTimePercent : null);
+  if (markerValue != null) {
+    const pct = Math.max(0, Math.min(100, markerValue));
     const marker = add(gauge, 'span', 'marker');
-    marker.style.left = Math.max(0, Math.min(100, pace.remainingTimePercent)) + '%';
-    marker.title = '세로선은 ' + period + ' 기준 남은 시간 비율(' + percent(pace.remainingTimePercent) + '), 막대는 풀 잔여 한도입니다.';
+    marker.style.left = pct + '%';
+    marker.title = '세로선은 ' + (window ? window.label : period) + ' 기준 남은 시간 비율('
+      + percent(window ? pct : markerValue) + '), 막대는 '
+      + (window ? window.label : '풀') + ' 잔여 한도입니다.';
     gauge.title = marker.title;
   }
   const windows = add(card, 'div', 'meta');
-  add(windows, 'span', '', '5시간 ' + percent(pool.fiveHourRemaining));
-  add(windows, 'span', '', '주간 ' + percent(pool.weeklyRemaining));
+  for (const [key, spec] of Object.entries(quotaWindows)) {
+    add(windows, 'span', quotaWindow === key ? 'active-win' : '', spec.label + ' ' + percent(pool[spec.remaining]));
+  }
   if (known && pace.burnRate != null) {
     const summary = add(card, 'div', 'meta');
     const slack = Math.round(pace.slackPercent);
@@ -291,14 +350,13 @@ function drawPool(parent, pool) {
     add(summary, 'span', '', `페이스 ${pace.burnRate.toFixed(2)}x (${period})`);
     add(summary, 'span', '', `여유 ${sign}${slack}%p` + (pace.weeklyProtected ? ' · 주간 보호' : ''));
   }
-  const reset = pool.cooldownUntil || pool.resetsAt;
   const timer = add(card, 'small');
   if (reset) {
-    timer.textContent = pool.inCooldown ? '대기 종료 ' : '초기화 ';
+    timer.textContent = window ? window.label + ' 초기화 ' : pool.inCooldown ? '대기 종료 ' : '초기화 ';
     add(timer, 'span').dataset.reset = reset;
     timer.title = timestamp(reset);
-  } else timer.textContent = countdown(reset);
-  if (pool.fiveHourResetsAt && pool.weeklyResetsAt && pool.fiveHourResetsAt !== pool.weeklyResetsAt) {
+  } else timer.textContent = (window ? window.label + ' ' : '') + countdown(reset);
+  if (!window && pool.fiveHourResetsAt && pool.weeklyResetsAt && pool.fiveHourResetsAt !== pool.weeklyResetsAt) {
     timer.title = '5시간 ' + timestamp(pool.fiveHourResetsAt) + ' · 주간 ' + timestamp(pool.weeklyResetsAt);
   }
   badge(add(card, 'div', 'load'), '5시간 ' + pool.runs5h + '회 · 7일 ' + pool.runs7d + '회');

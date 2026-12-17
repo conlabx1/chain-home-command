@@ -653,6 +653,14 @@ fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result<fs::File> 
 }
 
 pub fn run(args: RunArgs) -> io::Result<i32> {
+    if let Some(parent_id) = env::var("CHAIN_HOME_RUN_ID")
+        .ok()
+        .filter(|id| !id.is_empty() && crate::ledger::is_active_run_alive(&state_dir_path(), id))
+    {
+        return Err(io::Error::other(format!(
+            "nested chain-home run is refused inside active worker {parent_id}; edit files directly instead of spawning another worker"
+        )));
+    }
     if args.tier.is_some() && args.engine.as_deref().is_some_and(|e| e != "auto") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

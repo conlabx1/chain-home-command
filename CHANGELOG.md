@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.3.3] - 2026-12-17
+
+### Added
+
+1. `4대 풀 잔여 한도` 상단에 `자동 / 5시간 / 주간` 전환 스위치를 추가해 각 풀의 주간·5시간 잔여율, 게이지, 남은 시간 마커, 초기화 카운트다운을 즉시 전환하고 선택을 `localStorage`에 유지합니다.
+
+### Fixed
+
+1. `CHAIN_HOME_RUN_ID`가 활성 실행 중인 최말단 워커 내부에서 `chain-home run`을 중첩 실행하려 할 때 저장소 락 획득 전 즉시 거부해 재귀 워커 데드락을 방지합니다.
+2. 대시보드 `localStorage` 예외 처리의 빈 `catch` 블록을 정리했습니다.
+
+### English
+
+1. Added an `Auto / 5h / Weekly` quota window toggle (`#quotaWindow`) to the Quota Headroom header to switch displayed remaining percentages, gauges, reset countdowns, and time-remaining markers across pools with `localStorage` persistence.
+2. Refused nested `chain-home run` invocations inside an active worker (`CHAIN_HOME_RUN_ID`) before repository lock acquisition to prevent recursive worker deadlocks, and cleaned up empty `catch` blocks in `assets/dashboard.html`.
+
 ## [2.3.2] - 2026-12-17
 
 ### Fixed

@@ -8,6 +8,20 @@ use serde_json::{json, Value};
 use server::{route, validate_loopback_host, Route};
 
 #[test]
+fn dashboard_includes_quota_window_switch_controls() {
+    let html = render_snapshot_html(&DashboardSnapshot::default()).unwrap();
+    for control in [
+        r#"id="quotaWindow""#,
+        r#"data-window="auto""#,
+        r#"data-window="5h""#,
+        r#"data-window="weekly""#,
+        "chain-home-quota-window",
+    ] {
+        assert!(html.contains(control), "missing {control}");
+    }
+}
+
+#[test]
 fn snapshot_prunes_completed_ids_outside_the_visible_window_and_escapes_data() {
     let dir = TempDir::new();
     for id in ["finished", "live"] {
