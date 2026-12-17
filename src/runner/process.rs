@@ -562,27 +562,47 @@ mod tests {
 
     #[test]
     fn agy_switches_to_stream_json_only_above_the_threshold() {
-        for (mode, flag) in [("readonly", "plan"), ("write", "accept-edits")] {
+        const RO_SETTINGS: &str =
+            r#"{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}"#;
+        let cases: &[(&str, &[&str])] = &[
+            ("readonly", &["--mode", "plan", "--settings", RO_SETTINGS]),
+            (
+                "write",
+                &["--mode", "accept-edits", "--dangerously-skip-permissions"],
+            ),
+        ];
+        for &(mode, prefix) in cases {
             for len in [5, AGY_STREAM_JSON_THRESHOLD] {
                 let prompt = "p".repeat(len);
                 let prepared = prepare("agy", mode, &prompt);
-                assert_eq!(prepared.argv, ["--mode", flag, "--print", prompt.as_str()]);
+                let mut expected: Vec<&str> = prefix.to_vec();
+                expected.extend(["--print", prompt.as_str()]);
+                assert_eq!(prepared.argv, expected);
+                if mode == "readonly" {
+                    assert!(!prepared
+                        .argv
+                        .iter()
+                        .any(|arg| arg == "--dangerously-skip-permissions"));
+                }
                 assert!(prepared.stdin.is_none() && !prepared.stream_json);
             }
             let prompt = format!("\"line\"\n{}", "p".repeat(AGY_STREAM_JSON_THRESHOLD));
             let prompt = &prompt[..AGY_STREAM_JSON_THRESHOLD + 1];
             let prepared = prepare("agy", mode, prompt);
-            assert_eq!(
-                prepared.argv,
-                [
-                    "--mode",
-                    flag,
-                    "--input-format",
-                    "stream-json",
-                    "--output-format",
-                    "stream-json"
-                ]
-            );
+            let mut expected: Vec<&str> = prefix.to_vec();
+            expected.extend([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ]);
+            assert_eq!(prepared.argv, expected);
+            if mode == "readonly" {
+                assert!(!prepared
+                    .argv
+                    .iter()
+                    .any(|arg| arg == "--dangerously-skip-permissions"));
+            }
             assert!(prepared.stream_json);
             let input = String::from_utf8(prepared.stdin.unwrap()).unwrap();
             assert!(input.ends_with('\n') && input.trim_end().lines().count() == 1);

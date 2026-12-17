@@ -301,6 +301,14 @@ fn plugin_layout(dir: &Path) -> bool {
 }
 
 fn installed_root(exe: &Path) -> Option<PathBuf> {
+    installed_root_exact(exe).or_else(|| {
+        fs::canonicalize(exe)
+            .ok()
+            .and_then(|real| installed_root_exact(&real))
+    })
+}
+
+fn installed_root_exact(exe: &Path) -> Option<PathBuf> {
     let bin = exe.parent()?;
     if bin.file_name()? != "bin" {
         return None;
@@ -1052,6 +1060,45 @@ args = ["read","more"]
             load_from(&tmp.0, &tmp.0, None).unwrap().protected_paths,
             [global]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_root_resolves_symlinked_executable() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new();
+        let plugin = tmp.0.join("plugin");
+        let other = tmp.0.join("other");
+        let local = tmp.0.join("local/bin");
+        for dir in [plugin.join("bin"), other.join("bin"), local.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(plugin.join("hooks.json"), "{}").unwrap();
+        fs::write(plugin.join("bin/chain-home-guard"), "").unwrap();
+        fs::write(other.join("bin/tool"), "").unwrap();
+        symlink(
+            plugin.join("bin/chain-home-guard"),
+            local.join("chain-home"),
+        )
+        .unwrap();
+        symlink(
+            plugin.join("bin/chain-home-guard"),
+            tmp.0.join("chain-home"),
+        )
+        .unwrap();
+        symlink(other.join("bin/tool"), local.join("tool")).unwrap();
+        symlink(tmp.0.join("missing/bin/tool"), local.join("dangling")).unwrap();
+        let canonical_plugin = fs::canonicalize(&plugin).unwrap();
+        assert_eq!(
+            installed_root(&local.join("chain-home")),
+            Some(canonical_plugin.clone())
+        );
+        assert_eq!(
+            installed_root(&tmp.0.join("chain-home")),
+            Some(canonical_plugin)
+        );
+        assert!(installed_root(&local.join("tool")).is_none());
+        assert!(installed_root(&local.join("dangling")).is_none());
     }
 
     #[test]

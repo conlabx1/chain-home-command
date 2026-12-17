@@ -86,8 +86,21 @@ fn cli(name: &str) -> EngineConfig {
         ),
         "agy" => (
             &[],
-            &["--mode", "plan", "--print", "{prompt}"],
-            &["--mode", "accept-edits", "--print", "{prompt}"],
+            &[
+                "--mode",
+                "plan",
+                "--settings",
+                r#"{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}"#,
+                "--print",
+                "{prompt}",
+            ],
+            &[
+                "--mode",
+                "accept-edits",
+                "--dangerously-skip-permissions",
+                "--print",
+                "{prompt}",
+            ],
         ),
         _ => (
             &[],

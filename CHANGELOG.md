@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.2] - 2026-12-17
+
+### Fixed
+
+1. `installed_root`가 `fs::canonicalize`로 심볼릭 링크 실행 경로를 해석합니다. `~/.local/bin/chain-home`으로 실행한 `ui`, `status`, `quota`도 플러그인 `bin/chain-home` 및 훅 실행과 같은 플러그인 `state/` 장부·쿼터 디렉터리를 공유합니다.
+2. 내장 `agy` 엔진의 헤드리스 인자를 보완했습니다. readonly(`--mode plan`)는 읽기 전용 도구만 허용하는 `--settings` 규칙을 전달해 파일 쓰기를 차단한 채 `read_file` 자동 거부를 막고, write(`--mode accept-edits`)는 `--dangerously-skip-permissions`를 전달해 헤드리스 수정을 정상 실행합니다.
+
+### English
+
+1. `installed_root` now resolves symlinked executables with `fs::canonicalize` so `~/.local/bin/chain-home` (`ui`, `status`, `quota`) shares the plugin `state/` directory with plugin `bin/chain-home` and hook invocations.
+2. Updated built-in `agy` headless arguments: `readonly` (`--mode plan`) passes a read-only `--settings` allow-list so `read_file` succeeds while writes remain auto-denied, and `write` (`--mode accept-edits`) passes `--dangerously-skip-permissions`.
+
 ## [2.3.1] - 2026-12-16
 
 ### Changed
