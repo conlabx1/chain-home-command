@@ -81,10 +81,16 @@ pub fn remove_active_run(dir: &Path, run_id: &str) -> io::Result<()> {
 }
 
 pub fn is_active_run_alive(dir: &Path, run_id: &str) -> bool {
+    is_active_run_alive_for_caller(dir, run_id, std::process::id())
+}
+
+fn is_active_run_alive_for_caller(dir: &Path, run_id: &str, caller_pid: u32) -> bool {
     let Ok(data) = record_path(&dir.join("active-runs"), run_id).and_then(fs::read) else {
         return false;
     };
-    serde_json::from_slice::<ActiveRunRecord>(&data).is_ok_and(|record| process_alive(record.pid))
+    serde_json::from_slice::<ActiveRunRecord>(&data).is_ok_and(|record| {
+        record.run_id == run_id && record.pid != caller_pid && process_alive(record.pid)
+    })
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -619,6 +625,84 @@ mod tests {
         remove_active_run(&dir.0, "a").unwrap();
         assert_eq!(read().len(), 2);
         assert!(remove_active_run(&dir.0, "../a").is_err());
+    }
+
+    #[test]
+    fn is_active_run_alive_validates_record_identity_and_pid() {
+        let dir = TempDir::new();
+        let live_pid = std::process::id();
+        let other_caller = if live_pid == u32::MAX {
+            1
+        } else {
+            live_pid + 1
+        };
+        let put = |id: &str, pid: u32| {
+            let record = ActiveRunRecord {
+                run_id: id.into(),
+                pid,
+                started_at: 1,
+                ..Default::default()
+            };
+            write_active_run(&dir.0, &record).unwrap();
+        };
+        put("live", live_pid);
+        assert!(is_active_run_alive_for_caller(&dir.0, "live", other_caller));
+        assert!(!is_active_run_alive(&dir.0, "live"));
+        put("dead", 999_999_999);
+        assert!(!is_active_run_alive_for_caller(
+            &dir.0,
+            "dead",
+            other_caller
+        ));
+        assert!(!is_active_run_alive(&dir.0, "dead"));
+        put("zero", 0);
+        assert!(!is_active_run_alive_for_caller(
+            &dir.0,
+            "zero",
+            other_caller
+        ));
+        let mismatch = ActiveRunRecord {
+            run_id: "other".into(),
+            pid: live_pid,
+            started_at: 1,
+            ..Default::default()
+        };
+        let active = dir.0.join("active-runs");
+        fs::write(
+            active.join("mismatch.json"),
+            serde_json::to_vec(&mismatch).unwrap(),
+        )
+        .unwrap();
+        assert!(!is_active_run_alive_for_caller(
+            &dir.0,
+            "mismatch",
+            other_caller
+        ));
+        fs::write(active.join("corrupt.json"), "{").unwrap();
+        assert!(!is_active_run_alive_for_caller(
+            &dir.0,
+            "corrupt",
+            other_caller
+        ));
+        assert!(!is_active_run_alive(&dir.0, "corrupt"));
+        assert!(!is_active_run_alive_for_caller(
+            &dir.0,
+            "missing",
+            other_caller
+        ));
+        assert!(!is_active_run_alive_for_caller(
+            &dir.0,
+            "../live",
+            other_caller
+        ));
+        #[cfg(unix)]
+        {
+            let parent_pid = std::os::unix::process::parent_id();
+            if parent_pid > 1 && parent_pid != live_pid {
+                put("parent", parent_pid);
+                assert!(is_active_run_alive(&dir.0, "parent"));
+            }
+        }
     }
 
     #[test]

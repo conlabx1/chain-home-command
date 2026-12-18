@@ -1,4 +1,4 @@
-# Chain Home Command 2.3.3
+# Chain Home Command 2.3.4
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.3.3 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.3.3`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.3.4 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.3.4`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 

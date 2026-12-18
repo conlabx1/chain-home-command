@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.3.4] - 2026-12-18
+
+### Fixed
+
+1. `is_active_run_alive` 가 `process_alive(record.pid)` 외에 `record.run_id == run_id` 와 `record.pid != caller_pid` 도 함께 확인하도록 고쳐, 남아 있는 오래된 `CHAIN_HOME_RUN_ID` 때문에 정상 워커 실행이 중첩 실행으로 거부되는 문제를 막았습니다. 활성 기록이 없거나 PID 가 죽은 경우를 단위 시험과 CLI 통합 회귀 시험으로 확인합니다.
+
+### English
+
+- `is_active_run_alive` now checks `record.run_id == run_id` and `record.pid != caller_pid` in addition to `process_alive(record.pid)`, so a stale `CHAIN_HOME_RUN_ID` no longer causes a normal worker run to be refused as nested. Unit and CLI integration regression tests cover missing and dead-PID records.
+
 ## [2.3.3] - 2026-12-17
 
 ### Added

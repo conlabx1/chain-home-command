@@ -1086,6 +1086,61 @@ echo "outer worker completed"
     }
 
     #[test]
+    fn stale_parent_run_id_allows_normal_worker_run() {
+        let f = Sandbox::new();
+        let actor = tool(&f, "actor", "echo \"worker completed\"");
+        config(
+            &f,
+            format!("[engines.actor]\ncommand={actor:?}\ntimeout_sec=5"),
+        );
+        let args = |prompt| {
+            [
+                "run",
+                "--engine",
+                "actor",
+                "--mode",
+                "write",
+                "--workdir",
+                ".",
+                "--prompt",
+                prompt,
+            ]
+        };
+        let missing = f
+            .command()
+            .env("CHAIN_HOME_RUN_ID", "ORCH-missing-parent")
+            .args(args("missing-parent"))
+            .output()
+            .unwrap();
+        assert!(stdout(&missing, 0).contains("worker completed"));
+        assert!(
+            !String::from_utf8_lossy(&missing.stderr).contains("nested chain-home run is refused")
+        );
+        let active = f.0.join("state/active-runs");
+        fs::create_dir_all(&active).unwrap();
+        fs::write(
+            active.join("ORCH-dead-parent.json"),
+            r#"{"runId":"ORCH-dead-parent","pid":999999999,"startedAt":1}"#,
+        )
+        .unwrap();
+        let dead = f
+            .command()
+            .env("CHAIN_HOME_RUN_ID", "ORCH-dead-parent")
+            .args(args("dead-parent"))
+            .output()
+            .unwrap();
+        assert!(stdout(&dead, 0).contains("worker completed"));
+        assert!(!String::from_utf8_lossy(&dead.stderr).contains("nested chain-home run is refused"));
+        let events = records(&f);
+        let runs: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "worker_run")
+            .collect();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|event| event["exitCode"] == 0));
+    }
+
+    #[test]
     fn parent_credentials_are_filtered_and_worker_output_is_redacted() {
         let f = Sandbox::new();
         let key = tool(
