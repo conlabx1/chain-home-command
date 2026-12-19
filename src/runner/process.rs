@@ -66,16 +66,24 @@ pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
 
 pub(super) fn kill_tree(pid: u32) {
     #[cfg(unix)]
-    let _ = Command::new("/bin/kill")
+    let result = Command::new("/bin/kill")
         .args(["-KILL", &format!("-{pid}")])
         .stderr(Stdio::null())
         .status();
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
+    let result = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    #[cfg(any(unix, windows))]
+    match result {
+        Ok(status) if !status.success() => {
+            eprintln!("chain-home: worker group termination returned {status}")
+        }
+        Err(e) => eprintln!("chain-home: could not terminate worker group: {e}"),
+        Ok(_) => (),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,6 +135,45 @@ pub(super) struct Output {
     pub stdout: String,
     pub stderr: String,
     pub rate_limit_events: Vec<ClaudeRateLimitEvent>,
+    pub observed_models: Vec<String>,
+}
+
+fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
+    if pattern.is_empty() {
+        return Ok(false);
+    }
+    let regex = Regex::new(pattern).map_err(|_| io::Error::other("invalid fallback pattern"))?;
+    Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
+}
+
+const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
+
+impl Output {
+    pub(super) fn limit_hit(&self, engine: &EngineConfig, routed: bool) -> io::Result<bool> {
+        let pattern = if self.code == 0 {
+            &engine.fallback_on_exit0_pattern
+        } else if routed && engine.limit_pattern.is_empty() {
+            RATE_LIMIT_PATTERN
+        } else {
+            &engine.limit_pattern
+        };
+        Ok(matches_output(pattern, self)?
+            || self
+                .rate_limit_events
+                .iter()
+                .any(ClaudeRateLimitEvent::rejected))
+    }
+
+    pub(super) fn reset_time(&self, time: i64) -> Option<i64> {
+        let events = &self.rate_limit_events;
+        let future_reset = |e: &ClaudeRateLimitEvent| e.resets_at.filter(|t| *t > time);
+        events
+            .iter()
+            .filter(|e| e.rejected())
+            .filter_map(future_reset)
+            .max()
+            .or_else(|| events.iter().filter_map(future_reset).min())
+    }
 }
 
 fn allowed_keys<'a>(cmd: &Path, engine: &'a EngineConfig) -> Vec<&'a str> {
@@ -149,6 +196,54 @@ fn allowed_keys<'a>(cmd: &Path, engine: &'a EngineConfig) -> Vec<&'a str> {
 }
 
 const AGY_STREAM_JSON_THRESHOLD: usize = 8192;
+
+pub(super) fn cli(name: &str) -> EngineConfig {
+    let (common, ro, rw): (&[&str], &[&str], &[&str]) = match name {
+        "codex" => (
+            &["exec", "--skip-git-repo-check"],
+            &["--sandbox", "read-only"],
+            &["--sandbox", "workspace-write"],
+        ),
+        "claude" => (
+            &["-p"],
+            &["--permission-mode", "plan", "--tools", "Read,Grep,Glob"],
+            &["--permission-mode", "acceptEdits"],
+        ),
+        "agy" => (
+            &[],
+            &[
+                "--mode",
+                "plan",
+                "--settings",
+                r#"{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}"#,
+                "--print",
+                "{prompt}",
+            ],
+            &[
+                "--mode",
+                "accept-edits",
+                "--dangerously-skip-permissions",
+                "--print",
+                "{prompt}",
+            ],
+        ),
+        _ => (
+            &[],
+            &["--approval-mode", "plan", "--prompt", ""],
+            &["--approval-mode", "auto_edit", "--prompt", ""],
+        ),
+    };
+    let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
+    EngineConfig {
+        kind: "cli".into(),
+        leaf_token: Some(name == "claude"),
+        command: name.into(),
+        args: strings(common),
+        args_readonly: strings(ro),
+        args_write: strings(rw),
+        ..Default::default()
+    }
+}
 
 pub(super) struct Invocation<'a> {
     pub engine: &'a str,
@@ -255,10 +350,46 @@ fn extract_stream_json_response(stdout: &str) -> Option<String> {
         .next_back()
 }
 
-fn extract_claude_stream_json(stdout: &str) -> (Option<String>, Vec<ClaudeRateLimitEvent>) {
+#[derive(Default)]
+struct ClaudeStreamOutput {
+    response: Option<String>,
+    rate_limit_events: Vec<ClaudeRateLimitEvent>,
+    observed_models: Vec<String>,
+}
+
+fn real_model(model: &str) -> Option<&str> {
+    let model = model.trim();
+    (!model.is_empty() && !model.starts_with('<')).then_some(model)
+}
+
+pub(crate) fn models_match(requested: &str, actual: &str) -> bool {
+    let requested = requested.trim().to_ascii_lowercase();
+    let Some(actual) = real_model(actual) else {
+        return true;
+    };
+    let actual = actual.to_ascii_lowercase();
+    requested.is_empty()
+        || actual == requested
+        || actual.strip_prefix(&requested).is_some_and(|rest| {
+            rest.len() == 9
+                && rest.starts_with(['-', '@'])
+                && rest.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        })
+}
+
+pub(crate) fn detect_model_mismatch(requested: &str, observed: &[String]) -> Option<String> {
+    observed
+        .iter()
+        .find(|actual| !models_match(requested, actual))
+        .cloned()
+}
+
+fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
     let mut result = None;
     let mut blocks = Vec::new();
     let mut events = Vec::new();
+    let mut observed_models = Vec::new();
+    let mut usage_model = None;
     for frame in stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -269,6 +400,11 @@ fn extract_claude_stream_json(stdout: &str) -> (Option<String>, Vec<ClaudeRateLi
             }
             Some("assistant") => {
                 events.extend(claude_error_limits(&frame));
+                if let Some(model) = frame["message"]["model"].as_str().and_then(real_model) {
+                    if !observed_models.iter().any(|seen| seen == model) {
+                        observed_models.push(model.to_owned());
+                    }
+                }
                 if let Some(content) = frame["message"]["content"].as_array() {
                     blocks.extend(
                         content
@@ -278,14 +414,27 @@ fn extract_claude_stream_json(stdout: &str) -> (Option<String>, Vec<ClaudeRateLi
                     );
                 }
             }
-            Some("result") => result = frame["result"].as_str().map(str::to_owned),
+            Some("result") => {
+                result = frame["result"].as_str().map(str::to_owned);
+                if observed_models.is_empty() && usage_model.is_none() {
+                    usage_model = frame["modelUsage"].as_object().and_then(|usage| {
+                        let mut models = usage.keys().filter_map(|key| real_model(key));
+                        let only = models.next()?;
+                        models.next().is_none().then(|| only.to_owned())
+                    });
+                }
+            }
             _ => (),
         }
     }
-    (
-        result.or_else(|| (!blocks.is_empty()).then(|| blocks.join("\n"))),
-        events,
-    )
+    if observed_models.is_empty() {
+        observed_models.extend(usage_model);
+    }
+    ClaudeStreamOutput {
+        response: result.or_else(|| (!blocks.is_empty()).then(|| blocks.join("\n"))),
+        rate_limit_events: events,
+        observed_models,
+    }
 }
 
 pub(crate) fn process_group(command: &mut Command) {
@@ -375,9 +524,10 @@ impl Invocation<'_> {
             s
         };
         let mut stdout = String::from_utf8_lossy(&out).into_owned();
-        let claude_stream = cmd
-            .file_stem()
-            .is_some_and(|s| s.eq_ignore_ascii_case("claude"))
+        let claude_stream = (self.engine.eq_ignore_ascii_case("claude")
+            || cmd
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("claude")))
             && (prepared
                 .argv
                 .windows(2)
@@ -386,21 +536,25 @@ impl Invocation<'_> {
                     .argv
                     .iter()
                     .any(|arg| arg == "--output-format=stream-json"));
-        let (response, rate_limit_events) = if claude_stream {
+        let stream = if claude_stream {
             extract_claude_stream_json(&stdout)
         } else if prepared.stream_json {
-            (extract_stream_json_response(&stdout), vec![])
+            ClaudeStreamOutput {
+                response: extract_stream_json_response(&stdout),
+                ..Default::default()
+            }
         } else {
-            (None, vec![])
+            ClaudeStreamOutput::default()
         };
-        if let Some(text) = response {
+        if let Some(text) = stream.response {
             stdout = text;
             if !stdout.is_empty() && !stdout.ends_with('\n') {
                 stdout.push('\n');
             }
         }
         Ok(Output {
-            rate_limit_events,
+            rate_limit_events: stream.rate_limit_events,
+            observed_models: stream.observed_models.into_iter().map(redact).collect(),
             code: status,
             stdout: redact(stdout),
             stderr: redact(String::from_utf8_lossy(&err).into_owned()),
@@ -421,8 +575,11 @@ pub(crate) fn collect_output(
     }
     let started = Instant::now();
     let expired = || timeout.is_some_and(|limit| started.elapsed() >= limit);
-    let output = reader(child.stdout.take().unwrap());
-    let errors = reader(child.stderr.take().unwrap());
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(io::Error::other("missing worker output pipe"));
+    };
+    let output = reader(stdout);
+    let errors = reader(stderr);
     let input = child
         .stdin
         .take()
@@ -454,7 +611,9 @@ pub(crate) fn collect_output(
         }
         if expired() {
             kill_tree(child.id());
-            let _ = child.kill();
+            if let Err(e) = child.kill() {
+                eprintln!("chain-home: could not terminate worker: {e}");
+            }
             timed_out = true;
             break child.wait()?;
         }
@@ -473,14 +632,19 @@ pub(crate) fn collect_output(
     } else {
         exit.code().unwrap_or(130)
     };
+    fn join_pipe<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
+        handle
+            .join()
+            .map_err(|_| io::Error::other("worker pipe thread panicked"))?
+    }
     if let Some(input) = input {
-        if let Err(e) = input.join().unwrap() {
+        if let Err(e) = join_pipe(input) {
             if e.kind() != io::ErrorKind::BrokenPipe {
                 return Err(e);
             }
         }
     }
-    Ok((code, output.join().unwrap()?, errors.join().unwrap()?))
+    Ok((code, join_pipe(output)?, join_pipe(errors)?))
 }
 
 #[cfg(test)]
@@ -547,7 +711,7 @@ mod tests {
             prompt_file: None,
             model: "",
         };
-        prepare_cli(&invocation, &super::super::cli(engine), "run", None).unwrap()
+        prepare_cli(&invocation, &cli(engine), "run", None).unwrap()
     }
 
     #[test]
@@ -653,18 +817,82 @@ mod tests {
         let frames = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","utilization":0.5,"resetsAt":500}}
 {"type":"assistant","message":{"content":[{"type":"text","text":"first"},{"type":"thinking","text":"internal"}]}}
 {"type":"assistant","message":{"content":[{"type":"text","text":"second"}]},"apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":400}}}"#;
-        let (text, events) = extract_claude_stream_json(frames);
-        assert_eq!(text.as_deref(), Some("first\nsecond"));
+        let stream = extract_claude_stream_json(frames);
+        assert_eq!(stream.response.as_deref(), Some("first\nsecond"));
+        let events = stream.rate_limit_events;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].rate_limit_type, "seven_day");
         assert_eq!(events[0].utilization, Some(0.5));
         assert_eq!(events[1].status, "rejected");
         assert_eq!(events[1].resets_at, Some(400));
         let result = r#"{"type":"result","result":"final"}"#;
-        let (text, all) = extract_claude_stream_json(&format!("{frames}\n{result}"));
-        assert_eq!(text.as_deref(), Some("final"));
-        assert_eq!(all, events);
-        assert_eq!(extract_claude_stream_json("plain text"), (None, vec![]));
+        let stream = extract_claude_stream_json(&format!("{frames}\n{result}"));
+        assert_eq!(stream.response.as_deref(), Some("final"));
+        assert_eq!(stream.rate_limit_events, events);
+        let plain = extract_claude_stream_json("plain text");
+        assert!(plain.response.is_none() && plain.rate_limit_events.is_empty());
+    }
+
+    #[test]
+    fn model_comparison_accepts_only_exact_names_and_date_snapshots() {
+        let opus = "claude-opus-6-0";
+        for actual in [
+            opus,
+            " CLAUDE-OPUS-6-0 ",
+            "claude-opus-6-0-20260601",
+            "claude-opus-6-0@20260601",
+            " <synthetic>",
+            " ",
+        ] {
+            assert!(models_match(opus, actual), "{actual}");
+        }
+        assert!(models_match(" ", opus));
+        for actual in [
+            "claude-opus-5-5",
+            "claude-opus-6-0-mini",
+            "claude-opus-6-0-2026060",
+            "claude-opus-6-0-202606011",
+            "claude-opus-6-0@2026060x",
+        ] {
+            assert!(!models_match(opus, actual), "{actual}");
+        }
+        assert!(!models_match("claude-sonnet-5-5", "claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn assistant_models_preserve_an_earlier_downgrade() {
+        let stream = extract_claude_stream_json(
+            r#"{"type":"assistant","message":{"model":" claude-opus-5-5 "}}
+{"type":"assistant","message":{"model":"claude-opus-6-0"}}
+{"type":"assistant","message":{"model":"claude-opus-5-5"}}
+{"type":"result","modelUsage":{"claude-opus-6-0":{}}}"#,
+        );
+        assert_eq!(
+            stream.observed_models,
+            ["claude-opus-5-5", "claude-opus-6-0"]
+        );
+        assert_eq!(
+            detect_model_mismatch("claude-opus-6-0", &stream.observed_models).as_deref(),
+            Some("claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn usage_requires_one_real_model_and_no_assistant_model() {
+        let stream = extract_claude_stream_json(
+            r#"{"type":"assistant","message":{"model":"<synthetic>"}}
+{"type":"result","modelUsage":{"only":{}}}"#,
+        );
+        assert_eq!(stream.observed_models, ["only"]);
+        let usage = r#"{"type":"result","modelUsage":{"requested":{},"helper":{}}}"#;
+        assert!(extract_claude_stream_json(usage).observed_models.is_empty());
+        let assistant = r#"{"type":"assistant","message":{"model":"requested"}}"#;
+        let stream = extract_claude_stream_json(&format!("{assistant}\n{usage}"));
+        assert_eq!(stream.observed_models, ["requested"]);
+        assert_eq!(
+            detect_model_mismatch("requested", &stream.observed_models),
+            None
+        );
     }
 
     #[test]

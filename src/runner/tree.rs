@@ -19,7 +19,50 @@ fn paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes.split(|&b| b == 0).filter(|s| !s.is_empty())
 }
 
+fn numstat(root: &Path, base: &str) -> io::Result<BTreeMap<PathBuf, (usize, usize)>> {
+    let data = git(
+        root,
+        &["diff", "--numstat", "-z", "--no-renames", base, "--"],
+    )?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid git numstat record");
+    let count = |bytes: &[u8]| {
+        if bytes == b"-" {
+            Ok(0)
+        } else {
+            std::str::from_utf8(bytes)
+                .map_err(|_| invalid())?
+                .parse::<usize>()
+                .map_err(|_| invalid())
+        }
+    };
+    let mut stats = BTreeMap::new();
+    for record in paths(&data) {
+        let mut fields = record.splitn(3, |&b| b == b'\t');
+        let added = count(fields.next().ok_or_else(invalid)?)?;
+        let deleted = count(fields.next().ok_or_else(invalid)?)?;
+        let path = os_path(
+            fields
+                .next()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(invalid)?,
+        )?;
+        stats.insert(path, (added, deleted));
+    }
+    Ok(stats)
+}
+
+#[derive(Default)]
+pub(super) struct DeletionReport {
+    pub deleted_files: Vec<PathBuf>,
+    pub gutted_files: Vec<PathBuf>,
+    pub deleted_lines: usize,
+    pub added_lines: usize,
+}
+
 pub(super) struct Tree {
+    pub has_head: bool,
+    deleted_tracked: BTreeSet<PathBuf>,
+    numstat: BTreeMap<PathBuf, (usize, usize)>,
     pub hash: String,
     pub base: String,
     pub branch: String,
@@ -28,8 +71,9 @@ pub(super) struct Tree {
 
 impl Tree {
     pub fn read(root: &Path) -> io::Result<Self> {
-        let head = git(root, &["rev-parse", "--verify", "HEAD"])
-            .or_else(|_| git(root, &["hash-object", "-t", "tree", "--stdin"]))?;
+        let head = git(root, &["rev-parse", "--verify", "HEAD"]);
+        let has_head = head.is_ok();
+        let head = head.or_else(|_| git(root, &["hash-object", "-t", "tree", "--stdin"]))?;
         let base = String::from_utf8_lossy(&head).trim().to_owned();
         let status = git(
             root,
@@ -53,11 +97,16 @@ impl Tree {
         }
         let mut hash = Sha256::new();
         let mut dirty = BTreeMap::new();
+        let mut deleted_tracked = BTreeSet::new();
         for line in paths(&status) {
             let bytes = line
                 .get(3..)
                 .ok_or_else(|| io::Error::other("invalid git status record"))?;
             let path = os_path(bytes)?;
+            // AD was added to the index but never existed in HEAD.
+            if line[0] == b'D' || (line[1] == b'D' && line[0] != b'A') {
+                deleted_tracked.insert(path.clone());
+            }
             let mut item = Sha256::new();
             item.update(line);
             if let Some(record) = index.get(bytes) {
@@ -102,11 +151,104 @@ impl Tree {
         let branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .or_else(|_| git(root, &["symbolic-ref", "--short", "HEAD"]))?;
         Ok(Self {
+            has_head,
+            deleted_tracked,
+            numstat: if has_head {
+                numstat(root, "HEAD")?
+            } else {
+                BTreeMap::new()
+            },
             hash: format!("{:x}", hash.finalize()),
             base,
             dirty,
             branch: String::from_utf8_lossy(&branch).trim().into(),
         })
+    }
+
+    pub(super) fn was_dirty(&self, path: &Path) -> bool {
+        self.dirty.contains_key(path)
+    }
+
+    pub(super) fn deletion_report(&self, root: &Path, before: &Tree) -> io::Result<DeletionReport> {
+        let mut report = DeletionReport::default();
+        if !before.has_head {
+            return Ok(report);
+        }
+        let mut newly_deleted: BTreeSet<_> = self
+            .deleted_tracked
+            .difference(&before.deleted_tracked)
+            .cloned()
+            .collect();
+        let same_base = self.base == before.base;
+        let rebased;
+        let current_numstat = if same_base {
+            &self.numstat
+        } else {
+            let deleted = git(
+                root,
+                &[
+                    "diff",
+                    "--diff-filter=D",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    &before.base,
+                    &self.base,
+                    "--",
+                ],
+            )?;
+            for file in paths(&deleted) {
+                let path = os_path(file)?;
+                if !before.deleted_tracked.contains(&path) {
+                    newly_deleted.insert(path);
+                }
+            }
+            rebased = numstat(root, &before.base)?;
+            &rebased
+        };
+        for (path, &(after_add, after_del)) in current_numstat {
+            if same_base && self.dirty.get(path) == before.dirty.get(path) {
+                continue;
+            }
+            let (before_add, before_del) = before.numstat.get(path).copied().unwrap_or((0, 0));
+            let delta_add = after_add.saturating_sub(before_add);
+            let delta_del = after_del.saturating_sub(before_del);
+            report.added_lines = report.added_lines.saturating_add(delta_add);
+            report.deleted_lines = report.deleted_lines.saturating_add(delta_del);
+            if !newly_deleted.contains(path)
+                && delta_del > 0
+                && delta_del > delta_add.saturating_mul(3)
+            {
+                report.gutted_files.push(path.clone());
+            }
+        }
+        report.deleted_files = newly_deleted.into_iter().collect();
+        Ok(report)
+    }
+
+    pub(super) fn restore_clean_files(
+        root: &Path,
+        base: &str,
+        paths: &[PathBuf],
+    ) -> io::Result<()> {
+        for chunk in paths.chunks(100) {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .arg("--literal-pathspecs")
+                .arg("checkout")
+                .arg(base)
+                .arg("--")
+                .args(chunk)
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "could not restore tracked files: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn changed_files(&self, root: &Path, before: &Tree) -> io::Result<Vec<String>> {

@@ -1,5 +1,5 @@
 {
   "name": "chain-home-command",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "description": "Single-binary multi-model orchestration guard, worker runner, static diff audit, and conditional auto-merge gate."
 }

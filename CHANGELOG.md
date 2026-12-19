@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.3.5] - 2026-12-20
+
+### Added
+
+1. 반복 지정 가능한 `--exclude-pool`과 전역, 등록 프로젝트, 저장소 설정의 `excluded_pools`를 합쳐 자동 선택, 직접 지정, 폴백에서 해당 풀을 제외합니다. 저장소 설정으로 기존 제외 항목을 해제할 수 없습니다.
+2. Claude `stream-json`에서 요청 모델과 다른 응답 모델을 감지하면 `[ORCH-MODEL-DOWNGRADE]`를 표시합니다. 등급을 지정한 실행에서는 읽기 전용이거나 Git 변경이 감지되지 않을 때 다른 풀로 재시도합니다. 재시도 전의 강등도 장부와 상태 요약에 집계합니다.
+3. `[deletion_guard]`가 과도한 삭제를 감지하면 실행 전 변경이 없던 Git 추적 파일 중 보호 경로 밖의 파일을 자동 복구합니다. 등급 지정 실행에서 원상 복구가 확인되고 대체 후보가 있으면 Anthropic 계열 외의 풀로 자동 전환합니다(`[ORCH-DELETION-REROUTE]`). 그 외에는 `EXCESSIVE_DELETION`으로 중단합니다. `--allow-deletions`는 삭제 목적, 대상, 영향과 복구 방법을 쉽게 설명하고 오너 승인을 받은 해당 실행에만 지정합니다.
+
+### English
+
+1. Repeat `--exclude-pool` to exclude pools from routing, explicit selection and fallback. Exclusions from global, registered project and repository settings are cumulative.
+2. Claude `stream-json` model mismatches trigger `[ORCH-MODEL-DOWNGRADE]`. Tiered runs can retry on another pool in read-only mode or when no Git changes are detected. The ledger and status summary retain the downgrade after a successful retry.
+3. When `[deletion_guard]` detects excessive deletions, it automatically restores tracked files that were clean before the run and outside protected paths. After a verified rollback, tiered runs automatically retry on an available non-Anthropic pool (`[ORCH-DELETION-REROUTE]`). Otherwise, the run stops with `EXCESSIVE_DELETION`. Use `--allow-deletions` only for a single run after explaining the purpose, target files and rollback plan plainly and getting owner approval.
+
 ## [2.3.4] - 2026-12-18
 
 ### Fixed

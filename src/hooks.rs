@@ -277,9 +277,10 @@ fn sync_workers(s: &mut SessionState, events: &[LedgerEvent], time: i64, cfg: &C
         s.last_worker_workdir = w.workdir.clone();
         let c = classify_path(&w.workdir, None, cfg, false);
         let requires_audit = match w.change_verdict.as_str() {
-            "UNEXPECTED_CHANGES_IN_READONLY" | "CHANGES_DETECTED" | "PROTECTED_PATH_VIOLATION" => {
-                true
-            }
+            "UNEXPECTED_CHANGES_IN_READONLY"
+            | "CHANGES_DETECTED"
+            | "PROTECTED_PATH_VIOLATION"
+            | "EXCESSIVE_DELETION" => true,
             "NO_CHANGES_DETECTED" | "NOT_GIT_REPO" => false,
             _ => w.mode == "write",
         };
@@ -969,17 +970,13 @@ mod tests {
     }
 
     #[test]
-    fn protected_path_violation_requires_an_audit_even_for_readonly_workers() {
-        let f = Fixture::new();
-        f.worker(
-            "ORCH-run",
-            "session",
-            "readonly",
-            "PROTECTED_PATH_VIOLATION",
-            0,
-        );
-        assert_eq!(f.stop("ORCH-run")["decision"], "continue");
-        assert!(f.state().needs_audit);
+    fn guarded_changes_require_an_audit_even_for_readonly_workers() {
+        for verdict in ["PROTECTED_PATH_VIOLATION", "EXCESSIVE_DELETION"] {
+            let f = Fixture::new();
+            f.worker("ORCH-run", "session", "readonly", verdict, 0);
+            assert_eq!(f.stop("ORCH-run")["decision"], "continue");
+            assert!(f.state().needs_audit);
+        }
     }
 
     #[test]

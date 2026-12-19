@@ -143,7 +143,9 @@ pub fn read_active_runs(
             continue;
         };
         if completed_ids.contains(&record.run_id) || !process_alive(record.pid) {
-            let _ = fs::remove_file(&path);
+            if let Err(e) = remove_if_present(&path) {
+                eprintln!("chain-home: could not remove stale worker record: {e}");
+            }
         } else {
             runs.push(record);
         }
@@ -156,6 +158,10 @@ pub fn read_active_runs(
     Ok(runs)
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WorkerRunSummary {
@@ -163,6 +169,14 @@ pub struct WorkerRunSummary {
     pub conversation_id: String,
     pub mode: String,
     pub engine: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub requested_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub actual_model: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub model_downgraded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deletion_guarded: bool,
     pub workdir: String,
     #[serde(alias = "verdict", alias = "workerChangeVerdict")]
     pub change_verdict: String,
@@ -338,7 +352,9 @@ pub fn atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         fs::rename(&temp, path)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(temp);
+        if let Err(e) = remove_if_present(&temp) {
+            eprintln!("chain-home: could not remove temporary record: {e}");
+        }
     }
     result
 }

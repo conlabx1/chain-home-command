@@ -524,11 +524,13 @@ function items() {
 
 const changed = e => ['CHANGES_DETECTED','UNEXPECTED_CHANGES_IN_READONLY','PROTECTED_PATH_VIOLATION'].includes(e.changeVerdict);
 const failed = e => Boolean(e.exitCode) || /blocked|error|failed/i.test(e.event)
-  || ['INTERRUPTED','PROTECTED_PATH_VIOLATION','UNEXPECTED_CHANGES_IN_READONLY'].includes(e.changeVerdict);
+  || e.event === 'worker_deletion_guard'
+  || ['INTERRUPTED','EXCESSIVE_DELETION','PROTECTED_PATH_VIOLATION','UNEXPECTED_CHANGES_IN_READONLY'].includes(e.changeVerdict);
 const filters = {'전체': () => true, '변경': changed, '검토': e => e.mode === 'readonly', '오류·중단': failed};
 const verdicts = {
   CHANGES_DETECTED:'변경', NO_CHANGES_DETECTED:'무변경', INTERRUPTED:'중단',
   UNEXPECTED_CHANGES_IN_READONLY:'검토 중 변경', PROTECTED_PATH_VIOLATION:'보호 경로 변경',
+  EXCESSIVE_DELETION:'과도한 삭제 차단', worker_deletion_guard:'삭제 차단', worker_model_downgrade:'모델 강등',
   NOT_GIT_REPO:'저장소 외부', worker_start:'시작'
 };
 for (const label of Object.keys(filters)) {
@@ -541,8 +543,10 @@ function ledger() {
   byId('stats').textContent = [
     '전체 완료 ' + s.completedWorkers + '건', '실제 변경 ' + s.changedWorkers + '건',
     '무변경 ' + s.unchangedWorkers + '건', '교차검증 ' + s.readonlyWorkers + '건',
-    '차단 ' + s.hookBlocks + '건', '총 소요시간 ' + duration(s.durationSec)
-  ].join(' · ');
+    '차단 ' + s.hookBlocks + '건', '총 소요시간 ' + duration(s.durationSec),
+    s.modelDowngrades > 0 && '모델 강등 ' + s.modelDowngrades + '건',
+    s.deletionGuards > 0 && '삭제 차단 ' + s.deletionGuards + '건'
+  ].filter(Boolean).join(' · ');
   for (const button of byId('filters').children) {
     button.setAttribute('aria-pressed', String(filter === button.textContent));
   }

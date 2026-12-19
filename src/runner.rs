@@ -1,9 +1,10 @@
+mod guard;
 pub(crate) mod process;
 mod tree;
 
 use crate::{
-    classifier::{combined_protected_paths, protected},
-    config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
+    classifier::combined_protected_paths,
+    config::{load_config, load_engine_config, state_dir_path, EngineConfig},
     http_api,
     ledger::{
         append_event, now, remove_active_run, revoke_leaf_token, write_active_run, ActiveRunRecord,
@@ -16,13 +17,12 @@ use crate::{
 };
 use chrono::Utc;
 use clap::Args;
+use guard::{is_protected_path, resolve_excluded_pools, AttemptOutcome, AttemptPolicy};
 pub(crate) use process::{
     claude_error_limits, collect_output, executable, process_group, ClaudeRateLimitEvent,
 };
 use process::{Invocation, Output};
-use regex::Regex;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -45,6 +45,12 @@ pub struct RunArgs {
         help = "잔여 한도와 최근 사용량으로 등급 내 엔진 자동 선택"
     )]
     tier: Option<String>,
+    #[arg(
+        long = "exclude-pool",
+        value_name = "POOL",
+        help = "라우팅 및 실행에서 제외할 프로바이더 풀 (반복 지정 가능)"
+    )]
+    exclude_pool: Vec<String>,
     #[arg(long, help = "워커 모드: readonly(검토) 또는 write(수정)")]
     mode: Option<String>,
     #[arg(long, help = "워커를 실행할 작업 디렉터리")]
@@ -59,6 +65,11 @@ pub struct RunArgs {
     prompt: Option<String>,
     #[arg(long, help = "HTTP 쓰기 워커가 반환한 패치를 검사한 뒤 적용")]
     apply_patch: bool,
+    #[arg(
+        long,
+        help = "오너 승인을 받은 대량 삭제에서만 과도한 파일 삭제 가드 해제"
+    )]
+    allow_deletions: bool,
     #[arg(long, help = "실행 장부에 연결할 대화 ID")]
     conversation_id: Option<String>,
     #[arg(long, help = "워커에서 사용할 모델 이름")]
@@ -72,69 +83,33 @@ pub struct RunArgs {
     positional: Vec<String>,
 }
 
-fn cli(name: &str) -> EngineConfig {
-    let (common, ro, rw): (&[&str], &[&str], &[&str]) = match name {
-        "codex" => (
-            &["exec", "--skip-git-repo-check"],
-            &["--sandbox", "read-only"],
-            &["--sandbox", "workspace-write"],
-        ),
-        "claude" => (
-            &["-p"],
-            &["--permission-mode", "plan", "--tools", "Read,Grep,Glob"],
-            &["--permission-mode", "acceptEdits"],
-        ),
-        "agy" => (
-            &[],
-            &[
-                "--mode",
-                "plan",
-                "--settings",
-                r#"{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}"#,
-                "--print",
-                "{prompt}",
-            ],
-            &[
-                "--mode",
-                "accept-edits",
-                "--dangerously-skip-permissions",
-                "--print",
-                "{prompt}",
-            ],
-        ),
-        _ => (
-            &[],
-            &["--approval-mode", "plan", "--prompt", ""],
-            &["--approval-mode", "auto_edit", "--prompt", ""],
-        ),
-    };
-    let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
-    EngineConfig {
-        kind: "cli".into(),
-        leaf_token: Some(name == "claude"),
-        command: name.into(),
-        args: strings(common),
-        args_readonly: strings(ro),
-        args_write: strings(rw),
-        ..Default::default()
-    }
-}
-
 struct Engines {
     entries: BTreeMap<String, EngineConfig>,
     aliases: BTreeMap<String, String>,
 }
+
+fn unavailable(message: &str, excluded: &BTreeSet<String>) -> io::Error {
+    if excluded.is_empty() {
+        io::Error::other(message.to_owned())
+    } else {
+        io::Error::other(format!(
+            "{message} (excluded pools: {})",
+            excluded.iter().cloned().collect::<Vec<_>>().join(", ")
+        ))
+    }
+}
+
 impl Engines {
     fn new(cfg: &BTreeMap<String, EngineConfig>) -> io::Result<Self> {
         let mut entries: BTreeMap<String, _> = CLIS
             .into_iter()
-            .map(|name| (name.into(), cli(name)))
-            .chain(
-                http_api::BUILTINS
-                    .into_iter()
-                    .map(|name| (name.into(), http_api::builtin(name).unwrap())),
-            )
+            .map(|name| (name.into(), process::cli(name)))
             .collect();
+        for name in http_api::BUILTINS {
+            let builtin = http_api::builtin(name)
+                .ok_or_else(|| io::Error::other("unknown built-in HTTP engine"))?;
+            entries.insert(name.into(), builtin);
+        }
         for (name, cfg) in cfg {
             let mut custom = cfg.clone();
             if let Some(builtin) = entries.get(name) {
@@ -205,7 +180,13 @@ impl Engines {
             executable(&engine.command, dir).is_some()
         }
     }
-    fn auto(&self, mode: &str, dir: &Path, untiered_only: bool) -> io::Result<&str> {
+    fn auto(
+        &self,
+        mode: &str,
+        dir: &Path,
+        untiered_only: bool,
+        excluded: &BTreeSet<String>,
+    ) -> io::Result<&str> {
         for (kind, defaults) in [
             ("cli", CLIS.as_slice()),
             ("http", http_api::BUILTINS.as_slice()),
@@ -223,13 +204,14 @@ impl Engines {
                 if e.kind == kind
                     && e.tier != "security"
                     && (!untiered_only || e.tier.is_empty())
+                    && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
                     && Self::ready(e, dir)
                 {
                     return Ok(name);
                 }
             }
         }
-        Err(io::Error::other("no available worker engine"))
+        Err(unavailable("no available worker engine", excluded))
     }
     fn route(
         &self,
@@ -237,13 +219,14 @@ impl Engines {
         mode: &str,
         dir: &Path,
         patch: bool,
+        excluded: &BTreeSet<String>,
     ) -> io::Result<Vec<TierCandidate>> {
         let pools = quota::inspect_pools(&state_dir_path(), dir, &self.entries, false)?;
         if !self.entries.values().any(|e| e.tier == tier) {
             if tier == "security" {
                 return Err(io::Error::other("no security tier engine configured"));
             }
-            let name = self.auto(mode, dir, true)?;
+            let name = self.auto(mode, dir, true, excluded)?;
             let mut candidate = TierCandidate::from_engine(name, &self.entries[name], &pools);
             candidate.pace_adjustment = 0.0;
             return Ok(vec![candidate]);
@@ -251,14 +234,21 @@ impl Engines {
         let ready: Vec<_> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.tier == tier && e.supports_mode(mode, patch) && Self::ready(e, dir))
+            .filter(|(name, e)| {
+                e.tier == tier
+                    && e.supports_mode(mode, patch)
+                    && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
+                    && Self::ready(e, dir)
+            })
             .map(|(n, e)| (n.as_str(), e))
             .collect();
-        let ranked = quota::select_tier_candidates(tier, mode, patch, &ready, &pools)?;
+        let ranked = quota::select_tier_candidates(tier, mode, patch, &ready, &pools)
+            .map_err(|err| unavailable(&err.to_string(), excluded))?;
         if ranked.is_empty() {
-            return Err(io::Error::other(format!(
-                "no ready {tier} tier engine for {mode} mode"
-            )));
+            return Err(unavailable(
+                &format!("no ready {tier} tier engine for {mode} mode"),
+                excluded,
+            ));
         }
         Ok(ranked)
     }
@@ -330,7 +320,9 @@ pub(crate) fn inspect_engine_pools(
 pub fn engines(json: bool) -> io::Result<()> {
     let dir = env::current_dir()?;
     let mut rows = engine_list(&dir)?;
-    let _ = inspect_engine_pools(&state_dir_path(), &dir, &mut rows, false, true);
+    if let Err(e) = inspect_engine_pools(&state_dir_path(), &dir, &mut rows, false, true) {
+        eprintln!("chain-home: {e}");
+    }
     if json {
         return print_json(&rows);
     }
@@ -365,14 +357,18 @@ impl Active {
     fn track_child(&mut self, pid: Option<u32>) {
         self.pid = pid;
         self.active_record.child_pid = pid;
-        let _ = write_active_run(&self.dir, &self.active_record);
+        if let Err(e) = write_active_run(&self.dir, &self.active_record) {
+            eprintln!("chain-home: {e}");
+        }
     }
 
     fn cleanup(&mut self) -> io::Result<()> {
         if let Some(pid) = self.pid.take() {
             process::kill_tree(pid);
         }
-        let _ = remove_active_run(&self.dir, &self.worker.run_id);
+        if let Err(e) = remove_active_run(&self.dir, &self.worker.run_id) {
+            eprintln!("chain-home: {e}");
+        }
         if let Some(p) = self.temp.take() {
             fs::remove_file(p)?;
         }
@@ -398,6 +394,34 @@ impl Active {
         self.pending = false;
         Ok(())
     }
+
+    fn observe_models(&mut self, model: &str, observed: &[String]) -> Option<String> {
+        let mismatch = process::detect_model_mismatch(model, observed);
+        self.worker.requested_model = model.into();
+        self.worker.actual_model = mismatch
+            .as_ref()
+            .or(observed.last())
+            .cloned()
+            .unwrap_or_default();
+        self.worker.model_downgraded = mismatch.is_some();
+        mismatch
+    }
+
+    fn record_deletion_guard(&mut self) -> io::Result<()> {
+        self.worker.timestamp = now();
+        self.worker.deletion_guarded = true;
+        self.event("worker_deletion_guard")?;
+        self.worker.deletion_guarded = false;
+        Ok(())
+    }
+
+    fn record_downgrade(&mut self) -> io::Result<()> {
+        self.worker.timestamp = now();
+        self.event("worker_model_downgrade")?;
+        self.worker.model_downgraded = false;
+        self.worker.actual_model.clear();
+        Ok(())
+    }
 }
 
 struct Run(Arc<Mutex<Active>>);
@@ -411,6 +435,10 @@ impl Run {
     fn update_active(&self, engine: &str, model: &str, pool: &str, child_pid: Option<u32>) {
         let mut state = self.lock();
         state.worker.engine = engine.into();
+        state.worker.requested_model.clear();
+        state.worker.actual_model.clear();
+        state.worker.model_downgraded = false;
+        state.worker.deletion_guarded = false;
         state.active_record.engine = engine.into();
         state.active_record.model = model.into();
         state.active_record.provider_pool = pool.into();
@@ -495,34 +523,11 @@ impl Drop for Run {
     fn drop(&mut self) {
         let mut state = self.lock();
         if state.pending {
-            let _ = state.finish("INTERRUPTED", 2);
+            if let Err(e) = state.finish("INTERRUPTED", 2) {
+                eprintln!("chain-home: {e}");
+            }
         }
     }
-}
-
-fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
-    if pattern.is_empty() {
-        return Ok(false);
-    }
-    let regex = Regex::new(pattern).map_err(|_| io::Error::other("invalid fallback pattern"))?;
-    Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
-}
-
-const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
-
-fn limit_hit(engine: &EngineConfig, output: &Output, routed: bool) -> io::Result<bool> {
-    let pattern = if output.code == 0 {
-        &engine.fallback_on_exit0_pattern
-    } else if routed && engine.limit_pattern.is_empty() {
-        RATE_LIMIT_PATTERN
-    } else {
-        &engine.limit_pattern
-    };
-    Ok(matches_output(pattern, output)?
-        || output
-            .rate_limit_events
-            .iter()
-            .any(ClaudeRateLimitEvent::rejected))
 }
 
 fn selected_model<'a>(engine: &'a EngineConfig, requested: &'a str) -> &'a str {
@@ -537,10 +542,9 @@ fn attempts(
     registry: &Engines,
     tier_queue: &[TierCandidate],
     request: &Invocation<'_>,
-    patch: bool,
     run: &Run,
-    protected_paths: &[ProtectedPathConfig],
-) -> io::Result<i32> {
+    policy: AttemptPolicy<'_>,
+) -> io::Result<AttemptOutcome> {
     let state_dir = run.lock().dir.clone();
     let mut name = request.engine;
     let mut seen = BTreeSet::new();
@@ -558,8 +562,8 @@ fn attempts(
                 request.dir,
                 request.prompt,
                 model,
-                patch,
-                protected_paths,
+                policy.patch,
+                policy.protected_paths,
             ) {
                 Ok(text) => Output {
                     code: 0,
@@ -587,69 +591,67 @@ fn attempts(
             }
             .cli(&engine, run)?
         };
-        print!("{}", output.stdout);
-        eprint!("{}", output.stderr);
+        let mismatch = run.lock().observe_models(model, &output.observed_models);
         if !output.rate_limit_events.is_empty() {
             quota::record_claude_stream_events(&state_dir, &pool, &output.rate_limit_events)?;
         }
-        if !limit_hit(engine, &output, routed)? {
-            return Ok(output.code);
+        let limited = output.limit_hit(engine, routed)?;
+        if limited {
+            quota::record_limit_hit(
+                &state_dir,
+                &pool,
+                output.reset_time(now()),
+                "limit hit during worker run",
+            )?;
         }
-        let time = now();
-        let events = &output.rate_limit_events;
-        let future_reset = |e: &ClaudeRateLimitEvent| e.resets_at.filter(|t| *t > time);
-        let reset = events
-            .iter()
-            .filter(|e| e.rejected())
-            .filter_map(future_reset)
-            .max()
-            .or_else(|| events.iter().filter_map(future_reset).min());
-        quota::record_limit_hit(&state_dir, &pool, reset, "limit hit during worker run")?;
-        let mut next = None;
-        if !engine.fallback_engine.is_empty() {
-            let (target, e) = registry.resolve(&engine.fallback_engine)?;
-            if seen.contains(target) {
-                if !routed {
-                    return Err(io::Error::other("worker fallback cycle"));
+        if let Some(actual) = &mismatch {
+            eprintln!(
+                "[ORCH-MODEL-DOWNGRADE] engine={canonical} requested={model} actual={actual}"
+            );
+        }
+        if let Some(trip) = policy.inspect_deletion(&pool)? {
+            trip.warn(canonical, &pool);
+            if routed && trip.clean_rollback {
+                if let Some(next) = policy.alternate_pool_target(&pool, tier_queue, &seen) {
+                    if mismatch.is_some() {
+                        run.lock().record_downgrade()?;
+                    }
+                    run.lock().record_deletion_guard()?;
+                    eprintln!("[ORCH-DELETION-REROUTE] {canonical} -> {} (deleted_files={} deleted_lines={} restored={})",
+                        next.engine, trip.deleted_files.len(), trip.deleted_lines, trip.restored_files.len());
+                    name = &next.engine;
+                    continue;
                 }
-            } else if engine.tier != e.tier {
-                eprintln!(
-                    "[ORCH-FALLBACK-SKIP] {canonical} -> {target} (tier mismatch: {} != {})",
-                    engine.tier, e.tier
-                );
-            } else if !routed || tier_queue.iter().any(|c| c.engine == target) {
-                next = Some(target);
+            }
+            print!("{}", output.stdout);
+            eprint!("{}", output.stderr);
+            return Ok(AttemptOutcome::DeletionBlocked);
+        }
+        if let Some(actual) = &mismatch {
+            if routed && policy.safe_to_retry(request.mode)? {
+                if let Some(next) = policy.alternate_pool_target(&pool, tier_queue, &seen) {
+                    run.lock().record_downgrade()?;
+                    eprintln!("[ORCH-DOWNGRADE-REROUTE] {canonical} -> {} (requested={model} actual={actual})", next.engine);
+                    name = &next.engine;
+                    continue;
+                }
             }
         }
-        let Some(next) = next.or_else(|| {
-            tier_queue
-                .iter()
-                .find(|c| !seen.contains(&c.engine))
-                .map(|c| c.engine.as_str())
-        }) else {
-            return Ok(output.code);
+        print!("{}", output.stdout);
+        eprint!("{}", output.stderr);
+        if !limited {
+            return Ok(AttemptOutcome::Completed(output.code));
+        }
+        let Some(next) = policy.limit_fallback(registry, canonical, engine, tier_queue, &seen)?
+        else {
+            return Ok(AttemptOutcome::Completed(output.code));
         };
+        if mismatch.is_some() {
+            run.lock().record_downgrade()?;
+        }
         println!("[ORCH-FALLBACK] {canonical} -> {next}");
         name = next;
     }
-}
-
-fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result<fs::File> {
-    let locks = state.join("repo-locks");
-    fs::create_dir_all(&locks)?;
-    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(locks.join(format!("{hash:x}.lock")))?;
-    if readonly {
-        file.lock_shared()?;
-    } else {
-        file.lock()?;
-    }
-    Ok(file)
 }
 
 pub fn run(args: RunArgs) -> io::Result<i32> {
@@ -691,17 +693,15 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let root = find_git_root(&dir);
     let _repo_lock = root
         .as_deref()
-        .map(|root| lock_repo(&state_dir_path(), root, mode == "readonly"))
+        .map(|root| guard::lock_repo(&state_dir_path(), root, mode == "readonly"))
         .transpose()?;
     let cfg = load_config(root.as_deref())?;
+    let project = crate::classifier::classify_path(&dir.to_string_lossy(), None, &cfg, false)
+        .project
+        .and_then(|name| cfg.registered_projects.get(&name));
+    let excluded = resolve_excluded_pools(&cfg, project, &args.exclude_pool);
     let protected_paths = combined_protected_paths(&cfg)?;
-    let blocked = |path: &Path| {
-        protected(path, None, &protected_paths)
-            || protected(path, Some(&dir), &protected_paths)
-            || root
-                .as_deref()
-                .is_some_and(|root| root != dir && protected(path, Some(root), &protected_paths))
-    };
+    let blocked = |path: &Path| is_protected_path(path, &dir, root.as_deref(), &protected_paths);
     if blocked(&dir) {
         return Err(io::Error::other("worker directory is protected"));
     }
@@ -716,7 +716,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let tier_queue = args
         .tier
         .as_deref()
-        .map(|tier| registry.route(tier, &mode, &dir, args.apply_patch))
+        .map(|tier| registry.route(tier, &mode, &dir, args.apply_patch, &excluded))
         .transpose()?
         .unwrap_or_default();
     let name = if let (Some(tier), Some(first)) = (&args.tier, tier_queue.first()) {
@@ -734,11 +734,17 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         );
         &first.engine
     } else if name == "auto" {
-        registry.auto(&mode, &dir, false)?
+        registry.auto(&mode, &dir, false, &excluded)?
     } else {
         &name
     };
     let (name, engine) = registry.resolve(name)?;
+    let pool = engine.effective_pool(name);
+    if excluded.contains(&pool.trim().to_ascii_lowercase()) {
+        return Err(io::Error::other(format!(
+            "engine '{name}' uses excluded pool '{pool}'"
+        )));
+    }
     if !engine.supports_mode(&mode, args.apply_patch) {
         return Err(io::Error::other(
             "--apply-patch is required for HTTP write mode",
@@ -797,14 +803,27 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         prompt_file: prompt_file.as_deref(),
         model,
     };
-    let mut result = attempts(
+    let outcome = attempts(
         &registry,
         &tier_queue,
         &req,
-        args.apply_patch,
         &run,
-        &protected_paths,
+        AttemptPolicy {
+            patch: args.apply_patch,
+            allow_deletions: args.allow_deletions,
+            deletion_guard: &cfg.deletion_guard,
+            dir: &dir,
+            protected_paths: &protected_paths,
+            excluded: &excluded,
+            root: root.as_deref(),
+            before: before.as_ref(),
+        },
     );
+    let (mut result, deletion_blocked) = match outcome {
+        Ok(AttemptOutcome::Completed(code)) => (Ok(code), false),
+        Ok(AttemptOutcome::DeletionBlocked) => (Ok(2), true),
+        Err(e) => (Err(e), false),
+    };
     let after = root.as_deref().map(Tree::read).transpose()?;
     let mut verdict = match (&before, &after) {
         (Some(a), Some(b)) if a.hash == b.hash => "NO_CHANGES_DETECTED",
@@ -812,6 +831,10 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         (Some(_), Some(_)) => "CHANGES_DETECTED",
         _ => "NOT_GIT_REPO",
     };
+    if deletion_blocked {
+        verdict = "EXCESSIVE_DELETION";
+        run.lock().worker.deletion_guarded = true;
+    }
     if let (Some(dir), Some(tree), Some(prior)) = (root.as_ref(), after, before.as_ref()) {
         let files = tree.changed_files(dir, prior)?;
         for rel in &files {

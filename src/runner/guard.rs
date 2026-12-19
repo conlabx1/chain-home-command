@@ -1,0 +1,506 @@
+use super::{tree::Tree, Engines};
+use crate::{
+    classifier::protected,
+    config::{
+        ChainHomeConfig, DeletionGuardConfig, EngineConfig, ProtectedPathConfig, RegisteredProject,
+    },
+    paths::resolve_path,
+    quota::TierCandidate,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub(super) fn resolve_excluded_pools(
+    cfg: &ChainHomeConfig,
+    project: Option<&RegisteredProject>,
+    cli_pools: &[String],
+) -> BTreeSet<String> {
+    cfg.excluded_pools
+        .iter()
+        .chain(project.into_iter().flat_map(|p| &p.excluded_pools))
+        .chain(cli_pools)
+        .map(|pool| pool.trim().to_ascii_lowercase())
+        .filter(|pool| !pool.is_empty())
+        .collect()
+}
+
+pub(super) fn is_protected_path(
+    path: &Path,
+    dir: &Path,
+    root: Option<&Path>,
+    protected_paths: &[ProtectedPathConfig],
+) -> bool {
+    protected(path, None, protected_paths)
+        || protected(path, Some(dir), protected_paths)
+        || root.is_some_and(|root| root != dir && protected(path, Some(root), protected_paths))
+}
+
+pub(super) fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result<fs::File> {
+    let locks = state.join("repo-locks");
+    fs::create_dir_all(&locks)?;
+    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(format!("{hash:x}.lock")))?;
+    if readonly {
+        file.lock_shared()?;
+    } else {
+        file.lock()?;
+    }
+    Ok(file)
+}
+
+pub(super) enum AttemptOutcome {
+    Completed(i32),
+    DeletionBlocked,
+}
+
+pub(super) struct DeletionGuardTrip {
+    pub deleted_files: Vec<String>,
+    pub gutted_files: Vec<String>,
+    pub deleted_lines: usize,
+    pub added_lines: usize,
+    pub restored_files: Vec<String>,
+    pub unrestored_files: Vec<String>,
+    pub clean_rollback: bool,
+}
+
+impl DeletionGuardTrip {
+    pub(super) fn warn(&self, canonical: &str, pool: &str) {
+        debug_assert!(
+            !self.deleted_files.is_empty()
+                || self.deleted_lines > self.added_lines.saturating_mul(3)
+        );
+        let unrestored = if self.unrestored_files.is_empty() {
+            String::new()
+        } else {
+            format!(" unrestored={}", self.unrestored_files.len())
+        };
+        let files = self
+            .deleted_files
+            .iter()
+            .chain(&self.gutted_files)
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "[ORCH-DELETION-GUARD] engine={canonical} pool={pool} deleted_files={} deleted_lines={} restored={}{unrestored} files={files}",
+            self.deleted_files.len(), self.deleted_lines, self.restored_files.len()
+        );
+    }
+}
+
+fn names(paths: Vec<PathBuf>) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+pub(super) struct AttemptPolicy<'a> {
+    pub patch: bool,
+    pub allow_deletions: bool,
+    pub deletion_guard: &'a DeletionGuardConfig,
+    pub dir: &'a Path,
+    pub protected_paths: &'a [ProtectedPathConfig],
+    pub excluded: &'a BTreeSet<String>,
+    pub root: Option<&'a Path>,
+    pub before: Option<&'a Tree>,
+}
+
+impl AttemptPolicy<'_> {
+    pub(super) fn matches_deletion_pool(&self, pool: &str) -> bool {
+        let guard = self.deletion_guard;
+        guard.enabled
+            && !self.allow_deletions
+            && (guard.pools.is_empty()
+                || guard
+                    .pools
+                    .iter()
+                    .any(|p| p.trim().eq_ignore_ascii_case(pool.trim())))
+    }
+
+    pub(super) fn safe_to_retry(&self, mode: &str) -> io::Result<bool> {
+        match (mode, self.root, self.before) {
+            ("readonly", _, _) => Ok(true),
+            ("write", Some(root), Some(before)) => Ok(Tree::read(root)?.hash == before.hash),
+            _ => Ok(false),
+        }
+    }
+
+    pub(super) fn alternate_pool_target<'a>(
+        &self,
+        pool: &str,
+        queue: &'a [TierCandidate],
+        seen: &BTreeSet<String>,
+    ) -> Option<&'a TierCandidate> {
+        let related = |p: &str| p.starts_with("anthropic") || p == "agy-3p";
+        let current = pool.trim().to_ascii_lowercase();
+        queue.iter().find(|c| {
+            let other = c.pool.trim().to_ascii_lowercase();
+            !seen.contains(&c.engine)
+                && !self.excluded.contains(&other)
+                && other != current
+                && !(related(&current) && related(&other))
+        })
+    }
+
+    pub(super) fn limit_fallback<'a>(
+        &self,
+        registry: &'a Engines,
+        canonical: &str,
+        engine: &EngineConfig,
+        tier_queue: &'a [TierCandidate],
+        seen: &BTreeSet<String>,
+    ) -> io::Result<Option<&'a str>> {
+        let routed = !tier_queue.is_empty();
+        if !engine.fallback_engine.is_empty() {
+            let (target, e) = registry.resolve(&engine.fallback_engine)?;
+            let target_pool = e.effective_pool(target);
+            if self
+                .excluded
+                .contains(&target_pool.trim().to_ascii_lowercase())
+            {
+                eprintln!(
+                    "[ORCH-FALLBACK-SKIP] {canonical} -> {target} (excluded pool: {target_pool})"
+                );
+            } else if seen.contains(target) {
+                if !routed {
+                    return Err(io::Error::other("worker fallback cycle"));
+                }
+            } else if engine.tier != e.tier {
+                eprintln!(
+                    "[ORCH-FALLBACK-SKIP] {canonical} -> {target} (tier mismatch: {} != {})",
+                    engine.tier, e.tier
+                );
+            } else if !routed || tier_queue.iter().any(|c| c.engine == target) {
+                return Ok(Some(target));
+            }
+        }
+        Ok(tier_queue
+            .iter()
+            .find(|c| !seen.contains(&c.engine))
+            .map(|c| c.engine.as_str()))
+    }
+
+    pub(super) fn inspect_deletion(&self, pool: &str) -> io::Result<Option<DeletionGuardTrip>> {
+        if !self.matches_deletion_pool(pool) {
+            return Ok(None);
+        }
+        let (Some(root), Some(before)) = (self.root, self.before) else {
+            return Ok(None);
+        };
+        if !before.has_head {
+            return Ok(None);
+        }
+        let after = Tree::read(root)?;
+        if after.hash == before.hash {
+            return Ok(None);
+        }
+        let report = after.deletion_report(root, before)?;
+        let files_exceeded = report.deleted_files.len() > self.deletion_guard.max_deleted_files;
+        let lines_exceeded = report.deleted_lines > self.deletion_guard.max_deleted_lines
+            && report.deleted_lines > report.added_lines.saturating_mul(3);
+        if !files_exceeded && !lines_exceeded {
+            return Ok(None);
+        }
+
+        let protected = |relative: &Path| {
+            let path = root.join(relative);
+            let blocked =
+                |p: &Path| is_protected_path(p, self.dir, Some(root), self.protected_paths);
+            blocked(&path) || blocked(&resolve_path(&path.to_string_lossy(), None))
+        };
+        let touched_protected = after
+            .changed_files(root, before)?
+            .iter()
+            .any(|p| protected(Path::new(p)));
+        let mut targets: BTreeSet<_> = report.deleted_files.iter().cloned().collect();
+        if lines_exceeded {
+            targets.extend(report.gutted_files.iter().cloned());
+        }
+        let (clean, unrestored): (Vec<_>, Vec<_>) = targets.into_iter().partition(|p| {
+            self.deletion_guard.auto_restore && !before.was_dirty(p) && !protected(p)
+        });
+        if self.deletion_guard.auto_restore && !clean.is_empty() {
+            Tree::restore_clean_files(root, &before.base, &clean)?;
+        }
+        let post = Tree::read(root)?;
+        let clean_rollback =
+            !touched_protected && unrestored.is_empty() && post.hash == before.hash;
+        Ok(Some(DeletionGuardTrip {
+            deleted_files: names(report.deleted_files),
+            gutted_files: names(report.gutted_files),
+            deleted_lines: report.deleted_lines,
+            added_lines: report.added_lines,
+            restored_files: names(clean),
+            unrestored_files: names(unrestored),
+            clean_rollback,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    struct Repo {
+        dir: TempDir,
+        guard: DeletionGuardConfig,
+        excluded: BTreeSet<String>,
+    }
+
+    impl Repo {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let dir = TempDir::new();
+            dir.git(&["init", "-q"]);
+            dir.git(&["config", "core.autocrlf", "false"]);
+            for (name, content) in files {
+                fs::write(dir.0.join(name), content).unwrap();
+            }
+            let repo = Self {
+                dir,
+                guard: DeletionGuardConfig::default(),
+                excluded: BTreeSet::new(),
+            };
+            if !files.is_empty() {
+                repo.commit();
+            }
+            repo
+        }
+
+        fn commit(&self) {
+            self.dir.git(&["add", "-A"]);
+            self.dir.git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ]);
+        }
+
+        fn tree(&self) -> Tree {
+            Tree::read(&self.dir.0).unwrap()
+        }
+
+        fn policy<'a>(&'a self, before: &'a Tree) -> AttemptPolicy<'a> {
+            AttemptPolicy {
+                patch: false,
+                allow_deletions: false,
+                protected_paths: &[],
+                excluded: &self.excluded,
+                deletion_guard: &self.guard,
+                dir: &self.dir.0,
+                root: Some(&self.dir.0),
+                before: Some(before),
+            }
+        }
+
+        fn delete(&self, names: &[&str]) {
+            for name in names {
+                fs::remove_file(self.dir.0.join(name)).unwrap();
+            }
+        }
+
+        fn inspect(&self, before: &Tree) -> Option<DeletionGuardTrip> {
+            self.policy(before).inspect_deletion("anthropic").unwrap()
+        }
+    }
+
+    #[test]
+    fn deletion_pool_matching_and_overrides() {
+        let mut repo = Repo::new(&[]);
+        let before = repo.tree();
+        let mut policy = repo.policy(&before);
+        for pool in [" AnThRoPiC ", "anthropic-mythos", "agy-3p"] {
+            assert!(policy.matches_deletion_pool(pool));
+        }
+        assert!(!policy.matches_deletion_pool("openai"));
+        policy.allow_deletions = true;
+        assert!(!policy.matches_deletion_pool("anthropic"));
+        repo.guard.pools = vec![" Custom ".into()];
+        assert!(repo.policy(&before).matches_deletion_pool("CUSTOM"));
+        repo.guard.pools.clear();
+        assert!(repo.policy(&before).matches_deletion_pool("openai"));
+        repo.guard.enabled = false;
+        assert!(!repo.policy(&before).matches_deletion_pool("anthropic"));
+    }
+
+    const FILES: &[(&str, &str)] = &[("a", "first\n"), ("b", "second\n"), ("c", "third\n")];
+
+    #[test]
+    fn file_limit_is_strict_and_clean_rollback_restores_index_and_worktree() {
+        let repo = Repo::new(FILES);
+        let before = repo.tree();
+        repo.delete(&["c", "b"]);
+        assert!(repo.inspect(&before).is_none());
+        repo.dir.git(&["rm", "-q", "a"]);
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!(trip.deleted_files, ["a", "b", "c"]);
+        assert_eq!(trip.restored_files, trip.deleted_files);
+        assert!(trip.clean_rollback);
+        assert_eq!(repo.tree().hash, before.hash);
+        for (name, content) in FILES {
+            assert_eq!(fs::read_to_string(repo.dir.0.join(name)).unwrap(), *content);
+        }
+    }
+
+    #[test]
+    fn gutting_trips_but_balanced_refactor_and_exact_limits_do_not() {
+        let original = "original\n".repeat(400);
+        let repo = Repo::new(&[("large", &original)]);
+        let before = repo.tree();
+        let file = repo.dir.0.join("large");
+        for replacement in [
+            "new\n".repeat(380),
+            "original\n".repeat(100),
+            "original\n".to_owned() + &"new\n".repeat(133),
+        ] {
+            fs::write(&file, replacement).unwrap();
+            assert!(repo.inspect(&before).is_none());
+        }
+        fs::write(&file, "new\n").unwrap();
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!((trip.deleted_lines, trip.added_lines), (400, 1));
+        assert_eq!(trip.gutted_files, ["large"]);
+        assert!(trip.deleted_files.is_empty());
+        assert!(trip.clean_rollback);
+        assert_eq!(fs::read_to_string(file).unwrap(), original);
+    }
+
+    #[test]
+    fn preexisting_dirty_file_and_protected_target_are_never_overwritten() {
+        let repo = Repo::new(FILES);
+        fs::write(repo.dir.0.join("a"), "user edits").unwrap();
+        let before = repo.tree();
+        repo.delete(&["a", "b", "c"]);
+        let protected = [ProtectedPathConfig {
+            path: "b".into(),
+            ..Default::default()
+        }];
+        let mut policy = repo.policy(&before);
+        policy.protected_paths = &protected;
+        let trip = policy.inspect_deletion("anthropic").unwrap().unwrap();
+        assert_eq!(trip.unrestored_files, ["a", "b"]);
+        assert_eq!(trip.restored_files, ["c"]);
+        assert!(!trip.clean_rollback);
+        assert!(!repo.dir.0.join("a").exists());
+        assert!(!repo.dir.0.join("b").exists());
+    }
+
+    #[test]
+    fn preexisting_deletion_is_ignored_and_left_untouched() {
+        let mut repo = Repo::new(FILES);
+        repo.guard.max_deleted_files = 1;
+        repo.delete(&["a"]);
+        let before = repo.tree();
+        repo.delete(&["b", "c"]);
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!(trip.deleted_files, ["b", "c"]);
+        assert_eq!(trip.deleted_lines, 2);
+        assert!(trip.clean_rollback);
+        assert!(!repo.dir.0.join("a").exists());
+    }
+
+    #[test]
+    fn unborn_repo_skips_inspection() {
+        let repo = Repo::new(&[]);
+        let before = repo.tree();
+        assert!(!before.has_head);
+        fs::write(repo.dir.0.join("new"), "new").unwrap();
+        assert!(repo.inspect(&before).is_none());
+        assert!(repo
+            .tree()
+            .deletion_report(&repo.dir.0, &before)
+            .unwrap()
+            .deleted_files
+            .is_empty());
+    }
+
+    #[test]
+    fn staged_addition_missing_from_worktree_is_not_a_tracked_deletion() {
+        let repo = Repo::new(FILES);
+        let before = repo.tree();
+        fs::write(repo.dir.0.join("new"), "new").unwrap();
+        repo.dir.git(&["add", "new"]);
+        repo.delete(&["new", "a", "b"]);
+        assert!(repo.inspect(&before).is_none());
+        repo.delete(&["c"]);
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!(trip.deleted_files, ["a", "b", "c"]);
+        assert!(!trip.clean_rollback);
+        assert!(!repo.dir.0.join("new").exists());
+    }
+
+    #[test]
+    fn committed_deletions_are_counted_and_restoration_does_not_reset_head() {
+        let repo = Repo::new(FILES);
+        let before = repo.tree();
+        repo.delete(&["a", "b", "c"]);
+        repo.commit();
+        let committed = repo.tree();
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!(trip.restored_files, ["a", "b", "c"]);
+        assert_eq!(trip.deleted_lines, 3);
+        assert!(!trip.clean_rollback);
+        assert_eq!(repo.tree().base, committed.base);
+    }
+
+    #[test]
+    fn only_new_line_losses_count_and_dirty_contents_stay_untouched() {
+        let repo = Repo::new(&[("large", &"line\n".repeat(800))]);
+        let file = repo.dir.0.join("large");
+        fs::write(&file, "line\n".repeat(400)).unwrap();
+        let before = repo.tree();
+        fs::write(&file, "line\n".repeat(399)).unwrap();
+        assert!(repo.inspect(&before).is_none());
+        fs::write(&file, "line\n").unwrap();
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!((trip.deleted_lines, trip.added_lines), (399, 0));
+        assert_eq!(trip.unrestored_files, ["large"]);
+        assert!(!trip.clean_rollback);
+        assert_eq!(fs::read_to_string(file).unwrap(), "line\n");
+    }
+
+    #[test]
+    fn binary_deletion_and_literal_pathspecs_restore_only_targets() {
+        let repo = Repo::new(&[
+            ("a[1]", "one\n"),
+            ("a1", "other\n"),
+            ("binary", "\0data"),
+            ("-file", "two\n"),
+        ]);
+        let before = repo.tree();
+        fs::write(repo.dir.0.join("a1"), "keep\n").unwrap();
+        repo.delete(&["a[1]", "binary", "-file"]);
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!(trip.deleted_lines, 3);
+        assert_eq!(trip.restored_files, ["-file", "a[1]", "binary"]);
+        assert!(!trip.clean_rollback);
+        assert_eq!(fs::read_to_string(repo.dir.0.join("a1")).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn disabled_restoration_leaves_all_targets_unrestored() {
+        let mut repo = Repo::new(FILES);
+        repo.guard.auto_restore = false;
+        let before = repo.tree();
+        repo.delete(&["a", "b", "c"]);
+        let trip = repo.inspect(&before).unwrap();
+        assert_eq!(trip.unrestored_files, ["a", "b", "c"]);
+        assert!(trip.restored_files.is_empty());
+        assert!(!trip.clean_rollback);
+    }
+}

@@ -25,6 +25,8 @@ pub(crate) struct Status {
     pub(crate) readonly_workers: usize,
     pub(crate) interrupted_workers: usize,
     pub(crate) unexpected_changes: usize,
+    pub(crate) model_downgrades: usize,
+    pub(crate) deletion_guards: usize,
     pub(crate) blocked_stops: usize,
     pub(crate) hook_blocks: usize,
     pub(crate) duration_sec: f64,
@@ -77,6 +79,25 @@ pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
         readonly_workers: completed.iter().filter(|w| w.mode == "readonly").count(),
         interrupted_workers: count("INTERRUPTED"),
         unexpected_changes: count("UNEXPECTED_CHANGES_IN_READONLY"),
+        model_downgrades: events
+            .iter()
+            .filter(|e| {
+                e.event == "worker_model_downgrade"
+                    || (!e.worker.change_verdict.is_empty()
+                        && e.event != "worker_start"
+                        && e.worker.model_downgraded)
+            })
+            .count(),
+        deletion_guards: events
+            .iter()
+            .filter(|e| {
+                e.event == "worker_deletion_guard"
+                    || (!e.worker.change_verdict.is_empty()
+                        && e.event != "worker_start"
+                        && (e.worker.deletion_guarded
+                            || e.worker.change_verdict == "EXCESSIVE_DELETION"))
+            })
+            .count(),
         blocked_stops: blocked,
         hook_blocks: events
             .iter()
@@ -140,6 +161,12 @@ pub fn run_status(limit: usize, json: bool) -> io::Result<()> {
     ] {
         println!("{label} {count}회{}", duration(seconds));
     }
+    if s.deletion_guards > 0 {
+        println!("과도한 삭제 차단: {}건", s.deletion_guards);
+    }
+    if s.model_downgrades > 0 {
+        println!("모델 강등 감지: {}건", s.model_downgrades);
+    }
     println!(
         "읽기 전용에서 발생한 변경 {}회\n훅 마찰 {}회\n최근 이벤트",
         s.unexpected_changes, s.hook_blocks
@@ -183,6 +210,7 @@ pub fn run_record_worker(event_name: &str, mut worker: WorkerRunSummary) -> io::
             "CHANGES_DETECTED"
                 | "UNEXPECTED_CHANGES_IN_READONLY"
                 | "PROTECTED_PATH_VIOLATION"
+                | "EXCESSIVE_DELETION"
                 | "NO_CHANGES_DETECTED"
                 | "NOT_GIT_REPO"
                 | "INTERRUPTED"

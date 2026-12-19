@@ -181,6 +181,7 @@ mod tests {
             RegisteredProject {
                 paths: vec!["work".into()],
                 worktree_names: vec!["feature".into()],
+                ..Default::default()
             },
         );
         cfg.protected_paths.push(ProtectedPathConfig {

@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.3.4
+# Chain Home Command 2.3.5
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -22,6 +22,9 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 2. 요청한 등급을 유지한다. `lite`, `fast`, `deep` 중 요청한 등급에 등록된 엔진이 없으면 `auto`는 등급 미지정 엔진만 찾는다. 보안 감사와 고난도 취약점 수정에만 `--tier security`와 `claude-mythos`를 사용한다. 보안 등급에는 전용 엔진을 등록해야 한다.
 3. `quota`와 대시보드에서 소진 배율과 남은 시간 대비 한도 여유를 읽는다. 같은 등급에서 최대 15점을 가감한다. 주간 잔여율이 20% 이하이거나 주간 소진이 빠르면 가점이 없다. `security`, `anthropic-mythos`, 페이스 미확인 풀은 보정값이 0이다. 경량 작업 권장 문구가 떠도 등급을 자동 변경하지 않는다.
 4. 표준 오류의 `[ORCH-ROUTE]`에서 엔진과 보정값을 확인한다. 한도 도달 시 같은 등급 내 `[ORCH-FALLBACK]`과 다음 엔진의 종료 코드를 확인한다. `chain-home quota status --refresh`로 사용량을 다시 조회한다. 관리 대상에서 워커 CLI를 직접 실행하거나 보호 경로에 쓰지 않는다.
+5. 한 번의 실행에서 여러 풀을 제외하려면 `--exclude-pool anthropic --exclude-pool agy-3p`처럼 반복 지정한다. 전역 설정, 등록 프로젝트, 저장소의 `excluded_pools`와 합쳐 자동 선택, 직접 지정, 폴백에 적용한다. 저장소 설정은 제외할 풀을 추가만 할 수 있다.
+6. Claude `stream-json`에서 요청 모델과 응답 모델이 다르면 `[ORCH-MODEL-DOWNGRADE]`가 표시된다. 등급을 지정한 실행에서 읽기 전용이거나 Git 변경이 감지되지 않으면 다른 풀로 전환할 수 있다. `[ORCH-DOWNGRADE-REROUTE]`로 전환 여부를 확인하고 `status --json`의 `modelDowngrades`로 누적 건수를 확인한다.
+7. 기본 `[deletion_guard]`는 `anthropic`, `anthropic-mythos`, `agy-3p` 풀에서 Git 추적 파일을 3개 이상 삭제하거나 삭제량이 300줄과 추가량의 3배를 모두 초과하면 `[ORCH-DELETION-GUARD]`를 표시한다. 실행 전 변경이 없던 추적 파일 중 보호 경로 밖의 삭제 대상만 자동 복구한다. 등급 지정 실행에서 원상 복구 후 다른 계열의 풀로 전환하면 `[ORCH-DELETION-REROUTE]`가 표시된다. `EXCESSIVE_DELETION`으로 중단되면 `unrestored`와 Git 변경 내역을 확인한다. `--allow-deletions`는 임의로 쓰지 않는다. 대량 삭제가 실제로 필요하면 삭제 목적, 지울 파일과 기능, 삭제 뒤 영향과 되돌리는 방법을 쉬운 말로 먼저 설명하고 오너 승인을 받은 뒤에만 해당 실행에 지정한다.
 
 Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반영한다. 조회 제한은 4초이며 유효한 캐시는 5분간 사용한다. 화면의 Fable/Mythos는 JSON, 설정, 수동 변경과 라우팅에서 `anthropic-mythos`로 지정한다.
 
@@ -31,7 +34,7 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 
 1. 개발 중에는 `chain-home checklist --mode dev --diff HEAD~1`으로 변경에 해당하는 항목을 확인한다. 출시 전에는 `chain-home checklist --mode release`로 차단 사유를 읽고 `--format ai-brief`로 추가 검토 목록을 얻는다.
 2. `launch-checklist`의 등급별 검토와 기록 절차를 따른다. 확인이 끝난 항목만 `--record-pass` 또는 `--attest`로 기록한다.
-3. `[ORCH-FALLBACK-SKIP]`은 등급이 달라 지정된 폴백을 건너뛰었다는 뜻이다. Orca 또는 agy 사용량을 반영하지 못하면 45초 동안 자동 재조회를 보류한다. `chain-home quota --refresh`는 즉시 재시도한다.
+3. `[ORCH-FALLBACK-SKIP]`은 등급이 다르거나 풀이 제외되어 지정된 폴백을 건너뛰었다는 뜻이다. Orca 또는 agy 사용량을 반영하지 못하면 45초 동안 자동 재조회를 보류한다. `chain-home quota --refresh`는 즉시 재시도한다.
 
 `chain-home checklist`와 `diff-auditor`로 공통 코드 품질 기준 9가지를 적용한다. #20은 종료 위험과 오류 삼킴을, #27은 1,000줄 초과 파일과 경고 억제를 찾는다. 변경 검토에서는 함수 크기와 책임 분리, 경계 테스트, 상태 타입, 중복 코드, 의존성과 설정, 자원 사용, 자동 검증 절차를 확인한다.
 

@@ -31,11 +31,35 @@ fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_string()).collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeletionGuardConfig {
+    pub enabled: bool,
+    pub pools: Vec<String>,
+    pub max_deleted_files: usize,
+    pub max_deleted_lines: usize,
+    pub auto_restore: bool,
+}
+
+impl Default for DeletionGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pools: strings(&["anthropic", "anthropic-mythos", "agy-3p"]),
+            max_deleted_files: 2,
+            max_deleted_lines: 300,
+            auto_restore: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RegisteredProject {
     pub paths: Vec<String>,
     pub worktree_names: Vec<String>,
+    #[serde(default)]
+    pub excluded_pools: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +281,9 @@ impl EngineConfig {
 pub struct ChainHomeConfig {
     pub auto_detect: AutoDetectConfig,
     pub registered_projects: BTreeMap<String, RegisteredProject>,
+    #[serde(default)]
+    pub excluded_pools: Vec<String>,
+    pub deletion_guard: DeletionGuardConfig,
     pub bot_home_projects: BTreeMap<String, String>,
     pub workspaces_roots: Vec<String>,
     pub exempt_paths: Vec<String>,
@@ -274,6 +301,8 @@ impl Default for ChainHomeConfig {
         Self {
             auto_detect: Default::default(),
             registered_projects: Default::default(),
+            excluded_pools: vec![],
+            deletion_guard: Default::default(),
             bot_home_projects: Default::default(),
             workspaces_roots: vec![],
             exempt_paths: strings(&["/tmp", "/private/tmp", "/var/folders"]),
@@ -387,9 +416,9 @@ fn legacy(mut value: Value) -> Value {
             ("registered_projects", "name"),
             ("bot_home_projects", "path"),
         ] {
-            if let Some(entries) = root.get_mut(key).filter(|v| v.is_array()) {
+            if let Some(Value::Array(entries)) = root.get(key) {
                 let mut indexed = Map::new();
-                for entry in entries.as_array().expect("array layer") {
+                for entry in entries {
                     let Some(name) = entry.get(identity).and_then(Value::as_str) else {
                         return value;
                     };
@@ -400,7 +429,7 @@ fn legacy(mut value: Value) -> Value {
                     };
                     indexed.insert(name.to_owned(), project);
                 }
-                *entries = Value::Object(indexed);
+                root.insert(key.to_owned(), Value::Object(indexed));
             }
         }
         if let Some(projects) = root
@@ -442,6 +471,7 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
                     && !matches!(
                         key.as_str(),
                         "allowed_new_md_prefixes"
+                            | "pools"
                             | "args_readonly"
                             | "args_write"
                             | "secret_cmd"
@@ -472,10 +502,22 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RepoLayer {
+    deletion_guard: RepoDeletionGuard,
+    excluded_pools: Vec<String>,
     protected_paths: Vec<ProtectedPathConfig>,
     auto_detect: RepoAutoDetect,
     static_audit: RepoStaticAudit,
     automerge: RepoAutoMerge,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RepoDeletionGuard {
+    enabled: bool,
+    pools: Vec<String>,
+    max_deleted_files: Option<usize>,
+    max_deleted_lines: Option<usize>,
+    auto_restore: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -516,6 +558,21 @@ fn extend_unique(dst: &mut Vec<String>, src: Vec<String>) {
 
 fn merge_repo(cfg: &mut ChainHomeConfig, path: &Path, data: &str) -> io::Result<()> {
     let layer: RepoLayer = parse_toml(path, data)?;
+    extend_unique(&mut cfg.excluded_pools, layer.excluded_pools);
+    let guard = &mut cfg.deletion_guard;
+    let src = layer.deletion_guard;
+    guard.enabled |= src.enabled;
+    guard.auto_restore |= src.auto_restore;
+    if let Some(max) = src.max_deleted_files {
+        guard.max_deleted_files = guard.max_deleted_files.min(max);
+    }
+    if let Some(max) = src.max_deleted_lines {
+        guard.max_deleted_lines = guard.max_deleted_lines.min(max);
+    }
+    if !guard.pools.is_empty() {
+        extend_unique(&mut guard.pools, src.pools);
+    }
+
     for entry in layer.protected_paths {
         if let Some(global) = cfg
             .protected_paths
@@ -693,6 +750,64 @@ pub fn load_config_with_repo_toml(
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn deletion_guard_defaults_and_local_pool_replacement() {
+        let dir = TempDir::new();
+        let load = || load_from(&dir.0, &dir.0, None).unwrap().deletion_guard;
+        let guard = load();
+        assert!(guard.enabled && guard.auto_restore);
+        assert_eq!(guard.pools, ["anthropic", "anthropic-mythos", "agy-3p"]);
+        assert_eq!((guard.max_deleted_files, guard.max_deleted_lines), (2, 300));
+        fs::write(
+            dir.0.join("config.toml"),
+            "[deletion_guard]\npools=['first']",
+        )
+        .unwrap();
+        let local = dir.0.join("local.toml");
+        fs::write(&local, "[deletion_guard]\npools=['second']").unwrap();
+        assert_eq!(load().pools, ["second"]);
+        fs::write(local, "[deletion_guard]\npools=[]").unwrap();
+        assert!(load().pools.is_empty());
+    }
+
+    #[test]
+    fn repo_deletion_guard_only_tightens_user_settings() {
+        let path = Path::new(".chain-home.toml");
+        let mut cfg = ChainHomeConfig::default();
+        merge_repo(
+            &mut cfg,
+            path,
+            r#"[deletion_guard]
+enabled=false
+auto_restore=false
+max_deleted_files=9
+max_deleted_lines=999
+pools=['anthropic']"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.deletion_guard, DeletionGuardConfig::default());
+
+        cfg.deletion_guard.enabled = false;
+        cfg.deletion_guard.auto_restore = false;
+        let tighten = r#"[deletion_guard]
+enabled=true
+auto_restore=true
+max_deleted_files=0
+max_deleted_lines=50
+pools=['anthropic','other']"#;
+        merge_repo(&mut cfg, path, tighten).unwrap();
+        let guard = &cfg.deletion_guard;
+        assert!(guard.enabled && guard.auto_restore);
+        assert_eq!((guard.max_deleted_files, guard.max_deleted_lines), (0, 50));
+        assert_eq!(
+            guard.pools,
+            ["anthropic", "anthropic-mythos", "agy-3p", "other"]
+        );
+        cfg.deletion_guard.pools.clear();
+        merge_repo(&mut cfg, path, tighten).unwrap();
+        assert!(cfg.deletion_guard.pools.is_empty());
+    }
 
     #[test]
     fn local_prefixes_and_command_argv_replace_the_previous_layer() {
@@ -948,6 +1063,23 @@ extra_high_risk_symbols = ["new", "new", "old"]
             .unwrap_err()
             .to_string()
             .contains(".chain-home.toml"));
+    }
+
+    #[test]
+    fn repo_exclusions_can_only_extend_global_exclusions() {
+        let path = Path::new(".chain-home.toml");
+        let mut cfg = ChainHomeConfig {
+            excluded_pools: vec!["anthropic".into()],
+            ..Default::default()
+        };
+        merge_repo(
+            &mut cfg,
+            path,
+            r#"excluded_pools = ["agy-3p", "anthropic"]"#,
+        )
+        .unwrap();
+        merge_repo(&mut cfg, path, "excluded_pools = []").unwrap();
+        assert_eq!(cfg.excluded_pools, ["anthropic", "agy-3p"]);
     }
 
     #[test]
