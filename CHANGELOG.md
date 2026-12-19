@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.3.6] - 2026-12-20
+
+### Fixed
+
+1. 파일 복구 도중 Git 오류가 발생하면 완료한 묶음은 `restored`에, 실패한 묶음과 남은 파일은 `unrestored`에 집계합니다. `[ORCH-DELETION-GUARD]`에 `restore_error`를 표시하고 장부에 차단을 기록한 뒤 `EXCESSIVE_DELETION`으로 종료합니다(종료 코드 2).
+2. `git rm` 또는 삭제 커밋 이후 같은 경로에 다시 만든 미추적 파일은 보존합니다. 삭제 건수에는 포함하고 나머지 복구 가능한 파일만 복구합니다.
+3. `readonly` 모드에서 과도한 삭제를 감지하면 공유 잠금 상태에서 파일을 복구하지 않고 실행을 중단합니다.
+4. 실행 준비, 개별 시도, 종료 처리를 별도 함수로 분리했습니다. 최종 판정과 장부 기록이 끝날 때까지 저장소 잠금을 유지합니다.
+5. 풀 이름이 `anthropic`으로 시작하면 사용자 지정 래퍼에서도 Claude `stream-json` 응답을 읽어 모델 강등을 경고하고 집계합니다.
+
+### English
+
+1. If Git checkout fails, the deletion guard counts completed batches as `restored` and the failed batch and remaining files as `unrestored`. It reports `restore_error`, records the block in the ledger and exits with `EXCESSIVE_DELETION` (code 2).
+2. The guard counts deletions even when a worker recreates an untracked file after `git rm` or a deletion commit. It preserves the replacement and restores other eligible files.
+3. In `readonly` mode, excessive deletions stop the run without restoring files under the shared lock.
+4. Separate functions now handle run preparation, individual attempts and finalization. The repository lock stays held through the final verdict and ledger update.
+5. Custom wrappers in pools whose names start with `anthropic` now report and count model downgrades from Claude `stream-json` output.
+
 ## [2.3.5] - 2026-12-20
 
 ### Added

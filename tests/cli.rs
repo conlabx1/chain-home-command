@@ -1040,6 +1040,40 @@ echo '{"type":"result","result":"claude-answer"}'"#;
         }
     }
 
+    #[test]
+    fn custom_anthropic_wrapper_detects_downgrades_only_for_stream_json() {
+        for (args, expected) in [
+            (r#"["--output-format", "stream-json"]"#, true),
+            (r#"["--output-format=stream-json"]"#, true),
+            (r#"["--output-format", "json"]"#, false),
+        ] {
+            let f = Sandbox::new();
+            let wrapper = tool(&f, "my-wrapper", DOWNGRADE);
+            config(
+                &f,
+                format!(
+                    r#"
+[engines.custom]
+command = {wrapper:?}
+provider_pool = "anthropic"
+model = "claude-opus-6-0"
+args = {args}
+"#
+                ),
+            );
+            let out = invoke(&f, "readonly", &["--engine", "custom"]);
+            stdout(&out, 0);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                errors.contains("[ORCH-MODEL-DOWNGRADE] engine=custom"),
+                expected,
+                "{errors}"
+            );
+            let status = json_output(f.run(&["status", "--json"]));
+            assert_eq!(status["modelDowngrades"], u64::from(expected));
+        }
+    }
+
     fn deletion_sandbox(script: &str) -> Sandbox {
         let f = deep_sandbox(script);
         for name in ["a.txt", "b.txt", "c.txt"] {
@@ -1073,6 +1107,60 @@ echo '{"type":"result","result":"claude-answer"}'"#;
     }
 
     const DELETE_THREE: &str = "rm a.txt b.txt c.txt";
+
+    fn blocked_deletion(f: &Sandbox, mode: &str) -> String {
+        let out = invoke(f, mode, &["--tier", "deep"]);
+        assert!(stdout(&out, 2).contains("[WORKER-CHANGE-VERDICT] EXCESSIVE_DELETION"));
+        let errors = String::from_utf8(out.stderr).unwrap();
+        assert!(!errors.contains("[ORCH-DELETION-REROUTE]"), "{errors}");
+        let events = records(f);
+        let done = events.last().unwrap();
+        assert_eq!(done["engine"], "claude");
+        assert_eq!(done["deletionGuarded"], true);
+        errors
+            .lines()
+            .find(|line| line.starts_with("[ORCH-DELETION-GUARD]"))
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn checkout_failure_keeps_warning_verdict_and_ledger_event() {
+        let f = deletion_sandbox(&format!("{DELETE_THREE}\ntouch .git/index.lock"));
+        let line = blocked_deletion(&f, "write");
+        assert!(line.contains("restored=0 unrestored=3"), "{line}");
+        assert!(
+            line.contains(" restore_error=could not restore tracked files: "),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn readonly_deletion_halts_without_restoring_files() {
+        let f = deletion_sandbox(DELETE_THREE);
+        let line = blocked_deletion(&f, "readonly");
+        assert!(
+            line.contains("deleted_files=3 deleted_lines=3 restored=0 unrestored=3"),
+            "{line}"
+        );
+        assert!(!line.contains("restore_error="));
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert!(!f.repo().join(name).exists());
+        }
+    }
+
+    #[test]
+    fn git_rm_then_recreate_restores_only_missing_files() {
+        let f = deletion_sandbox("git rm -q a.txt b.txt c.txt && echo replacement > a.txt");
+        let line = blocked_deletion(&f, "write");
+        assert!(line.contains("deleted_files=3"), "{line}");
+        assert!(line.contains("restored=2 unrestored=1"), "{line}");
+        assert_restored_pair(&f);
+        assert_eq!(
+            fs::read_to_string(f.repo().join("a.txt")).unwrap(),
+            "replacement\n"
+        );
+    }
 
     #[test]
     fn claude_excessive_deletion_restores_and_reroutes_to_other_pool() {

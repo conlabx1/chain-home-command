@@ -59,9 +59,17 @@ pub(super) struct DeletionReport {
     pub added_lines: usize,
 }
 
+#[derive(Default)]
+pub(super) struct RestoreReport {
+    pub restored: Vec<PathBuf>,
+    pub failed: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
 pub(super) struct Tree {
     pub has_head: bool,
     deleted_tracked: BTreeSet<PathBuf>,
+    untracked: BTreeSet<PathBuf>,
     numstat: BTreeMap<PathBuf, (usize, usize)>,
     pub hash: String,
     pub base: String,
@@ -98,11 +106,15 @@ impl Tree {
         let mut hash = Sha256::new();
         let mut dirty = BTreeMap::new();
         let mut deleted_tracked = BTreeSet::new();
+        let mut untracked = BTreeSet::new();
         for line in paths(&status) {
             let bytes = line
                 .get(3..)
                 .ok_or_else(|| io::Error::other("invalid git status record"))?;
             let path = os_path(bytes)?;
+            if line.starts_with(b"?? ") {
+                untracked.insert(path.clone());
+            }
             // AD was added to the index but never existed in HEAD.
             if line[0] == b'D' || (line[1] == b'D' && line[0] != b'A') {
                 deleted_tracked.insert(path.clone());
@@ -153,6 +165,7 @@ impl Tree {
         Ok(Self {
             has_head,
             deleted_tracked,
+            untracked,
             numstat: if has_head {
                 numstat(root, "HEAD")?
             } else {
@@ -167,6 +180,10 @@ impl Tree {
 
     pub(super) fn was_dirty(&self, path: &Path) -> bool {
         self.dirty.contains_key(path)
+    }
+
+    pub(super) fn is_untracked(&self, path: &Path) -> bool {
+        self.untracked.contains(path)
     }
 
     pub(super) fn deletion_report(&self, root: &Path, before: &Tree) -> io::Result<DeletionReport> {
@@ -226,13 +243,10 @@ impl Tree {
         Ok(report)
     }
 
-    pub(super) fn restore_clean_files(
-        root: &Path,
-        base: &str,
-        paths: &[PathBuf],
-    ) -> io::Result<()> {
+    pub(super) fn restore_clean_files(root: &Path, base: &str, paths: &[PathBuf]) -> RestoreReport {
+        let mut report = RestoreReport::default();
         for chunk in paths.chunks(100) {
-            let out = Command::new("git")
+            let result = Command::new("git")
                 .arg("-C")
                 .arg(root)
                 .arg("--literal-pathspecs")
@@ -240,15 +254,21 @@ impl Tree {
                 .arg(base)
                 .arg("--")
                 .args(chunk)
-                .output()?;
-            if !out.status.success() {
-                return Err(io::Error::other(format!(
-                    "could not restore tracked files: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
+                .output();
+            let detail = match result {
+                Ok(out) if out.status.success() => {
+                    report.restored.extend(chunk.iter().cloned());
+                    continue;
+                }
+                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                Err(e) => e.to_string(),
+            };
+            report.error = Some(format!("could not restore tracked files: {detail}"));
+            let offset = report.restored.len();
+            report.failed.extend_from_slice(&paths[offset..]);
+            break;
         }
-        Ok(())
+        report
     }
 
     pub fn changed_files(&self, root: &Path, before: &Tree) -> io::Result<Vec<String>> {

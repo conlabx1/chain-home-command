@@ -4,7 +4,10 @@ mod tree;
 
 use crate::{
     classifier::combined_protected_paths,
-    config::{load_config, load_engine_config, state_dir_path, EngineConfig},
+    config::{
+        load_config, load_engine_config, state_dir_path, ChainHomeConfig, EngineConfig,
+        ProtectedPathConfig,
+    },
     http_api,
     ledger::{
         append_event, now, remove_active_run, revoke_leaf_token, write_active_run, ActiveRunRecord,
@@ -538,24 +541,18 @@ fn selected_model<'a>(engine: &'a EngineConfig, requested: &'a str) -> &'a str {
     }
 }
 
-fn attempts(
-    registry: &Engines,
-    tier_queue: &[TierCandidate],
+fn execute_attempt(
+    canonical: &str,
+    engine: &EngineConfig,
     request: &Invocation<'_>,
     run: &Run,
-    policy: AttemptPolicy<'_>,
-) -> io::Result<AttemptOutcome> {
-    let state_dir = run.lock().dir.clone();
-    let mut name = request.engine;
-    let mut seen = BTreeSet::new();
-    let routed = !tier_queue.is_empty();
-    loop {
-        let (canonical, engine) = registry.resolve(name)?;
-        seen.insert(canonical.to_string());
-        let model = selected_model(engine, request.model);
-        let pool = engine.effective_pool(canonical);
-        run.update_active(canonical, model, &pool, None);
-        let output = if engine.kind == "http" {
+    policy: &AttemptPolicy<'_>,
+    model: &str,
+    pool: &str,
+) -> io::Result<Output> {
+    run.update_active(canonical, model, pool, None);
+    if engine.kind == "http" {
+        Ok(
             match http_api::execute(
                 engine,
                 request.mode,
@@ -575,22 +572,42 @@ fn attempts(
                     stderr: format!("{e}\n"),
                     ..Default::default()
                 },
-            }
-        } else {
-            let mut engine = engine.clone();
-            if CLIS.contains(&canonical)
-                && !model.is_empty()
-                && !engine.args_for(request.mode).any(|s| s.contains("{model}"))
-            {
-                engine.args.extend(["--model".into(), model.into()]);
-            }
-            Invocation {
-                engine: canonical,
-                model,
-                ..*request
-            }
-            .cli(&engine, run)?
-        };
+            },
+        )
+    } else {
+        let mut engine = engine.clone();
+        if CLIS.contains(&canonical)
+            && !model.is_empty()
+            && !engine.args_for(request.mode).any(|s| s.contains("{model}"))
+        {
+            engine.args.extend(["--model".into(), model.into()]);
+        }
+        Invocation {
+            engine: canonical,
+            model,
+            ..*request
+        }
+        .cli(&engine, run)
+    }
+}
+
+fn attempts(
+    registry: &Engines,
+    tier_queue: &[TierCandidate],
+    request: &Invocation<'_>,
+    run: &Run,
+    policy: AttemptPolicy<'_>,
+) -> io::Result<AttemptOutcome> {
+    let state_dir = run.lock().dir.clone();
+    let mut name = request.engine;
+    let mut seen = BTreeSet::new();
+    let routed = !tier_queue.is_empty();
+    loop {
+        let (canonical, engine) = registry.resolve(name)?;
+        seen.insert(canonical.to_string());
+        let model = selected_model(engine, request.model);
+        let pool = engine.effective_pool(canonical);
+        let output = execute_attempt(canonical, engine, request, run, &policy, model, &pool)?;
         let mismatch = run.lock().observe_models(model, &output.observed_models);
         if !output.rate_limit_events.is_empty() {
             quota::record_claude_stream_events(&state_dir, &pool, &output.rate_limit_events)?;
@@ -609,7 +626,7 @@ fn attempts(
                 "[ORCH-MODEL-DOWNGRADE] engine={canonical} requested={model} actual={actual}"
             );
         }
-        if let Some(trip) = policy.inspect_deletion(&pool)? {
+        if let Some(trip) = policy.inspect_deletion(request.mode, &pool)? {
             trip.warn(canonical, &pool);
             if routed && trip.clean_rollback {
                 if let Some(next) = policy.alternate_pool_target(&pool, tier_queue, &seen) {
@@ -654,7 +671,19 @@ fn attempts(
     }
 }
 
-pub fn run(args: RunArgs) -> io::Result<i32> {
+struct RunContext {
+    name: String,
+    mode: String,
+    dir: PathBuf,
+    root: Option<PathBuf>,
+    _repo_lock: Option<fs::File>,
+    cfg: ChainHomeConfig,
+    excluded: BTreeSet<String>,
+    protected_paths: Vec<ProtectedPathConfig>,
+    prompt_file: Option<PathBuf>,
+}
+
+fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
     if let Some(parent_id) = env::var("CHAIN_HOME_RUN_ID")
         .ok()
         .filter(|id| !id.is_empty() && crate::ledger::is_active_run_alive(&state_dir_path(), id))
@@ -669,7 +698,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             "cannot combine --tier with an explicit --engine",
         ));
     }
-    let mut pos = args.positional.into_iter();
+    let mut pos = args.positional.iter().cloned();
     let required = |s: Option<String>, message| {
         s.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, message))
     };
@@ -677,14 +706,17 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         quota::validate_tier(tier)?;
         "auto".into()
     } else {
-        required(args.engine.or_else(|| pos.next()), "missing engine")?
+        required(args.engine.clone().or_else(|| pos.next()), "missing engine")?
     };
-    let mode = required(args.mode.or_else(|| pos.next()), "missing mode")?;
+    let mode = required(args.mode.clone().or_else(|| pos.next()), "missing mode")?;
     if !matches!(mode.as_str(), "readonly" | "write") {
         return Err(io::Error::other("invalid worker mode"));
     }
     let dir = resolve_path(
-        &required(args.workdir.or_else(|| pos.next()), "missing workdir")?,
+        &required(
+            args.workdir.clone().or_else(|| pos.next()),
+            "missing workdir",
+        )?,
         None,
     );
     if !dir.is_dir() {
@@ -707,18 +739,31 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     }
     let prompt_file = args
         .prompt_file
+        .clone()
         .or_else(|| pos.next())
         .map(|s| resolve_path(&s, None));
     if prompt_file.as_deref().is_some_and(blocked) {
         return Err(io::Error::other("prompt file is protected"));
     }
-    let registry = Engines::new(&load_engine_config()?)?;
-    let tier_queue = args
-        .tier
-        .as_deref()
-        .map(|tier| registry.route(tier, &mode, &dir, args.apply_patch, &excluded))
-        .transpose()?
-        .unwrap_or_default();
+    Ok(RunContext {
+        name,
+        mode,
+        dir,
+        root,
+        _repo_lock,
+        cfg,
+        excluded,
+        protected_paths,
+        prompt_file,
+    })
+}
+
+fn select_engine<'a>(
+    ctx: &RunContext,
+    registry: &'a Engines,
+    tier_queue: &[TierCandidate],
+    args: &RunArgs,
+) -> io::Result<(&'a str, &'a EngineConfig)> {
     let name = if let (Some(tier), Some(first)) = (&args.tier, tier_queue.first()) {
         let pace = if !first.pace_status.is_empty() && first.pace_status != "unknown" {
             format!(" pace={}({:+.1})", first.pace_status, first.pace_adjustment)
@@ -733,37 +778,28 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             pace
         );
         &first.engine
-    } else if name == "auto" {
-        registry.auto(&mode, &dir, false, &excluded)?
+    } else if ctx.name == "auto" {
+        registry.auto(&ctx.mode, &ctx.dir, false, &ctx.excluded)?
     } else {
-        &name
+        &ctx.name
     };
     let (name, engine) = registry.resolve(name)?;
     let pool = engine.effective_pool(name);
-    if excluded.contains(&pool.trim().to_ascii_lowercase()) {
+    if ctx.excluded.contains(&pool.trim().to_ascii_lowercase()) {
         return Err(io::Error::other(format!(
             "engine '{name}' uses excluded pool '{pool}'"
         )));
     }
-    if !engine.supports_mode(&mode, args.apply_patch) {
+    if !engine.supports_mode(&ctx.mode, args.apply_patch) {
         return Err(io::Error::other(
             "--apply-patch is required for HTTP write mode",
         ));
     }
-    let prompt = match (&prompt_file, args.prompt) {
-        (Some(p), None) => fs::read_to_string(p)?,
-        (None, Some(s)) => s,
-        _ => return Err(io::Error::other("specify --prompt or --prompt-file")),
-    };
-    let before = root.as_deref().map(Tree::read).transpose()?;
-    let id = format!(
-        "ORCH-{}-{:04x}",
-        Utc::now().format("%Y%m%d-%H%M%S"),
-        rand::random::<u16>()
-    );
-    let conversation = args
-        .conversation_id
-        .filter(|s| !s.is_empty())
+    Ok((name, engine))
+}
+
+fn conversation_id(id: Option<String>) -> String {
+    id.filter(|s| !s.is_empty())
         .or_else(|| {
             [
                 "ANTIGRAVITY_CONVERSATION_ID",
@@ -774,13 +810,36 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             .filter_map(|k| env::var(k).ok())
             .find(|s| !s.is_empty())
         })
+        .unwrap_or_default()
+}
+
+pub fn run(args: RunArgs) -> io::Result<i32> {
+    let ctx = prepare_run(&args)?;
+    let registry = Engines::new(&load_engine_config()?)?;
+    let tier_queue = args
+        .tier
+        .as_deref()
+        .map(|tier| registry.route(tier, &ctx.mode, &ctx.dir, args.apply_patch, &ctx.excluded))
+        .transpose()?
         .unwrap_or_default();
+    let (name, engine) = select_engine(&ctx, &registry, &tier_queue, &args)?;
+    let prompt = match (&ctx.prompt_file, args.prompt) {
+        (Some(p), None) => fs::read_to_string(p)?,
+        (None, Some(s)) => s,
+        _ => return Err(io::Error::other("specify --prompt or --prompt-file")),
+    };
+    let before = ctx.root.as_deref().map(Tree::read).transpose()?;
+    let id = format!(
+        "ORCH-{}-{:04x}",
+        Utc::now().format("%Y%m%d-%H%M%S"),
+        rand::random::<u16>()
+    );
     let model = args.model.as_deref().unwrap_or_default();
     let worker = WorkerRunSummary {
         run_id: id.clone(),
-        conversation_id: conversation,
-        mode: mode.clone(),
-        workdir: dir.to_string_lossy().into(),
+        conversation_id: conversation_id(args.conversation_id),
+        mode: ctx.mode.clone(),
+        workdir: ctx.dir.to_string_lossy().into(),
         engine: name.into(),
         timestamp: now(),
         branch: before
@@ -797,10 +856,10 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     );
     let req = Invocation {
         engine: name,
-        dir: &dir,
+        dir: &ctx.dir,
         prompt: &prompt,
-        mode: &mode,
-        prompt_file: prompt_file.as_deref(),
+        mode: &ctx.mode,
+        prompt_file: ctx.prompt_file.as_deref(),
         model,
     };
     let outcome = attempts(
@@ -811,23 +870,32 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         AttemptPolicy {
             patch: args.apply_patch,
             allow_deletions: args.allow_deletions,
-            deletion_guard: &cfg.deletion_guard,
-            dir: &dir,
-            protected_paths: &protected_paths,
-            excluded: &excluded,
-            root: root.as_deref(),
+            deletion_guard: &ctx.cfg.deletion_guard,
+            dir: &ctx.dir,
+            protected_paths: &ctx.protected_paths,
+            excluded: &ctx.excluded,
+            root: ctx.root.as_deref(),
             before: before.as_ref(),
         },
     );
+    finalize_run(&ctx, &run, before.as_ref(), outcome)
+}
+
+fn finalize_run(
+    ctx: &RunContext,
+    run: &Run,
+    before: Option<&Tree>,
+    outcome: io::Result<AttemptOutcome>,
+) -> io::Result<i32> {
     let (mut result, deletion_blocked) = match outcome {
         Ok(AttemptOutcome::Completed(code)) => (Ok(code), false),
         Ok(AttemptOutcome::DeletionBlocked) => (Ok(2), true),
         Err(e) => (Err(e), false),
     };
-    let after = root.as_deref().map(Tree::read).transpose()?;
-    let mut verdict = match (&before, &after) {
+    let after = ctx.root.as_deref().map(Tree::read).transpose()?;
+    let mut verdict = match (before, &after) {
         (Some(a), Some(b)) if a.hash == b.hash => "NO_CHANGES_DETECTED",
-        (Some(_), Some(_)) if mode == "readonly" => "UNEXPECTED_CHANGES_IN_READONLY",
+        (Some(_), Some(_)) if ctx.mode == "readonly" => "UNEXPECTED_CHANGES_IN_READONLY",
         (Some(_), Some(_)) => "CHANGES_DETECTED",
         _ => "NOT_GIT_REPO",
     };
@@ -835,7 +903,9 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         verdict = "EXCESSIVE_DELETION";
         run.lock().worker.deletion_guarded = true;
     }
-    if let (Some(dir), Some(tree), Some(prior)) = (root.as_ref(), after, before.as_ref()) {
+    if let (Some(dir), Some(tree), Some(prior)) = (ctx.root.as_ref(), after, before) {
+        let blocked =
+            |path: &Path| is_protected_path(path, &ctx.dir, Some(dir), &ctx.protected_paths);
         let files = tree.changed_files(dir, prior)?;
         for rel in &files {
             let path = dir.join(rel);
@@ -856,10 +926,10 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         }
         if tree.hash != prior.hash {
             let options = DiffOptions {
-                base_ref: before.as_ref().map(|s| s.base.clone()),
+                base_ref: Some(prior.base.clone()),
                 cached: false,
             };
-            let audit = evaluate_static_audit(dir, &options, &cfg.static_audit);
+            let audit = evaluate_static_audit(dir, &options, &ctx.cfg.static_audit);
             match audit {
                 Ok(audit) => {
                     println!(
@@ -884,6 +954,6 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     }
     let code = result.as_ref().copied().unwrap_or(2);
     run.lock().finish(verdict, code)?;
-    println!("[ORCH-RUN-ID] {id}");
+    println!("[ORCH-RUN-ID] {}", run.id());
     result
 }

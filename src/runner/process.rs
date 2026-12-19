@@ -525,6 +525,11 @@ impl Invocation<'_> {
         };
         let mut stdout = String::from_utf8_lossy(&out).into_owned();
         let claude_stream = (self.engine.eq_ignore_ascii_case("claude")
+            || engine
+                .effective_pool(self.engine)
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("anthropic")
             || cmd
                 .file_stem()
                 .is_some_and(|s| s.eq_ignore_ascii_case("claude")))
