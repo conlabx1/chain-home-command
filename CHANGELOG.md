@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.4.0] - 2026-12-20
+
+### 추가
+
+1. `chain-home report`가 모델 강등, 과도한 삭제 차단, 읽기 전용 변경과 저장된 풀 한도를 오프라인에서 익명으로 집계합니다. 기간, 풀, 엔진을 선택하고 Markdown, 텍스트, JSON으로 내보낼 수 있습니다.
+2. `chain-home init --provider-neutral`이 OpenAI, Gemini, Anthropic과 로컬 OpenAI 호환 HTTP 엔진의 설정 예시를 설치합니다. 기본 `lite`에서도 Claude 훅 없이 `AGENTS.md`에 공통 규칙을 병합합니다.
+
+### English
+
+1. `chain-home report` exports anonymous offline summaries of model downgrades, deletion guards, unexpected readonly changes and cached pool quotas. Filter by time, pool or engine and choose Markdown, text or JSON.
+2. `chain-home init --provider-neutral` installs examples for OpenAI, Gemini, Anthropic and local OpenAI-compatible HTTP engines. The default `lite` mode merges shared rules into `AGENTS.md` without Claude hooks.
+
 ## [2.3.6] - 2026-12-20
 
 ### Fixed

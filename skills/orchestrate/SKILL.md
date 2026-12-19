@@ -3,9 +3,15 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.3.6
+# Chain Home Command 2.4.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
+
+## 공급자 전환과 보고
+
+1. `chain-home init --provider-neutral --dry-run`으로 확인하고 `chain-home init --provider-neutral`로 설치한다. `lite`에서도 공통 규칙을 `AGENTS.md`에 병합한다. 사용자 설정의 `config.multi-provider.toml`과 저장소의 `.chain-home.example.toml`에서 필요한 항목을 골라 실제 설정에 반영한다.
+2. 같은 `--tier`의 OpenAI, Gemini, Anthropic CLI와 로컬 OpenAI 호환 HTTP 엔진 사이에서 전환한다. HTTP 쓰기에는 `--apply-patch`가 필요하다.
+3. `chain-home report --format markdown`으로 최근 30일의 강등, 삭제 차단, 읽기 전용 변경과 저장된 한도를 익명으로 공유한다. 외부 조회 없이 `text`, `json`도 지원한다. 전체 이력은 `--since-days 0`, 파일 저장은 `--output`을 사용한다.
 
 ## 워커 선택
 

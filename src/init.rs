@@ -34,6 +34,8 @@ const TEMPLATES: [(&str, &str); 5] = [
         include_str!("../templates/verification-standard/statechart-and-tla.template.md"),
     ),
 ];
+const MULTI_CONFIG: &str = include_str!("../templates/multi-provider/config.multi-provider.toml");
+const MULTI_REPO: &str = include_str!("../templates/multi-provider/repo.chain-home.example.toml");
 const SKILL: &str = include_str!("../skills/orchestrate/SKILL.md");
 const RULE: &str = include_str!("../rules/orchestration.md");
 const CHECKLIST: &str = include_str!("../skills/launch-checklist/SKILL.md");
@@ -333,6 +335,7 @@ pub struct InitOptions {
     pub no_scaffold: bool,
     pub opt_in: bool,
     pub pre_commit: bool,
+    pub provider_neutral: bool,
 }
 
 pub struct Layout {
@@ -377,18 +380,72 @@ impl Layout {
         options: InitOptions,
     ) -> io::Result<()> {
         let apply = || self.install_hosts(mode, host, target, options);
-        if options.dry || mode == Mode::Lite {
+        if options.dry || (mode == Mode::Lite && !options.provider_neutral) {
             return apply();
         }
         fs::create_dir_all(&self.config)?;
         let claude = self.config.join("init-claude.lock");
         let agents = self.config.join("init-agents.lock");
-        match host {
-            TargetHost::All => with_lock(&claude, || with_lock(&agents, apply)),
-            TargetHost::Claude => with_lock(&claude, apply),
-            TargetHost::Codex => with_lock(&agents, apply),
-            TargetHost::Antigravity => apply(),
+        let lock_claude =
+            mode == Mode::Full && matches!(host, TargetHost::All | TargetHost::Claude);
+        let lock_agents =
+            options.provider_neutral || matches!(host, TargetHost::All | TargetHost::Codex);
+        match (lock_claude, lock_agents) {
+            (true, true) => with_lock(&claude, || with_lock(&agents, apply)),
+            (true, false) => with_lock(&claude, apply),
+            (false, true) => with_lock(&agents, apply),
+            (false, false) => apply(),
         }
+    }
+
+    fn install_templates(&self, target: &Path, options: InitOptions) -> io::Result<()> {
+        let InitOptions { force, dry, .. } = options;
+        install(
+            &self.config.join("config.toml"),
+            if options.opt_in {
+                b"[auto_detect]\nenabled = false\n".as_slice()
+            } else {
+                b"[auto_detect]\nenabled = true\n"
+            },
+            false,
+            dry,
+            false,
+        )?;
+        if !options.no_scaffold {
+            scaffold(target, force, dry)?;
+        }
+        if options.provider_neutral {
+            for (path, text) in [
+                (self.config.join("config.multi-provider.toml"), MULTI_CONFIG),
+                (target.join(".chain-home.example.toml"), MULTI_REPO),
+            ] {
+                install(&path, text.as_bytes(), force, dry, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_skills(&self, host: TargetHost, force: bool, dry: bool) -> io::Result<()> {
+        for (h, dir) in [
+            (TargetHost::Claude, ".claude/skills"),
+            (TargetHost::Codex, ".agents/skills"),
+            (TargetHost::Codex, ".codex/skills"),
+            (TargetHost::Antigravity, ".gemini/config/skills"),
+        ] {
+            if host == TargetHost::All || host == h {
+                let skills = join_rel(&self.home, dir);
+                for (name, body) in [("orchestrate", SKILL), ("launch-checklist", CHECKLIST)] {
+                    install(
+                        &skills.join(name).join("SKILL.md"),
+                        body.as_bytes(),
+                        force,
+                        dry,
+                        false,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn install_hosts(
@@ -411,45 +468,15 @@ impl Layout {
         let settings_data = (full && selected(TargetHost::Claude))
             .then(|| claude_settings(read(&settings)?, &claude_bin))
             .transpose()?;
-        let agents_data = (full && selected(TargetHost::Codex))
+        let codex_full = full && selected(TargetHost::Codex);
+        let agents_data = (options.provider_neutral || codex_full)
             .then(|| agents_section(read(&agents)?, dry))
             .transpose()?;
         if options.pre_commit {
             install_pre_commit(target, &self.executable, force, dry)?;
         }
-        install(
-            &self.config.join("config.toml"),
-            if options.opt_in {
-                b"[auto_detect]\nenabled = false\n".as_slice()
-            } else {
-                b"[auto_detect]\nenabled = true\n"
-            },
-            false,
-            dry,
-            false,
-        )?;
-        if !options.no_scaffold {
-            scaffold(target, force, dry)?;
-        }
-        for (h, dir) in [
-            (TargetHost::Claude, ".claude/skills"),
-            (TargetHost::Codex, ".agents/skills"),
-            (TargetHost::Codex, ".codex/skills"),
-            (TargetHost::Antigravity, ".gemini/config/skills"),
-        ] {
-            if selected(h) {
-                let skills = join_rel(&self.home, dir);
-                for (name, body) in [("orchestrate", SKILL), ("launch-checklist", CHECKLIST)] {
-                    install(
-                        &skills.join(name).join("SKILL.md"),
-                        body.as_bytes(),
-                        force,
-                        dry,
-                        false,
-                    )?;
-                }
-            }
-        }
+        self.install_templates(target, options)?;
+        self.install_skills(host, force, dry)?;
         if let Some(data) = settings_data {
             install(&claude_bin, &fs::read(&self.executable)?, true, dry, true)?;
             if install(&settings, &data, true, dry, false)? && dry {
@@ -463,7 +490,7 @@ impl Layout {
                 );
             }
         }
-        if let Some(data) = &agents_data {
+        if codex_full {
             install(
                 &target.join(".chain-home.toml"),
                 b"[auto_detect]\nmarker_files = ['.chain-home', '.chain-home.toml']\n",
@@ -471,6 +498,8 @@ impl Layout {
                 dry,
                 false,
             )?;
+        }
+        if let Some(data) = agents_data {
             install(&agents, data.as_bytes(), true, dry, false)?;
         }
         let plugin = join_rel(&self.home, ".gemini/config/plugins/chain-home");
@@ -488,7 +517,7 @@ impl Layout {
                 .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
             install(&bin, &fs::read(&self.executable)?, true, dry, true)?;
         }
-        if full && agents_data.is_none() {
+        if full && !codex_full {
             if let Some(root) = find_git_root(target) {
                 let cfg = load_from(&plugin, &self.config, Some(&root))?;
                 let classification = classify_path(&target.to_string_lossy(), None, &cfg, false);
@@ -513,6 +542,50 @@ impl Layout {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn multi_provider_templates_match_config_and_repository_schemas() {
+        let tmp = TempDir::new();
+        fs::write(tmp.0.join("config.toml"), MULTI_CONFIG).unwrap();
+        let cfg = crate::config::load_from(&tmp.0, &tmp.0, None).unwrap();
+        assert_eq!(cfg.engines.len(), 10);
+        for (pool, names) in [
+            ("openai", ["codex-lite", "codex-fast", "codex"]),
+            ("agy-gemini", ["agy-lite", "agy-fast", "agy-deep"]),
+            ("anthropic", ["claude-lite", "claude", "claude-opus"]),
+        ] {
+            for (name, tier) in names.into_iter().zip(["lite", "fast", "deep"]) {
+                let engine = &cfg.engines[name];
+                assert_eq!(engine.effective_pool(name), pool);
+                assert_eq!(engine.tier, tier);
+                assert!(engine.model.is_some());
+                assert!(engine.args_for("readonly").any(|s| s == "{model}"));
+                if pool == "anthropic" {
+                    for arg in ["--output-format", "stream-json", "--verbose"] {
+                        assert!(engine.args_for("write").any(|s| s == arg));
+                    }
+                }
+            }
+        }
+        let local = &cfg.engines["local-llm"];
+        assert_eq!(local.kind, "http");
+        assert_eq!(local.provider, "openai-compatible");
+        assert_eq!(local.api_key_env, "LOCAL_LLM_API_KEY");
+        assert_eq!(
+            cfg.deletion_guard,
+            crate::config::DeletionGuardConfig::default()
+        );
+        let repo =
+            crate::config::load_config_with_repo_toml(Some(&tmp.0), Some(MULTI_REPO)).unwrap();
+        assert!(repo.excluded_pools.iter().any(|s| s == "agy-3p"));
+        assert!(repo.deletion_guard.max_deleted_files <= 1);
+        assert!(repo.deletion_guard.max_deleted_lines <= 150);
+        assert!(repo
+            .static_audit
+            .custom_rules
+            .iter()
+            .any(|r| r.id == "no-debug-output"));
+    }
 
     #[test]
     fn join_rel_uses_native_separators() {

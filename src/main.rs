@@ -6,7 +6,7 @@ use chain_home_command::{
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
     paths::{find_git_root, resolve_path},
-    quota,
+    quota, report,
     runner::{self, RunArgs},
     selftest,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
@@ -26,6 +26,8 @@ use std::{
     about = "워커 등급별 잔여 한도 기반 실행과 Git 변경분 정적 검사",
     after_help = r#"시작하기
   chain-home init --pre-commit --dry-run
+  chain-home init --provider-neutral --dry-run
+  chain-home report --format markdown
   chain-home ui --open
   chain-home quota
   chain-home engines
@@ -60,6 +62,8 @@ enum Commands {
     },
     #[command(about = "풀별 잔여 한도와 대기 시간 조회 및 수동 설정")]
     Quota(QuotaArgs),
+    #[command(about = "경로·코드·개인정보 없는 익명 강등·삭제·한도 감사 리포트 출력")]
+    Report(report::ReportArgs),
     #[command(about = "출시 전 50개 항목 검사와 변경 파일별 검토 목록 출력")]
     Checklist(checklist::ChecklistArgs),
     #[command(about = "저장소에 4종 검증 표준 템플릿(docs/verification/) 생성")]
@@ -99,6 +103,8 @@ enum Commands {
         opt_in: bool,
         #[arg(long, help = "커밋 전 스테이징 검사(.git/hooks/pre-commit) 안전 설치")]
         pre_commit: bool,
+        #[arg(long, help = "여러 공급자용 설정 예시와 AGENTS.md 공통 규칙 설치")]
+        provider_neutral: bool,
     },
     #[command(hide = true, about = "호스트 훅 이벤트 처리(내부 연결용)")]
     Hook {
@@ -131,30 +137,7 @@ enum Commands {
     #[command(hide = true, about = "경로 정규화(내부 연결용)")]
     ResolvePath { path: String },
     #[command(hide = true, about = "외부 워커 실행 이력 수동 기록(내부 연결용)")]
-    RecordWorker {
-        #[arg(long,default_value="worker_run", value_parser=["worker_start","worker_run"])]
-        event: String,
-        #[arg(long)]
-        run_id: String,
-        #[arg(long, default_value = "")]
-        conversation_id: String,
-        #[arg(long, default_value = "")]
-        mode: String,
-        #[arg(long, default_value = "")]
-        engine: String,
-        #[arg(long, default_value = ".")]
-        workdir: String,
-        #[arg(long, default_value = "", visible_alias = "verdict")]
-        change_verdict: String,
-        #[arg(long, default_value = "", allow_hyphen_values = true)]
-        exit_code: String,
-        #[arg(long, default_value = "")]
-        duration: String,
-        #[arg(long, default_value = "")]
-        changed_files: String,
-        #[arg(long, default_value = "")]
-        branch: String,
-    },
+    RecordWorker(RecordWorkerArgs),
     #[command(hide = true, about = "하위 워커 토큰 발급·회수(내부 연결용)")]
     LeafToken {
         #[arg(value_enum)]
@@ -170,6 +153,74 @@ enum Commands {
         #[arg(conflicts_with = "mode")]
         positional_mode: Option<String>,
     },
+}
+
+#[derive(Args)]
+struct RecordWorkerArgs {
+    #[arg(long,default_value="worker_run", value_parser=["worker_start","worker_run"])]
+    event: String,
+    #[arg(long)]
+    run_id: String,
+    #[arg(long, default_value = "")]
+    conversation_id: String,
+    #[arg(long, default_value = "")]
+    mode: String,
+    #[arg(long, default_value = "")]
+    engine: String,
+    #[arg(long, default_value = ".")]
+    workdir: String,
+    #[arg(long, default_value = "", visible_alias = "verdict")]
+    change_verdict: String,
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    exit_code: String,
+    #[arg(long, default_value = "")]
+    duration: String,
+    #[arg(long, default_value = "")]
+    changed_files: String,
+    #[arg(long, default_value = "")]
+    branch: String,
+}
+
+impl RecordWorkerArgs {
+    fn run(self) -> io::Result<()> {
+        let Self {
+            event,
+            run_id,
+            conversation_id,
+            mode,
+            engine,
+            workdir,
+            change_verdict,
+            exit_code,
+            duration,
+            changed_files,
+            branch,
+        } = self;
+        let duration_sec = optional(&duration, "duration")?.unwrap_or(0.0_f64);
+        if !duration_sec.is_finite() || duration_sec < 0.0 {
+            return Err(io::Error::other("invalid duration"));
+        }
+        status::run_record_worker(
+            &event,
+            WorkerRunSummary {
+                run_id,
+                conversation_id,
+                mode,
+                engine,
+                workdir,
+                change_verdict,
+                branch,
+                duration_sec,
+                exit_code: optional(&exit_code, "exit code")?,
+                changed_files: changed_files
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                ..Default::default()
+            },
+        )
+    }
 }
 
 #[derive(Args)]
@@ -355,6 +406,7 @@ fn run() -> io::Result<i32> {
         Commands::Engines { json } => runner::engines(json)?,
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
         Commands::Quota(args) => args.run()?,
+        Commands::Report(args) => report::run(args)?,
         Commands::Init {
             mode,
             host,
@@ -364,6 +416,7 @@ fn run() -> io::Result<i32> {
             no_scaffold,
             opt_in,
             pre_commit,
+            provider_neutral,
         } => Layout::current()?.init_with_options(
             mode,
             host,
@@ -374,6 +427,7 @@ fn run() -> io::Result<i32> {
                 no_scaffold,
                 opt_in,
                 pre_commit,
+                provider_neutral,
             },
         )?,
         Commands::Scaffold {
@@ -393,44 +447,7 @@ fn run() -> io::Result<i32> {
         Commands::Status { limit, json } => status::run_status(limit, json)?,
         Commands::Check { path, json } => status::run_check(&path, json)?,
         Commands::ResolvePath { path } => status::run_resolve_path(&path),
-        Commands::RecordWorker {
-            event,
-            run_id,
-            conversation_id,
-            mode,
-            engine,
-            workdir,
-            change_verdict,
-            exit_code,
-            duration,
-            changed_files,
-            branch,
-        } => {
-            let duration_sec = optional(&duration, "duration")?.unwrap_or(0.0_f64);
-            if !duration_sec.is_finite() || duration_sec < 0.0 {
-                return Err(io::Error::other("invalid duration"));
-            }
-            status::run_record_worker(
-                &event,
-                WorkerRunSummary {
-                    run_id,
-                    conversation_id,
-                    mode,
-                    engine,
-                    workdir,
-                    change_verdict,
-                    branch,
-                    duration_sec,
-                    exit_code: optional(&exit_code, "exit code")?,
-                    changed_files: changed_files
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                    ..Default::default()
-                },
-            )?;
-        }
+        Commands::RecordWorker(args) => args.run()?,
         Commands::LeafToken {
             action,
             run_id,

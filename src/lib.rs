@@ -7,6 +7,7 @@ pub mod hooks;
 pub mod ledger;
 pub mod paths;
 pub mod quota;
+pub mod report;
 pub mod shell_parser;
 pub mod static_audit;
 pub mod status;

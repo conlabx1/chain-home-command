@@ -1,0 +1,574 @@
+use crate::{
+    classifier::{combined_protected_paths, protected},
+    config::{self, EngineConfig},
+    ledger::{self, LedgerEvent},
+    paths::{absolute_path, find_git_root, resolve_path},
+    quota::{display_pool, percent, QuotaStore},
+    runner,
+};
+use chrono::{DateTime, Datelike};
+use clap::{Args, ValueEnum};
+use regex::Regex;
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ReportFormat {
+    Text,
+    Markdown,
+    Json,
+}
+
+#[derive(Args)]
+pub struct ReportArgs {
+    #[arg(long, value_enum, default_value_t = ReportFormat::Markdown, help = "출력 형식")]
+    pub format: ReportFormat,
+    #[arg(long, default_value_t = 30, help = "최근 집계 일수 (0은 전체 기간)")]
+    pub since_days: u64,
+    #[arg(long, help = "한도 풀과 해당 풀의 엔진만 집계")]
+    pub pool: Option<String>,
+    #[arg(long, help = "지정한 엔진의 이벤트만 집계")]
+    pub engine: Option<String>,
+    #[arg(long, help = "표준 출력 대신 파일로 저장")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ObservabilityReport {
+    schema_version: &'static str,
+    chain_home_version: &'static str,
+    generated_at: String,
+    window_days: Option<u64>,
+    totals: ReportTotals,
+    by_engine: Vec<EngineReportRow>,
+    downgrade_incidents: Vec<DowngradeIncident>,
+    deletion_incidents: Vec<DeletionIncident>,
+    pools: Vec<PoolReportRow>,
+}
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ReportTotals {
+    completed_runs: usize,
+    model_downgrades: usize,
+    deletion_guards: usize,
+    unexpected_readonly_changes: usize,
+    pools_in_cooldown: usize,
+}
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct EngineReportRow {
+    engine: String,
+    completed_runs: usize,
+    model_downgrades: usize,
+    deletion_guards: usize,
+    unexpected_readonly_changes: usize,
+    avg_duration_sec: f64,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DowngradeIncident {
+    timestamp_utc: String,
+    engine: String,
+    mode: &'static str,
+    requested_model: String,
+    actual_model: String,
+    rerouted: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeletionIncident {
+    timestamp_utc: String,
+    engine: String,
+    mode: &'static str,
+    verdict: &'static str,
+    rerouted: bool,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PoolReportRow {
+    pool: String,
+    display_pool: String,
+    remaining_percent: Option<f64>,
+    five_hour_remaining_percent: Option<f64>,
+    weekly_remaining_percent: Option<f64>,
+    in_cooldown: bool,
+    reset_at_utc: String,
+    pace_status: String,
+}
+
+fn utc(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .filter(|t| ts != 0 && (0..=9999).contains(&t.year()))
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "-".into())
+}
+
+fn matches_filter(filter: Option<&str>, value: &str) -> bool {
+    filter.is_none_or(|s| s.trim().eq_ignore_ascii_case(value.trim()))
+}
+
+// Never copy arbitrary configuration or ledger labels into shared output.
+fn label(raw: &str, kind: &str, index: usize) -> String {
+    let name = raw.trim().to_ascii_lowercase();
+    match name.as_str() {
+        "codex" | "codex-lite" | "codex-fast" | "agy" | "agy-lite" | "agy-fast" | "agy-deep"
+        | "claude" | "claude-lite" | "claude-opus" | "claude-mythos" | "gemini" | "local-llm"
+        | "openai-api" | "anthropic-api" | "gemini-api" | "openai" | "anthropic" | "google"
+        | "agy-gemini" | "agy-3p" | "anthropic-mythos" | "local" | "openai-compatible" => name,
+        "" => "unknown".into(),
+        _ => format!("custom-{kind}-{index}"),
+    }
+}
+
+impl ObservabilityReport {
+    fn record(&mut self, event: &LedgerEvent, row: &mut EngineReportRow, models: &Regex) {
+        let w = &event.worker;
+        let mode = match w.mode.as_str() {
+            "readonly" => "readonly",
+            "write" => "write",
+            _ => "unknown",
+        };
+        let downgrade = event.event == "worker_model_downgrade";
+        let deletion = event.event == "worker_deletion_guard";
+        let rerouted = downgrade || deletion;
+        if !rerouted {
+            row.completed_runs += 1;
+            let duration = if w.duration_sec.is_finite() {
+                w.duration_sec.max(0.0)
+            } else {
+                0.0
+            };
+            row.avg_duration_sec += (duration - row.avg_duration_sec) / row.completed_runs as f64;
+            if w.change_verdict == "UNEXPECTED_CHANGES_IN_READONLY"
+                || (w.change_verdict == "PROTECTED_PATH_VIOLATION" && mode == "readonly")
+            {
+                row.unexpected_readonly_changes += 1;
+            }
+        }
+        if downgrade || (!rerouted && w.model_downgraded) {
+            row.model_downgrades += 1;
+            if self.downgrade_incidents.len() < 50 {
+                let model = |s: &str| models.find(s).map_or("unknown", |m| m.as_str()).to_owned();
+                self.downgrade_incidents.push(DowngradeIncident {
+                    timestamp_utc: utc(w.timestamp),
+                    engine: row.engine.clone(),
+                    mode,
+                    requested_model: model(&w.requested_model),
+                    actual_model: model(&w.actual_model),
+                    rerouted,
+                });
+            }
+        }
+        let guarded = w.deletion_guarded || w.change_verdict == "EXCESSIVE_DELETION";
+        if deletion || (!rerouted && guarded) {
+            row.deletion_guards += 1;
+            if self.deletion_incidents.len() < 50 {
+                let verdict = if rerouted {
+                    "REROUTED"
+                } else {
+                    "EXCESSIVE_DELETION"
+                };
+                self.deletion_incidents.push(DeletionIncident {
+                    timestamp_utc: utc(w.timestamp),
+                    engine: row.engine.clone(),
+                    mode,
+                    verdict,
+                    rerouted,
+                });
+            }
+        }
+    }
+}
+
+fn collect(
+    dir: &Path,
+    args: &ReportArgs,
+    engines: &BTreeMap<String, EngineConfig>,
+    now: i64,
+) -> io::Result<ObservabilityReport> {
+    let mut report = ObservabilityReport {
+        schema_version: "1",
+        chain_home_version: env!("CARGO_PKG_VERSION"),
+        generated_at: utc(now),
+        window_days: (args.since_days != 0).then_some(args.since_days),
+        ..Default::default()
+    };
+    let pool = args.pool.as_deref();
+    let statuses = QuotaStore::load(dir)?.statuses(engines, dir, now)?;
+    for (i, (name, p)) in statuses.into_iter().enumerate() {
+        if !matches_filter(pool, &name) {
+            continue;
+        }
+        let pool = label(&name, "pool", i + 1);
+        report.totals.pools_in_cooldown += usize::from(p.in_cooldown);
+        report.pools.push(PoolReportRow {
+            display_pool: display_pool(&pool).into(),
+            pool,
+            remaining_percent: p.remaining_percent,
+            five_hour_remaining_percent: p.five_hour_remaining,
+            weekly_remaining_percent: p.weekly_remaining,
+            in_cooldown: p.in_cooldown,
+            reset_at_utc: utc(p.resets_at.unwrap_or_default()),
+            pace_status: p.pace.status,
+        });
+    }
+    let pools: BTreeMap<_, _> = engines
+        .iter()
+        .map(|(k, e)| (k.trim().to_ascii_lowercase(), e.effective_pool(k)))
+        .collect();
+    let mut events = ledger::read_events(dir)?;
+    events.sort_by_key(|e| e.worker.timestamp);
+    let mut rows = BTreeMap::new();
+    let models = Regex::new(concat!(
+        r"^(?:(?:claude-)?(?:haiku|sonnet|opus|mythos|fable)|gpt|gemini|qwen)",
+        r"(?:-?[0-9]{1,2}(?:[.-][0-9]{1,2})?)?(?:-(?:mini|flash|lite|pro|codex|coder)){0,2}",
+        r"(?:[-@][0-9]{8}|:[0-9]{1,3}b)?$"
+    ))
+    .map_err(io::Error::other)?;
+    for e in events.into_iter().rev() {
+        let w = &e.worker;
+        let key = w.engine.trim().to_ascii_lowercase();
+        let age = now.saturating_sub(w.timestamp);
+        let rerouted = e.event == "worker_model_downgrade" || e.event == "worker_deletion_guard";
+        if e.event == "worker_start"
+            || (e.event.starts_with("stop_") && !rerouted)
+            || (w.change_verdict.is_empty() && !rerouted)
+            || !matches_filter(args.engine.as_deref(), &key)
+            || !matches_filter(pool, pools.get(&key).unwrap_or(&key))
+            || report
+                .window_days
+                .is_some_and(|d| age < 0 || age as u64 > d.saturating_mul(86400))
+        {
+            continue;
+        }
+        let index = rows.len() + 1;
+        let row = rows.entry(key.clone()).or_insert_with(|| EngineReportRow {
+            engine: label(&key, "engine", index),
+            ..Default::default()
+        });
+        report.record(&e, row, &models);
+    }
+    report.by_engine = rows.into_values().collect();
+    report.by_engine.sort_by(|a, b| a.engine.cmp(&b.engine));
+    for r in &report.by_engine {
+        report.totals.completed_runs += r.completed_runs;
+        report.totals.model_downgrades += r.model_downgrades;
+        report.totals.deletion_guards += r.deletion_guards;
+        report.totals.unexpected_readonly_changes += r.unexpected_readonly_changes;
+    }
+    Ok(report)
+}
+
+impl ObservabilityReport {
+    fn text(&self) -> String {
+        let t = &self.totals;
+        let days = self.window_days.map_or("전체".into(), |d| format!("{d}일"));
+        let mut out = format!("Chain Home 익명 감사 리포트 {} ({days})\n완료 {}회  모델 강등 {}건  과도한 삭제 차단 {}건  읽기 전용 변경 {}건  대기 중인 풀 {}개\n",
+            self.generated_at, t.completed_runs, t.model_downgrades, t.deletion_guards,
+            t.unexpected_readonly_changes, t.pools_in_cooldown);
+        for r in &self.by_engine {
+            out.push_str(&format!("{}  완료 {}회  모델 강등 {}건  과도한 삭제 차단 {}건  읽기 전용 변경 {}건  평균 실행 시간 {:.1}초\n",
+                r.engine, r.completed_runs, r.model_downgrades, r.deletion_guards,
+                r.unexpected_readonly_changes, r.avg_duration_sec));
+        }
+        for p in &self.pools {
+            let state = if p.in_cooldown { "대기" } else { "없음" };
+            let remaining = percent(p.remaining_percent);
+            out.push_str(&format!(
+                "{}  잔여 {remaining}  대기 상태 {state}  {}\n",
+                p.display_pool, p.pace_status
+            ));
+        }
+        out
+    }
+
+    fn markdown(&self) -> String {
+        let t = &self.totals;
+        let days = self.window_days.map_or("all".into(), |n| n.to_string());
+        let at = &self.generated_at;
+        let mut out =
+            format!("# Chain Home Observability Report\n\nGenerated {at} | Window (days) {days}\n");
+        macro_rules! row {
+            ($($cell:expr),+) => {{
+                let cells = [$($cell.to_string().replace('|', "\\|")),+];
+                out.push_str(&format!("| {} |\n", cells.join(" | ")));
+            }};
+        }
+        out.push_str("\n## Summary\n\n| Completed | Downgrades | Deletion guards | Readonly changes | Pools in cooldown |\n|---|---|---|---|---|\n");
+        row!(
+            t.completed_runs,
+            t.model_downgrades,
+            t.deletion_guards,
+            t.unexpected_readonly_changes,
+            t.pools_in_cooldown
+        );
+        out.push_str("\n## By Engine\n\n| Engine | Completed | Downgrades | Deletion guards | Readonly changes | Avg seconds |\n|---|---|---|---|---|---|\n");
+        for r in &self.by_engine {
+            row!(
+                r.engine,
+                r.completed_runs,
+                r.model_downgrades,
+                r.deletion_guards,
+                r.unexpected_readonly_changes,
+                format_args!("{:.2}", r.avg_duration_sec)
+            );
+        }
+        out.push_str("\n## Model Downgrade Incidents\n\n| UTC | Engine | Mode | Requested | Actual | Rerouted |\n|---|---|---|---|---|---|\n");
+        for r in &self.downgrade_incidents {
+            row!(
+                r.timestamp_utc,
+                r.engine,
+                r.mode,
+                r.requested_model,
+                r.actual_model,
+                r.rerouted
+            );
+        }
+        out.push_str("\n## Deletion Guard Incidents\n\n| UTC | Engine | Mode | Verdict | Rerouted |\n|---|---|---|---|---|\n");
+        for r in &self.deletion_incidents {
+            row!(r.timestamp_utc, r.engine, r.mode, r.verdict, r.rerouted);
+        }
+        out.push_str("\n## Quota Pool Snapshot\n\n| Pool | Remaining | 5h | Weekly | Cooldown | Reset UTC | Pace |\n|---|---|---|---|---|---|---|\n");
+        for p in &self.pools {
+            row!(
+                p.display_pool,
+                percent(p.remaining_percent),
+                percent(p.five_hour_remaining_percent),
+                percent(p.weekly_remaining_percent),
+                p.in_cooldown,
+                p.reset_at_utc,
+                p.pace_status
+            );
+        }
+        out.push_str("\nAnonymized report: excludes local paths, prompts, source code, branches, notes, and run IDs.\n");
+        out
+    }
+}
+
+fn save(path: &Path, data: &str) -> io::Result<()> {
+    let input = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("invalid output path"))?;
+    let raw = absolute_path(input, None);
+    let resolved = resolve_path(input, None);
+    for base in [std::env::current_dir()?, raw.clone(), resolved.clone()] {
+        let root = find_git_root(&base);
+        let paths = config::load_config(root.as_deref())
+            .and_then(|cfg| combined_protected_paths(&cfg))
+            .map_err(|_| io::Error::other("cannot verify protected output paths"))?;
+        for dir in [None, root.as_deref()] {
+            if protected(&raw, dir, &paths) || protected(&resolved, dir, &paths) {
+                return Err(io::Error::other("protected output path"));
+            }
+        }
+    }
+    match raw.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => return Err(io::Error::other("unsafe output target")),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => (),
+    }
+    ledger::atomic_write(&resolved, |file| file.write_all(data.as_bytes()))
+}
+
+pub(crate) fn render(
+    dir: &Path,
+    args: &ReportArgs,
+    engines: &BTreeMap<String, EngineConfig>,
+) -> io::Result<String> {
+    let report = collect(dir, args, engines, ledger::now())?;
+    Ok(match args.format {
+        ReportFormat::Json => serde_json::to_string_pretty(&report)? + "\n",
+        ReportFormat::Text => report.text(),
+        ReportFormat::Markdown => report.markdown(),
+    })
+}
+
+pub fn run(args: ReportArgs) -> io::Result<()> {
+    let engines =
+        runner::engine_entries().map_err(|_| io::Error::other("invalid engine configuration"))?;
+    let data = render(&config::state_dir_path(), &args, &engines)
+        .map_err(|_| io::Error::other("cannot read local report data"))?;
+    match args.output {
+        Some(path) => save(&path, &data),
+        None => io::stdout().lock().write_all(data.as_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ledger::WorkerRunSummary, test_support::TempDir};
+    use serde_json::json;
+
+    fn args() -> ReportArgs {
+        ReportArgs {
+            format: ReportFormat::Markdown,
+            since_days: 0,
+            pool: None,
+            engine: None,
+            output: None,
+        }
+    }
+
+    fn event(kind: &str, verdict: &str, timestamp: i64) -> LedgerEvent {
+        LedgerEvent {
+            event: kind.into(),
+            worker: WorkerRunSummary {
+                engine: "claude".into(),
+                mode: "readonly".into(),
+                requested_model: "claude-opus-6-0".into(),
+                actual_model: "claude-opus-5-5".into(),
+                change_verdict: verdict.into(),
+                duration_sec: 2.0,
+                timestamp,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn all_formats_exclude_private_ledger_quota_and_label_data() {
+        let tmp = TempDir::new();
+        let mut e = event("worker_run", "EXCESSIVE_DELETION", ledger::now());
+        let w = &mut e.worker;
+        w.workdir = "/private-work/repo".into();
+        w.branch = "private-branch".into();
+        w.run_id = "private-run".into();
+        w.conversation_id = "private-chat".into();
+        w.changed_files = vec!["private-file.rs".into()];
+        w.model_downgraded = true;
+        w.engine = "private-host.example".into();
+        w.mode = "private-user".into();
+        w.requested_model = "private-token|secret".into();
+        w.actual_model = "gpt-5/private-path".into();
+        e.detail = json!({"prompt":"private-prompt", "code":"private-code"});
+        ledger::append_event(&tmp.0, &e).unwrap();
+        ledger::atomic_json(
+            &tmp.0.join("quota.json"),
+            &json!({"pools":{
+                "private-pool":{"source":"private-source"},
+                "openai":{"note":"private-note", "remainingPercent":34.0}
+            }}),
+        )
+        .unwrap();
+        for format in [
+            ReportFormat::Json,
+            ReportFormat::Markdown,
+            ReportFormat::Text,
+        ] {
+            let out = render(
+                &tmp.0,
+                &ReportArgs { format, ..args() },
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(!out.contains("private-"));
+            assert!(!out.contains("secret"));
+            assert!(out.contains("custom-engine-"));
+            assert!(out.contains("34"));
+        }
+        assert_eq!(utc(0), "-");
+        assert_eq!(utc(i64::MAX), "-");
+    }
+
+    #[test]
+    fn filters_and_counts_only_final_verdicts_as_completions() {
+        let tmp = TempDir::new();
+        let now = 2_000_000_000;
+        let mut engines = BTreeMap::new();
+        for (name, pool) in [("claude", "local"), ("codex", "openai")] {
+            engines.insert(
+                name.into(),
+                EngineConfig {
+                    provider_pool: pool.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        for kind in [
+            "worker_start",
+            "worker_model_downgrade",
+            "worker_deletion_guard",
+            "worker_run",
+        ] {
+            let mut e = event(kind, "EXCESSIVE_DELETION", now);
+            e.worker.model_downgraded = true;
+            e.worker.deletion_guarded = true;
+            ledger::append_event(&tmp.0, &e).unwrap();
+        }
+        for verdict in ["PROTECTED_PATH_VIOLATION", "UNEXPECTED_CHANGES_IN_READONLY"] {
+            let mut e = event("worker_run", verdict, now - 86400);
+            e.worker.duration_sec = 5.0;
+            ledger::append_event(&tmp.0, &e).unwrap();
+        }
+        let old = event("worker_run", "EXCESSIVE_DELETION", now - 86401);
+        ledger::append_event(&tmp.0, &old).unwrap();
+        let mut other = event("worker_run", "PROTECTED_PATH_VIOLATION", now);
+        other.worker.engine = "codex".into();
+        other.worker.mode = "write".into();
+        ledger::append_event(&tmp.0, &other).unwrap();
+        let all = collect(&tmp.0, &args(), &engines, now).unwrap();
+        assert_eq!(all.totals.completed_runs, 5);
+        assert_eq!(all.totals.deletion_guards, 3);
+        assert_eq!(all.totals.unexpected_readonly_changes, 2);
+        assert_eq!(all.by_engine[0].engine, "claude");
+        let mut filters = ReportArgs {
+            since_days: 1,
+            engine: Some(" ClAuDe ".into()),
+            ..args()
+        };
+        let r = collect(&tmp.0, &filters, &engines, now).unwrap();
+        assert_eq!(r.by_engine.len(), 1);
+        assert_eq!(r.by_engine[0].avg_duration_sec, 4.0);
+        assert_eq!(r.totals.completed_runs, 3);
+        assert_eq!(r.totals.deletion_guards, 2);
+        assert_eq!(r.totals.model_downgrades, 2);
+        assert_eq!(r.totals.unexpected_readonly_changes, 2);
+        assert_eq!(
+            r.downgrade_incidents.iter().filter(|i| i.rerouted).count(),
+            1
+        );
+        assert_eq!(
+            r.deletion_incidents.iter().filter(|i| i.rerouted).count(),
+            1
+        );
+        assert_eq!(r.deletion_incidents[0].verdict, "EXCESSIVE_DELETION");
+        assert_eq!(r.deletion_incidents[1].verdict, "REROUTED");
+        filters.pool = Some(" OPENAI ".into());
+        let none = collect(&tmp.0, &filters, &engines, now).unwrap();
+        assert_eq!(none.totals.completed_runs, 0);
+        assert!(none.downgrade_incidents.is_empty() && none.deletion_incidents.is_empty());
+        assert_eq!(none.pools.len(), 1);
+        filters.engine = None;
+        filters.pool = Some(" LoCal ".into());
+        let local = collect(&tmp.0, &filters, &engines, now).unwrap();
+        assert_eq!(local.pools[0].pool, "local");
+        assert_eq!(local.totals.completed_runs, 3);
+    }
+
+    #[test]
+    fn incident_caps_preserve_totals_and_order_by_timestamp() {
+        let tmp = TempDir::new();
+        for n in (1..=60).map(|i| (i * 7) % 60 + 1) {
+            let mut e = event("worker_run", "EXCESSIVE_DELETION", n);
+            e.worker.model_downgraded = true;
+            ledger::append_event(&tmp.0, &e).unwrap();
+        }
+        let r = collect(&tmp.0, &args(), &Default::default(), 100).unwrap();
+        assert_eq!(r.totals.model_downgrades, 60);
+        assert_eq!(r.totals.deletion_guards, 60);
+        assert_eq!(r.downgrade_incidents.len(), 50);
+        assert_eq!(r.deletion_incidents.len(), 50);
+        for i in 0..50 {
+            let expected = utc(60 - i as i64);
+            assert_eq!(r.downgrade_incidents[i].timestamp_utc, expected);
+            assert_eq!(r.deletion_incidents[i].timestamp_utc, expected);
+        }
+    }
+}

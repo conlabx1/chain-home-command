@@ -339,6 +339,13 @@ pub(crate) fn with_lock<T>(lock: &Path, action: impl FnOnce() -> io::Result<T>) 
 }
 
 pub fn atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    atomic_write(path, |file| Ok(serde_json::to_writer(file, value)?))
+}
+
+pub(crate) fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing directory"))?;
@@ -346,7 +353,7 @@ pub fn atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let temp = dir.join(format!(".tmp-{:032x}", rand::random::<u128>()));
     let mut file = private_options().create_new(true).open(&temp)?;
     let result = (|| {
-        serde_json::to_writer(&mut file, value)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)

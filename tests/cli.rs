@@ -2272,3 +2272,223 @@ mod checklist;
 mod quota;
 #[path = "cli/ui.rs"]
 mod ui;
+
+#[test]
+fn report_exports_anonymized_json_markdown_and_text_without_paths_or_ids() {
+    let f = Sandbox::new();
+    let state = f.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let now = chain_home_command::ledger::now();
+    let event = json!({
+        "event":"worker_run", "timestamp":now, "engine":"claude", "mode":"write",
+        "modelDowngraded":true, "requestedModel":"claude-opus-6-0", "actualModel":"claude-opus-5-5",
+        "changeVerdict":"EXCESSIVE_DELETION", "durationSec":3.5, "runId":"private-run",
+        "workdir":f.repo(), "branch":"private-branch", "conversationId":"private-chat",
+        "changedFiles":["private-file"], "detail":{"prompt":"private-prompt"}
+    });
+    fs::write(state.join("ledger.jsonl"), event.to_string()).unwrap();
+    let cache = json!({"pools":{"anthropic":{
+        "cooldownUntil":now+3600,"resetsAt":now+3600,"note":"private-note"
+    }}});
+    fs::write(state.join("quota.json"), cache.to_string()).unwrap();
+    let markdown = stdout(&f.run(&["report"]), 0);
+    assert!(markdown.starts_with("# Chain Home Observability Report"));
+    for heading in [
+        "Summary",
+        "By Engine",
+        "Model Downgrade Incidents",
+        "Deletion Guard Incidents",
+        "Quota Pool Snapshot",
+    ] {
+        assert!(markdown.contains(&format!("## {heading}")));
+    }
+    let text = stdout(&f.run(&["report", "--format", "text"]), 0);
+    assert!(text.contains("모델 강등 1건"));
+    let json = stdout(&f.run(&["report", "--format", "json"]), 0);
+    for body in [&markdown, &text, &json] {
+        assert!(!body.contains("private-"));
+        assert!(!body.contains("chain-home-cli-"));
+        assert!(body.contains("claude"));
+    }
+    let report: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["schemaVersion"], "1");
+    assert_eq!(report["chainHomeVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["windowDays"], 30);
+    assert_eq!(report["totals"]["poolsInCooldown"], 1);
+    assert_eq!(report["totals"]["deletionGuards"], 1);
+    assert_eq!(report["byEngine"][0]["avgDurationSec"], 3.5);
+    assert_eq!(
+        report["downgradeIncidents"][0]["actualModel"],
+        "claude-opus-5-5"
+    );
+    let export = f.run(&[
+        "report",
+        "--since-days",
+        "0",
+        "--pool",
+        " Anthropic ",
+        "--engine",
+        " CLAUDE ",
+        "--format",
+        "json",
+        "--output",
+        "exports/run.json",
+    ]);
+    assert!(stdout(&export, 0).is_empty());
+    let saved = fs::read(f.repo().join("exports/run.json")).unwrap();
+    let data: Value = serde_json::from_slice(&saved).unwrap();
+    assert!(data["windowDays"].is_null());
+    assert_eq!(data["totals"], report["totals"]);
+    assert_eq!(data["pools"].as_array().unwrap().len(), 1);
+    fs::write(
+        f.repo().join(".chain-home.toml"),
+        "protected_paths = [{path='protected'}]",
+    )
+    .unwrap();
+    let blocked = f.run(&["report", "--output", "protected/new/report.md"]);
+    assert!(stdout(&blocked, 2).is_empty());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("protected"));
+    assert!(!f.repo().join("protected").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn report_rejects_protected_paths_on_both_sides_of_symlinks() {
+    use std::os::unix::fs::symlink;
+    let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "protected_paths = [{path='private'}]",
+    )
+    .unwrap();
+    let private = f.repo().join("private");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("existing"), "original").unwrap();
+    symlink(private.join("existing"), f.repo().join("link")).unwrap();
+    symlink(&private, f.repo().join("alias")).unwrap();
+    symlink(f.repo(), private.join("outside")).unwrap();
+    for target in ["link", "alias/nested/file", "private/outside/public"] {
+        let out = f.run(&["report", "--output", target]);
+        assert!(stdout(&out, 2).is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("protected"));
+    }
+    assert_eq!(
+        fs::read_to_string(private.join("existing")).unwrap(),
+        "original"
+    );
+    assert!(!private.join("nested").exists());
+    assert!(!f.repo().join("public").exists());
+}
+
+#[test]
+fn init_provider_neutral_installs_templates_and_agents_in_lite_mode() {
+    let f = Sandbox::new();
+    let config = f.0.join("settings/config.multi-provider.toml");
+    let repo = f.repo().join(".chain-home.example.toml");
+    let agents = f.repo().join("AGENTS.md");
+    let lock = f.0.join("settings/init-agents.lock");
+    let hooks = f.0.join("home/.claude/settings.json");
+    let mut args = vec![
+        "init",
+        "--provider-neutral",
+        "--host",
+        "claude",
+        "--dry-run",
+    ];
+    let preview = stdout(&f.run(&args), 0);
+    for path in [&config, &repo, &agents] {
+        assert!(preview.contains(path.file_name().unwrap().to_str().unwrap()));
+        assert!(!path.exists());
+    }
+    assert!(!lock.exists() && !hooks.exists());
+    fs::write(&agents, "Repository instructions\n").unwrap();
+    args.pop();
+    stdout(&f.run(&args), 0);
+    assert!(lock.is_file());
+    let body = fs::read_to_string(&agents).unwrap();
+    assert!(body.starts_with("Repository instructions\n"));
+    assert!(body.contains("# Chain Home Command 작업 규칙"));
+    assert!(
+        body.contains("--exclude-pool") && body.contains("chain-home report --format markdown")
+    );
+    let config_body = fs::read_to_string(&config).unwrap();
+    let repo_body = fs::read_to_string(&repo).unwrap();
+    let global: toml::Value = toml::from_str(&config_body).unwrap();
+    let project: toml::Value = toml::from_str(&repo_body).unwrap();
+    assert_eq!(global["engines"].as_table().unwrap().len(), 10);
+    assert_eq!(
+        project["deletion_guard"]["max_deleted_files"].as_integer(),
+        Some(1)
+    );
+    assert!(stdout(&f.run(&args), 0).is_empty());
+    assert_eq!(fs::read_to_string(&agents).unwrap(), body);
+    assert!(!f.repo().join(".chain-home.toml").exists());
+    for path in [&config, &repo] {
+        fs::write(path, "# keep").unwrap();
+    }
+    stdout(&f.run(&args), 0);
+    for path in [&config, &repo] {
+        assert_eq!(fs::read_to_string(path).unwrap(), "# keep");
+    }
+    args.push("--force");
+    stdout(&f.run(&args), 0);
+    assert_eq!(fs::read_to_string(config).unwrap(), config_body);
+    assert_eq!(fs::read_to_string(repo).unwrap(), repo_body);
+    assert!(!hooks.exists());
+}
+
+#[test]
+fn report_uses_configured_pools_and_rejects_invalid_config_without_echoing_it() {
+    let f = Sandbox::new();
+    let state = f.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let e = json!({"event":"worker_model_downgrade","engine":"private-engine","timestamp":1});
+    fs::write(state.join("ledger.jsonl"), e.to_string()).unwrap();
+    let config = f.0.join("settings/config.toml");
+    fs::write(
+        &config,
+        "[engines.private-engine]\ncommand='unused'\nprovider_pool='local'\n",
+    )
+    .unwrap();
+    let args = [
+        "report",
+        "--format",
+        "json",
+        "--pool",
+        " LOCAL ",
+        "--since-days",
+        "0",
+    ];
+    let out = stdout(&f.run(&args), 0);
+    assert!(!out.contains("private-engine"));
+    let data: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(data["totals"]["modelDowngrades"], 1);
+    assert_eq!(data["totals"]["completedRuns"], 0);
+    assert_eq!(data["pools"][0]["pool"], "local");
+    fs::write(&config, "[private-value").unwrap();
+    let failed = f.run(&args);
+    assert!(stdout(&failed, 2).is_empty());
+    let message = String::from_utf8_lossy(&failed.stderr);
+    assert!(message.contains("configuration"));
+    assert!(!message.contains("private-value") && !message.contains("chain-home-cli-"));
+}
+
+#[test]
+fn provider_neutral_requires_agent_lock_for_every_lite_host() {
+    for host in ["all", "claude", "codex", "antigravity"] {
+        let f = Sandbox::new();
+        fs::create_dir(f.0.join("settings/init-agents.lock")).unwrap();
+        let failed = f.run(&[
+            "init",
+            "--provider-neutral",
+            "--mode",
+            "lite",
+            "--host",
+            host,
+        ]);
+        assert!(stdout(&failed, 2).is_empty());
+        assert!(!f.repo().join("AGENTS.md").exists());
+        assert!(!f.repo().join(".chain-home.example.toml").exists());
+        assert!(!f.0.join("settings/config.multi-provider.toml").exists());
+    }
+}

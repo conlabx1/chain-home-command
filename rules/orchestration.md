@@ -16,3 +16,9 @@ chain-home run --tier <lite|fast|deep|security> --mode <readonly|write> --workdi
 관리 대상에서 워커 CLI를 직접 실행하지 않는다. 사용량 조회는 `agy usage --json`으로 할 수 있다. `protected_paths` 안에서는 허용된 예외를 제외하고 파일 쓰기와 워커 실행을 금지한다.
 
 워커가 끝나면 변경 판정과 `git status --short`, `git diff`를 대조한다. 변경이 있으면 정적 검사와 프로젝트 테스트를 다시 실행한다. 워커를 실행했을 때만 장부에 기록된 `ORCH-...` 실행 ID를 결과 문장에 넣는다.
+
+공급자를 바꿀 때는 같은 `--tier`에 OpenAI, Gemini, Anthropic CLI와 로컬 OpenAI 호환 HTTP 엔진을 등록한다. HTTP 쓰기에는 `--apply-patch`가 필요하다. 한 번만 제외할 풀은 `--exclude-pool`, 계속 제외할 풀은 `excluded_pools`로 지정한다.
+
+`[ORCH-MODEL-DOWNGRADE]`, `[ORCH-DELETION-GUARD]` 또는 `EXCESSIVE_DELETION`이 나오면 전환 여부와 남은 변경을 확인한다. 중단됐다면 조정자에게 결과를 전달하고 복구를 확인한 뒤 다른 풀에서 이어간다. 삭제 목적, 대상, 영향과 복구 방법을 쉬운 말로 설명하고 오너가 승인한 실행에만 `--allow-deletions`를 쓴다.
+
+공유할 때는 `chain-home report --format markdown`으로 강등, 삭제 차단, 읽기 전용 변경 및 한도 현황을 익명으로 정리한다.

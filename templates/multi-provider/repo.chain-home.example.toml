@@ -1,0 +1,16 @@
+# Merge selected entries into .chain-home.toml. Repository exclusions add to user settings.
+excluded_pools = ["agy-3p"]
+
+# A repository can only tighten deletion limits and extend guard coverage.
+[deletion_guard]
+enabled = true
+pools = ["local"]
+max_deleted_files = 1
+max_deleted_lines = 150
+auto_restore = true
+
+[[static_audit.custom_rules]]
+id = "no-debug-output"
+pattern = 'dbg!\s*\('
+path_pattern = '\.rs$'
+message = "Remove debug output before merging."

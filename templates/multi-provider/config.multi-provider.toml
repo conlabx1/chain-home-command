@@ -1,0 +1,115 @@
+# Merge selected sections into config.toml. Check model names against installed engines.
+# Set credentials in the environment only.
+
+[deletion_guard]
+enabled = true
+pools = ["anthropic", "anthropic-mythos", "agy-3p"]
+max_deleted_files = 2
+max_deleted_lines = 300
+auto_restore = true
+
+# [registered_projects.ai-research]
+# paths = ["~/projects/ai-research"]
+# excluded_pools = ["anthropic", "agy-3p"]
+
+[engines.codex-lite]
+kind = "cli"
+command = "codex"
+tier = "lite"
+provider_pool = "openai"
+model = "gpt-5-mini"
+args = ["exec", "--skip-git-repo-check", "--model", "{model}"]
+args_readonly = ["--sandbox", "read-only"]
+args_write = ["--sandbox", "workspace-write"]
+
+[engines.codex-fast]
+kind = "cli"
+command = "codex"
+tier = "fast"
+provider_pool = "openai"
+model = "gpt-5"
+args = ["exec", "--skip-git-repo-check", "--model", "{model}"]
+args_readonly = ["--sandbox", "read-only"]
+args_write = ["--sandbox", "workspace-write"]
+
+[engines.codex]
+kind = "cli"
+command = "codex"
+tier = "deep"
+provider_pool = "openai"
+model = "gpt-5-codex"
+args = ["exec", "--skip-git-repo-check", "--model", "{model}"]
+args_readonly = ["--sandbox", "read-only"]
+args_write = ["--sandbox", "workspace-write"]
+
+[engines.agy-lite]
+kind = "cli"
+command = "agy"
+tier = "lite"
+provider_pool = "agy-gemini"
+model = "gemini-2.5-flash-lite"
+args = ["--model", "{model}"]
+args_readonly = ["--mode", "plan", "--settings", '{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}', "--print", "{prompt}"]
+args_write = ["--mode", "accept-edits", "--print", "{prompt}"]
+
+[engines.agy-fast]
+kind = "cli"
+command = "agy"
+tier = "fast"
+provider_pool = "agy-gemini"
+model = "gemini-2.5-flash"
+args = ["--model", "{model}"]
+args_readonly = ["--mode", "plan", "--settings", '{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}', "--print", "{prompt}"]
+args_write = ["--mode", "accept-edits", "--print", "{prompt}"]
+
+[engines.agy-deep]
+kind = "cli"
+command = "agy"
+tier = "deep"
+provider_pool = "agy-gemini"
+model = "gemini-2.5-pro"
+args = ["--model", "{model}"]
+args_readonly = ["--mode", "plan", "--settings", '{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}', "--print", "{prompt}"]
+args_write = ["--mode", "accept-edits", "--print", "{prompt}"]
+
+[engines.claude-lite]
+kind = "cli"
+command = "claude"
+tier = "lite"
+provider_pool = "anthropic"
+model = "claude-haiku-4-5"
+args = ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose"]
+args_readonly = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
+args_write = ["--permission-mode", "acceptEdits"]
+leaf_token = true
+
+[engines.claude]
+kind = "cli"
+command = "claude"
+tier = "fast"
+provider_pool = "anthropic"
+model = "claude-sonnet-4-5"
+args = ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose"]
+args_readonly = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
+args_write = ["--permission-mode", "acceptEdits"]
+leaf_token = true
+
+[engines.claude-opus]
+kind = "cli"
+command = "claude"
+tier = "deep"
+provider_pool = "anthropic"
+model = "claude-opus-4-5"
+args = ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose"]
+args_readonly = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
+args_write = ["--permission-mode", "acceptEdits"]
+leaf_token = true
+
+[engines.local-llm]
+kind = "http"
+provider = "openai-compatible"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:32b"
+tier = "fast"
+provider_pool = "local"
+api_key_env = "LOCAL_LLM_API_KEY"

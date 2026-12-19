@@ -30,7 +30,9 @@ fn verify(name: &str, passed: bool) -> io::Result<()> {
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("self-test cleanup failed: {error}");
+        }
     }
 }
 
@@ -114,6 +116,13 @@ fn suite(tmp: &Path) -> io::Result<()> {
         "Claude hook",
         start(Host::Claude)?["hookSpecificOutput"]["additionalContext"].is_string(),
     )?;
+    check_install(&repo, tmp)?;
+    check_quota(&dir)?;
+    check_report(&repo, &dir)?;
+    check_ui_and_checklist(repo, dir)
+}
+
+fn check_install(repo: &Path, tmp: &Path) -> io::Result<()> {
     let layout = Layout {
         home: tmp.join("home"),
         config: tmp.join("config"),
@@ -121,7 +130,7 @@ fn suite(tmp: &Path) -> io::Result<()> {
     };
     let hooks = Command::new("git")
         .arg("-C")
-        .arg(&repo)
+        .arg(repo)
         .args(["config", "--local", "core.hooksPath", ".git/hooks"])
         .status()?;
     verify("local hooks directory", hooks.success())?;
@@ -129,7 +138,7 @@ fn suite(tmp: &Path) -> io::Result<()> {
         layout.init_with_options(
             Mode::Lite,
             TargetHost::Claude,
-            &repo,
+            repo,
             InitOptions {
                 pre_commit: true,
                 ..Default::default()
@@ -148,9 +157,22 @@ fn suite(tmp: &Path) -> io::Result<()> {
         "preserve custom hook",
         fs::read_to_string(hook)? == "custom hook",
     )?;
-    record_limit_hit(&dir, "openai", None, "self-test")?;
+    verify(
+        "init and scaffold",
+        repo.join("docs/verification/verify-cli.contract.md")
+            .is_file()
+            && layout
+                .home
+                .join(".claude/skills/orchestrate/SKILL.md")
+                .is_file(),
+    )?;
+    Ok(())
+}
+
+fn check_quota(dir: &Path) -> io::Result<()> {
+    record_limit_hit(dir, "openai", None, "self-test")?;
     let time = now();
-    let mut store = QuotaStore::load(&dir)?;
+    let mut store = QuotaStore::load(dir)?;
     let mut surplus = PoolCache::default();
     surplus.window_with_reset("5h", 60.0, Some(time + 2700), None);
     let pace = compute_pool_pace("agy-gemini", &surplus, time);
@@ -160,7 +182,7 @@ fn suite(tmp: &Path) -> io::Result<()> {
         .entry("anthropic".into())
         .or_default()
         .remaining_percent = Some(70.0);
-    let pools = store.statuses(&Default::default(), &dir, time)?;
+    let pools = store.statuses(&Default::default(), dir, time)?;
     let engine = EngineConfig {
         tier: "fast".into(),
         ..Default::default()
@@ -186,21 +208,18 @@ fn suite(tmp: &Path) -> io::Result<()> {
             && candidates[0].pace_adjustment == pace.routing_adjustment
             && candidates[1].engine == "anthropic",
     )?;
-    verify(
-        "init and scaffold",
-        repo.join("docs/verification/verify-cli.contract.md")
-            .is_file()
-            && layout
-                .home
-                .join(".claude/skills/orchestrate/SKILL.md")
-                .is_file(),
-    )?;
+    Ok(())
+}
+
+fn check_report(repo: &Path, dir: &Path) -> io::Result<()> {
     append_event(
-        &dir,
+        dir,
         &LedgerEvent {
             event: "worker_run".into(),
             worker: WorkerRunSummary {
-                run_id: "selftest".into(),
+                run_id: "selftest-private-run".into(),
+                workdir: repo.to_string_lossy().into_owned(),
+                timestamp: now(),
                 change_verdict: "NO_CHANGES_DETECTED".into(),
                 ..Default::default()
             },
@@ -209,8 +228,26 @@ fn suite(tmp: &Path) -> io::Result<()> {
     )?;
     verify(
         "ledger and status",
-        serde_json::to_value(status(&dir, 1)?)?["unchangedWorkers"] == 1,
+        serde_json::to_value(status(dir, 1)?)?["unchangedWorkers"] == 1,
     )?;
+    let args = crate::report::ReportArgs {
+        format: crate::report::ReportFormat::Json,
+        since_days: 30,
+        pool: None,
+        engine: None,
+        output: None,
+    };
+    let output = crate::report::render(dir, &args, &Default::default())?;
+    let parsed: serde_json::Value = serde_json::from_str(&output)?;
+    verify(
+        "report",
+        parsed["totals"]["completedRuns"] == 1
+            && !output.contains("selftest-private-run")
+            && !output.contains("chain-home-selftest-"),
+    )
+}
+
+fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
     fs::write(
         repo.join(".chain-home-milestones.json"),
         r#"{"milestones":[{"title":"check </script>","progress":50}]}"#,
