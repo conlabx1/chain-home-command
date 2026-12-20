@@ -1,4 +1,4 @@
-# Chain Home Command 2.4.0
+# Chain Home Command 2.5.0
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.4.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.4.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.5.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.5.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -104,7 +104,7 @@ jobs:
 | `check [PATH] [--json]` | 해당 경로에 가드를 적용하는지 확인하고 판정 이유를 읽습니다. |
 | `engines [--json]` | 엔진별 모델, 등급, 사용량 풀, 잔여율, 대기 여부와 폴백을 확인합니다. |
 | `quota status [--json] [--refresh] [--no-orca]` | 풀별 잔여량, 초기화 시각과 5시간 및 7일간 실행 횟수를 조회합니다. |
-| `scaffold [DIR]` | `docs/verification/`에 검증 템플릿 4종과 안내서를 생성합니다. `--force`는 기존 템플릿 교체, `--dry-run`은 미리보기입니다. [템플릿 안내서](templates/verification-standard/README.md) |
+| `scaffold [DIR]` | `docs/verification/`에 검증 템플릿 5종과 안내서를 생성합니다. `--force`는 기존 템플릿 교체, `--dry-run`은 미리보기입니다. [템플릿 안내서](templates/verification-standard/README.md) |
 
 ## 공급자 전환과 익명 리포트
 
@@ -118,6 +118,16 @@ chain-home report --since-days 7 --pool anthropic --engine claude --format json 
 `lite`에서도 모든 호스트에 공통으로 `AGENTS.md` 규칙을 병합하며 Claude 훅을 설치하지 않습니다. 사용자 설정 폴더의 `config.multi-provider.toml`과 저장소의 `.chain-home.example.toml`은 예시입니다. 모델 이름과 환경 변수를 확인하고 필요한 항목만 각각 `config.toml`과 `.chain-home.toml`에 병합하세요. OpenAI, Gemini, Anthropic CLI와 로컬 OpenAI 호환 HTTP 엔진을 같은 `--tier`에서 선택할 수 있습니다. 로컬 예시는 `LOCAL_LLM_API_KEY`를 사용합니다.
 
 `chain-home report`는 최근 30일의 모델 강등, 삭제 차단, 읽기 전용 변경과 현재 저장된 풀 한도를 외부 조회 없이 보여줍니다. 기본 형식은 `markdown`이며 `text`와 `json`도 지원합니다. `--since-days 0`은 전체 기간, `--pool`은 풀과 해당 엔진, `--engine`은 실행 이력만 필터링합니다. 사건별 상세는 종류별 최신 50건까지 표시합니다. 경로, 코드, 프롬프트, 브랜치, 메모, 실행 ID는 제외하고 사용자 지정 이름은 익명으로 표시합니다. `--output`은 보호 경로에 저장할 수 없습니다.
+
+외부 공유 전 사건 시각과 엔진별 건수를 검토하세요. `chain-home report --coarse-time`은 사건과 한도 초기화 시각을 UTC 날짜로 줄입니다. 보고서 생성 시각은 유지합니다.
+
+한도 화면에는 `updatedAt`을 기준으로 최근 조회 시각이 표시됩니다. 자동 조회값이 30분을 넘거나 재시도 대기 중 5분을 넘으면 `stale`로 표시합니다. 라우팅은 이 값을 미상으로 처리하며 풀 대기 제한은 유지합니다.
+
+## 형식 검증
+
+신뢰하는 저장소에서 `chain-home verify .`를 실행하면 TLA+ 설정과 Rust Kani 하네스, Lean 4 프로젝트를 찾고 설치된 도구로 검사합니다. Kani와 Lake는 프로젝트 코드를 실행할 수 있습니다. `--tool tla`, `--tool kani`, `--tool lean`으로 범위를 고르고 `--json`으로 결과를 저장할 수 있습니다. 도구가 없으면 SKIP으로 집계하며 `--strict`에서는 실패로 처리합니다. 명세가 없는 경우 검사 건수는 0입니다.
+
+TLC는 Java와 `TLA2TOOLS_JAR`로 지정한 파일을 사용합니다. [RunnerGuard 상태도](docs/verification/statecharts/RunnerGuard.md)의 정상 구성과 오류 구성을 함께 검사합니다. 오류 구성은 불변식 위반이 확인되어야 통과합니다.
 
 ## 출시 전 체크리스트
 
@@ -239,9 +249,10 @@ stop_gate_max_retry = 1
 | `forbidden_style` | 문서와 소스 주석에 추가된 굵은 서식과 긴 대시 | `--allow-style` |
 | `workaround_comment` | 임시 조치 주석, 지연값 0인 타이머 호출 | `--allow-workaround` |
 | `test_weakening` | 테스트 건너뛰기와 항상 참인 단언문 | `--allow-test-weakening` |
+| `proof_weakening` | 증명 생략, 모순 가정, TLC 불변식 주석 처리 | 사용자 설정에서 지정 |
 | `branding_injection` | AI 저작 표시와 상투적인 면책 문구 | `--allow-branding` |
 
-다섯 규칙은 기본으로 켜져 있습니다. 기본 규칙을 끄려면 사용자 설정 파일의 `[static_audit]`에서 해당 값을 `false`로 지정하세요. 새 Markdown은 기본으로 `docs/verification/` 아래에서 허용합니다. 사용자 정의 정규식은 추가된 줄에서 검사하며 `path_pattern`으로 파일 범위를 정할 수 있습니다.
+여섯 규칙은 기본으로 켜져 있습니다. 기본 규칙을 끄려면 사용자 설정 파일의 `[static_audit]`에서 해당 값을 `false`로 지정하세요. 새 Markdown은 기본으로 `docs/verification/` 아래에서 허용합니다. 사용자 정의 정규식은 추가된 줄에서 검사하며 `path_pattern`으로 파일 범위를 정할 수 있습니다.
 
 ```toml
 [static_audit]
@@ -330,9 +341,9 @@ limit_pattern = "(?i)rate limit|quota"
 </details>
 
 <details>
-<summary>검증 템플릿 4종</summary>
+<summary>검증 템플릿 5종</summary>
 
-`chain-home scaffold`는 기능과 근거를 연결하는 `feature-map.template.md`, 검증 명령의 입출력을 정하는 `verify-cli.contract.md`, 린트 범위를 기록하는 `lint-boundary.checklist.md`, 상태 전이와 TLA+ 모델을 작성하는 `statechart-and-tla.template.md`를 설치합니다.
+`chain-home scaffold`는 기능과 근거를 연결하는 `feature-map.template.md`, 검증 명령의 입출력을 정하는 `verify-cli.contract.md`, 린트 범위를 기록하는 `lint-boundary.checklist.md`, 상태 전이와 TLA+ 모델을 작성하는 `statechart-and-tla.template.md`, Rust 정책 함수를 검증하는 `rust-kani-contracts.template.md`를 설치합니다.
 
 </details>
 

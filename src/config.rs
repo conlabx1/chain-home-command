@@ -89,6 +89,7 @@ pub struct StaticAuditConfig {
     pub forbidden_style: bool,
     pub workaround_comment: bool,
     pub test_weakening: bool,
+    pub proof_weakening: bool,
     pub branding_injection: bool,
     pub custom_rules: Vec<CustomAuditRule>,
 }
@@ -101,6 +102,7 @@ impl Default for StaticAuditConfig {
             forbidden_style: true,
             workaround_comment: true,
             test_weakening: true,
+            proof_weakening: true,
             branding_injection: true,
             custom_rules: vec![],
         }
@@ -535,6 +537,7 @@ struct RepoStaticAudit {
     forbidden_style: bool,
     workaround_comment: bool,
     test_weakening: bool,
+    proof_weakening: bool,
     branding_injection: bool,
     custom_rules: Vec<CustomAuditRule>,
 }
@@ -563,12 +566,13 @@ fn merge_repo(cfg: &mut ChainHomeConfig, path: &Path, data: &str) -> io::Result<
     let src = layer.deletion_guard;
     guard.enabled |= src.enabled;
     guard.auto_restore |= src.auto_restore;
-    if let Some(max) = src.max_deleted_files {
-        guard.max_deleted_files = guard.max_deleted_files.min(max);
-    }
-    if let Some(max) = src.max_deleted_lines {
-        guard.max_deleted_lines = guard.max_deleted_lines.min(max);
-    }
+    (guard.max_deleted_files, guard.max_deleted_lines) =
+        crate::contracts::tighten_deletion_guard_limits(
+            guard.max_deleted_files,
+            guard.max_deleted_lines,
+            src.max_deleted_files,
+            src.max_deleted_lines,
+        );
     if !guard.pools.is_empty() {
         extend_unique(&mut guard.pools, src.pools);
     }
@@ -606,6 +610,7 @@ fn merge_repo(cfg: &mut ChainHomeConfig, path: &Path, data: &str) -> io::Result<
     audit.forbidden_style |= src.forbidden_style;
     audit.workaround_comment |= src.workaround_comment;
     audit.test_weakening |= src.test_weakening;
+    audit.proof_weakening |= src.proof_weakening;
     audit.branding_injection |= src.branding_injection;
     for rule in src.custom_rules {
         if let Some(old) = audit.custom_rules.iter_mut().find(|r| r.id == rule.id) {
@@ -769,6 +774,23 @@ mod tests {
         assert_eq!(load().pools, ["second"]);
         fs::write(local, "[deletion_guard]\npools=[]").unwrap();
         assert!(load().pools.is_empty());
+    }
+
+    #[test]
+    fn repo_can_only_enable_proof_guard() {
+        let mut cfg = ChainHomeConfig::default();
+        let path = Path::new(".chain-home.toml");
+        assert!(cfg.static_audit.proof_weakening);
+        for (initial, requested) in [(true, false), (false, false), (false, true)] {
+            cfg.static_audit.proof_weakening = initial;
+            merge_repo(
+                &mut cfg,
+                path,
+                &format!("[static_audit]\nproof_weakening={requested}"),
+            )
+            .unwrap();
+            assert_eq!(cfg.static_audit.proof_weakening, initial || requested);
+        }
     }
 
     #[test]

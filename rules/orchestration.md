@@ -22,3 +22,7 @@ chain-home run --tier <lite|fast|deep|security> --mode <readonly|write> --workdi
 `[ORCH-MODEL-DOWNGRADE]`, `[ORCH-DELETION-GUARD]` 또는 `EXCESSIVE_DELETION`이 나오면 전환 여부와 남은 변경을 확인한다. 중단됐다면 조정자에게 결과를 전달하고 복구를 확인한 뒤 다른 풀에서 이어간다. 삭제 목적, 대상, 영향과 복구 방법을 쉬운 말로 설명하고 오너가 승인한 실행에만 `--allow-deletions`를 쓴다.
 
 공유할 때는 `chain-home report --format markdown`으로 강등, 삭제 차단, 읽기 전용 변경 및 한도 현황을 익명으로 정리한다.
+
+신뢰하는 저장소에서 `chain-home verify .`로 TLA+, Kani, Lean 4를 검사한다. 도구 누락도 실패로 처리하려면 `--strict`를 쓴다. 정적 감사의 `proof_weakening`이 지적한 증명 생략과 불변식 비활성화를 확인한다.
+
+한도는 `updatedAt`으로 조회 시각을 확인한다. `stale`인 조회값은 대기 중인 풀을 제외하고 라우팅에서 미상으로 처리한다. 외부 공유 전 엔진별 건수를 검토하고 `chain-home report --coarse-time`으로 사건과 초기화 시각을 UTC 날짜로 줄인다.

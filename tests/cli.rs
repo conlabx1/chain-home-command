@@ -385,7 +385,8 @@ fn help_lists_everyday_commands_and_internal_commands_still_run() {
     for (name, description) in [
         ("init", "가드·스킬 설치"),
         ("quota", "풀별 잔여 한도"),
-        ("static-audit", "5종 금지 패턴 검사"),
+        ("static-audit", "6종 금지 패턴 검사"),
+        ("verify", "형식 검증 명세"),
         ("run", "워커 실행 및 변경 판정·장부 기록"),
         ("status", "차단 건수와 최근 장부 조회"),
     ] {
@@ -2491,4 +2492,120 @@ fn provider_neutral_requires_agent_lock_for_every_lite_host() {
         assert!(!f.repo().join(".chain-home.example.toml").exists());
         assert!(!f.0.join("settings/config.multi-provider.toml").exists());
     }
+}
+
+#[test]
+fn verify_empty_repo_reports_zero_checks() {
+    let f = Sandbox::new();
+    let out = stdout(&f.run(&["verify"]), 0);
+    assert!(out.contains("형식 검증 명세가 없습니다."));
+    assert!(out.contains("[VERIFY-METRICS]\nspecs_passed=0\nspecs_failed=0\nspecs_skipped=0"));
+    let report: Value =
+        serde_json::from_str(&stdout(&f.run(&["verify", ".", "--strict", "--json"]), 0)).unwrap();
+    assert_eq!(
+        report,
+        json!({"passed":true,"strict":true,"checks":[],"counts":{"passed":0,"failed":0,"skipped":0}})
+    );
+}
+
+#[test]
+fn verify_lean_rejects_unproved_theorems_before_build() {
+    let f = Sandbox::new();
+    let dir = f.repo().join("proofs/demo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lakefile.toml"), "name = \"demo\"").unwrap();
+    fs::write(
+        dir.join("Test.lean"),
+        concat!("-- sorry\n/- admit -/\ntheorem t : True := by ", "sorry"),
+    )
+    .unwrap();
+    let out = stdout(&f.run(&["verify"]), 1);
+    assert!(out.contains("[VERIFY] FAIL lean proofs/demo"));
+    assert!(out.contains("Test.lean:3 disallowed sorry"));
+}
+
+#[test]
+fn verify_kani_rejects_vacuous_proofs_before_execution() {
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("tests")).unwrap();
+    fs::write(f.repo().join("Cargo.toml"), "[package]").unwrap();
+    fs::write(
+        f.repo().join("tests/proofs.rs"),
+        concat!(
+            "  # [ kani::proof ]\nfn check() { kani::assume",
+            " ( false ); }"
+        ),
+    )
+    .unwrap();
+    let out = stdout(&f.run(&["verify"]), 1);
+    assert!(out.contains("[VERIFY] FAIL kani"));
+    assert!(out.contains(concat!("vacuous kani::assume", "(false)")));
+}
+
+#[test]
+fn verify_tla_strict_requires_the_configured_jar() {
+    let f = Sandbox::new();
+    let dir = f.repo().join("formal/specs");
+    fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "Main.tla",
+        "Other.tla",
+        "Main.cfg",
+        "Main_sAnItY.cfg",
+        "OtherBug.cfg",
+    ] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    fs::write(dir.join("Other.cfg"), r"\* @must-fail").unwrap();
+    for strict in [false, true] {
+        let mut cmd = f.command();
+        cmd.env("TLA2TOOLS_JAR", dir.join("absent.jar"))
+            .args(["verify", "--tool", "tla", "--json"]);
+        if strict {
+            cmd.arg("--strict");
+        }
+        let report: Value =
+            serde_json::from_str(&stdout(&cmd.output().unwrap(), i32::from(strict))).unwrap();
+        assert_eq!(report["passed"], !strict);
+        assert_eq!(report["counts"]["skipped"], 4);
+        for check in report["checks"].as_array().unwrap() {
+            assert_eq!(check["status"], "SKIP");
+            assert_eq!(check["mustFail"], check["name"] != "formal/specs/Main.cfg");
+            assert!(check["detail"].as_str().unwrap().contains("tla2tools.jar"));
+        }
+    }
+}
+
+#[test]
+fn report_coarse_time_exports_utc_calendar_dates() {
+    let f = Sandbox::new();
+    let state = f.0.join("state");
+    fs::create_dir(&state).unwrap();
+    let event = json!({"event":"worker_run","timestamp":86401,"engine":"claude","modelDowngraded":true,"changeVerdict":"EXCESSIVE_DELETION"});
+    fs::write(state.join("ledger.jsonl"), event.to_string()).unwrap();
+    fs::write(
+        state.join("quota.json"),
+        json!({"pools":{"anthropic":{"resetsAt":4102444800_i64}}}).to_string(),
+    )
+    .unwrap();
+    let out = stdout(
+        &f.run(&[
+            "report",
+            "--coarse-time",
+            "--format",
+            "json",
+            "--since-days",
+            "0",
+        ]),
+        0,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    for key in ["downgradeIncidents", "deletionIncidents"] {
+        assert_eq!(report[key][0]["timestampUtc"], "1970-01-02");
+    }
+    assert!(report["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["resetAtUtc"] == "2100-01-01"));
 }

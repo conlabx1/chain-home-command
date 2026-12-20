@@ -1,4 +1,4 @@
-# Chain Home Command 2.4.0
+# Chain Home Command 2.5.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.4.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.4.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.5.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.5.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -104,7 +104,7 @@ jobs:
 | `check [PATH] [--json]` | See whether the guard applies to a path and why. |
 | `engines [--json]` | List engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
 | `quota status [--json] [--refresh] [--no-orca]` | Inspect quota, reset times, and run counts over five hours and seven days. |
-| `scaffold [DIR]` | Create four verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
+| `scaffold [DIR]` | Create five verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
 
 ## Switching providers and exporting anonymous reports
 
@@ -118,6 +118,16 @@ chain-home report --since-days 7 --pool anthropic --engine claude --format json 
 In `lite` mode, every host gets the shared rules in `AGENTS.md` without Claude hooks. Review `config.multi-provider.toml` in the user configuration directory and `.chain-home.example.toml` in the repository. Check model names and environment variables, then merge selected entries into `config.toml` and `.chain-home.toml` respectively. The same `--tier` can route between OpenAI, Gemini and Anthropic CLIs and a local OpenAI-compatible HTTP engine using `LOCAL_LLM_API_KEY`.
 
 `chain-home report` reads the last 30 days of downgrades, deletion guards and unexpected readonly changes plus cached quota status offline. Choose `markdown` (default), `text` or `json`. Use `--since-days 0` for all history, `--pool` for pools and their engines, and `--engine` for events only. Incident lists show the latest 50 per type. Reports omit paths, code, prompts, branches, notes and run IDs, and mask custom labels. `--output` rejects protected paths.
+
+Review event timestamps and engine counts before external sharing. `chain-home report --coarse-time` uses UTC dates for incidents and quota resets. The report generation timestamp retains its full precision.
+
+The dashboard uses `updatedAt` to show the age of each reading. Automatic probes become `stale` after 30 minutes, or after 5 minutes during retry backoff. Routing treats stale readings as unknown and still respects cooldowns.
+
+## Formal verification
+
+Run `chain-home verify .` in a trusted repository to discover TLA+ configurations, Rust Kani harnesses and Lean 4 projects. Kani and Lake can execute project code. Select `--tool tla`, `--tool kani` or `--tool lean` to narrow the scope. Use `--json` for structured results. Missing tools count as SKIP and cause failure with `--strict`. A repository without specifications reports zero checks.
+
+TLC uses Java and the jar specified by `TLA2TOOLS_JAR`. The [RunnerGuard statechart](docs/verification/statecharts/RunnerGuard.md) describes the regular model and a deliberate fault. The faulty configuration passes only when TLC detects an invariant violation.
 
 ## Launch checklist
 
@@ -239,9 +249,10 @@ With `--cached`, both commands load `.chain-home.toml` from the Git index. Other
 | `forbidden_style` | Added bold markup and long dashes in prose and source comments | `--allow-style` |
 | `workaround_comment` | Comments describing workarounds and zero-delay timer calls | `--allow-workaround` |
 | `test_weakening` | Skipped tests and assertions that always pass | `--allow-test-weakening` |
+| `proof_weakening` | Proof gaps, contradictory assumptions and commented TLC invariants | User configuration only |
 | `branding_injection` | AI attribution and stock disclaimers | `--allow-branding` |
 
-All five rules are enabled by default. To disable one across runs, set its key to `false` in the `[static_audit]` section of your user configuration. New Markdown is allowed under `docs/verification/` by default. Custom regex rules match added lines. Use `path_pattern` to limit a rule to particular files.
+All six rules are enabled by default. To disable one across runs, set its key to `false` in the `[static_audit]` section of your user configuration. New Markdown is allowed under `docs/verification/` by default. Custom regex rules match added lines. Use `path_pattern` to limit a rule to particular files.
 
 ```toml
 [static_audit]
@@ -330,9 +341,9 @@ The runner tries `fallback_engine` when standard output or error matches the con
 </details>
 
 <details>
-<summary>The four verification templates</summary>
+<summary>The five verification templates</summary>
 
-`chain-home scaffold` installs `feature-map.template.md` to map features to evidence, `verify-cli.contract.md` for verification command inputs and outputs, `lint-boundary.checklist.md` for lint coverage, and `statechart-and-tla.template.md` for state transitions and TLA+ models.
+`chain-home scaffold` installs `feature-map.template.md` to map features to evidence, `verify-cli.contract.md` for verification command inputs and outputs, `lint-boundary.checklist.md` for lint coverage, `statechart-and-tla.template.md` for state transitions and TLA+ models, and `rust-kani-contracts.template.md` for Rust policy functions.
 
 </details>
 

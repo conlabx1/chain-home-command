@@ -13,6 +13,7 @@ use probes::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, fs, io, path::Path};
 
+pub const STALE_PROBE_SEC: i64 = 1800;
 pub const PROBE_FAILURE_BACKOFF_SEC: i64 = 45;
 pub const AGY_CACHE_TTL_SEC: i64 = 300;
 pub const AGY_PROBE_TIMEOUT_SEC: u64 = 5;
@@ -55,6 +56,10 @@ pub struct PoolCache {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolStatus {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_backoff_until: Option<i64>,
     pub pool: String,
     pub remaining_percent: Option<f64>,
     pub used_percent: Option<f64>,
@@ -340,6 +345,10 @@ impl PoolCache {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 impl QuotaStore {
     pub(crate) fn load(dir: &Path) -> io::Result<Self> {
         match fs::read(dir.join("quota.json")) {
@@ -378,6 +387,7 @@ impl QuotaStore {
         dir: &Path,
         time: i64,
     ) -> io::Result<BTreeMap<String, PoolStatus>> {
+        let backoffs = self.probe_backoff_until;
         let mut pools = self.pools;
         for name in ["openai", "agy-gemini", "agy-3p", "anthropic"] {
             pools.entry(name.into()).or_default();
@@ -389,6 +399,29 @@ impl QuotaStore {
             .into_iter()
             .map(|(name, cache)| (name.clone(), cache.status(name, time)))
             .collect();
+        for (pool, status) in &mut result {
+            let probe_key = match pool.as_str() {
+                "agy-gemini" | "agy-3p" => Some("agy-usage"),
+                "anthropic" | "anthropic-mythos" => Some("orca-claude"),
+                _ => None,
+            };
+            status.probe_backoff_until = probe_key
+                .and_then(|k| backoffs.get(k).copied())
+                .filter(|&u| u > time);
+            let probed = matches!(status.source.as_str(), "agy-usage" | "orca-claude");
+            let age = time.saturating_sub(status.updated_at);
+            let ttl = if status.source == "orca-claude" {
+                ORCA_CACHE_TTL_SEC
+            } else {
+                AGY_CACHE_TTL_SEC
+            };
+            status.stale = probed
+                && status.updated_at > 0
+                && (age > STALE_PROBE_SEC || (status.probe_backoff_until.is_some() && age > ttl));
+            if status.stale {
+                status.pace.routing_adjustment = 0.0;
+            }
+        }
         for event in read_events(dir)? {
             let worker = &event.worker;
             let age = time.saturating_sub(worker.timestamp);
@@ -588,10 +621,12 @@ impl TierCandidate {
     ) -> Self {
         let pool = engine.effective_pool(name);
         let status = pools.get(&pool);
-        let remaining_percent = status.and_then(|s| s.remaining_percent);
+        let effective_remaining = status
+            .filter(|s| !s.stale || s.in_cooldown)
+            .and_then(|s| s.remaining_percent);
         let in_cooldown = status.is_some_and(|s| s.in_cooldown);
         let pace_adjustment =
-            if engine.tier == "security" || remaining_percent.is_none() || in_cooldown {
+            if engine.tier == "security" || effective_remaining.is_none() || in_cooldown {
                 0.0
             } else {
                 status.map_or(0.0, |s| s.pace.routing_adjustment)
@@ -599,7 +634,7 @@ impl TierCandidate {
         Self {
             engine: name.into(),
             pool,
-            remaining_percent,
+            remaining_percent: effective_remaining,
             in_cooldown,
             pace_status: status.map_or("unknown", |s| &s.pace.status).into(),
             pace_adjustment,
@@ -728,8 +763,14 @@ pub fn run_quota_status_with_options(
         return print_json(&pools);
     }
     for (name, s) in pools {
+        let updated = if s.updated_at > 0 {
+            format!("  조회 {}", s.updated_at)
+        } else {
+            String::new()
+        };
+        let stale = if s.stale { " [오래됨]" } else { "" };
         println!(
-            "{}  잔여 {}  5시간 {}회  7일 {}회  초기화 {}  대기 종료 {}  {} {}{}",
+            "{}  잔여 {}  5시간 {}회  7일 {}회  초기화 {}  대기 종료 {}  {} {}{}{updated}{stale}",
             display_pool(&name),
             percent(s.remaining_percent),
             s.runs_5h,
@@ -794,6 +835,94 @@ pub fn run_quota_clear(pool: Option<&str>, all: bool) -> io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn probe_age_and_shared_backoff_boundaries() {
+        let tmp = TempDir::new();
+        let time = 5000;
+        for (name, source) in [
+            ("agy-gemini", "agy-usage"),
+            ("agy-3p", "agy-usage"),
+            ("anthropic", "orca-claude"),
+            ("anthropic-mythos", "orca-claude"),
+        ] {
+            for (age, backoff, stale) in [
+                (1800, false, false),
+                (1801, false, true),
+                (300, true, false),
+                (301, true, true),
+            ] {
+                let mut store = QuotaStore::default();
+                store.pools.insert(
+                    name.into(),
+                    PoolCache {
+                        remaining_percent: Some(95.0),
+                        five_hour_remaining: Some(95.0),
+                        five_hour_resets_at: Some(time + 3600),
+                        ..PoolCache::new(source, time - age)
+                    },
+                );
+                store
+                    .probe_backoff_until
+                    .insert(source.into(), time + i64::from(backoff));
+                let statuses = store.statuses(&BTreeMap::new(), &tmp.0, time).unwrap();
+                let s = &statuses[name];
+                assert_eq!(s.stale, stale);
+                assert_eq!(s.probe_backoff_until, backoff.then_some(time + 1));
+                assert_eq!(s.remaining_percent, Some(95.0));
+                let json = serde_json::to_value(s).unwrap();
+                assert_eq!(json["updatedAt"], time - age);
+                assert_eq!(json.get("stale").is_some(), stale);
+                if stale {
+                    assert_eq!(s.pace.routing_adjustment, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_values_are_unknown_unless_cooling() {
+        let engine = EngineConfig {
+            tier: "deep".into(),
+            ..Default::default()
+        };
+        for remaining in [0.0, 95.0] {
+            for cooling in [false, true] {
+                let mut old = PoolStatus {
+                    stale: true,
+                    in_cooldown: cooling,
+                    remaining_percent: Some(remaining),
+                    ..Default::default()
+                };
+                old.pace.routing_adjustment = 15.0;
+                let fresh = PoolStatus {
+                    remaining_percent: Some(70.0),
+                    ..Default::default()
+                };
+                let pools = BTreeMap::from([("old".into(), old), ("fresh".into(), fresh)]);
+                let ranked = select_tier_candidates(
+                    "deep",
+                    "write",
+                    false,
+                    &[("old", &engine), ("fresh", &engine)],
+                    &pools,
+                )
+                .unwrap();
+                assert_eq!(ranked[0].engine, "fresh");
+                assert_eq!(ranked.len(), if cooling { 1 } else { 2 });
+                if !cooling {
+                    assert_eq!(ranked[1].remaining_percent, None);
+                    assert_eq!(ranked[1].pace_adjustment, 0.0);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

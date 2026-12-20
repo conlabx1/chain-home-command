@@ -27,6 +27,11 @@ pub enum ReportFormat {
 pub struct ReportArgs {
     #[arg(long, value_enum, default_value_t = ReportFormat::Markdown, help = "출력 형식")]
     pub format: ReportFormat,
+    #[arg(
+        long,
+        help = "사건 시각과 초기화 시각을 UTC 날짜(YYYY-MM-DD) 단위로 축약"
+    )]
+    pub coarse_time: bool,
     #[arg(long, default_value_t = 30, help = "최근 집계 일수 (0은 전체 기간)")]
     pub since_days: u64,
     #[arg(long, help = "한도 풀과 해당 풀의 엔진만 집계")]
@@ -101,10 +106,15 @@ struct PoolReportRow {
     pace_status: String,
 }
 
-fn utc(ts: i64) -> String {
+fn format_utc(ts: i64, coarse: bool) -> String {
+    let format = if coarse {
+        "%Y-%m-%d"
+    } else {
+        "%Y-%m-%dT%H:%M:%SZ"
+    };
     DateTime::from_timestamp(ts, 0)
-        .filter(|t| ts != 0 && (0..=9999).contains(&t.year()))
-        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .filter(|t| ts > 0 && (0..=9999).contains(&t.year()))
+        .map(|t| t.format(format).to_string())
         .unwrap_or_else(|| "-".into())
 }
 
@@ -126,7 +136,13 @@ fn label(raw: &str, kind: &str, index: usize) -> String {
 }
 
 impl ObservabilityReport {
-    fn record(&mut self, event: &LedgerEvent, row: &mut EngineReportRow, models: &Regex) {
+    fn record(
+        &mut self,
+        event: &LedgerEvent,
+        row: &mut EngineReportRow,
+        models: &Regex,
+        coarse: bool,
+    ) {
         let w = &event.worker;
         let mode = match w.mode.as_str() {
             "readonly" => "readonly",
@@ -155,7 +171,7 @@ impl ObservabilityReport {
             if self.downgrade_incidents.len() < 50 {
                 let model = |s: &str| models.find(s).map_or("unknown", |m| m.as_str()).to_owned();
                 self.downgrade_incidents.push(DowngradeIncident {
-                    timestamp_utc: utc(w.timestamp),
+                    timestamp_utc: format_utc(w.timestamp, coarse),
                     engine: row.engine.clone(),
                     mode,
                     requested_model: model(&w.requested_model),
@@ -174,7 +190,7 @@ impl ObservabilityReport {
                     "EXCESSIVE_DELETION"
                 };
                 self.deletion_incidents.push(DeletionIncident {
-                    timestamp_utc: utc(w.timestamp),
+                    timestamp_utc: format_utc(w.timestamp, coarse),
                     engine: row.engine.clone(),
                     mode,
                     verdict,
@@ -194,7 +210,7 @@ fn collect(
     let mut report = ObservabilityReport {
         schema_version: "1",
         chain_home_version: env!("CARGO_PKG_VERSION"),
-        generated_at: utc(now),
+        generated_at: format_utc(now, false),
         window_days: (args.since_days != 0).then_some(args.since_days),
         ..Default::default()
     };
@@ -213,7 +229,7 @@ fn collect(
             five_hour_remaining_percent: p.five_hour_remaining,
             weekly_remaining_percent: p.weekly_remaining,
             in_cooldown: p.in_cooldown,
-            reset_at_utc: utc(p.resets_at.unwrap_or_default()),
+            reset_at_utc: format_utc(p.resets_at.unwrap_or_default(), args.coarse_time),
             pace_status: p.pace.status,
         });
     }
@@ -251,7 +267,7 @@ fn collect(
             engine: label(&key, "engine", index),
             ..Default::default()
         });
-        report.record(&e, row, &models);
+        report.record(&e, row, &models, args.coarse_time);
     }
     report.by_engine = rows.into_values().collect();
     report.by_engine.sort_by(|a, b| a.engine.cmp(&b.engine));
@@ -284,6 +300,7 @@ impl ObservabilityReport {
                 p.display_pool, p.pace_status
             ));
         }
+        out.push_str("외부 공유 전 사건 시각과 엔진별 건수를 확인하세요. 날짜 단위 축약은 --coarse-time 옵션을 사용하세요.\n");
         out
     }
 
@@ -346,6 +363,7 @@ impl ObservabilityReport {
             );
         }
         out.push_str("\nAnonymized report: excludes local paths, prompts, source code, branches, notes, and run IDs.\n");
+        out.push_str("Review event timestamps and engine counts before external sharing. Use --coarse-time to round timestamps to UTC dates.\n");
         out
     }
 }
@@ -408,6 +426,7 @@ mod tests {
     fn args() -> ReportArgs {
         ReportArgs {
             format: ReportFormat::Markdown,
+            coarse_time: false,
             since_days: 0,
             pool: None,
             engine: None,
@@ -430,6 +449,64 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn coarse_dates_and_sharing_reminders() {
+        let tmp = TempDir::new();
+        let mut e = event("worker_run", "EXCESSIVE_DELETION", 86401);
+        e.worker.model_downgraded = true;
+        ledger::append_event(&tmp.0, &e).unwrap();
+        std::fs::write(
+            tmp.0.join("quota.json"),
+            json!({"pools":{"openai":{"resetsAt":172800}}}).to_string(),
+        )
+        .unwrap();
+        let report = collect(
+            &tmp.0,
+            &ReportArgs {
+                coarse_time: true,
+                ..args()
+            },
+            &BTreeMap::new(),
+            86402,
+        )
+        .unwrap();
+        assert_eq!(report.downgrade_incidents[0].timestamp_utc, "1970-01-02");
+        assert_eq!(report.deletion_incidents[0].timestamp_utc, "1970-01-02");
+        assert!(report.pools.iter().any(|p| p.reset_at_utc == "1970-01-03"));
+        assert_eq!(report.generated_at, "1970-01-02T00:00:02Z");
+        assert_eq!(format_utc(-1, true), "-");
+        assert!(report.markdown().contains("Review event timestamps"));
+        assert!(report.text().contains("외부 공유 전"));
+    }
+
+    #[test]
+    fn invalid_durations_count_as_zero() {
+        let mut report = ObservabilityReport::default();
+        let mut row = EngineReportRow::default();
+        let models = Regex::new("model").unwrap();
+        for duration in [f64::NAN, f64::INFINITY, -1.0, 8.0] {
+            let mut e = event("worker_run", "OK", 10);
+            e.worker.duration_sec = duration;
+            report.record(&e, &mut row, &models, false);
+        }
+        assert_eq!(row.completed_runs, 4);
+        assert_eq!(row.avg_duration_sec, 2.0);
+    }
+
+    #[test]
+    fn stop_verdicts_do_not_generate_incidents() {
+        let tmp = TempDir::new();
+        for name in ["stop_blocked", "stop_allowed"] {
+            let mut e = event(name, "EXCESSIVE_DELETION", 10);
+            e.worker.model_downgraded = true;
+            ledger::append_event(&tmp.0, &e).unwrap();
+        }
+        let report = collect(&tmp.0, &args(), &BTreeMap::new(), 11).unwrap();
+        assert!(report.by_engine.is_empty());
+        assert!(report.downgrade_incidents.is_empty());
+        assert!(report.deletion_incidents.is_empty());
     }
 
     #[test]
@@ -473,8 +550,8 @@ mod tests {
             assert!(out.contains("custom-engine-"));
             assert!(out.contains("34"));
         }
-        assert_eq!(utc(0), "-");
-        assert_eq!(utc(i64::MAX), "-");
+        assert_eq!(format_utc(0, false), "-");
+        assert_eq!(format_utc(i64::MAX, false), "-");
     }
 
     #[test]
@@ -566,7 +643,7 @@ mod tests {
         assert_eq!(r.downgrade_incidents.len(), 50);
         assert_eq!(r.deletion_incidents.len(), 50);
         for i in 0..50 {
-            let expected = utc(60 - i as i64);
+            let expected = format_utc(60 - i as i64, false);
             assert_eq!(r.downgrade_incidents[i].timestamp_utc, expected);
             assert_eq!(r.deletion_incidents[i].timestamp_utc, expected);
         }

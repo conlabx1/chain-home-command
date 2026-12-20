@@ -1,6 +1,6 @@
 [package]
 name = "chain-home-command"
-version = "2.4.0"
+version = "2.5.0"
 rust-version = "1.89"
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -27,6 +27,9 @@ subtle = "2.6"
 toml = "0.8"
 unicode-normalization = "0.1"
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [profile.release]
 lto = true

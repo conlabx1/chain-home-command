@@ -518,27 +518,78 @@ fn regex(pattern: &str) -> io::Result<Regex> {
     Regex::new(pattern).map_err(|e| invalid(e.to_string()))
 }
 
+struct AuditPatterns {
+    style: Regex,
+    comment_start: Regex,
+    comment: Regex,
+    rust_tokens: Regex,
+    option_name: Regex,
+    timeout: Regex,
+    weakening: Regex,
+    branding: Regex,
+    proof: crate::verify::trust::ProofRules,
+}
+
+impl AuditPatterns {
+    fn context(
+        &self,
+        change: &Change,
+        config: &StaticAuditConfig,
+        test: bool,
+        md: bool,
+        lower: &str,
+    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let timers = if config.workaround_comment && !test && !md {
+            zero_delay_timers(change, &self.timeout)
+        } else {
+            BTreeSet::new()
+        };
+        let test_lines = if config.test_weakening && !test && lower.ends_with(".rs") {
+            rust_test_lines(change, &self.rust_tokens)
+        } else {
+            BTreeSet::new()
+        };
+        (timers, test_lines)
+    }
+
+    fn new() -> io::Result<Self> {
+        let style = regex(r"\x{2013}|\x{2014}|\*\*[^*]+\*\*")?;
+        let comment_start = regex(r"^\s*(?://+|/\*|\*|#|<!--|--|;)")?;
+        let comment = regex(
+            r"(?i)work[ -]?around|quick[ -]?fix|\bhack\b|temp(?:orary)?[ -]?fix|우회|임시\s*(?:방편|수정|처리|조치|해결|패치)|땜빵|꼼수",
+        )?;
+        let rust_tokens = regex(
+            r#"//[^\n]*|(?s:/\*.*?\*/)|r#+"|"(?:\\.|[^"\\])*"|'["{};]'|#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]|[{};]"#,
+        )?;
+        let option_name = regex(
+            r"(?i)(?:--allow-workaround(?:-comment)?|\ballow_workaround|\ballowWorkaround)\b",
+        )?;
+        let timeout = regex(r"\bsetTimeout\s*\(")?;
+        let weakening = regex(
+            r"XCTSkip|#\s*\[\s*ignore\b|\.skip\s*\(|\b(?:test|it|describe)\.skip\b|@Disabled|pytest\.mark\.skip|XCTAssertTrue\(\s*true\s*\)|#expect\(\s*true\s*\)|assert!\(\s*true\s*\)|\bassert\s+True\b|expect\(\s*true\s*\)\.toBe\(\s*true\s*\)",
+        )?;
+        let branding = regex(
+            r"(?i)co-authored-by\s*:.*(?:claude|anthropic|copilot|gpt)|generated\s+with.*(?:claude|anthropic)|as\s+an\s+ai\s+language\s+model|cannot\s+fulfill.*safety\s+guidelines|ethical\s+disclaimer",
+        )?;
+        Ok(Self {
+            style,
+            comment_start,
+            comment,
+            rust_tokens,
+            option_name,
+            timeout,
+            weakening,
+            branding,
+            proof: crate::verify::trust::ProofRules::new()?,
+        })
+    }
+}
+
 pub(crate) fn audit_changes(
     changes: &[Change],
     config: &StaticAuditConfig,
 ) -> io::Result<AuditResult> {
-    let style = regex(r"\x{2013}|\x{2014}|\*\*[^*]+\*\*")?;
-    let comment_start = regex(r"^\s*(?://+|/\*|\*|#|<!--|--|;)")?;
-    let comment = regex(
-        r"(?i)work[ -]?around|quick[ -]?fix|\bhack\b|temp(?:orary)?[ -]?fix|우회|임시\s*(?:방편|수정|처리|조치|해결|패치)|땜빵|꼼수",
-    )?;
-    let rust_tokens = regex(
-        r#"//[^\n]*|(?s:/\*.*?\*/)|r#+"|"(?:\\.|[^"\\])*"|'["{};]'|#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]|[{};]"#,
-    )?;
-    let option_name =
-        regex(r"(?i)(?:--allow-workaround(?:-comment)?|\ballow_workaround|\ballowWorkaround)\b")?;
-    let timeout = regex(r"\bsetTimeout\s*\(")?;
-    let weakening = regex(
-        r"XCTSkip|#\s*\[\s*ignore\b|\.skip\s*\(|\b(?:test|it|describe)\.skip\b|@Disabled|pytest\.mark\.skip|XCTAssertTrue\(\s*true\s*\)|#expect\(\s*true\s*\)|assert!\(\s*true\s*\)|\bassert\s+True\b|expect\(\s*true\s*\)\.toBe\(\s*true\s*\)",
-    )?;
-    let branding = regex(
-        r"(?i)co-authored-by\s*:.*(?:claude|anthropic|copilot|gpt)|generated\s+with.*(?:claude|anthropic)|as\s+an\s+ai\s+language\s+model|cannot\s+fulfill.*safety\s+guidelines|ethical\s+disclaimer",
-    )?;
+    let patterns = AuditPatterns::new()?;
     let mut custom = vec![];
     for rule in &config.custom_rules {
         if rule.pattern.is_empty() {
@@ -553,12 +604,10 @@ pub(crate) fn audit_changes(
     let mut findings = vec![];
     for change in changes.iter().filter(|c| c.scan) {
         let lower = change.path.to_ascii_lowercase();
+        let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
         let md = lower.ends_with(".md");
         let markdown = md || lower.ends_with(".markdown") || lower.ends_with(".mdx");
-        let prose = markdown
-            || [".txt", ".rst", ".adoc"]
-                .iter()
-                .any(|ext| lower.ends_with(ext));
+        let prose = markdown || matches!(ext, "txt" | "rst" | "adoc");
         let test = test_file(&change.path);
         let mut add = |rule: &str, line: Option<usize>, message: &str| {
             findings.push(Finding {
@@ -579,16 +628,7 @@ pub(crate) fn audit_changes(
         {
             add("new_md", None, "New Markdown file");
         }
-        let timers = if config.workaround_comment && !test && !md {
-            zero_delay_timers(change, &timeout)
-        } else {
-            BTreeSet::new()
-        };
-        let test_lines = if config.test_weakening && !test && lower.ends_with(".rs") {
-            rust_test_lines(change, &rust_tokens)
-        } else {
-            BTreeSet::new()
-        };
+        let (timers, test_lines) = patterns.context(change, config, test, md, &lower);
         let mut fence = None;
         for (i, line) in change.content.iter().enumerate() {
             let in_fence = markdown && fence_line(line, &mut fence);
@@ -596,11 +636,18 @@ pub(crate) fn audit_changes(
             if !change.added.contains(&n) {
                 continue;
             }
-            let is_comment = comment_start.is_match(line);
+            if config.proof_weakening && patterns.proof.violation(ext, line) {
+                add(
+                    "proof_weakening",
+                    Some(n),
+                    "Weakened proof or disabled invariant",
+                );
+            }
+            let is_comment = patterns.comment_start.is_match(line);
             if config.forbidden_style
                 && (prose || is_comment)
                 && !in_fence
-                && style.is_match(&inline_prose(line))
+                && patterns.style.is_match(&inline_prose(line))
             {
                 add("forbidden_style", Some(n), "Restricted prose formatting");
             }
@@ -608,18 +655,20 @@ pub(crate) fn audit_changes(
                 && ((is_comment
                     && !line.trim_start().starts_with("#[")
                     && !line.trim_start().starts_with("#!")
-                    && comment.is_match(&option_name.replace_all(line, "")))
+                    && patterns
+                        .comment
+                        .is_match(&patterns.option_name.replace_all(line, "")))
                     || timers.contains(&n))
             {
                 add("workaround_comment", Some(n), "Temporary fix marker");
             }
             if config.test_weakening
                 && (test || test_lines.contains(&n))
-                && weakening.is_match(line)
+                && patterns.weakening.is_match(line)
             {
                 add("test_weakening", Some(n), "Skipped or unconditional test");
             }
-            if config.branding_injection && branding.is_match(line) {
+            if config.branding_injection && patterns.branding.is_match(line) {
                 add("branding_injection", Some(n), "Attribution or disclaimer");
             }
             for (rule, re, scope) in &custom {
@@ -667,6 +716,55 @@ mod tests {
             .into_iter()
             .map(|f| (f.rule, f.line))
             .collect()
+    }
+
+    #[test]
+    fn proof_rules_inspect_only_additions_and_respect_line_comments() {
+        let mut cfg = StaticAuditConfig::default();
+        for (path, bad, good) in [
+            ("A.lean", concat!("by sor", "ry"), concat!("-- sor", "ry")),
+            ("B.lean", concat!("by ad", "mit"), concat!("ad", "mitted")),
+            (
+                "C.lean",
+                concat!("  axi", "om X : Prop"),
+                concat!("-- axi", "om"),
+            ),
+            (
+                "D.lean",
+                concat!("by native_", "decide"),
+                concat!("-- native_", "decide"),
+            ),
+            (
+                "a.rs",
+                concat!("kani::assume", " ( false );"),
+                concat!("// kani::assume", "(false)"),
+            ),
+            (
+                "A.tla",
+                concat!("ASSUME ", "FALSE"),
+                concat!(r"\* ASSUME ", "FALSE"),
+            ),
+            (
+                "A.cfg",
+                concat!(r"  \* ", "INVARIANTS"),
+                concat!("INVARIANT ", "TypeOK"),
+            ),
+            (
+                "B.cfg",
+                concat!(r"\*", "INVARIANT TypeOK"),
+                concat!(r"\* ", "@must-fail"),
+            ),
+        ] {
+            let mut file = new_file(path, &[bad.into(), good.into(), bad.into()]);
+            file.added.remove(&1);
+            cfg.proof_weakening = true;
+            assert_eq!(
+                rules(std::slice::from_ref(&file), &cfg),
+                [("proof_weakening".into(), Some(3))]
+            );
+            cfg.proof_weakening = false;
+            assert!(rules(&[file], &cfg).is_empty());
+        }
     }
 
     #[test]

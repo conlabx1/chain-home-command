@@ -42,6 +42,7 @@ jobs:
             BASE=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -w -t tree --stdin </dev/null)
           fi
           "$exe" static-audit . --allow-new-md --base "$BASE"
+          "$exe" verify .
       - name: Install a local Windows release twice and reject a checksum mismatch
         if: runner.os == 'Windows'
         shell: pwsh

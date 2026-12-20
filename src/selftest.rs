@@ -116,10 +116,32 @@ fn suite(tmp: &Path) -> io::Result<()> {
         "Claude hook",
         start(Host::Claude)?["hookSpecificOutput"]["additionalContext"].is_string(),
     )?;
+    check_verification(tmp)?;
     check_install(&repo, tmp)?;
     check_quota(&dir)?;
     check_report(&repo, &dir)?;
     check_ui_and_checklist(repo, dir)
+}
+
+fn check_verification(tmp: &Path) -> io::Result<()> {
+    use crate::verify::{evaluate, VerifyArgs, VerifyTool};
+    let path = tmp.join("lean");
+    fs::create_dir(&path)?;
+    fs::write(
+        path.join("lakefile.toml"),
+        "name = \"sample\"\ndefaultTargets = [\"Sample\"]\n[[lean_lib]]\nname = \"Sample\"\n",
+    )?;
+    let source = path.join("Sample.lean");
+    let args = VerifyArgs {
+        path,
+        tool: VerifyTool::Lean,
+        strict: false,
+        json: false,
+    };
+    fs::write(&source, "theorem sample : True := by sorry\n")?;
+    let rejected = !evaluate(&args)?.passed;
+    fs::write(source, "theorem sample : True := by trivial\n")?;
+    verify("verify", rejected && evaluate(&args)?.passed)
 }
 
 fn check_install(repo: &Path, tmp: &Path) -> io::Result<()> {
@@ -232,6 +254,7 @@ fn check_report(repo: &Path, dir: &Path) -> io::Result<()> {
     )?;
     let args = crate::report::ReportArgs {
         format: crate::report::ReportFormat::Json,
+        coarse_time: false,
         since_days: 30,
         pool: None,
         engine: None,

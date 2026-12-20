@@ -151,10 +151,13 @@ impl AttemptPolicy<'_> {
         let current = pool.trim().to_ascii_lowercase();
         queue.iter().find(|c| {
             let other = c.pool.trim().to_ascii_lowercase();
-            !seen.contains(&c.engine)
-                && !self.excluded.contains(&other)
-                && other != current
-                && !(related(&current) && related(&other))
+            crate::contracts::is_safe_reroute_pool(
+                related(&current),
+                related(&other),
+                self.excluded.contains(&other),
+                other == current,
+                seen.contains(&c.engine),
+            )
         })
     }
 
@@ -236,20 +239,32 @@ impl AttemptPolicy<'_> {
         if lines_exceeded {
             targets.extend(report.gutted_files.iter().cloned());
         }
-        let can_restore = self.deletion_guard.auto_restore && mode == "write";
         let (clean, mut unrestored): (Vec<_>, Vec<_>) = targets.into_iter().partition(|p| {
-            can_restore && !before.was_dirty(p) && !after.is_untracked(p) && !protected(p)
+            crate::contracts::should_restore_path(
+                self.deletion_guard.auto_restore,
+                mode == "write",
+                before.was_dirty(p),
+                protected(p),
+                after.is_untracked(p),
+            )
         });
-        let restore = if can_restore && !clean.is_empty() {
+        let restore = if !clean.is_empty() {
             Tree::restore_clean_files(root, &before.base, &clean)
         } else {
             Default::default()
         };
         unrestored.extend(restore.failed);
-        let clean_rollback = restore.error.is_none()
-            && !touched_protected
+        let tree_matches = restore.error.is_none()
             && unrestored.is_empty()
+            && !touched_protected
             && Tree::read(root)?.hash == before.hash;
+        let clean_rollback = crate::contracts::can_reroute_after_deletion(
+            true,
+            restore.error.is_some(),
+            touched_protected,
+            !unrestored.is_empty(),
+            tree_matches,
+        );
         Ok(Some(DeletionGuardTrip {
             deleted_files: names(report.deleted_files),
             gutted_files: names(report.gutted_files),

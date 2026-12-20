@@ -3,6 +3,7 @@ pub mod checklist;
 mod child_env;
 pub mod classifier;
 pub mod config;
+pub mod contracts;
 pub mod hooks;
 pub mod ledger;
 pub mod paths;
@@ -19,3 +20,4 @@ pub mod selftest;
 #[cfg(test)]
 mod test_support;
 pub mod ui;
+pub mod verify;

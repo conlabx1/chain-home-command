@@ -10,7 +10,7 @@ use chain_home_command::{
     runner::{self, RunArgs},
     selftest,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
-    status, ui,
+    status, ui, verify,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -27,6 +27,7 @@ use std::{
     after_help = r#"시작하기
   chain-home init --pre-commit --dry-run
   chain-home init --provider-neutral --dry-run
+  chain-home verify .
   chain-home report --format markdown
   chain-home ui --open
   chain-home quota
@@ -64,9 +65,11 @@ enum Commands {
     Quota(QuotaArgs),
     #[command(about = "경로·코드·개인정보 없는 익명 강등·삭제·한도 감사 리포트 출력")]
     Report(report::ReportArgs),
+    #[command(about = "저장소의 TLA+·Kani·Lean 4 형식 검증 명세와 신뢰 기반 점검 실행")]
+    Verify(verify::VerifyArgs),
     #[command(about = "출시 전 50개 항목 검사와 변경 파일별 검토 목록 출력")]
     Checklist(checklist::ChecklistArgs),
-    #[command(about = "저장소에 4종 검증 표준 템플릿(docs/verification/) 생성")]
+    #[command(about = "저장소에 5종 검증 표준 템플릿(docs/verification/) 생성")]
     Scaffold {
         #[arg(default_value = ".", help = "검증 템플릿을 설치할 저장소 경로")]
         dir: PathBuf,
@@ -113,7 +116,7 @@ enum Commands {
         #[arg(long, value_enum, default_value = "auto")]
         host: Host,
     },
-    #[command(about = "모델 호출 없이(0토큰) Git 변경분의 5종 금지 패턴 검사")]
+    #[command(about = "모델 호출 없이(0토큰) Git 변경분의 6종 금지 패턴 검사")]
     StaticAudit(AuditArgs),
     #[command(
         visible_alias = "automerge",
@@ -406,6 +409,7 @@ fn run() -> io::Result<i32> {
         Commands::Engines { json } => runner::engines(json)?,
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
         Commands::Quota(args) => args.run()?,
+        Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => report::run(args)?,
         Commands::Init {
             mode,

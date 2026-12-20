@@ -292,7 +292,17 @@ function countdown(at) {
   }
   return parts.join(' ') + ' 후';
 }
+function ageLabel(sec) {
+  const age = Math.max(0, current() - sec);
+  if (age < 60) return '방금 전';
+  if (age < 3600) return Math.floor(age / 60) + '분 전';
+  if (age < 86400) return Math.floor(age / 3600) + '시간 전';
+  return Math.floor(age / 86400) + '일 전';
+}
 function tick() {
+  for (const el of document.querySelectorAll('[data-updated]')) {
+    el.textContent = '최근 조회 ' + ageLabel(Number(el.dataset.updated));
+  }
   for (const el of document.querySelectorAll('[data-start]')) {
     el.textContent = duration(current() - Number(el.dataset.start));
   }
@@ -306,7 +316,7 @@ const quotaWindows = {
 };
 function drawPool(parent, pool) {
   const pace = pool.pace || { status: 'unknown', routingAdjustment: 0 };
-  const known = !pool.inCooldown && pace.status && pace.status !== 'unknown';
+  const known = !pool.stale && !pool.inCooldown && pace.status && pace.status !== 'unknown';
   const period = pace.window === '5h' ? '5시간' : '주간';
   const window = quotaWindows[quotaWindow];
   const value = window ? pool[window.remaining] : pool.remainingPercent;
@@ -316,6 +326,7 @@ function drawPool(parent, pool) {
   const card = add(parent, 'article', 'pool ' + tone);
   const head = add(card, 'div', 'split');
   add(head, 'h3', '', poolLabel(pool.pool));
+  if (pool.stale) badge(head, '오래된 조회', 'warn');
   if (pool.inCooldown) badge(head, '대기 중', 'bad');
   if (known) {
     if (pace.status === 'surplus') badge(head, '잉여 · 적극 사용', 'blue');
@@ -359,12 +370,17 @@ function drawPool(parent, pool) {
   if (!window && pool.fiveHourResetsAt && pool.weeklyResetsAt && pool.fiveHourResetsAt !== pool.weeklyResetsAt) {
     timer.title = '5시간 ' + timestamp(pool.fiveHourResetsAt) + ' · 주간 ' + timestamp(pool.weeklyResetsAt);
   }
+  const updated = add(card, 'small', '', pool.updatedAt > 0 ? '최근 조회 ' + ageLabel(pool.updatedAt) : '조회 이력 없음');
+  if (pool.updatedAt > 0) {
+    updated.dataset.updated = pool.updatedAt;
+    updated.title = timestamp(pool.updatedAt);
+  }
   badge(add(card, 'div', 'load'), '5시간 ' + pool.runs5h + '회 · 7일 ' + pool.runs7d + '회');
 }
 function quotas() {
   const pools = clear('pools');
   const standard = ['openai','agy-gemini','agy-3p','anthropic'];
-  const active = data.pools.filter(p => standard.includes(p.pool) && !p.inCooldown
+  const active = data.pools.filter(p => standard.includes(p.pool) && !p.stale && !p.inCooldown
     && p.pace && p.pace.status && p.pace.status !== 'unknown');
   const fast = active.length > 0 && active.every(p => p.pace.status === 'fast');
   const advice = byId('paceAdvice');

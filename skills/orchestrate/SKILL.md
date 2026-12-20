@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.4.0
+# Chain Home Command 2.5.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -51,3 +51,9 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 3. `chain-home status`에서 이력을 확인하고 실제 실행한 워커의 `ORCH-...` ID만 결과 문장에 넣는다. 병합 적격성은 `chain-home check-automerge . --base main`으로 확인한다.
 
 기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 `PreToolUse`만 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 `PostToolUse`와 `Stop`을 별도로 연결한다.
+
+## 검증과 공유
+
+1. 신뢰하는 저장소에서 `chain-home verify .`로 TLA+, Kani, Lean 4 결과와 생략 건수를 확인한다. `--strict`는 도구 누락도 실패로 처리한다. 정적 감사의 `proof_weakening`은 증명 생략과 불변식 비활성화를 탐지한다.
+2. 한도 조회 시각은 `updatedAt`을 본다. `stale`인 잔여량은 라우팅 점수에서 제외하며 대기 제한은 유지한다.
+3. 외부 공유 전 사건 시각과 엔진별 건수를 검토한다. `chain-home report --coarse-time`은 사건과 초기화 시각을 UTC 날짜로 표시한다.

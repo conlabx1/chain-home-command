@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.5.0] - 2026-12-20
+
+### 변경 사항
+
+1. `chain-home verify`로 TLA+, Kani, Lean 4를 검사합니다. RunnerGuard 모델, Rust 계약과 Kani 템플릿을 추가하고 정적 감사의 `proof_weakening`으로 증명 약화를 탐지합니다.
+2. 한도에 `updatedAt`과 `stale`을 표시합니다. 오래된 잔여량은 라우팅에서 미상으로 처리하며 대기 제한은 유지합니다.
+3. `chain-home report --coarse-time`으로 사건과 초기화 시각을 UTC 날짜로 줄일 수 있습니다. 외부 공유 전 검토 안내를 추가했습니다.
+
+### English
+
+1. `chain-home verify` checks TLA+, Kani and Lean 4. Added the RunnerGuard model, Rust contracts, a Kani template and the `proof_weakening` static audit rule.
+2. Quota status exposes `updatedAt` and `stale`. Routing treats stale readings as unknown and preserves cooldowns.
+3. `chain-home report --coarse-time` formats incidents and resets as UTC dates. Text and Markdown reports include a reminder to review before sharing.
+
 ## [2.4.0] - 2026-12-20
 
 ### 추가

@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const TEMPLATES: [(&str, &str); 5] = [
+const TEMPLATES: [(&str, &str); 6] = [
     (
         "README.md",
         include_str!("../templates/verification-standard/README.md"),
@@ -28,6 +28,10 @@ const TEMPLATES: [(&str, &str); 5] = [
     (
         "lint-boundary.checklist.md",
         include_str!("../templates/verification-standard/lint-boundary.checklist.md"),
+    ),
+    (
+        "rust-kani-contracts.template.md",
+        include_str!("../templates/verification-standard/rust-kani-contracts.template.md"),
     ),
     (
         "statechart-and-tla.template.md",
@@ -618,7 +622,7 @@ mod tests {
         assert!(!tmp.0.join("docs").exists());
         scaffold(&tmp.0, false, false).unwrap();
         let dir = tmp.0.join("docs").join("verification");
-        assert_eq!(dir.read_dir().unwrap().count(), 5);
+        assert_eq!(dir.read_dir().unwrap().count(), TEMPLATES.len());
         let file = dir.join("README.md");
         fs::write(&file, "existing").unwrap();
         scaffold(&tmp.0, false, false).unwrap();

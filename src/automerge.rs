@@ -21,7 +21,9 @@ fn verification_template(path: &str) -> bool {
         return false;
     };
     match file.split_once('/') {
-        Some(("specs", name)) => !name.contains('/') && name.ends_with(".tla"),
+        Some(("specs", name)) => {
+            !name.contains('/') && (name.ends_with(".tla") || name.ends_with(".cfg"))
+        }
         Some(("statecharts", name)) => !name.contains('/') && name.ends_with(".md"),
         Some(_) => false,
         None => matches!(
@@ -29,6 +31,7 @@ fn verification_template(path: &str) -> bool {
             "README.md"
                 | "feature-map.md"
                 | "feature-map.template.md"
+                | "rust-kani-contracts.template.md"
                 | "verify-cli.contract.md"
                 | "lint-boundary.md"
                 | "lint-boundary.checklist.md"
@@ -113,7 +116,14 @@ pub fn evaluate_automerge(
         }
     }
     Ok(AutoMergeResult {
-        eligible: reasons.is_empty(),
+        eligible: crate::contracts::automerge_eligible(
+            files,
+            lines,
+            rules.max_files,
+            rules.max_lines,
+            audit.passed,
+            !reasons.is_empty(),
+        ),
         files,
         lines,
         reasons,
@@ -192,6 +202,19 @@ mod tests {
                 "high-risk path: credential.bin",
             ]
         );
+    }
+
+    #[test]
+    fn verification_files_include_tlc_configs_and_rust_contracts() {
+        assert!(verification_template(
+            "docs/verification/specs/ModelBug.cfg"
+        ));
+        assert!(verification_template(
+            "docs/verification/rust-kani-contracts.template.md"
+        ));
+        assert!(!verification_template(
+            "docs/verification/specs/other/nested.cfg"
+        ));
     }
 
     #[test]

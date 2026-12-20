@@ -214,7 +214,14 @@ fn agy_skips_disabled_buckets_caches_both_groups_and_refreshes() {
     assert_eq!(manual["agy-gemini"]["remainingPercent"], 30.0);
     assert_eq!(manual["agy-gemini"]["source"], "manual");
     fs::write(f.0.join("home/usage"), "invalid").unwrap();
-    assert_eq!(probe(&f, true), manual);
+    let failed = probe(&f, true);
+    let until = quota_store(&f)["probeBackoffUntil"]["agy-usage"].clone();
+    assert!(until.as_i64().unwrap() > now());
+    let mut expected = manual;
+    for pool in ["agy-gemini", "agy-3p"] {
+        expected[pool]["probeBackoffUntil"] = until.clone();
+    }
+    assert_eq!(failed, expected);
 }
 
 #[test]

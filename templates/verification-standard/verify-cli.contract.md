@@ -22,6 +22,6 @@ artifacts=<생성된 스크린샷·로그·상태차트 경로 목록>
 ## Chain Home Command 연동
 
 - `write` 워커 종료 후 메인은 고정 검증 CLI를 직접 실행해 `[VERIFY-METRICS]` 와 종료 코드 `0` 을 확인한다.
-- 이어서 `chain-home static-audit "<workdir>"` 로 5종 정적 diff 감사를 확인한다.
+- 이어서 `chain-home static-audit "<workdir>"` 로 6종 정적 감사를 확인한다. 형식 명세가 있으면 `chain-home verify .`의 `specs_passed`, `specs_failed`, `specs_skipped`도 확인한다.
 
 기존 훅이나 시험이 마지막 줄의 판정을 읽는 경우, 관문 출력과 마지막 판정 줄 사이에 `[VERIFY-METRICS]` 블록을 둔다. 선택적 로컬 도구가 없는 CI나 기여자 환경에서는 검사 이름과 `SKIP`, 사유를 기록하고 나머지 검사를 실행한다. 엄격 모드에서 필수 도구가 누락되면 실패로 기록한다.
