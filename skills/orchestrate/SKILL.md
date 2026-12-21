@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.5.1
+# Chain Home Command 2.5.2
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -31,6 +31,14 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 5. 한 번의 실행에서 여러 풀을 제외하려면 `--exclude-pool anthropic --exclude-pool agy-3p`처럼 반복 지정한다. 전역 설정, 등록 프로젝트, 저장소의 `excluded_pools`와 합쳐 자동 선택, 직접 지정, 폴백에 적용한다. 저장소 설정은 제외할 풀을 추가만 할 수 있다.
 6. Claude `stream-json`에서 요청 모델과 응답 모델이 다르면 `[ORCH-MODEL-DOWNGRADE]`가 표시된다. 풀 이름이 `anthropic`으로 시작하는 사용자 지정 래퍼에도 적용된다. 등급을 지정한 실행에서 읽기 전용이거나 Git 변경이 감지되지 않으면 다른 풀로 전환할 수 있다. `[ORCH-DOWNGRADE-REROUTE]`로 전환 여부를 확인하고 `status --json`의 `modelDowngrades`로 누적 건수를 확인한다.
 7. 기본 `[deletion_guard]`는 `anthropic`, `anthropic-mythos`, `agy-3p` 풀에서 Git 추적 파일을 3개 이상 삭제하거나 삭제량이 300줄과 추가량의 3배를 모두 초과하면 `[ORCH-DELETION-GUARD]`를 표시한다. `write` 모드에서만 실행 전 변경이 없던 추적 파일 중 보호 경로 밖의 삭제 대상을 자동 복구한다. 같은 경로에 다시 만든 미추적 파일은 보존한다. 등급 지정 실행에서 원상 복구 후 다른 계열의 풀로 전환하면 `[ORCH-DELETION-REROUTE]`가 표시된다. `EXCESSIVE_DELETION`으로 중단되면 `unrestored`와 Git 변경 내역을 확인한다. 복구 실패 시 `restore_error`에서 원인을 확인한다. `--allow-deletions`는 임의로 쓰지 않는다. 대량 삭제가 실제로 필요하면 삭제 목적, 지울 파일과 기능, 삭제 뒤 영향과 되돌리는 방법을 쉬운 말로 먼저 설명하고 오너 승인을 받은 뒤에만 해당 실행에 지정한다.
+
+## Codex 모델 강등 확인
+
+1. Codex와 `openai`, `openai-*` 풀의 CLI 래퍼는 세션 rollout의 `token_usage_record.payload.model`을 확인한다. 유효한 사용 모델이 없으면 `turn_context.payload.model`을 사용한다. OpenAI의 `-YYYY-MM-DD` 접미사만 다른 스냅샷은 같은 모델로 본다.
+2. `[ORCH-MODEL-DOWNGRADE]`에서 요청 모델과 관측 모델을 확인한다. `--engine` 직접 지정은 경고만 표시한다. `--tier` 실행이 읽기 전용이거나 쓰기 전후 Git 변경이 없으면 제외한 풀과 OpenAI 계열을 건너뛰고 다른 공급자로 재시도할 수 있다. `[ORCH-DOWNGRADE-REROUTE]`에서 전환 대상을 확인한다.
+3. 세션 기록이 없으면 강등으로 판정하지 않는다. 서버가 다른 모델로 처리해도 메타데이터에 요청 모델명만 남기면 클라이언트에서 감지할 수 없다.
+
+## 사용량 조회
 
 Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반영한다. 조회 제한은 8초이며 유효한 캐시는 5분간 사용한다. 화면의 Fable/Mythos는 JSON, 설정, 수동 변경과 라우팅에서 `anthropic-mythos`로 지정한다.
 

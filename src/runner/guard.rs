@@ -148,14 +148,16 @@ impl AttemptPolicy<'_> {
         seen: &BTreeSet<String>,
     ) -> Option<&'a TierCandidate> {
         let related = |p: &str| p.starts_with("anthropic") || p == "agy-3p";
+        let openai_pool = |p: &str| p == "openai" || p.starts_with("openai-");
         let current = pool.trim().to_ascii_lowercase();
         queue.iter().find(|c| {
             let other = c.pool.trim().to_ascii_lowercase();
+            let same_pool = other == current || (openai_pool(&current) && openai_pool(&other));
             crate::contracts::is_safe_reroute_pool(
                 related(&current),
                 related(&other),
                 self.excluded.contains(&other),
-                other == current,
+                same_pool,
                 seen.contains(&c.engine),
             )
         })
@@ -348,6 +350,29 @@ mod tests {
             self.policy(before)
                 .inspect_deletion("write", "anthropic")
                 .unwrap()
+        }
+    }
+
+    #[test]
+    fn openai_reroutes_skip_related_and_excluded_pools() {
+        let mut repo = Repo::new(&[]);
+        let before = repo.tree();
+        let queue = ["openai", "openai-api", "anthropic", "agy-3p", "agy-gemini"].map(|pool| {
+            let engine = EngineConfig {
+                provider_pool: pool.into(),
+                ..Default::default()
+            };
+            TierCandidate::from_engine(pool, &engine, &Default::default())
+        });
+        let target = |repo: &Repo, pool: &str| {
+            repo.policy(&before)
+                .alternate_pool_target(pool, &queue, &BTreeSet::new())
+                .map(|c| c.pool.as_str())
+        };
+        assert_eq!(target(&repo, "openai"), Some("anthropic"));
+        repo.excluded.extend(["anthropic".into(), "agy-3p".into()]);
+        for pool in ["openai", " OpenAI-Api ", "openai-other"] {
+            assert_eq!(target(&repo, pool), Some("agy-gemini"));
         }
     }
 

@@ -1,4 +1,4 @@
-# Chain Home Command 2.5.1
+# Chain Home Command 2.5.2
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.5.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.5.1`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.5.2 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.5.2`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -122,6 +122,14 @@ chain-home report --since-days 7 --pool anthropic --engine claude --format json 
 외부 공유 전 사건 시각과 엔진별 건수를 검토하세요. `chain-home report --coarse-time`은 사건과 한도 초기화 시각을 UTC 날짜로 줄입니다. 보고서 생성 시각은 유지합니다.
 
 한도 화면에는 `updatedAt`을 기준으로 최근 조회 시각이 표시됩니다. 자동 조회값이 30분을 넘거나 재시도 대기 중 5분을 넘으면 `stale`로 표시합니다. 라우팅은 이 값을 미상으로 처리하며 풀 대기 제한은 유지합니다.
+
+## Codex 모델 강등 감지
+
+Codex와 `openai`, `openai-*` 풀의 CLI 래퍼는 실행 배너의 세션 ID 또는 JSON 출력의 `thread.started` 이벤트로 로컬 rollout 파일을 찾습니다. `token_usage_record.payload.model`에 기록된 모델을 모두 비교하고, 유효한 사용 기록이 없을 때만 `turn_context.payload.model`을 사용합니다. 요청 모델명에 OpenAI 날짜 접미사 `-YYYY-MM-DD`만 붙은 경우 같은 모델로 봅니다.
+
+모델이 다르면 `[ORCH-MODEL-DOWNGRADE]`를 표시합니다. `--engine`으로 직접 지정하면 경고만 표시합니다. `--tier` 실행이 읽기 전용이거나 쓰기 전후 Git 작업 트리가 같으면 제외 목록과 OpenAI 계열 풀을 건너뛰고 같은 등급의 다른 공급자로 재시도할 수 있습니다. 전환 시 `[ORCH-DOWNGRADE-REROUTE]`가 표시되고 최초 강등은 `status --json`과 `report`에 남습니다.
+
+세션 기록이 없으면 강등으로 판정하지 않습니다. 서버가 다른 모델로 처리하면서 메타데이터에 요청 모델명만 남기면 클라이언트에서 감지할 수 없습니다.
 
 ## 형식 검증
 

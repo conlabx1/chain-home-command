@@ -1,3 +1,4 @@
+mod codex;
 mod guard;
 pub(crate) mod process;
 mod tree;

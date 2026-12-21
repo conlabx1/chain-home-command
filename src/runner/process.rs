@@ -357,9 +357,25 @@ struct ClaudeStreamOutput {
     observed_models: Vec<String>,
 }
 
-fn real_model(model: &str) -> Option<&str> {
+pub(super) fn real_model(model: &str) -> Option<&str> {
     let model = model.trim();
     (!model.is_empty() && !model.starts_with('<')).then_some(model)
+}
+
+fn is_date_snapshot_suffix(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    match bytes.len() {
+        9 => matches!(bytes[0], b'-' | b'@') && bytes[1..].iter().all(u8::is_ascii_digit),
+        11 => {
+            bytes[0] == b'-'
+                && bytes[5] == b'-'
+                && bytes[8] == b'-'
+                && bytes[1..5].iter().all(u8::is_ascii_digit)
+                && bytes[6..8].iter().all(u8::is_ascii_digit)
+                && bytes[9..].iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn models_match(requested: &str, actual: &str) -> bool {
@@ -370,11 +386,9 @@ pub(crate) fn models_match(requested: &str, actual: &str) -> bool {
     let actual = actual.to_ascii_lowercase();
     requested.is_empty()
         || actual == requested
-        || actual.strip_prefix(&requested).is_some_and(|rest| {
-            rest.len() == 9
-                && rest.starts_with(['-', '@'])
-                && rest.as_bytes()[1..].iter().all(u8::is_ascii_digit)
-        })
+        || actual
+            .strip_prefix(&requested)
+            .is_some_and(is_date_snapshot_suffix)
 }
 
 pub(crate) fn detect_model_mismatch(requested: &str, observed: &[String]) -> Option<String> {
@@ -447,6 +461,56 @@ pub(crate) fn process_group(command: &mut Command) {
     let _ = command;
 }
 
+fn extract_cli_telemetry(
+    engine_name: &str,
+    engine: &EngineConfig,
+    cmd: &Path,
+    prepared: &PreparedCli,
+    stdout: &str,
+    stderr: &str,
+) -> ClaudeStreamOutput {
+    let pool_lower = engine
+        .effective_pool(engine_name)
+        .trim()
+        .to_ascii_lowercase();
+    let claude_stream = (engine_name.eq_ignore_ascii_case("claude")
+        || pool_lower.starts_with("anthropic")
+        || cmd
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("claude")))
+        && (prepared
+            .argv
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"])
+            || prepared
+                .argv
+                .iter()
+                .any(|arg| arg == "--output-format=stream-json"));
+    if claude_stream {
+        extract_claude_stream_json(stdout)
+    } else if prepared.stream_json {
+        ClaudeStreamOutput {
+            response: extract_stream_json_response(stdout),
+            ..Default::default()
+        }
+    } else {
+        let is_codex = engine_name.eq_ignore_ascii_case("codex")
+            || pool_lower == "openai"
+            || pool_lower.starts_with("openai-")
+            || cmd
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("codex"));
+        if is_codex {
+            ClaudeStreamOutput {
+                observed_models: super::codex::observed_models(stdout, stderr),
+                ..Default::default()
+            }
+        } else {
+            ClaudeStreamOutput::default()
+        }
+    }
+}
+
 impl Invocation<'_> {
     pub fn cli(&self, engine: &EngineConfig, run: &Run) -> io::Result<Output> {
         let cmd = executable(&engine.command, self.dir)
@@ -462,7 +526,7 @@ impl Invocation<'_> {
             prompt_file = Some(run.prompt_file(self.prompt)?);
         }
         let id = run.id();
-        let prepared = prepare_cli(self, engine, &id, prompt_file.as_deref())?;
+        let mut prepared = prepare_cli(self, engine, &id, prompt_file.as_deref())?;
         command.args(&prepared.argv);
         let mut secrets: Vec<_> = PROVIDER_KEYS
             .into_iter()
@@ -508,7 +572,7 @@ impl Invocation<'_> {
         drop(state);
         let (status, out, err) = collect_output(
             &mut child,
-            prepared.stdin,
+            prepared.stdin.take(),
             engine.timeout_sec.map(Duration::from_secs),
         )?;
         let mut state = run.lock();
@@ -516,6 +580,7 @@ impl Invocation<'_> {
         if leaf {
             revoke_leaf_token(&state.dir, &id)?;
         }
+        drop(state);
         secrets.sort_by_key(|key| std::cmp::Reverse(key.len()));
         let redact = |mut s: String| {
             for key in secrets.iter().filter(|k| !k.is_empty()) {
@@ -524,33 +589,8 @@ impl Invocation<'_> {
             s
         };
         let mut stdout = String::from_utf8_lossy(&out).into_owned();
-        let claude_stream = (self.engine.eq_ignore_ascii_case("claude")
-            || engine
-                .effective_pool(self.engine)
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("anthropic")
-            || cmd
-                .file_stem()
-                .is_some_and(|s| s.eq_ignore_ascii_case("claude")))
-            && (prepared
-                .argv
-                .windows(2)
-                .any(|w| w == ["--output-format", "stream-json"])
-                || prepared
-                    .argv
-                    .iter()
-                    .any(|arg| arg == "--output-format=stream-json"));
-        let stream = if claude_stream {
-            extract_claude_stream_json(&stdout)
-        } else if prepared.stream_json {
-            ClaudeStreamOutput {
-                response: extract_stream_json_response(&stdout),
-                ..Default::default()
-            }
-        } else {
-            ClaudeStreamOutput::default()
-        };
+        let stderr = String::from_utf8_lossy(&err).into_owned();
+        let stream = extract_cli_telemetry(self.engine, engine, &cmd, &prepared, &stdout, &stderr);
         if let Some(text) = stream.response {
             stdout = text;
             if !stdout.is_empty() && !stdout.ends_with('\n') {
@@ -562,7 +602,7 @@ impl Invocation<'_> {
             observed_models: stream.observed_models.into_iter().map(redact).collect(),
             code: status,
             stdout: redact(stdout),
-            stderr: redact(String::from_utf8_lossy(&err).into_owned()),
+            stderr: redact(stderr),
         })
     }
 }
@@ -862,6 +902,21 @@ mod tests {
             assert!(!models_match(opus, actual), "{actual}");
         }
         assert!(!models_match("claude-sonnet-5-5", "claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn openai_snapshots_require_a_complete_iso_date_suffix() {
+        let requested = "gpt-6.3-astra";
+        assert!(models_match(requested, "gpt-6.3-astra-2026-12-21"));
+        for actual in [
+            "gpt-6.3-astra-2026-12-2",
+            "gpt-6.3-astra-2026-12-211",
+            "gpt-6.3-astra-2026-1a-21",
+            "gpt-6.3-astra-mini",
+            "gpt-6-luna",
+        ] {
+            assert!(!models_match(requested, actual), "{actual}");
+        }
     }
 
     #[test]

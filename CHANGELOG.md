@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.5.2] - 2026-12-21
+
+### 변경 사항
+
+1. Codex(`openai`) 세션 rollout의 `token_usage_record.payload.model`로 모델 강등을 감지합니다. 유효한 사용 모델이 없으면 `turn_context.payload.model`을 확인합니다. OpenAI의 `-YYYY-MM-DD` 스냅샷은 같은 모델로 처리합니다.
+2. 모델이 다르면 `[ORCH-MODEL-DOWNGRADE]`를 표시합니다. 등급 지정 실행에서 읽기 전용이거나 Git 변경이 없으면 OpenAI 계열 밖으로 재시도하고 `[ORCH-DOWNGRADE-REROUTE]`를 표시합니다.
+3. 서버가 다른 모델로 처리하면서 메타데이터에 요청 모델명만 남기면 클라이언트에서 감지할 수 없습니다.
+
+### English
+
+1. Codex (`openai`) downgrade detection reads `token_usage_record.payload.model` from session rollouts and falls back to `turn_context.payload.model`. OpenAI `-YYYY-MM-DD` snapshots match the base model.
+2. Mismatches trigger `[ORCH-MODEL-DOWNGRADE]`. Read-only or unchanged tiered runs can retry outside the OpenAI family and emit `[ORCH-DOWNGRADE-REROUTE]`.
+3. The client cannot detect silent server-side routing when metadata echoes only the requested model.
+
 ## [2.5.1] - 2026-12-21
 
 ### 변경 사항
