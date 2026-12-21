@@ -69,7 +69,7 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 .unknown .gauge { background:repeating-linear-gradient(120deg,var(--surface-2) 0 5px,var(--border) 5px 7px) }
 .pool .meta { display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between }
 .pool .meta .active-win { color:var(--ink); font-weight:600 }
-.load { border-top:1px solid var(--border); padding-top:10px; margin-top:auto }
+.load { display:flex; flex-wrap:wrap; gap:6px; border-top:1px solid var(--border); padding-top:10px; margin-top:auto }
 .strip { margin-top:10px; font-size:13px }
 .strip summary { padding:11px 16px; font-weight:600 }
 .strip summary small { float:right; font-weight:400 }
@@ -393,7 +393,13 @@ function drawPool(parent, pool) {
     updated.dataset.updated = pool.updatedAt;
     updated.title = timestamp(pool.updatedAt);
   }
-  badge(add(card, 'div', 'load'), '5시간 ' + pool.runs5h + '회 · 7일 ' + pool.runs7d + '회');
+  const load = add(card, 'div', 'load');
+  badge(load, '5시간 ' + pool.runs5h + '회 · 7일 ' + pool.runs7d + '회');
+  if (pool.maxSlots != null) {
+    const capacityTone = pool.maxSlots === 0 ? 'bad' : pool.availableSlots > 0 ? 'good' : 'warn';
+    const reserved = pool.reservedSlots > 0 ? ' · 예약 ' + pool.reservedSlots : '';
+    badge(load, '가동 ' + (pool.activeWorkers || 0) + ' · 추가 +' + pool.availableSlots + reserved, capacityTone);
+  }
 }
 function quotas() {
   const pools = clear('pools');
@@ -411,7 +417,7 @@ function quotas() {
     const hasReading = p.remainingPercent != null || p.fiveHourRemaining != null
       || p.weeklyRemaining != null || p.inCooldown || p.updatedAt > 0;
     const hasReadyEngine = data.engines.some(e => e.provider_pool === p.pool && e.available);
-    return hasReading || hasReadyEngine;
+    return hasReading || hasReadyEngine || p.activeWorkers > 0 || p.reservedSlots > 0;
   });
   visiblePools.slice().sort((a,b) => priority(a) - priority(b)).forEach(p => drawPool(pools,p));
   const engines = clear('engines');

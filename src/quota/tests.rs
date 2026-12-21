@@ -825,3 +825,201 @@ fn alias_completions_count_under_canonical_pool() {
     assert_eq!(statuses["beta-pool"].runs_5h, 1);
     assert_eq!(statuses["alpha-pool"].runs_5h, 0);
 }
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn probe_age_and_shared_backoff_boundaries() {
+        let tmp = TempDir::new();
+        let time = 5000;
+        for (name, source) in [
+            ("agy-gemini", "agy-usage"),
+            ("agy-3p", "agy-usage"),
+            ("anthropic", "orca-claude"),
+            ("anthropic-mythos", "orca-claude"),
+        ] {
+            for (age, backoff, stale) in [
+                (1800, false, false),
+                (1801, false, true),
+                (300, true, false),
+                (301, true, true),
+            ] {
+                let mut store = QuotaStore::default();
+                store.pools.insert(
+                    name.into(),
+                    PoolCache {
+                        remaining_percent: Some(95.0),
+                        five_hour_remaining: Some(95.0),
+                        five_hour_resets_at: Some(time + 3600),
+                        ..PoolCache::new(source, time - age)
+                    },
+                );
+                store
+                    .probe_backoff_until
+                    .insert(source.into(), time + i64::from(backoff));
+                let statuses = store.statuses(&BTreeMap::new(), &tmp.0, time).unwrap();
+                let s = &statuses[name];
+                assert_eq!(s.stale, stale);
+                assert_eq!(s.probe_backoff_until, backoff.then_some(time + 1));
+                assert_eq!(s.remaining_percent, Some(95.0));
+                let json = serde_json::to_value(s).unwrap();
+                assert_eq!(json["updatedAt"], time - age);
+                assert_eq!(json.get("stale").is_some(), stale);
+                if stale {
+                    assert_eq!(s.pace.routing_adjustment, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_values_are_unknown_unless_cooling() {
+        let engine = EngineConfig {
+            tier: "deep".into(),
+            ..Default::default()
+        };
+        for remaining in [0.0, 95.0] {
+            for cooling in [false, true] {
+                let mut old = PoolStatus {
+                    stale: true,
+                    in_cooldown: cooling,
+                    remaining_percent: Some(remaining),
+                    ..Default::default()
+                };
+                old.pace.routing_adjustment = 15.0;
+                let fresh = PoolStatus {
+                    remaining_percent: Some(70.0),
+                    ..Default::default()
+                };
+                let pools = BTreeMap::from([("old".into(), old), ("fresh".into(), fresh)]);
+                let ranked = select_tier_candidates(
+                    "deep",
+                    "write",
+                    false,
+                    &[("old", &engine), ("fresh", &engine)],
+                    &pools,
+                )
+                .unwrap();
+                assert_eq!(ranked[0].engine, "fresh");
+                assert_eq!(ranked.len(), if cooling { 1 } else { 2 });
+                if !cooling {
+                    assert_eq!(ranked[1].remaining_percent, None);
+                    assert_eq!(ranked[1].pace_adjustment, 0.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn routing_accounts_for_live_load_and_saturation() -> io::Result<()> {
+    let engine = EngineConfig {
+        tier: "deep".into(),
+        ..Default::default()
+    };
+    let first = |workers, reserved, available, remaining| -> io::Result<String> {
+        let pools = BTreeMap::from([
+            (
+                "a".into(),
+                PoolStatus {
+                    remaining_percent: Some(remaining),
+                    active_workers: workers,
+                    reserved_slots: reserved,
+                    available_slots: available,
+                    ..Default::default()
+                },
+            ),
+            (
+                "b".into(),
+                PoolStatus {
+                    remaining_percent: Some(78.0),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let result = select_tier_candidates(
+            "deep",
+            "write",
+            false,
+            &[("b", &engine), ("a", &engine)],
+            &pools,
+        )?;
+        Ok(result[0].engine.clone())
+    };
+    assert_eq!(first(0, 0, None, 89.0)?, "a");
+    assert_eq!(first(1, 0, Some(2), 89.0)?, "b");
+    assert_eq!(first(0, 1, Some(2), 89.0)?, "b");
+    assert_eq!(first(1, 1, Some(1), 100.0)?, "b");
+    assert_eq!(first(0, 0, Some(0), 100.0)?, "b");
+    Ok(())
+}
+
+#[test]
+fn idle_scores_keep_original_pace_and_run_adjustments() {
+    let e = EngineConfig {
+        tier: "deep".into(),
+        ..Default::default()
+    };
+    for runs in [0, 1, 7, 8, 9, 20] {
+        for remaining in [None, Some(64.5)] {
+            let mut s = PoolStatus {
+                remaining_percent: remaining,
+                runs_5h: runs,
+                ..Default::default()
+            };
+            s.pace.routing_adjustment = 3.4;
+            let pools = BTreeMap::from([("pool".into(), s)]);
+            let c = TierCandidate::from_engine("pool", &e, &pools);
+            let expected = match remaining {
+                Some(r) => r - (runs as f64 * 2.5).min(20.0) + 3.4,
+                None => 50.0 - (runs as f64 * 4.0).min(35.0),
+            };
+            assert_eq!(c.base_score(pools.get("pool")), expected);
+        }
+    }
+}
+
+#[test]
+fn custom_load_penalty_and_cap_apply_consistently() {
+    assert_eq!(load_penalty(3, 12), 36.0);
+    assert_eq!(load_penalty(4, 12), 48.0);
+    assert_eq!(load_penalty(9, 12), 48.0);
+    assert_eq!(load_penalty(2, 20), 40.0);
+    assert_eq!(load_penalty(5, 20), 80.0);
+    let e = EngineConfig {
+        tier: "deep".into(),
+        ..Default::default()
+    };
+    let busy = PoolStatus {
+        remaining_percent: Some(80.0),
+        active_workers: 1,
+        ..Default::default()
+    };
+    let idle = PoolStatus {
+        remaining_percent: Some(65.0),
+        ..Default::default()
+    };
+    let pools = BTreeMap::from([("busy".into(), busy), ("idle".into(), idle)]);
+    let default_ranked = select_tier_candidates(
+        "deep",
+        "write",
+        false,
+        &[("busy", &e), ("idle", &e)],
+        &pools,
+    )
+    .unwrap();
+    assert_eq!(default_ranked[0].engine, "busy");
+    let custom_ranked = select_tier_candidates_with_penalty(
+        "deep",
+        "write",
+        false,
+        &[("busy", &e), ("idle", &e)],
+        &pools,
+        20,
+    )
+    .unwrap();
+    assert_eq!(custom_ranked[0].engine, "idle");
+}

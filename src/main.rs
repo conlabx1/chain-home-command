@@ -1,4 +1,5 @@
 use chain_home_command::{
+    allocate,
     automerge::evaluate_automerge,
     checklist,
     config::{load_config, load_config_with_repo_toml},
@@ -31,6 +32,7 @@ use std::{
   chain-home report --format markdown
   chain-home ui --open
   chain-home quota
+  chain-home allocate --tier deep --tasks 4 --json
   chain-home engines
   chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
   chain-home checklist --mode dev --diff HEAD~1
@@ -51,6 +53,8 @@ struct Cli {
 enum Commands {
     #[command(about = "Codex·Claude·Gemini·HTTP API 워커 실행 및 변경 판정·장부 기록")]
     Run(RunArgs),
+    #[command(about = "잔여 한도와 가동 중인 워커를 반영해 작업 배분 및 예약")]
+    Allocate(allocate::AllocateArgs),
     #[command(
         visible_alias = "dashboard",
         about = "로컬 웹 비주얼라이저 서버 실행 또는 HTML 스냅샷·JSON 내보내기"
@@ -411,6 +415,7 @@ fn run() -> io::Result<i32> {
         Commands::Ui(args) => ui::run_ui(args)?,
         Commands::Engines { json } => runner::engines(json)?,
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
+        Commands::Allocate(args) => allocate::run(args)?,
         Commands::Quota(args) => args.run()?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => report::run(args)?,

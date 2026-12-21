@@ -124,9 +124,83 @@ pub(crate) fn decide_wake_stage(
     stage
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the contract inputs individually symbolic"
+)]
+pub(crate) fn compute_pool_slot_cap(
+    in_cooldown: bool,
+    stale: bool,
+    remaining_known: bool,
+    remaining_pct: u8,
+    min_remaining_pct: u8,
+    weekly_protected: bool,
+    pace_surplus: bool,
+    pace_fast: bool,
+    base_max: usize,
+) -> usize {
+    let out = if in_cooldown || base_max == 0 {
+        0
+    } else if stale || !remaining_known {
+        1.min(base_max)
+    } else if remaining_pct == 0 || remaining_pct <= min_remaining_pct {
+        0
+    } else if remaining_pct <= 25 || weekly_protected {
+        1.min(base_max)
+    } else if remaining_pct <= 45 {
+        (if pace_fast { 1 } else { 2 }).min(base_max)
+    } else if remaining_pct <= 70 {
+        (if pace_fast {
+            2
+        } else if pace_surplus {
+            4
+        } else {
+            3
+        })
+        .min(base_max)
+    } else if pace_fast {
+        2.min(base_max)
+    } else if pace_surplus {
+        base_max
+    } else {
+        4.min(base_max)
+    };
+    debug_assert!(out <= base_max && (!in_cooldown || out == 0));
+    out
+}
+
+pub(crate) fn available_worker_slots(
+    cap: usize,
+    active_workers: usize,
+    reserved_slots: usize,
+) -> usize {
+    let out = cap.saturating_sub(active_workers.saturating_add(reserved_slots));
+    debug_assert!(out <= cap);
+    out
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn pool_slots_respect_cooldown_reserve_and_cap() {
+        let (cool, stale, known, pct, floor, weekly, surplus, fast, max) = kani::any();
+        let cap = compute_pool_slot_cap(cool, stale, known, pct, floor, weekly, surplus, fast, max);
+        let (active, reserved) = kani::any();
+        let available = available_worker_slots(cap, active, reserved);
+        assert!(available <= cap && cap <= max);
+        assert_eq!(
+            available,
+            cap.saturating_sub(active).saturating_sub(reserved)
+        );
+        if cool || (known && !stale && pct <= floor) {
+            assert_eq!(cap, 0);
+        }
+        if stale || !known || weekly {
+            assert!(cap <= 1);
+        }
+    }
 
     #[kani::proof]
     fn wake_stage_respects_bounds_and_escalation() {
@@ -204,6 +278,60 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_capacity_boundaries() {
+        for pct in 0..=u8::MAX {
+            let limits = match pct {
+                0..=15 => [0, 0, 0, 0],
+                16..=25 => [1, 1, 1, 1],
+                26..=45 => [2, 2, 1, 1],
+                46..=70 => [3, 4, 2, 2],
+                _ => [4, usize::MAX, 2, 2],
+            };
+            for flags in 0..64 {
+                let bit = |mask: i32| flags & mask != 0;
+                let (surplus, fast, weekly, known, stale, cool) =
+                    (bit(1), bit(2), bit(4), bit(8), bit(16), bit(32));
+                let expected = if cool {
+                    0
+                } else if !known || stale {
+                    1
+                } else if weekly {
+                    usize::from(pct > 15)
+                } else {
+                    limits[(flags & 3) as usize]
+                };
+                for max in [0, 1, 2, 3, 4, 5, usize::MAX] {
+                    assert_eq!(
+                        compute_pool_slot_cap(
+                            cool, stale, known, pct, 15, weekly, surplus, fast, max
+                        ),
+                        expected.min(max)
+                    );
+                }
+            }
+            assert_eq!(
+                compute_pool_slot_cap(false, false, true, pct, pct, false, true, false, 8),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn availability_never_wraps() {
+        let values = [0, 1, 2, 4, usize::MAX - 1, usize::MAX];
+        for cap in values {
+            for active in values {
+                for reserved in values {
+                    assert_eq!(
+                        available_worker_slots(cap, active, reserved),
+                        cap.saturating_sub(active).saturating_sub(reserved)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn all_wake_inputs() {

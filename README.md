@@ -1,4 +1,4 @@
-# Chain Home Command 2.6.0
+# Chain Home Command 2.7.0
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.6.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.6.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.7.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.7.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -234,6 +234,37 @@ provider_pool = "agy-gemini"
 1. 요청한 등급 안에서만 엔진을 선택합니다. `lite`, `fast`, `deep` 중 요청한 등급에 등록된 엔진이 없으면 `auto`는 등급 미지정 엔진만 찾습니다. `security`는 전용 엔진이 필요합니다. `claude-mythos`는 보안 감사와 고난도 취약점 수정에만 사용하세요.
 2. 잔여율, 최근 5시간 실행 횟수, 소진 페이스와 `priority`를 반영합니다. `priority`가 낮을수록 유리합니다. 사용률이 `quota_threshold` 이상이면 후순위로 두며 기본값은 80입니다. 잔여량이 0이거나 대기 중인 풀은 제외합니다.
 3. 표준 오류의 `[ORCH-ROUTE]`에서 선택한 엔진과 페이스 보정값을 확인합니다. 한도 도달 시 초기화 시각까지, 시각을 모르면 30분간 대기합니다. 같은 등급에서 사용 가능한 `fallback_engine`을 먼저 시도하고, 나머지 후보로 전환할 때도 `[ORCH-FALLBACK]`을 출력합니다.
+
+### 병렬 작업 배정과 예약
+
+`allocate`는 현재 실행 가능한 엔진에 작업을 배정해 보여 줍니다. 워커는 직접 시작하지 않습니다. 기본값은 `deep` 등급과 `write` 모드입니다. 읽기 전용은 `--mode readonly`, HTTP 엔진으로 쓰려면 `--apply-patch`를 지정합니다.
+
+```sh
+chain-home allocate --tier deep --tasks 4
+chain-home allocate --tier deep --tasks 4 --reserve --json
+chain-home allocate --release <RESERVATION_ID>
+```
+
+1. 작업마다 잔여량, 소진 속도, 최근 실행 횟수, 우선순위와 현재 부하를 다시 비교합니다. `--tasks`를 생략하면 전체 상한 안에서 기본 풀의 여유분을 배정합니다. `priority`가 100 이상인 비상 엔진은 요청한 작업 수를 기본 풀로 채울 수 없을 때 사용합니다. `--include-emergency`를 지정하면 처음부터 함께 비교합니다.
+2. `--workdir` 기준으로 전역, 등록 프로젝트, 저장소의 제외 목록과 반복 지정한 `--exclude-pool`을 합칩니다. `--refresh`는 한도를 다시 조회하고 `--no-orca`는 Orca 조회를 생략합니다.
+3. `--reserve`로 자리를 확보하면 JSON의 `assignments`에 엔진과 `orcaAgent`가 표시됩니다. `unallocatedCount`로 남은 작업 수를 확인하세요. 워커 가동이 확인되거나 배정을 취소하면 `reservationId`로 예약을 해제합니다. 예약은 기본 120초 뒤 만료되며 최대 128건입니다. `--clear-reservations`는 모든 예약을 해제합니다.
+4. `run --tier`는 가동 중인 CLI 워커, 작업 중인 Orca 세션과 예약을 반영해 여유가 있는 풀을 우선합니다. 봇 홈 대화는 제외합니다. 대시보드의 가동, 추가, 예약 수는 풀별 수치입니다. 배정할 때는 전체 상한도 적용합니다.
+
+사용자 `config.toml` 또는 `local.toml`에 아래 기본값을 설정할 수 있습니다. 마지막 항목은 OpenAI 풀에만 상한 3을 적용하는 예시입니다. 저장소의 `.chain-home.toml`에서는 이 설정을 변경할 수 없습니다.
+
+```toml
+[allocation]
+max_concurrent_per_pool = 4
+max_total_concurrent = 8
+min_remaining_percent = 15
+reservation_ttl_sec = 120
+active_load_penalty = 12
+
+[allocation.pool_max_concurrent]
+openai = 3
+```
+
+대기 중인 풀은 배정하지 않습니다. 최신 잔여율이 기본 보호선인 15% 이하면 배정하지 않고, 조회가 오래됐거나 잔여량을 모르면 최대 한 자리만 허용합니다. 주간 한도 보호가 적용될 때도 최대 한 자리입니다.
 
 ### 소진 페이스 읽기
 

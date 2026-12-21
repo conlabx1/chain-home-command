@@ -305,9 +305,34 @@ impl EngineConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AllocationConfig {
+    pub max_concurrent_per_pool: usize,
+    pub max_total_concurrent: usize,
+    pub min_remaining_percent: u8,
+    pub reservation_ttl_sec: u64,
+    pub active_load_penalty: u8,
+    pub pool_max_concurrent: BTreeMap<String, usize>,
+}
+
+impl Default for AllocationConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_per_pool: 4,
+            max_total_concurrent: 8,
+            min_remaining_percent: 15,
+            reservation_ttl_sec: 120,
+            active_load_penalty: 12,
+            pool_max_concurrent: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainHomeConfig {
+    pub allocation: AllocationConfig,
     pub watchdog: WatchdogConfig,
     pub auto_detect: AutoDetectConfig,
     pub registered_projects: BTreeMap<String, RegisteredProject>,
@@ -329,6 +354,7 @@ pub struct ChainHomeConfig {
 impl Default for ChainHomeConfig {
     fn default() -> Self {
         Self {
+            allocation: AllocationConfig::default(),
             watchdog: WatchdogConfig::default(),
             auto_detect: Default::default(),
             registered_projects: Default::default(),
@@ -731,11 +757,20 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
                 format!("{}: {msg}", path.display()),
             )
         };
-        let layer = if path.extension().is_some_and(|x| x == "json") {
+        let mut layer = if path.extension().is_some_and(|x| x == "json") {
             legacy(serde_json::from_str(&data).map_err(|e| invalid(e.to_string()))?)
         } else {
             serde_json::to_value(parse_toml::<toml::Value>(&path, &data)?)?
         };
+        if let Some(caps) = layer
+            .pointer_mut("/allocation/pool_max_concurrent")
+            .and_then(Value::as_object_mut)
+        {
+            *caps = std::mem::take(caps)
+                .into_iter()
+                .map(|(name, cap)| (name.trim().to_ascii_lowercase(), cap))
+                .collect();
+        }
         merge(&mut settings, layer, extend);
         serde_json::from_value::<ChainHomeConfig>(settings.clone())
             .map_err(|_| invalid("invalid configuration field".into()))?;
@@ -752,6 +787,12 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
         if engine.quota_threshold.is_some_and(|v| v > 100) {
             return Err(invalid("quota_threshold must be between 0 and 100"));
         }
+    }
+    if cfg.allocation.min_remaining_percent > 100 {
+        return Err(invalid("min_remaining_percent must be between 0 and 100"));
+    }
+    if cfg.allocation.reservation_ttl_sec == 0 {
+        return Err(invalid("reservation_ttl_sec must be greater than 0"));
     }
     Ok(cfg)
 }
@@ -784,6 +825,44 @@ pub fn load_config_with_repo_toml(
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn allocation_defaults_overrides_and_repo_isolation() -> io::Result<()> {
+        let dir = TempDir::new();
+        let load = || load_from(&dir.0, &dir.0, Some(&dir.0));
+        let defaults = load()?.allocation;
+        assert_eq!(
+            defaults,
+            AllocationConfig {
+                max_concurrent_per_pool: 4,
+                max_total_concurrent: 8,
+                min_remaining_percent: 15,
+                active_load_penalty: 12,
+                reservation_ttl_sec: 120,
+                pool_max_concurrent: BTreeMap::new(),
+            }
+        );
+        fs::write(
+            dir.0.join("config.toml"),
+            "[allocation.pool_max_concurrent]\nOpenAI=2\nANTHROPIC=3",
+        )?;
+        fs::write(
+            dir.0.join("local.toml"),
+            "[allocation.pool_max_concurrent]\nOPENAI=1",
+        )?;
+        fs::write(dir.0.join(".chain-home.toml"), "[allocation]\nmax_total_concurrent=50\nmin_remaining_percent=0\n[allocation.pool_max_concurrent]\nopenai=30")?;
+        assert_eq!(
+            load()?.allocation,
+            AllocationConfig {
+                pool_max_concurrent: BTreeMap::from([
+                    ("openai".into(), 1),
+                    ("anthropic".into(), 3)
+                ]),
+                ..defaults
+            }
+        );
+        Ok(())
+    }
 
     #[test]
     fn watchdog_defaults_and_repo_isolation() {
@@ -1332,5 +1411,24 @@ args = ["read","more"]
             .unwrap_err()
             .to_string()
             .contains("local.toml"));
+    }
+
+    #[test]
+    fn invalid_allocation_bounds_are_rejected() {
+        let tmp = TempDir::new();
+        for (body, expected) in [
+            (
+                "[allocation]\nmin_remaining_percent = 101",
+                "min_remaining_percent",
+            ),
+            (
+                "[allocation]\nreservation_ttl_sec = 0",
+                "reservation_ttl_sec",
+            ),
+        ] {
+            fs::write(tmp.0.join("local.toml"), body).unwrap();
+            let err = load_from(&tmp.0, &tmp.0, None).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 }

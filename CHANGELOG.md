@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.7.0] - 2026-12-21
+
+### 변경 사항
+
+1. `chain-home allocate`에서 잔여 한도와 소진 속도에 따라 병렬 작업을 배분하고 만료 시간이 있는 예약을 생성하거나 해제할 수 있습니다.
+2. `run --tier`가 가동 중인 CLI 워커, Orca 작업 세션과 예약을 반영합니다. 대시보드에 풀별 가동, 추가 가능, 예약 수를 표시합니다.
+
+### English
+
+1. `chain-home allocate` distributes parallel tasks using remaining quota and burn rate. It can create and release expiring slot reservations.
+2. `run --tier` accounts for active CLI workers, working Orca sessions and reservations. The dashboard shows active, available and reserved slots per pool.
+
 ## [2.6.0] - 2026-12-21
 
 ### 변경 사항

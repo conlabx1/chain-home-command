@@ -54,6 +54,43 @@ pub(crate) fn protected(path: &Path, base: Option<&Path>, paths: &[ProtectedPath
     })
 }
 
+pub(crate) fn registered_match<'a>(
+    path: &Path,
+    base: Option<&Path>,
+    config: &'a ChainHomeConfig,
+) -> Option<(&'a str, &'static str)> {
+    let within = |prefix: &str| {
+        !prefix.is_empty() && is_path_equal_or_inside(path, &resolve_path(prefix, base))
+    };
+    if let Some((name, _)) = config
+        .registered_projects
+        .iter()
+        .flat_map(|(name, p)| p.paths.iter().map(move |dir| (name, dir)))
+        .filter(|(_, dir)| within(dir))
+        .max_by_key(|(_, dir)| dir.len())
+    {
+        return Some((name, "registered_project"));
+    }
+    for dir in &config.workspaces_roots {
+        let workspace = resolve_path(dir, base);
+        if let Some(name) = path
+            .strip_prefix(workspace)
+            .ok()
+            .and_then(|p| p.components().next())
+            .and_then(|c| c.as_os_str().to_str())
+        {
+            if let Some((project, _)) = config
+                .registered_projects
+                .iter()
+                .find(|(_, p)| p.worktree_names.iter().any(|n| n == name))
+            {
+                return Some((project, "registered_worktree"));
+            }
+        }
+    }
+    None
+}
+
 pub fn classify_path(
     raw: &str,
     base: Option<&Path>,
@@ -87,31 +124,8 @@ pub fn classify_path(
     if config.exempt_paths.iter().any(|dir| within(dir)) {
         return result.matched("exempt_path", None, true);
     }
-    if let Some((name, _)) = config
-        .registered_projects
-        .iter()
-        .flat_map(|(name, p)| p.paths.iter().map(move |dir| (name, dir)))
-        .filter(|(_, dir)| within(dir))
-        .max_by_key(|(_, dir)| dir.len())
-    {
-        return result.matched("registered_project", Some(name.clone()), false);
-    }
-    for dir in &config.workspaces_roots {
-        let workspace = resolve_path(dir, base);
-        if let Some(name) = path
-            .strip_prefix(workspace)
-            .ok()
-            .and_then(|p| p.components().next())
-            .and_then(|c| c.as_os_str().to_str())
-        {
-            if let Some((project, _)) = config
-                .registered_projects
-                .iter()
-                .find(|(_, p)| p.worktree_names.iter().any(|n| n == name))
-            {
-                return result.matched("registered_worktree", Some(project.clone()), false);
-            }
-        }
+    if let Some((name, reason)) = registered_match(&path, base, config) {
+        return result.matched(reason, Some(name.to_owned()), false);
     }
     if let Some(root) = root {
         let auto = &config.auto_detect;

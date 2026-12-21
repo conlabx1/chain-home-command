@@ -89,7 +89,7 @@ pub struct RunArgs {
     positional: Vec<String>,
 }
 
-struct Engines {
+pub(crate) struct Engines {
     entries: BTreeMap<String, EngineConfig>,
     aliases: BTreeMap<String, String>,
 }
@@ -157,6 +157,7 @@ impl Engines {
             if !matches!(custom.kind.as_str(), "cli" | "http") {
                 return Err(io::Error::other("unknown engine kind"));
             }
+            custom.provider_pool = custom.effective_pool(name).trim().to_ascii_lowercase();
             entries.insert(name.clone(), custom);
         }
         let mut aliases = BTreeMap::new();
@@ -179,7 +180,7 @@ impl Engines {
             .map(|(n, e)| (n.as_str(), e))
             .ok_or_else(|| io::Error::other("unknown worker engine"))
     }
-    fn ready(engine: &EngineConfig, dir: &Path) -> bool {
+    pub(crate) fn ready(engine: &EngineConfig, dir: &Path) -> bool {
         if engine.kind == "http" {
             http_api::ready(engine, dir)
         } else {
@@ -219,15 +220,11 @@ impl Engines {
         }
         Err(unavailable("no available worker engine", excluded))
     }
-    fn route(
-        &self,
-        tier: &str,
-        mode: &str,
-        dir: &Path,
-        patch: bool,
-        excluded: &BTreeSet<String>,
-    ) -> io::Result<Vec<TierCandidate>> {
-        let pools = quota::inspect_pools(&state_dir_path(), dir, &self.entries, false)?;
+    fn route(&self, tier: &str, ctx: &RunContext, patch: bool) -> io::Result<Vec<TierCandidate>> {
+        let (mode, dir, excluded) = (ctx.mode.as_str(), ctx.dir.as_path(), &ctx.excluded);
+        let state = state_dir_path();
+        let mut pools = quota::inspect_pools(&state, dir, &self.entries, false)?;
+        crate::allocate::overlay_live_occupancy(&state, dir, &mut pools, &ctx.cfg)?;
         if !self.entries.values().any(|e| e.tier == tier) {
             if tier == "security" {
                 return Err(io::Error::other("no security tier engine configured"));
@@ -248,8 +245,15 @@ impl Engines {
             })
             .map(|(n, e)| (n.as_str(), e))
             .collect();
-        let ranked = quota::select_tier_candidates(tier, mode, patch, &ready, &pools)
-            .map_err(|err| unavailable(&err.to_string(), excluded))?;
+        let ranked = quota::select_tier_candidates_with_penalty(
+            tier,
+            mode,
+            patch,
+            &ready,
+            &pools,
+            ctx.cfg.allocation.active_load_penalty,
+        )
+        .map_err(|err| unavailable(&err.to_string(), excluded))?;
         if ranked.is_empty() {
             return Err(unavailable(
                 &format!("no ready {tier} tier engine for {mode} mode"),
@@ -651,6 +655,21 @@ struct RunContext {
     prompt_file: Option<PathBuf>,
 }
 
+pub(crate) fn excluded_pools(
+    cfg: &ChainHomeConfig,
+    dir: &Path,
+    cli: &[String],
+) -> BTreeSet<String> {
+    // Hook exemptions do not cancel a registered project's pool exclusions.
+    let classification = crate::classifier::classify_path(&dir.to_string_lossy(), None, cfg, false);
+    let project = classification
+        .project
+        .as_deref()
+        .or_else(|| crate::classifier::registered_match(dir, None, cfg).map(|(name, _)| name))
+        .and_then(|name| cfg.registered_projects.get(name));
+    resolve_excluded_pools(cfg, project, cli)
+}
+
 fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
     if let Some(parent_id) = env::var("CHAIN_HOME_RUN_ID")
         .ok()
@@ -696,10 +715,7 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
         .map(|root| guard::lock_repo(&state_dir_path(), root, mode == "readonly"))
         .transpose()?;
     let cfg = load_config(root.as_deref())?;
-    let project = crate::classifier::classify_path(&dir.to_string_lossy(), None, &cfg, false)
-        .project
-        .and_then(|name| cfg.registered_projects.get(&name));
-    let excluded = resolve_excluded_pools(&cfg, project, &args.exclude_pool);
+    let excluded = excluded_pools(&cfg, &dir, &args.exclude_pool);
     let protected_paths = combined_protected_paths(&cfg)?;
     let blocked = |path: &Path| is_protected_path(path, &dir, root.as_deref(), &protected_paths);
     if blocked(&dir) {
@@ -787,7 +803,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let tier_queue = args
         .tier
         .as_deref()
-        .map(|tier| registry.route(tier, &ctx.mode, &ctx.dir, args.apply_patch, &ctx.excluded))
+        .map(|tier| registry.route(tier, &ctx, args.apply_patch))
         .transpose()?
         .unwrap_or_default();
     let (name, engine) = select_engine(&ctx, &registry, &tier_queue, &args)?;

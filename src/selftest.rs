@@ -119,6 +119,7 @@ fn suite(tmp: &Path) -> io::Result<()> {
     check_verification(tmp)?;
     check_install(&repo, tmp)?;
     check_quota(&dir)?;
+    check_allocate(&repo, tmp)?;
     check_report(&repo, &dir)?;
     check_ui_and_checklist(repo, dir)
 }
@@ -189,6 +190,33 @@ fn check_install(repo: &Path, tmp: &Path) -> io::Result<()> {
                 .is_file(),
     )?;
     Ok(())
+}
+
+fn check_allocate(repo: &Path, tmp: &Path) -> io::Result<()> {
+    let isolated = tmp.join("allocation-check");
+    let output = Command::new(env::current_exe()?)
+        .current_dir(repo)
+        .args(["allocate", "--tier", "deep", "--no-orca", "--json"])
+        .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
+        .env("CHAIN_HOME_PLUGIN_ROOT", &isolated)
+        .env("CHAIN_HOME_STATE_DIR", &isolated)
+        .env("CHAIN_HOME_CONFIG_DIR", &isolated)
+        .env("CHAIN_HOME_CODEX_HOME", &isolated)
+        .env("CHAIN_HOME_CLAUDE_HOME", &isolated)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    verify(
+        "allocation preview",
+        plan["tier"] == "deep"
+            && plan["allocatedCount"] == 0
+            && plan["assignments"] == json!([])
+            && !isolated.join("allocations.json").exists(),
+    )
 }
 
 fn check_quota(dir: &Path) -> io::Result<()> {

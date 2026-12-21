@@ -64,6 +64,14 @@ pub struct PoolCache {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolStatus {
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub active_workers: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub reserved_slots: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_slots: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_slots: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +359,10 @@ impl PoolCache {
             ..Default::default()
         }
     }
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 fn is_false(v: &bool) -> bool {
@@ -682,6 +694,14 @@ pub struct TierCandidate {
 }
 
 impl TierCandidate {
+    pub(crate) fn base_score(&self, status: Option<&PoolStatus>) -> f64 {
+        let runs = status.map_or(0, |s| s.runs_5h) as f64;
+        match self.remaining_percent {
+            Some(r) => r - (runs * 2.5).min(20.0) + self.pace_adjustment,
+            None => 50.0 - (runs * 4.0).min(35.0),
+        }
+    }
+
     pub(crate) fn from_engine(
         name: &str,
         engine: &EngineConfig,
@@ -721,12 +741,28 @@ pub(crate) fn validate_tier(tier: &str) -> io::Result<()> {
     }
 }
 
+pub(crate) fn load_penalty(load: usize, per_worker: u8) -> f64 {
+    let unit = f64::from(per_worker);
+    (load as f64 * unit).min(unit * 4.0)
+}
+
 pub fn select_tier_candidates(
     tier: &str,
     mode: &str,
     apply_patch: bool,
     candidates: &[(&str, &EngineConfig)],
     pools: &BTreeMap<String, PoolStatus>,
+) -> io::Result<Vec<TierCandidate>> {
+    select_tier_candidates_with_penalty(tier, mode, apply_patch, candidates, pools, 12)
+}
+
+pub(crate) fn select_tier_candidates_with_penalty(
+    tier: &str,
+    mode: &str,
+    apply_patch: bool,
+    candidates: &[(&str, &EngineConfig)],
+    pools: &BTreeMap<String, PoolStatus>,
+    active_load_penalty: u8,
 ) -> io::Result<Vec<TierCandidate>> {
     validate_tier(tier)?;
     let mut ranked = Vec::new();
@@ -743,14 +779,14 @@ pub fn select_tier_candidates(
             blocked.insert(candidate.pool, until);
             continue;
         }
-        let runs = status.map_or(0, |s| s.runs_5h) as f64;
         let threshold = f64::from(e.quota_threshold.unwrap_or(DEFAULT_QUOTA_THRESHOLD));
         let degraded = remaining.is_some_and(|r| r <= 100.0 - threshold);
-        let score = match remaining {
-            Some(r) => r - (runs * 2.5).min(20.0) + candidate.pace_adjustment,
-            None => 50.0 - (runs * 4.0).min(35.0),
-        } - f64::from(e.priority);
-        ranked.push((degraded, score, candidate));
+        let saturated = status.and_then(|s| s.available_slots) == Some(0);
+        let active_load = status.map_or(0, |s| s.active_workers.saturating_add(s.reserved_slots));
+        let score = candidate.base_score(status)
+            - f64::from(e.priority)
+            - load_penalty(active_load, active_load_penalty);
+        ranked.push(((degraded || saturated, degraded), score, candidate));
     }
     if ranked.is_empty() && !blocked.is_empty() {
         let details = blocked
@@ -903,94 +939,6 @@ pub fn run_quota_clear(pool: Option<&str>, all: bool) -> io::Result<()> {
         }
     })?;
     Ok(())
-}
-
-#[cfg(test)]
-mod freshness_tests {
-    use super::*;
-    use crate::test_support::TempDir;
-
-    #[test]
-    fn probe_age_and_shared_backoff_boundaries() {
-        let tmp = TempDir::new();
-        let time = 5000;
-        for (name, source) in [
-            ("agy-gemini", "agy-usage"),
-            ("agy-3p", "agy-usage"),
-            ("anthropic", "orca-claude"),
-            ("anthropic-mythos", "orca-claude"),
-        ] {
-            for (age, backoff, stale) in [
-                (1800, false, false),
-                (1801, false, true),
-                (300, true, false),
-                (301, true, true),
-            ] {
-                let mut store = QuotaStore::default();
-                store.pools.insert(
-                    name.into(),
-                    PoolCache {
-                        remaining_percent: Some(95.0),
-                        five_hour_remaining: Some(95.0),
-                        five_hour_resets_at: Some(time + 3600),
-                        ..PoolCache::new(source, time - age)
-                    },
-                );
-                store
-                    .probe_backoff_until
-                    .insert(source.into(), time + i64::from(backoff));
-                let statuses = store.statuses(&BTreeMap::new(), &tmp.0, time).unwrap();
-                let s = &statuses[name];
-                assert_eq!(s.stale, stale);
-                assert_eq!(s.probe_backoff_until, backoff.then_some(time + 1));
-                assert_eq!(s.remaining_percent, Some(95.0));
-                let json = serde_json::to_value(s).unwrap();
-                assert_eq!(json["updatedAt"], time - age);
-                assert_eq!(json.get("stale").is_some(), stale);
-                if stale {
-                    assert_eq!(s.pace.routing_adjustment, 0.0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn stale_values_are_unknown_unless_cooling() {
-        let engine = EngineConfig {
-            tier: "deep".into(),
-            ..Default::default()
-        };
-        for remaining in [0.0, 95.0] {
-            for cooling in [false, true] {
-                let mut old = PoolStatus {
-                    stale: true,
-                    in_cooldown: cooling,
-                    remaining_percent: Some(remaining),
-                    ..Default::default()
-                };
-                old.pace.routing_adjustment = 15.0;
-                let fresh = PoolStatus {
-                    remaining_percent: Some(70.0),
-                    ..Default::default()
-                };
-                let pools = BTreeMap::from([("old".into(), old), ("fresh".into(), fresh)]);
-                let ranked = select_tier_candidates(
-                    "deep",
-                    "write",
-                    false,
-                    &[("old", &engine), ("fresh", &engine)],
-                    &pools,
-                )
-                .unwrap();
-                assert_eq!(ranked[0].engine, "fresh");
-                assert_eq!(ranked.len(), if cooling { 1 } else { 2 });
-                if !cooling {
-                    assert_eq!(ranked[1].remaining_percent, None);
-                    assert_eq!(ranked[1].pace_adjustment, 0.0);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ mod tests;
 use crate::{
     checklist,
     config::{load_config, state_dir_path},
-    ledger::{now, read_active_runs, ActiveRunRecord, LedgerEvent},
+    ledger::{now, ActiveRunRecord, LedgerEvent},
     paths::{find_git_root, resolve_path},
     quota::{self, PoolStatus},
     runner::{self, EngineRow},
@@ -154,8 +154,14 @@ pub(crate) fn collect_snapshot(
         pool: mythos.into(),
         ..Default::default()
     });
-    let s = status::status(state_dir, limit)?;
-    let active_runs = read_active_runs(state_dir, &s.completed_ids)?;
+    let (mut s, active_runs) = crate::allocate::overlay_live_occupancy_with_orca(
+        state_dir,
+        workdir,
+        &mut pools,
+        &cfg,
+        &options.orca,
+    )?;
+    s.recent.truncate(limit);
     let milestones = milestones::discover(workdir, &cfg)?;
     let generated_at = now();
     let mut orca = options.orca;

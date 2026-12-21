@@ -1,0 +1,642 @@
+use crate::{
+    config::{load_config, state_dir_path, AllocationConfig, ChainHomeConfig, EngineConfig},
+    contracts::{available_worker_slots, compute_pool_slot_cap},
+    ledger::{self, ActiveRunRecord, LedgerEvent, WorkerRunSummary},
+    paths::{find_git_root, resolve_path},
+    quota::{self, PoolStatus, TierCandidate},
+    runner, status,
+    ui::orca,
+};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
+
+#[cfg(test)]
+mod tests;
+
+type Counts = BTreeMap<String, usize>;
+type Pools = BTreeMap<String, PoolStatus>;
+const MAX_RESERVATIONS: usize = 128;
+
+#[derive(Args)]
+pub struct AllocateArgs {
+    #[arg(long, default_value = "deep", value_parser = crate::config::TIERS)]
+    tier: String,
+    #[arg(long, default_value = "write", value_parser = ["readonly", "write"])]
+    mode: String,
+    #[arg(
+        long,
+        value_name = "N",
+        help = "배정할 작업 수. 생략하면 기본 풀의 여유분을 사용"
+    )]
+    tasks: Option<usize>,
+    #[arg(long, value_name = "POOL", help = "제외할 풀. 반복 지정 가능")]
+    exclude_pool: Vec<String>,
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    workdir: String,
+    #[arg(long, help = "쓰기 모드에서 HTTP 엔진 허용")]
+    apply_patch: bool,
+    #[arg(long, help = "비상 엔진도 기본 배정에 포함")]
+    include_emergency: bool,
+    #[arg(long, help = "배정된 자리를 일시 예약")]
+    reserve: bool,
+    #[arg(long, value_name = "RESERVATION_ID", conflicts_with_all = ["reserve", "clear_reservations"], help = "지정한 예약 해제")]
+    release: Option<String>,
+    #[arg(long, conflicts_with = "reserve", help = "모든 예약 해제")]
+    clear_reservations: bool,
+    #[arg(long, help = "사용량 즉시 갱신")]
+    refresh: bool,
+    #[arg(long, help = "Orca 조회 생략")]
+    no_orca: bool,
+    #[arg(long, help = "JSON으로 출력")]
+    json: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AllocationPlan {
+    tier: String,
+    mode: String,
+    requested_tasks: Option<usize>,
+    allocated_count: usize,
+    unallocated_count: usize,
+    total_active_workers: usize,
+    total_reserved_slots: usize,
+    total_available_slots: usize,
+    max_total_concurrent: usize,
+    reservation_id: Option<String>,
+    assignments: Vec<AllocationSlot>,
+    pools: Vec<PoolCapacityRow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AllocationSlot {
+    slot: usize,
+    engine: String,
+    orca_agent: &'static str,
+    model: String,
+    pool: String,
+    remaining_percent: Option<f64>,
+    pace: String,
+    emergency: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PoolCapacityRow {
+    pool: String,
+    remaining_percent: Option<f64>,
+    pace: String,
+    in_cooldown: bool,
+    stale: bool,
+    excluded: bool,
+    active_workers: usize,
+    reserved_slots: usize,
+    max_slots: usize,
+    available_slots: usize,
+    assigned_here: usize,
+    reason: &'static str,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Reservations {
+    reservations: Vec<Reservation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reservation {
+    id: String,
+    expires_at: i64,
+    pools: Counts,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+impl Reservations {
+    fn load(dir: &Path, now: i64) -> io::Result<Self> {
+        let mut store: Self = match fs::read(dir.join("allocations.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
+        store.reservations.retain(|r| r.expires_at > now);
+        Ok(store)
+    }
+
+    fn save(&self, dir: &Path) -> io::Result<()> {
+        ledger::atomic_json(&dir.join("allocations.json"), self)
+    }
+
+    fn reserve(
+        &mut self,
+        dir: &Path,
+        plan: &mut AllocationPlan,
+        ttl: u64,
+        now: i64,
+    ) -> io::Result<()> {
+        if plan.assignments.is_empty() {
+            return Ok(());
+        }
+        if self.reservations.len() >= MAX_RESERVATIONS {
+            return Err(io::Error::other("active reservation limit reached (128)"));
+        }
+        let expires_at = i64::try_from(ttl)
+            .ok()
+            .filter(|&t| t > 0)
+            .and_then(|t| now.checked_add(t))
+            .ok_or_else(|| invalid("invalid reservation_ttl_sec"))?;
+        let pools = plan
+            .pools
+            .iter()
+            .filter(|p| p.assigned_here > 0)
+            .map(|p| (p.pool.clone(), p.assigned_here))
+            .collect();
+        let id = format!("{:032x}", rand::random::<u128>());
+        self.reservations.push(Reservation {
+            id: id.clone(),
+            expires_at,
+            pools,
+        });
+        self.save(dir)?;
+        let event = LedgerEvent {
+            event: "worker_allocate".into(),
+            worker: WorkerRunSummary {
+                timestamp: now,
+                mode: plan.mode.clone(),
+                ..Default::default()
+            },
+            detail: json!({"reservationId": id, "allocatedCount": plan.allocated_count,
+                "tier": plan.tier, "expiresAt": expires_at}),
+        };
+        if let Err(error) = ledger::append_event(dir, &event) {
+            self.reservations.pop();
+            self.save(dir).map_err(|rollback| {
+                io::Error::other(format!(
+                    "ledger: {error}, failed to roll back reservation {id}: {rollback}"
+                ))
+            })?;
+            return Err(error);
+        }
+        plan.reservation_id = Some(id);
+        Ok(())
+    }
+}
+
+fn locked<T>(dir: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    fs::create_dir_all(dir)?;
+    ledger::with_lock(&dir.join("allocations.lock"), action)
+}
+
+fn release(dir: &Path, id: Option<&str>) -> io::Result<usize> {
+    if id.is_some_and(|s| {
+        s.len() != 32
+            || !s
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        return Err(invalid("invalid reservation ID"));
+    }
+    locked(dir, || {
+        let mut store = Reservations::load(dir, ledger::now())?;
+        let before = store.reservations.len();
+        store
+            .reservations
+            .retain(|r| id.is_some_and(|id| id != r.id));
+        store.save(dir)?;
+        Ok(before - store.reservations.len())
+    })
+}
+
+pub(crate) fn orca_pool(
+    agent: &str,
+    title: &str,
+    summary: &str,
+    branch: &str,
+) -> Option<&'static str> {
+    match agent.to_ascii_lowercase().as_str() {
+        "codex" => Some("openai"),
+        "claude" => {
+            let special = [title, summary, branch].iter().any(|s| {
+                let text = s.to_ascii_lowercase();
+                text.contains("mythos") || text.contains("fable")
+            });
+            Some(if special {
+                "anthropic-mythos"
+            } else {
+                "anthropic"
+            })
+        }
+        "antigravity" | "agy" => Some("agy-gemini"),
+        _ => None,
+    }
+}
+
+pub(crate) fn orca_agent_for_engine(engine_name: &str, engine: &EngineConfig) -> &'static str {
+    if engine.kind == "http" {
+        return "";
+    }
+    let command = Path::new(&engine.command)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let pool = engine.effective_pool(engine_name);
+    for name in [pool.as_str(), command, engine_name] {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "codex" | "openai" => return "codex",
+            pool if pool.starts_with("openai-") => return "codex",
+            "claude" | "anthropic" | "anthropic-mythos" => return "claude",
+            "agy" | "agy-gemini" | "agy-3p" => return "antigravity",
+            _ => continue,
+        }
+    }
+    ""
+}
+
+fn working_counts(dir: &Path, disabled: bool) -> Counts {
+    let mut counts = Counts::new();
+    if let Some(sessions) = orca::inspect_sessions(dir, disabled) {
+        for s in sessions
+            .iter()
+            .filter(|s| !s.bot_home && s.state == "working")
+        {
+            if let Some(pool) = orca_pool(&s.agent_type, &s.title, &s.summary, &s.branch) {
+                *counts.entry(pool.into()).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn set_capacity(pool: &mut PoolStatus, cfg: &AllocationConfig) {
+    let max = cfg
+        .pool_max_concurrent
+        .get(&pool.pool)
+        .or_else(|| {
+            cfg.pool_max_concurrent
+                .iter()
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case(&pool.pool))
+                .map(|(_, limit)| limit)
+        })
+        .copied()
+        .unwrap_or(cfg.max_concurrent_per_pool);
+    let cap = compute_pool_slot_cap(
+        pool.in_cooldown,
+        pool.stale,
+        pool.remaining_percent.is_some(),
+        pool.remaining_percent.unwrap_or_default() as u8,
+        cfg.min_remaining_percent,
+        pool.pace.weekly_protected,
+        pool.pace.status == "surplus",
+        pool.pace.status == "fast",
+        max,
+    );
+    pool.max_slots = Some(cap);
+    pool.available_slots = Some(available_worker_slots(
+        cap,
+        pool.active_workers,
+        pool.reserved_slots,
+    ));
+}
+
+fn add_count(counts: &mut Counts, name: &str, count: usize) {
+    let entry = counts.entry(name.trim().to_ascii_lowercase()).or_default();
+    *entry = entry.saturating_add(count);
+}
+
+fn live_workers(dir: &Path) -> io::Result<Vec<ActiveRunRecord>> {
+    let completed_ids = status::status(dir, 0)?.completed_ids;
+    ledger::read_active_runs(dir, &completed_ids)
+}
+
+fn populate(
+    runs: &[ActiveRunRecord],
+    pools: &mut Pools,
+    cfg: &AllocationConfig,
+    mut active: Counts,
+    store: &Reservations,
+) {
+    for record in runs {
+        add_count(&mut active, &record.provider_pool, 1);
+    }
+    let mut reserved = Counts::new();
+    for reservation in &store.reservations {
+        for (name, &count) in &reservation.pools {
+            add_count(&mut reserved, name, count);
+        }
+    }
+    // Other tiers and pools removed from the config still consume the global budget.
+    for name in active.keys().chain(reserved.keys()) {
+        pools.entry(name.clone()).or_default();
+    }
+    for (name, pool) in pools {
+        pool.pool.clone_from(name);
+        pool.active_workers = active.get(name).copied().unwrap_or_default();
+        pool.reserved_slots = reserved.get(name).copied().unwrap_or_default();
+        set_capacity(pool, cfg);
+    }
+}
+
+pub(crate) fn overlay_live_occupancy(
+    state_dir: &Path,
+    workdir: &Path,
+    pools: &mut Pools,
+    cfg: &ChainHomeConfig,
+) -> io::Result<()> {
+    let counts = working_counts(workdir, orca::disabled());
+    populate(
+        &live_workers(state_dir)?,
+        pools,
+        &cfg.allocation,
+        counts,
+        &Reservations::load(state_dir, ledger::now())?,
+    );
+    Ok(())
+}
+
+pub(crate) fn overlay_live_occupancy_with_orca(
+    state_dir: &Path,
+    _workdir: &Path,
+    pools: &mut Pools,
+    cfg: &ChainHomeConfig,
+    snapshot: &orca::OrcaSnapshot,
+) -> io::Result<(status::Status, Vec<ActiveRunRecord>)> {
+    let summary = status::status(state_dir, usize::MAX)?;
+    let runs = ledger::read_active_runs(state_dir, &summary.completed_ids)?;
+    populate(
+        &runs,
+        pools,
+        &cfg.allocation,
+        snapshot.working_worker_counts(),
+        &Reservations::load(state_dir, ledger::now())?,
+    );
+    Ok((summary, runs))
+}
+
+struct Candidate<'a> {
+    tier: TierCandidate,
+    engine: &'a EngineConfig,
+    base: f64,
+}
+
+impl Candidate<'_> {
+    fn emergency(&self) -> bool {
+        self.engine.priority >= 100
+    }
+
+    fn assignment(&self, slot: usize) -> AllocationSlot {
+        AllocationSlot {
+            slot,
+            engine: self.tier.engine.clone(),
+            orca_agent: orca_agent_for_engine(&self.tier.engine, self.engine),
+            model: self.engine.model.clone().unwrap_or_default(),
+            pool: self.tier.pool.clone(),
+            remaining_percent: self.tier.remaining_percent,
+            pace: self.tier.pace_status.clone(),
+            emergency: self.emergency(),
+        }
+    }
+}
+
+fn pool_row(p: &PoolStatus, excluded: bool, eligible: bool) -> PoolCapacityRow {
+    let reason = if excluded {
+        "제외 설정"
+    } else if p.in_cooldown {
+        "대기 중"
+    } else if p.max_slots == Some(0) {
+        "잔여량 보호 또는 상한 0"
+    } else if !eligible {
+        "대상 엔진 없음"
+    } else if p.available_slots == Some(0) {
+        "모두 사용 중"
+    } else if p.stale || p.remaining_percent.is_none() {
+        "최근 잔여량 미확인"
+    } else if p.pace.weekly_protected {
+        "주간 한도 보호"
+    } else {
+        "배정 가능"
+    };
+    PoolCapacityRow {
+        pool: p.pool.clone(),
+        remaining_percent: p.remaining_percent,
+        pace: p.pace.status.clone(),
+        in_cooldown: p.in_cooldown,
+        stale: p.stale,
+        excluded,
+        active_workers: p.active_workers,
+        reserved_slots: p.reserved_slots,
+        max_slots: p.max_slots.unwrap_or_default(),
+        available_slots: p.available_slots.unwrap_or_default(),
+        assigned_here: 0,
+        reason,
+    }
+}
+
+fn distribute(
+    args: &AllocateArgs,
+    candidates: &[Candidate<'_>],
+    rows: &mut BTreeMap<String, PoolCapacityRow>,
+    target: usize,
+    penalty: u8,
+) -> Vec<AllocationSlot> {
+    let mut assignments = Vec::new();
+    for slot in 1..=target {
+        let best = candidates
+            .iter()
+            .filter_map(|c| {
+                let row = rows.get(&c.tier.pool)?;
+                if row.assigned_here >= row.available_slots {
+                    return None;
+                }
+                let overflow = c.emergency() && !args.include_emergency;
+                let load = row
+                    .active_workers
+                    .saturating_add(row.reserved_slots)
+                    .saturating_add(row.assigned_here);
+                let score = c.base
+                    - crate::quota::load_penalty(load, penalty)
+                    - f64::from(c.engine.priority);
+                Some((overflow, score, c))
+            })
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.2.tier.engine.cmp(&b.2.tier.engine))
+            });
+        let Some((_, _, chosen)) = best else { break };
+        if let Some(row) = rows.get_mut(&chosen.tier.pool) {
+            row.assigned_here += 1;
+        }
+        assignments.push(chosen.assignment(slot));
+    }
+    assignments
+}
+
+fn plan_allocations(
+    args: &AllocateArgs,
+    cfg: &ChainHomeConfig,
+    mut pools: Pools,
+    engines: &BTreeMap<String, EngineConfig>,
+    workdir: &Path,
+    dir: &Path,
+    counts: Counts,
+) -> io::Result<AllocationPlan> {
+    quota::validate_tier(&args.tier)?;
+    if !matches!(args.mode.as_str(), "readonly" | "write") {
+        return Err(invalid("invalid worker mode"));
+    }
+    let excluded = runner::excluded_pools(cfg, workdir, &args.exclude_pool);
+    let cfg = &cfg.allocation;
+    let mut candidates = Vec::new();
+    for (name, engine) in engines {
+        if engine.tier != args.tier
+            || !engine.supports_mode(&args.mode, args.apply_patch)
+            || (engine.priority >= 100 && !args.include_emergency && args.tasks.is_none())
+        {
+            continue;
+        }
+        let tier = TierCandidate::from_engine(name, engine, &pools);
+        if pools.contains_key(&tier.pool)
+            && !excluded.contains(&tier.pool)
+            && runner::Engines::ready(engine, workdir)
+        {
+            let base = tier.base_score(pools.get(&tier.pool));
+            candidates.push(Candidate { tier, engine, base });
+        }
+    }
+    // Probes and readiness checks may invoke other programs. Only lock the local transaction.
+    let calculate = || {
+        let mut store = Reservations::load(dir, ledger::now())?;
+        populate(&live_workers(dir)?, &mut pools, cfg, counts, &store);
+        let mut plan = allocate_slots(args, cfg, &pools, &candidates, &excluded);
+        if args.reserve {
+            store.reserve(dir, &mut plan, cfg.reservation_ttl_sec, ledger::now())?;
+        }
+        Ok(plan)
+    };
+    if args.reserve {
+        locked(dir, calculate)
+    } else {
+        calculate()
+    }
+}
+
+fn allocate_slots(
+    args: &AllocateArgs,
+    cfg: &AllocationConfig,
+    pools: &Pools,
+    candidates: &[Candidate<'_>],
+    excluded: &BTreeSet<String>,
+) -> AllocationPlan {
+    let mut rows = BTreeMap::new();
+    let (mut active, mut reserved, mut available) = (0usize, 0usize, 0usize);
+    for (name, p) in pools {
+        let eligible = candidates.iter().any(|c| c.tier.pool == *name);
+        let row = pool_row(p, excluded.contains(name), eligible);
+        active = active.saturating_add(row.active_workers);
+        reserved = reserved.saturating_add(row.reserved_slots);
+        if eligible {
+            available = available.saturating_add(row.available_slots);
+        }
+        rows.insert(name.clone(), row);
+    }
+    let global_remaining = available_worker_slots(cfg.max_total_concurrent, active, reserved);
+    let total_available_slots = available.min(global_remaining);
+    let target = args.tasks.unwrap_or(total_available_slots);
+    let assignments = distribute(
+        args,
+        candidates,
+        &mut rows,
+        target.min(total_available_slots),
+        cfg.active_load_penalty,
+    );
+    AllocationPlan {
+        tier: args.tier.clone(),
+        mode: args.mode.clone(),
+        requested_tasks: args.tasks,
+        allocated_count: assignments.len(),
+        unallocated_count: target.saturating_sub(assignments.len()),
+        total_active_workers: active,
+        total_reserved_slots: reserved,
+        total_available_slots,
+        max_total_concurrent: cfg.max_total_concurrent,
+        reservation_id: None,
+        assignments,
+        pools: rows.into_values().collect(),
+    }
+}
+
+fn print_plan(plan: &AllocationPlan) {
+    println!(
+        "{} / {}   가동 {} · 예약 {} · 전체 상한 {} · 배정 가능 {}",
+        plan.tier,
+        plan.mode,
+        plan.total_active_workers,
+        plan.total_reserved_slots,
+        plan.max_total_concurrent,
+        plan.total_available_slots
+    );
+    println!("풀                   잔여   가동   예약   상한   여유   배정   상태");
+    for row in &plan.pools {
+        println!(
+            "{:<20} {:>4} {:>5} {:>6} {:>6} {:>6} {:>6}   {}",
+            row.pool,
+            quota::percent(row.remaining_percent),
+            row.active_workers,
+            row.reserved_slots,
+            row.max_slots,
+            row.available_slots,
+            row.assigned_here,
+            row.reason
+        );
+    }
+    println!(
+        "배정 {}건 · 미배정 {}건",
+        plan.allocated_count, plan.unallocated_count
+    );
+    for a in &plan.assignments {
+        let emergency = if a.emergency { " (비상)" } else { "" };
+        println!(
+            "{}. {} / {}{}  {}",
+            a.slot, a.engine, a.pool, emergency, a.model
+        );
+    }
+    if let Some(id) = &plan.reservation_id {
+        println!("예약 ID {id}");
+    }
+}
+
+pub fn run(args: AllocateArgs) -> io::Result<()> {
+    let dir = state_dir_path();
+    if args.clear_reservations || args.release.is_some() {
+        let count = release(&dir, args.release.as_deref())?;
+        if args.json {
+            return status::print_json(&json!({"released": count, "reservationId": args.release}));
+        }
+        println!("예약 {count}건 해제");
+        return Ok(());
+    }
+    let workdir = resolve_path(&args.workdir, None);
+    if !workdir.is_dir() {
+        return Err(invalid("worker directory unavailable"));
+    }
+    let cfg = load_config(find_git_root(&workdir).as_deref())?;
+    let engines = runner::engine_entries()?;
+    let pools =
+        quota::inspect_pools_with_orca(&dir, &workdir, &engines, args.refresh, !args.no_orca)?;
+    let counts = working_counts(&workdir, args.no_orca);
+    let plan = plan_allocations(&args, &cfg, pools, &engines, &workdir, &dir, counts)?;
+    if args.json {
+        return status::print_json(&plan);
+    }
+    print_plan(&plan);
+    Ok(())
+}

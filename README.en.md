@@ -1,4 +1,4 @@
-# Chain Home Command 2.6.0
+# Chain Home Command 2.7.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.6.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.6.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.7.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.7.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -234,6 +234,37 @@ provider_pool = "agy-gemini"
 1. The router stays within the requested tier. If no engine is assigned to the requested `lite`, `fast`, or `deep` tier, `auto` considers only unassigned engines. The `security` tier requires a dedicated engine. Reserve `claude-mythos` for security audits and difficult vulnerability fixes.
 2. The router ranks ready engines by remaining quota, runs in the last five hours, pace and priority. Usage at or above `quota_threshold` (80 by default) moves an engine behind healthy candidates. Lower `priority` values improve its score. Empty pools and pools in cooldown are excluded.
 3. `[ORCH-ROUTE]` on stderr shows the selection and any known pace adjustment. When a worker hits a limit, its pool enters cooldown until reset or for 30 minutes if the reset is unknown. The runner tries an eligible `fallback_engine` in the same tier first, then other candidates in that tier. `[ORCH-FALLBACK]` shows each switch.
+
+### Planning and reserving parallel work
+
+`allocate` plans assignments for ready engines without launching workers. It defaults to the `deep` tier and `write` mode. Use `--mode readonly` for reviews or `--apply-patch` to include HTTP engines for writes.
+
+```sh
+chain-home allocate --tier deep --tasks 4
+chain-home allocate --tier deep --tasks 4 --reserve --json
+chain-home allocate --release <RESERVATION_ID>
+```
+
+1. Each assignment updates the load used to compare quota, pace, recent runs and priority. Omit `--tasks` to fill available primary slots within the global limit. Emergency engines with priority 100 or higher cover an explicit task shortfall. Use `--include-emergency` to consider them from the first slot.
+2. The planner combines repeated `--exclude-pool` options with global, registered project and repository exclusions for `--workdir`. Use `--refresh` to refresh quota probes or `--no-orca` to skip Orca queries.
+3. Use `--reserve` to hold the slots. Check `assignments` for each engine and `orcaAgent`, and `unallocatedCount` for the shortfall. Release the returned `reservationId` when workers become visible or the plan is cancelled. Reservations expire after 120 seconds by default. Up to 128 reservations can coexist. `--clear-reservations` releases all of them.
+4. `run --tier` favors pools with capacity after accounting for active CLI workers, working Orca sessions outside bot homes, and reservations. The dashboard shows active, available and reserved slots per pool. Allocation also applies the global limit.
+
+Set these defaults in your user `config.toml` or `local.toml`. The last entry is an example override of three slots for OpenAI. Repository `.chain-home.toml` files cannot change this policy.
+
+```toml
+[allocation]
+max_concurrent_per_pool = 4
+max_total_concurrent = 8
+min_remaining_percent = 15
+reservation_ttl_sec = 120
+active_load_penalty = 12
+
+[allocation.pool_max_concurrent]
+openai = 3
+```
+
+Pools in cooldown or with fresh quota at or below the reserve threshold (15% by default) receive no slots. Stale or unknown readings and weekly protection limit a pool to one slot.
 
 ### Reading the burn rate
 

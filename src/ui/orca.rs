@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 const BOT_BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Default, Serialize)]
-pub(super) struct OrcaSnapshot {
+pub(crate) struct OrcaSnapshot {
     pub(super) available: bool,
     worktrees: Vec<Worktree>,
     items: Vec<Item>,
@@ -26,6 +26,8 @@ pub(super) struct OrcaSnapshot {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Worktree {
+    #[serde(skip)]
+    bot_home: bool,
     project: String,
     path: String,
     branch: String,
@@ -131,7 +133,7 @@ fn address(row: &Value) -> String {
 }
 
 fn agent(row: &Value) -> Agent {
-    let summary = text(row, &["lastAssistantMessage", "prompt"])
+    let summary = text(row, &["lastAssistantMessage", "summary", "prompt"])
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -145,7 +147,10 @@ fn agent(row: &Value) -> Agent {
         escalated: false,
         agent_type: text(row, &["agentType"]),
         state: text(row, &["state"]),
-        title: text(row, &["taskTitle", "displayName", "conversationName"]),
+        title: text(
+            row,
+            &["taskTitle", "title", "displayName", "conversationName"],
+        ),
         tool_name: text(row, &["toolName"]),
         summary: summary.chars().take(240).collect(),
         started_at: first_time(row, &["stateStartedAt", "startedAt"]),
@@ -191,6 +196,7 @@ fn worktree(row: &Value, all: bool) -> Option<Worktree> {
         text(row, &["status", "state"])
     };
     Some(Worktree {
+        bot_home: row["botHome"] == true,
         project: text(row, &["project", "repo", "projectName", "repoName"]),
         path: text(row, &["path", "worktreePath", "workdir"]),
         branch: branch.strip_prefix("refs/heads/").unwrap_or(&branch).into(),
@@ -202,7 +208,7 @@ fn worktree(row: &Value, all: bool) -> Option<Worktree> {
     })
 }
 
-pub(super) fn parse_worktrees(result: &Value) -> OrcaSnapshot {
+pub(crate) fn parse_worktrees(result: &Value) -> OrcaSnapshot {
     let mut worktrees: Vec<_> = list(&result["worktrees"])
         .filter_map(|row| worktree(row, false))
         .collect();
@@ -232,6 +238,20 @@ fn rank(status: &str) -> u8 {
 }
 
 impl OrcaSnapshot {
+    pub(crate) fn working_worker_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for tree in self.worktrees.iter().filter(|tree| !tree.bot_home) {
+            for a in tree.agents.iter().filter(|a| a.state == "working") {
+                if let Some(pool) =
+                    crate::allocate::orca_pool(&a.agent_type, &a.title, &a.summary, &tree.branch)
+                {
+                    *counts.entry(pool.into()).or_default() += 1;
+                }
+            }
+        }
+        counts
+    }
+
     pub(super) fn add_items(&mut self, results: impl Iterator<Item = Value>) {
         let mut items = BTreeMap::<u64, Item>::new();
         for result in results {
@@ -407,7 +427,7 @@ pub(crate) fn parse_sessions(result: &Value) -> Vec<OrcaSession> {
                 project: tree.project.clone(),
                 branch: tree.branch.clone(),
                 bot: tree.bot.clone(),
-                bot_home: row["botHome"] == true,
+                bot_home: tree.bot_home,
                 interrupted: a.interrupted,
                 started_at: a.started_at,
                 updated_at: a.updated_at,
