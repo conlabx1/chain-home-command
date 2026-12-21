@@ -6,6 +6,114 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn session_cache_reuses_results_until_expiry_and_force_replaces_them() -> io::Result<()> {
+    let home = TempDir::new();
+    let homes = (home.0.join("codex"), home.0.join("claude"));
+    let codex = homes.0.join("sessions");
+    let claude = homes.1.join("projects");
+    fs::create_dir_all(&codex)?;
+    fs::create_dir_all(&claude)?;
+    let cache = Mutex::new(SessionCache::new());
+    let read = |refresh| session_readings(&cache, homes.clone(), 100, refresh);
+    assert_eq!(read(false), (None, vec![]));
+    let log = codex.join("rollout-test.jsonl");
+    fs::write(&log, r#"{"rate_limits":{"primary":{"used_percent":25}}}"#)?;
+    fs::write(
+        claude.join("test.jsonl"),
+        r#"{"error":"rate_limit","quotaLimits":{"status":"rejected","resetsAt":800}}"#,
+    )?;
+    assert_eq!(read(false), (None, vec![]));
+    let refreshed = read(true);
+    assert_eq!(
+        refreshed.0.as_ref().and_then(|v| v.remaining_percent),
+        Some(75.0)
+    );
+    assert_eq!(refreshed.1.len(), 1);
+    fs::write(log, r#"{"rate_limits":{"primary":{"used_percent":40}}}"#)?;
+    assert_eq!(read(false), refreshed);
+    cache
+        .lock()
+        .expect("cache")
+        .get_mut(&homes)
+        .expect("entry")
+        .0 = Instant::now() - Duration::from_secs(30);
+    assert_eq!(read(false).0.and_then(|v| v.remaining_percent), Some(60.0));
+    Ok(())
+}
+
+#[test]
+fn session_cache_evicts_the_oldest_of_nine_home_pairs() {
+    let home = TempDir::new();
+    let cache = Mutex::new(SessionCache::new());
+    let key = |i: usize| {
+        (
+            home.0.join((i / 3).to_string()),
+            home.0.join((i % 3).to_string()),
+        )
+    };
+    for i in 0..8 {
+        session_readings(&cache, key(i), 100, false);
+    }
+    cache
+        .lock()
+        .expect("cache")
+        .get_mut(&key(4))
+        .expect("entry")
+        .0 = Instant::now() - Duration::from_secs(10);
+    session_readings(&cache, key(8), 100, false);
+    let entries = cache.lock().expect("cache");
+    assert_eq!(entries.len(), 8);
+    for i in 0..9 {
+        assert_eq!(entries.contains_key(&key(i)), i != 4);
+    }
+}
+
+#[test]
+fn large_session_tails_find_late_events_and_only_codex_falls_back() -> io::Result<()> {
+    let home = TempDir::new();
+    let sessions = home.0.join("sessions");
+    let projects = home.0.join("projects");
+    fs::create_dir_all(&sessions)?;
+    fs::create_dir_all(&projects)?;
+    let codex = sessions.join("rollout-large.jsonl");
+    let claude = projects.join("large.jsonl");
+    let padding = json!({"text": "한".repeat(220_000)});
+    let early = json!({"rate_limits":{"primary":{"used_percent":12,"resets_at":800}}});
+    let late = json!({"timestamp":250,"payload":{"rate_limits":{"primary":{"used_percent":63,"resets_at":950}}}});
+    let rejected =
+        |reset| json!({"error":"rate_limit","quotaLimits":{"status":"rejected","resetsAt":reset}});
+    fs::write(&codex, format!("{early}\n{padding}\n{late}\n"))?;
+    fs::write(
+        &claude,
+        format!("{}\n{padding}\n{}\n", rejected(900), rejected(650)),
+    )?;
+    let reading = probe_codex_sessions(&home.0, 400).expect("late Codex reading");
+    assert_eq!(reading.updated_at, 250);
+    assert_eq!(reading.remaining_percent, Some(37.0));
+    assert_eq!(reading.resets_at, Some(950));
+    let rows = probe_claude_sessions(&home.0, 400);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "anthropic");
+    assert_eq!(rows[0].1.cooldown_until, Some(650));
+
+    let first_line = format!("{}\n", rejected(720));
+    let rest = " ".repeat(512 * 1024 - first_line.len() - 3);
+    fs::write(claude, format!("{padding}\n{first_line}{{}}{rest}\n"))?;
+    let aligned = probe_claude_sessions(&home.0, 400);
+    assert_eq!(aligned.len(), 1);
+    assert_eq!(aligned[0].1.cooldown_until, Some(720));
+
+    fs::write(
+        codex,
+        format!("{early}\n{padding}\n{{\"rate_limits\":null}}\n"),
+    )?;
+    let fallback = probe_codex_sessions(&home.0, 400).expect("early Codex reading");
+    assert_eq!(fallback.remaining_percent, Some(88.0));
+    assert_eq!(fallback.resets_at, Some(800));
+    Ok(())
+}
+
+#[test]
 fn codex_uses_last_valid_snapshot_and_drops_each_expired_window() {
     let home = TempDir::new();
     let path = home.0.join("sessions/2026/12/14");
@@ -660,4 +768,60 @@ fn failed_probe_expires_at_45_seconds_and_forced_success_clears_only_its_key() {
         serde_json::to_value(store).unwrap(),
         json!({"pools":{},"probeBackoffUntil":{"orca-claude":190}})
     );
+}
+
+#[test]
+fn alias_completions_count_under_canonical_pool() {
+    let dir = crate::test_support::TempDir::new();
+    let time = 1_000_000;
+    for (id, engine) in [("ORCH-ALIAS-1", "agy-hydrogen"), ("ORCH-EXACT-1", "beta")] {
+        crate::ledger::append_event(
+            &dir.0,
+            &crate::ledger::LedgerEvent {
+                event: "worker_run".into(),
+                worker: crate::ledger::WorkerRunSummary {
+                    run_id: id.into(),
+                    engine: engine.into(),
+                    change_verdict: "CHANGES_DETECTED".into(),
+                    timestamp: time - 60,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let engines = BTreeMap::from([
+        (
+            "alpha".into(),
+            crate::config::EngineConfig {
+                aliases: vec!["Beta".into()],
+                provider_pool: "alpha-pool".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "beta".into(),
+            crate::config::EngineConfig {
+                provider_pool: "beta-pool".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "agy-helium".into(),
+            crate::config::EngineConfig {
+                aliases: vec!["agy-hydrogen".into()],
+                provider_pool: "agy-gemini".into(),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let statuses = QuotaStore::default()
+        .statuses(&engines, &dir.0, time)
+        .unwrap();
+    assert!(!statuses.contains_key("agy-hydrogen"));
+    assert_eq!(statuses["agy-gemini"].runs_5h, 1);
+    assert_eq!(statuses["agy-gemini"].runs_7d, 1);
+    assert_eq!(statuses["beta-pool"].runs_5h, 1);
+    assert_eq!(statuses["alpha-pool"].runs_5h, 0);
 }

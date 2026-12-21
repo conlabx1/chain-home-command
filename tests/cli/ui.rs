@@ -147,20 +147,43 @@ assert.equal(advice.className, 'badge warn');
 data.pools.find(p => p.pool === 'openai').inCooldown = true;
 quotas();
 assert.equal(advice.textContent, '');
+assert(ids.get('pools').children.every(c => c.children[1].className === 'pool-badges'));
+Object.assign(data.pools.find(p => p.pool === 'agy-gemini'), {
+  remainingPercent: 43, fiveHourRemaining: 94, weeklyRemaining: 43,
+  weeklyResetsAt: data.generatedAt + 60480, stale: false, inCooldown: false,
+  pace: {window: '5h', status: 'surplus', remainingTimePercent: 72.5, burnRate: 0.21, slackPercent: 21.8}
+});
+quotas();
+const gemCard = ids.get('pools').children.find(c => c.children[0].children[0].textContent === 'agy-gemini');
+assert.equal(gemCard.children.find(e => e.className === 'gauge').children.find(e => e.className === 'marker').style.left, '10%');
+data.pools.push(
+  {pool:'google', remainingPercent:null, fiveHourRemaining:null, weeklyRemaining:null, inCooldown:false, updatedAt:0, runs5h:0, runs7d:0},
+  {pool:'local-llm', remainingPercent:null, fiveHourRemaining:null, weeklyRemaining:null, inCooldown:false, updatedAt:0, runs5h:0, runs7d:0}
+);
+data.engines.push({name:'local', provider_pool:'local-llm', available:true});
+quotas();
+const shown = ids.get('pools').children.map(c => c.children[0].children[0].textContent);
+assert(!shown.includes('google') && shown.includes('local-llm'));
 
 async function checkLiveRefresh() {
   ids.delete('chain-home-snapshot');
-  const refresh = element();
+  const icon = {tag:'svg'};
+  const refresh = Object.assign(element(), {
+    firstElementChild: icon,
+    prepended: [],
+    prepend(el) { this.prepended.push(el); }
+  });
   ids.set('refresh', refresh);
   ids.set('pause', element());
   const events = {}, intervals = {}, requests = [];
   document.addEventListener = (name, fn) => { events[name] = fn; };
   const every = (fn, ms) => { intervals[ms] = fn; };
-  const fetch = url => new Promise(resolve => requests.push({url, resolve}));
+  const fetch = (url, opts) => new Promise(resolve => requests.push({url, opts, resolve}));
   const finish = async url => {
     assert.equal(requests.length, 1);
     const request = requests.shift();
     assert.equal(request.url, url);
+    if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) assert(request.opts && request.opts.signal);
     request.resolve({ok:true, json:async () => data});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(ids.get('status').className, 'badge good');
@@ -174,8 +197,12 @@ async function checkLiveRefresh() {
   await finish(regular);
   refresh.onclick();
   assert.equal(refresh.disabled, true);
+  assert.equal(refresh.textContent, '갱신 중...');
+  assert.equal(refresh.prepended.at(-1), icon);
   await finish(forced);
   assert.equal(refresh.disabled, false);
+  assert.equal(refresh.textContent, '새로고침');
+  assert.equal(refresh.prepended.at(-1), icon);
   intervals[3000]();
   assert.equal(refresh.disabled, false);
   refresh.onclick();
@@ -184,6 +211,7 @@ async function checkLiveRefresh() {
   assert.equal(refresh.disabled, true);
   await finish(forced);
   assert.equal(refresh.disabled, false);
+  assert.equal(refresh.textContent, '새로고침');
   assert.equal(requests.length, 0);
 }
 checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });

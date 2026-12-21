@@ -1,4 +1,4 @@
-# Chain Home Command 2.5.0
+# Chain Home Command 2.5.1
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.5.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.5.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.5.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.5.1`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -148,11 +148,11 @@ chain-home checklist --mode release --strict-p0 --format json
 3. 검토를 마치면 `chain-home checklist --record-pass 20,27 --evidence "검증 완료"`로 HEAD를 기록합니다. 운영 항목은 `chain-home checklist --attest 39 --by owner --ttl-days 90`으로 확인합니다. 관련 파일이 바뀌면 다시 검토합니다.
 4. `--state`로 저장 위치를 바꿀 수 있습니다. 대시보드는 기본 파일 `docs/verification/launch-checklist-state.json`의 기록 건수만 표시합니다. 실행 예시는 `init`이 설치하는 `launch-checklist` 스킬에 있습니다.
 
-Orca와 agy 사용량을 반영하지 못하면 자동 재조회를 45초 보류합니다. 대시보드의 Orca 작업 조회는 성공 시 3초, 실패 시 45초 동안 결과를 재사용합니다. `--refresh`와 화면의 새로고침은 즉시 재시도합니다. 폴백 등급이 다르면 표준 오류의 `[ORCH-FALLBACK-SKIP]`에서 두 등급을 확인할 수 있습니다.
+Orca와 agy 사용량을 반영하지 못하면 자동 재조회를 45초 보류합니다. 대시보드의 Orca 작업 조회는 성공 시 15초, 실패 시 45초 동안 결과를 재사용합니다. `--refresh`와 화면의 새로고침은 즉시 재시도합니다. 폴백 등급이 다르면 표준 오류의 `[ORCH-FALLBACK-SKIP]`에서 두 등급을 확인할 수 있습니다.
 
 ## 로컬 대시보드
 
-`chain-home ui --open`은 루프백 서버를 시작하고 브라우저를 엽니다. 화면은 3초마다 갱신됩니다. 자동 갱신 중에 ‘지금 새로고침’을 누르면 현재 조회가 끝난 뒤 한 번 더 조회합니다. 기본 포트 7420을 사용 중이면 `--port 0`으로 빈 포트를 선택하세요. Ctrl+C로 종료합니다.
+`chain-home ui --open`은 루프백 서버를 시작하고 브라우저를 엽니다. 화면은 3초마다 갱신됩니다. 자동 갱신 중에 ‘새로고침’을 누르면 현재 조회가 끝난 뒤 한 번 더 조회합니다. 기본 포트 7420을 사용 중이면 `--port 0`으로 빈 포트를 선택하세요. Ctrl+C로 종료합니다.
 
 `chain-home ui --snapshot out.html`은 새 파일에 오프라인 화면을 저장하고, `chain-home ui --json`은 같은 시점의 데이터를 출력합니다. `ui --no-orca`는 Orca를 통한 작업, 메시지, Claude 사용량 조회를 모두 끕니다. 내보낸 파일에는 작업 경로와 실행 기록이 포함됩니다.
 
@@ -173,11 +173,11 @@ chain-home run --tier fast --mode readonly --workdir . --prompt "현재 변경�
 
 기본 풀은 4개입니다. `openai`는 Codex 세션의 5시간 및 주간 사용량, `agy-gemini`와 `agy-3p`는 `agy usage --json`, `anthropic`은 Claude의 한도 거부 기록과 실행 중 받은 스트림을 사용합니다. `quota`와 `engines`의 텍스트 출력 및 대시보드에서는 별도 풀을 Fable/Mythos로 표시합니다. JSON, TOML, `quota set`, `quota clear`와 라우팅에는 `anthropic-mythos`를 사용합니다. 사용량을 확인할 수 없으면 `unknown`으로 표시합니다. 사용량 조회에는 모델 토큰이 들지 않습니다.
 
-Orca CLI가 있으면 `orca account list --json`으로 Claude의 세션 및 주간 한도를 조회합니다. 두 풀의 잔여율과 초기화 시각을 반영하고 계정 정보는 저장하지 않습니다. 최대 4초 기다리며 유효한 결과를 5분간 재사용합니다. `--refresh`로 다시 조회해도 유효한 수동 설정, 한도 도달에 따른 대기, Orca의 갱신 시각과 같거나 더 최근인 스트림 기록은 유지합니다.
+Orca CLI가 있으면 `orca account list --json`으로 Claude의 세션 및 주간 한도를 조회합니다. 두 풀의 잔여율과 초기화 시각을 반영하고 계정 정보는 저장하지 않습니다. 최대 8초 기다리며 유효한 결과를 5분간 재사용합니다. `--refresh`로 다시 조회해도 유효한 수동 설정, 한도 도달에 따른 대기, Orca의 갱신 시각과 같거나 더 최근인 스트림 기록은 유지합니다.
 
 `chain-home quota --no-orca`는 이번 조회에서 Orca 호출을 건너뜁니다. 기존 캐시는 유지합니다. 모든 명령에서 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정하세요. 실행 파일은 `ORCA_CLI_COMMAND`로 지정할 수 있습니다.
 
-Antigravity 조회는 최대 5초 기다리며 두 풀의 유효한 결과를 5분간 재사용합니다. `--refresh`는 캐시를 건너뜁니다. `CHAIN_HOME_DISABLE_AGY_PROBE=1`은 이 조회를 끕니다. `CHAIN_HOME_CODEX_HOME`과 `CHAIN_HOME_CLAUDE_HOME`은 각각 기본 경로 `~/.codex`, `~/.claude`를 변경합니다.
+Antigravity 조회는 최대 12초 기다리며 두 풀의 유효한 결과를 5분간 재사용합니다. `--refresh`는 캐시를 건너뜁니다. `CHAIN_HOME_DISABLE_AGY_PROBE=1`은 이 조회를 끕니다. `CHAIN_HOME_CODEX_HOME`과 `CHAIN_HOME_CLAUDE_HOME`은 각각 기본 경로 `~/.codex`, `~/.claude`를 변경합니다.
 
 사용자 `~/.config/chain-home/config.toml`의 설정 예시입니다.
 

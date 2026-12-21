@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.5.1] - 2026-12-21
+
+### 변경 사항
+
+1. 사용량 조회 제한 시간을 agy 12초, Orca 8초로 늘렸습니다.
+2. 세션 조회 결과를 최대 8개 경로 조합별로 30초간 저장합니다. JSONL 끝의 512KB를 먼저 읽고 Codex 한도 기록이 없을 때만 전체 파일을 읽습니다.
+3. Orca 스냅샷을 15초간 재사용합니다. 조회 중에 들어온 자동 갱신 요청에는 대기 없이 기존 결과를 반환합니다.
+4. 대시보드 요청은 25초 후 중단하며 수동 새로고침 중에는 ‘갱신 중...’을 표시합니다.
+5. 풀 카드 배지 영역과 하단 영역을 정렬해 게이지 세로 위치를 맞췄고, 자동 모드 기준선 마커도 표시 중인 막대와 같은 기간(5시간 또는 주간) 기준으로 계산합니다. 미사용 미설정 풀 카드는 대시보드에서 숨기고 엔진 별칭 실행 이력은 기본 풀로 합산합니다.
+
+### English
+
+1. Raised usage probe timeouts to 12s for agy and 8s for Orca.
+2. Cached session readings for 30s across up to eight home directory pairs. Probes read the last 512KB of JSONL and scan the full file only when the Codex tail lacks a valid reading.
+3. Cached Orca snapshots for 15s. Automatic requests reuse the last snapshot without waiting for an active refresh.
+4. Dashboard requests time out after 25s. The refresh button shows a loading label during manual updates.
+5. Aligned pool card badge slots and footers so gauges line up across cards, and matched the auto-mode remaining-time marker to the displayed bar window (5h or weekly). Hid unused unconfigured pool cards in the dashboard and mapped engine aliases to canonical pools in quota run counts.
+
 ## [2.5.0] - 2026-12-20
 
 ### 변경 사항

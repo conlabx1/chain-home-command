@@ -11,14 +11,22 @@ use probes::{
     probe_agy_usage, probe_claude_sessions, probe_codex_sessions, probe_orca_claude_usage,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, env, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 pub const STALE_PROBE_SEC: i64 = 1800;
 pub const PROBE_FAILURE_BACKOFF_SEC: i64 = 45;
 pub const AGY_CACHE_TTL_SEC: i64 = 300;
-pub const AGY_PROBE_TIMEOUT_SEC: u64 = 5;
+pub const AGY_PROBE_TIMEOUT_SEC: u64 = 12;
 pub const ORCA_CACHE_TTL_SEC: i64 = 300;
-pub const ORCA_PROBE_TIMEOUT_SEC: u64 = 4;
+pub const ORCA_PROBE_TIMEOUT_SEC: u64 = 8;
+const SESSION_PROBE_TTL_SEC: i64 = 30;
+const SESSION_CACHE_LIMIT: usize = 8;
 pub const DEFAULT_COOLDOWN_SEC: i64 = 1800;
 pub const DEFAULT_QUOTA_THRESHOLD: u8 = 80;
 pub const FIVE_HOUR_WINDOW_SEC: i64 = 18_000;
@@ -431,10 +439,25 @@ impl QuotaStore {
             {
                 continue;
             }
-            let pool = engines.get(&worker.engine).map_or_else(
-                || worker.engine.clone(),
-                |e| e.effective_pool(&worker.engine),
-            );
+            let find = |m: &dyn Fn(&str, &EngineConfig) -> bool| {
+                engines
+                    .iter()
+                    .find(|(k, e)| m(k, e))
+                    .map(|(k, e)| e.effective_pool(k))
+            };
+            let pool = engines
+                .get(&worker.engine)
+                .map(|e| e.effective_pool(&worker.engine))
+                .or_else(|| find(&|_, e| e.aliases.iter().any(|a| a == &worker.engine)))
+                .or_else(|| find(&|k, _| k.eq_ignore_ascii_case(&worker.engine)))
+                .or_else(|| {
+                    find(&|_, e| {
+                        e.aliases
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&worker.engine))
+                    })
+                })
+                .unwrap_or_else(|| worker.engine.clone());
             let status = result
                 .entry(pool.clone())
                 .or_insert_with(|| PoolCache::default().status(pool, time));
@@ -554,6 +577,41 @@ pub fn inspect_pools(
     inspect_pools_with_orca(state_dir, dir, engines, refresh, true)
 }
 
+type SessionHomes = (PathBuf, PathBuf);
+type ClaudeReadings = Vec<(String, PoolCache)>;
+type SessionCache = BTreeMap<SessionHomes, (Instant, Option<PoolCache>, ClaudeReadings)>;
+static SESSION_CACHE: OnceLock<Mutex<SessionCache>> = OnceLock::new();
+
+fn session_readings(
+    cache: &Mutex<SessionCache>,
+    homes: SessionHomes,
+    time: i64,
+    refresh: bool,
+) -> (Option<PoolCache>, ClaudeReadings) {
+    if !refresh {
+        let entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, codex, claude)) = entries.get(&homes) {
+            if at.elapsed() < Duration::from_secs(SESSION_PROBE_TTL_SEC as u64) {
+                return (codex.clone(), claude.clone());
+            }
+        }
+    }
+    let codex = probe_codex_sessions(&homes.0, time);
+    let claude = probe_claude_sessions(&homes.1, time);
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    entries.insert(homes, (Instant::now(), codex.clone(), claude.clone()));
+    if entries.len() > SESSION_CACHE_LIMIT {
+        if let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.0)
+            .map(|(k, _)| k.clone())
+        {
+            entries.remove(&oldest);
+        }
+    }
+    (codex, claude)
+}
+
 pub fn inspect_pools_with_orca(
     state_dir: &Path,
     dir: &Path,
@@ -593,10 +651,20 @@ pub fn inspect_pools_with_orca(
     let home = |var: &str, name: &str| {
         crate::config::env_path(var).unwrap_or_else(|| crate::paths::home_dir().join(name))
     };
-    if let Some(reading) = probe_codex_sessions(&home("CHAIN_HOME_CODEX_HOME", ".codex"), time) {
+    let homes = (
+        home("CHAIN_HOME_CODEX_HOME", ".codex"),
+        home("CHAIN_HOME_CLAUDE_HOME", ".claude"),
+    );
+    let (codex, claude) = session_readings(
+        SESSION_CACHE.get_or_init(Mutex::default),
+        homes,
+        time,
+        refresh,
+    );
+    if let Some(reading) = codex {
         store.merge_session("openai".into(), reading, time);
     }
-    for (name, reading) in probe_claude_sessions(&home("CHAIN_HOME_CLAUDE_HOME", ".claude"), time) {
+    for (name, reading) in claude {
         store.merge_session(name, reading, time);
     }
     store.statuses(engines, state_dir, now())

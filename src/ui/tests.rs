@@ -255,18 +255,22 @@ fn headers_are_bounded_and_head_keeps_content_length() {
     );
 }
 
-#[test]
-fn server_caches_failures_longer_and_refresh_bypasses_both_ttls() {
+fn server_without_orca(tmp: &TempDir) -> server::Server {
     use clap::Parser;
-    use std::time::{Duration, Instant};
     #[derive(Parser)]
     struct Options {
         #[command(flatten)]
         ui: UiArgs,
     }
+    server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone())
+}
+
+#[test]
+fn server_caches_failures_longer_and_refresh_bypasses_both_ttls() {
+    use std::time::{Duration, Instant};
     let tmp = TempDir::new();
-    let server = server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone());
-    for (available, ttl) in [(true, 3), (false, 45)] {
+    let server = server_without_orca(&tmp);
+    for (available, ttl) in [(true, 15), (false, 45)] {
         for (age, refresh, reuse) in [
             (ttl - 1, false, true),
             (ttl, false, false),
@@ -277,6 +281,12 @@ fn server_caches_failures_longer_and_refresh_bypasses_both_ttls() {
             let at = Instant::now() - Duration::from_secs(age);
             *server.cache.lock().unwrap() = Some((at, data));
             let result = server.orca(refresh);
+            assert_eq!(
+                server
+                    .orca_refreshing
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
             assert_eq!(result.available, available && reuse);
             assert_eq!(
                 server.cache.lock().unwrap().as_ref().unwrap().0 == at,
@@ -284,6 +294,49 @@ fn server_caches_failures_longer_and_refresh_bypasses_both_ttls() {
             );
         }
     }
+}
+
+#[test]
+fn server_returns_stale_orca_snapshot_immediately_during_refresh() {
+    use std::{
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    server.orca_refreshing.store(1, Ordering::Release);
+    assert!(!server.orca(false).available);
+    assert!(server.cache.lock().expect("cache").is_none());
+
+    let mut data = OrcaSnapshot::default();
+    data.available = true;
+    let at = Instant::now() - Duration::from_secs(60);
+    *server.cache.lock().expect("cache") = Some((at, data));
+    assert!(server.orca(false).available);
+    assert_eq!(
+        server.cache.lock().expect("cache").as_ref().map(|v| v.0),
+        Some(at)
+    );
+    assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
+    assert!(!server.orca(true).available);
+    assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
+
+    let future = Instant::now() + Duration::from_secs(60);
+    let mut newer = OrcaSnapshot::default();
+    newer.available = true;
+    *server.cache.lock().expect("cache") = Some((future, newer));
+    assert!(!server.orca(true).available);
+    assert!(
+        server
+            .cache
+            .lock()
+            .expect("cache")
+            .as_ref()
+            .unwrap()
+            .1
+            .available
+    );
+    assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
 }
 
 #[test]

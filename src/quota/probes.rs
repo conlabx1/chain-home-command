@@ -8,11 +8,13 @@ use std::{
     cmp::Reverse,
     collections::BTreeMap,
     env, fs,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, UNIX_EPOCH},
 };
+
+const SESSION_TAIL_BYTES: u64 = 512 * 1024;
 
 fn session_files(
     root: &Path,
@@ -59,10 +61,16 @@ fn session_files(
         .collect()
 }
 
-fn session_lines(path: &Path) -> impl Iterator<Item = String> {
-    fs::File::open(path)
-        .into_iter()
-        .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
+fn session_tail(path: &Path) -> io::Result<(BufReader<fs::File>, bool)> {
+    let file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(SESSION_TAIL_BYTES);
+    let mut reader = BufReader::new(file);
+    if start > 0 {
+        // Include the preceding newline when the tail starts on a line boundary.
+        reader.seek(SeekFrom::Start(start - 1))?;
+        reader.skip_until(b'\n')?;
+    }
+    Ok((reader, start > 0))
 }
 
 fn reading_time(frame: &Value, modified: i64) -> i64 {
@@ -106,10 +114,21 @@ fn codex_reading(line: &str, updated: i64, time: i64) -> Option<PoolCache> {
 
 pub(super) fn probe_codex_sessions(codex_home: &Path, now_ts: i64) -> Option<PoolCache> {
     for (updated, path) in session_files(&codex_home.join("sessions"), 4, "rollout-", 0, 5) {
-        let reading = session_lines(&path)
-            .filter(|line| line.contains("\"rate_limits\""))
-            .filter_map(|line| codex_reading(&line, updated, now_ts))
-            .last();
+        let Ok((mut reader, truncated)) = session_tail(&path) else {
+            continue;
+        };
+        let scan = |input: &mut BufReader<fs::File>| {
+            input
+                .lines()
+                .map_while(Result::ok)
+                .filter(|line| line.contains("\"rate_limits\""))
+                .filter_map(|line| codex_reading(&line, updated, now_ts))
+                .last()
+        };
+        let mut reading = scan(&mut reader);
+        if reading.is_none() && truncated && reader.rewind().is_ok() {
+            reading = scan(&mut reader);
+        }
         if let Some(cache) = reading {
             return cache.remaining_percent.map(|_| cache);
         }
@@ -126,7 +145,10 @@ pub(super) fn probe_claude_sessions(claude_home: &Path, now_ts: i64) -> Vec<(Str
         now_ts - 14 * 86400,
         20,
     ) {
-        for line in session_lines(&path) {
+        let Ok((reader, _)) = session_tail(&path) else {
+            continue;
+        };
+        for line in reader.lines().map_while(Result::ok) {
             if line.contains("api-request-blob")
                 || !line.contains("rate_limit")
                 || !(line.contains("rate_limit_info") || line.contains("quotaLimits"))

@@ -16,7 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_LIMIT: usize = 8192;
 const MAX_CLIENTS: usize = 16;
 const FAILURE_CACHE_TTL: Duration = Duration::from_secs(45);
-const CACHE_TTL: Duration = Duration::from_secs(3);
+const CACHE_TTL: Duration = Duration::from_secs(15);
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 const JSON: &str = "application/json; charset=utf-8";
 
@@ -128,10 +128,19 @@ fn reject(stream: &mut TcpStream, status: &str) -> io::Result<()> {
     respond(stream, status, "text/plain; charset=utf-8", &[], false)
 }
 
+struct OrcaRefreshGuard<'a>(&'a AtomicUsize);
+
+impl Drop for OrcaRefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) struct Server {
     args: UiArgs,
     dir: PathBuf,
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
+    pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
     clients: AtomicUsize,
 }
@@ -143,12 +152,13 @@ impl Server {
             args,
             dir,
             cache: Mutex::new(None),
+            orca_refreshing: AtomicUsize::new(0),
             clients: AtomicUsize::new(0),
         }
     }
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, data)) = cache.as_ref() {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let fallback_cached = if let Some((at, data)) = cache.as_ref() {
             let ttl = if data.available {
                 CACHE_TTL
             } else {
@@ -157,9 +167,26 @@ impl Server {
             if !refresh && at.elapsed() < ttl {
                 return data.clone();
             }
+            Some(data.clone())
+        } else {
+            None
+        };
+        drop(cache);
+
+        if !refresh && self.orca_refreshing.load(Ordering::Acquire) > 0 {
+            return fallback_cached.unwrap_or_default();
         }
+        let prev = self.orca_refreshing.fetch_add(1, Ordering::AcqRel);
+        let _guard = OrcaRefreshGuard(&self.orca_refreshing);
+        if prev > 0 && !refresh {
+            return fallback_cached.unwrap_or_default();
+        }
+        let started = Instant::now();
         let data = orca::inspect(&self.dir, self.args.no_orca);
-        *cache = Some((Instant::now(), data.clone()));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|(at, _)| started >= *at) {
+            *cache = Some((started, data.clone()));
+        }
         data
     }
 

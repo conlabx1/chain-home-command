@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.5.0
+# Chain Home Command 2.5.1
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -32,7 +32,7 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 6. Claude `stream-json`에서 요청 모델과 응답 모델이 다르면 `[ORCH-MODEL-DOWNGRADE]`가 표시된다. 풀 이름이 `anthropic`으로 시작하는 사용자 지정 래퍼에도 적용된다. 등급을 지정한 실행에서 읽기 전용이거나 Git 변경이 감지되지 않으면 다른 풀로 전환할 수 있다. `[ORCH-DOWNGRADE-REROUTE]`로 전환 여부를 확인하고 `status --json`의 `modelDowngrades`로 누적 건수를 확인한다.
 7. 기본 `[deletion_guard]`는 `anthropic`, `anthropic-mythos`, `agy-3p` 풀에서 Git 추적 파일을 3개 이상 삭제하거나 삭제량이 300줄과 추가량의 3배를 모두 초과하면 `[ORCH-DELETION-GUARD]`를 표시한다. `write` 모드에서만 실행 전 변경이 없던 추적 파일 중 보호 경로 밖의 삭제 대상을 자동 복구한다. 같은 경로에 다시 만든 미추적 파일은 보존한다. 등급 지정 실행에서 원상 복구 후 다른 계열의 풀로 전환하면 `[ORCH-DELETION-REROUTE]`가 표시된다. `EXCESSIVE_DELETION`으로 중단되면 `unrestored`와 Git 변경 내역을 확인한다. 복구 실패 시 `restore_error`에서 원인을 확인한다. `--allow-deletions`는 임의로 쓰지 않는다. 대량 삭제가 실제로 필요하면 삭제 목적, 지울 파일과 기능, 삭제 뒤 영향과 되돌리는 방법을 쉬운 말로 먼저 설명하고 오너 승인을 받은 뒤에만 해당 실행에 지정한다.
 
-Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반영한다. 조회 제한은 4초이며 유효한 캐시는 5분간 사용한다. 화면의 Fable/Mythos는 JSON, 설정, 수동 변경과 라우팅에서 `anthropic-mythos`로 지정한다.
+Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반영한다. 조회 제한은 8초이며 유효한 캐시는 5분간 사용한다. 화면의 Fable/Mythos는 JSON, 설정, 수동 변경과 라우팅에서 `anthropic-mythos`로 지정한다.
 
 `quota --no-orca`는 Orca 사용량 조회를 건너뛴다. `ui --no-orca`는 Orca 작업과 메시지 조회도 끈다. 전체 명령에서 연동을 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정한다. 자동 갱신 중에 새로고침을 누르면 현재 조회 직후 한 번 더 조회한다.
 

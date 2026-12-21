@@ -1,4 +1,4 @@
-# Chain Home Command 2.5.0
+# Chain Home Command 2.5.1
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.5.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.5.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.5.1 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.5.1`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -148,7 +148,7 @@ chain-home checklist --mode release --strict-p0 --format json
 3. After verification, save the current HEAD with `chain-home checklist --record-pass 20,27 --evidence "tests reviewed"`. Record an owner check with `chain-home checklist --attest 39 --by owner --ttl-days 90`. Related changes invalidate these records.
 4. Override the state location with `--state`. The dashboard displays counts from `docs/verification/launch-checklist-state.json` only. The `launch-checklist` skill bundled with `init` includes more examples.
 
-Unsuccessful Orca and agy usage probes pause automatic retries for 45 seconds. The dashboard reuses Orca worktree results for three seconds on success and 45 seconds on failure. Manual refresh and `--refresh` retry immediately. A fallback tier mismatch prints `[ORCH-FALLBACK-SKIP]` with both tiers to stderr.
+Unsuccessful Orca and agy usage probes pause automatic retries for 45 seconds. The dashboard reuses Orca worktree results for 15 seconds on success and 45 seconds on failure. Manual refresh and `--refresh` retry immediately. A fallback tier mismatch prints `[ORCH-FALLBACK-SKIP]` with both tiers to stderr.
 
 ## Local dashboard
 
@@ -173,11 +173,11 @@ chain-home run --tier fast --mode readonly --workdir . --prompt "Review the curr
 
 Four core pools track usage without spending model tokens. `openai` reads five-hour and weekly limits from Codex sessions. `agy-gemini` and `agy-3p` use `agy usage --json`. `anthropic` uses Claude session rejections and live stream events. The dashboard and text output of `quota` and `engines` label the separate pool Fable/Mythos. Use `anthropic-mythos` in JSON, TOML, `quota set`, `quota clear` and routing. Missing readings appear as `unknown`.
 
-When the Orca CLI is available, `orca account list --json` supplies session and weekly limits for both Claude pools. The cache stores quota readings without account details. The query times out after four seconds and reuses valid results for five minutes. Even with `--refresh`, active manual settings, fallback cooldowns and stream readings at least as recent as the reported Orca update take precedence.
+When the Orca CLI is available, `orca account list --json` supplies session and weekly limits for both Claude pools. The cache stores quota readings without account details. The query times out after eight seconds and reuses valid results for five minutes. Even with `--refresh`, active manual settings, fallback cooldowns and stream readings at least as recent as the reported Orca update take precedence.
 
 Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable.
 
-The Antigravity probe times out after five seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
+The Antigravity probe times out after 12 seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
 
 The following example configures engines in `~/.config/chain-home/config.toml`.
 

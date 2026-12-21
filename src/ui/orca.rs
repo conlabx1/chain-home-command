@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(4);
-const BOT_BUDGET: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(8);
+const BOT_BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Default, Serialize)]
 pub(super) struct OrcaSnapshot {

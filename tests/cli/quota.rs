@@ -238,7 +238,7 @@ fn agy_timeout_and_failure_leave_unknown_quota() {
     let start = Instant::now();
     let status = probe(&f, true);
     let elapsed = start.elapsed().as_secs();
-    assert!((5..12).contains(&elapsed), "{elapsed}");
+    assert!((12..20).contains(&elapsed), "{elapsed}");
     assert!(status["agy-3p"]["remainingPercent"].is_null());
     assert_eq!(quota_store(&f)["pools"], json!({}));
     assert!(
