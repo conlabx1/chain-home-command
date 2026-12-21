@@ -26,6 +26,8 @@ pub(crate) struct Status {
     pub(crate) interrupted_workers: usize,
     pub(crate) unexpected_changes: usize,
     pub(crate) model_downgrades: usize,
+    pub(crate) worker_stalls: usize,
+    pub(crate) session_wakes: usize,
     pub(crate) deletion_guards: usize,
     pub(crate) blocked_stops: usize,
     pub(crate) hook_blocks: usize,
@@ -86,6 +88,19 @@ pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
                     || (!e.worker.change_verdict.is_empty()
                         && e.event != "worker_start"
                         && e.worker.model_downgraded)
+            })
+            .count(),
+        worker_stalls: events
+            .iter()
+            .filter(|e| e.event == "worker_stall" || e.is_completion() && e.worker.stalled)
+            .count(),
+        session_wakes: events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.event.as_str(),
+                    "session_stall_wake" | "session_stall_escalated"
+                )
             })
             .count(),
         deletion_guards: events
@@ -160,6 +175,12 @@ pub fn run_status(limit: usize, json: bool) -> io::Result<()> {
         ),
     ] {
         println!("{label} {count}회{}", duration(seconds));
+    }
+    if s.worker_stalls > 0 {
+        println!("워커 공회전 감지: {}건", s.worker_stalls);
+    }
+    if s.session_wakes > 0 {
+        println!("세션 기상 및 에스컬레이션: {}건", s.session_wakes);
     }
     if s.deletion_guards > 0 {
         println!("과도한 삭제 차단: {}건", s.deletion_guards);

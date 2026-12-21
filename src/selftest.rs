@@ -284,6 +284,20 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
             ..Default::default()
         },
     )?;
+    let report = crate::watchdog::run_pass(
+        &repo,
+        &dir,
+        &Default::default(),
+        crate::watchdog::WatchOptions {
+            no_orca: true,
+            ..Default::default()
+        },
+    )?;
+    verify(
+        "watch --no-orca --json",
+        serde_json::to_value(report)?["workers"][0]["runId"] == "ui-test"
+            && !dir.join("watchdog.json").exists(),
+    )?;
     let snapshot = ui::collect_snapshot(&repo, &dir, 1, Default::default())?;
     let html = ui::render_snapshot_html(&snapshot)?;
     let data = serde_json::to_value(snapshot)?;

@@ -1,4 +1,4 @@
-# Chain Home Command 2.5.2
+# Chain Home Command 2.6.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.5.2 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.5.2`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.6.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.6.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -99,6 +99,7 @@ jobs:
 | `static-audit [PATH]` | Check a diff before committing. `--json` reports the file, line, and rule for each finding. |
 | `check-automerge [PATH]` | Check merge eligibility and see why a change needs manual review. Alias: `automerge`. |
 | `run` | Start a worker with `--tier` or `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |
+| `watch` | Check CLI worker and Orca session stalls and request wakeups. |
 | `ui` | View quotas, workers, milestones and recent runs on the local dashboard. |
 | `status [--limit N] [--json]` | See worker statistics across the ledger, the share of runs with no changes, blocked actions, and recent events. |
 | `check [PATH] [--json]` | See whether the guard applies to a path and why. |
@@ -157,6 +158,32 @@ chain-home checklist --mode release --strict-p0 --format json
 4. Override the state location with `--state`. The dashboard displays counts from `docs/verification/launch-checklist-state.json` only. The `launch-checklist` skill bundled with `init` includes more examples.
 
 Unsuccessful Orca and agy usage probes pause automatic retries for 45 seconds. The dashboard reuses Orca worktree results for 15 seconds on success and 45 seconds on failure. Manual refresh and `--refresh` retry immediately. A fallback tier mismatch prints `[ORCH-FALLBACK-SKIP]` with both tiers to stderr.
+
+## Stall monitoring and wakeups
+
+`chain-home watch` checks active CLI workers and Orca sessions. Use `--json` for structured results, `--no-orca` for CLI workers only, and `--workdir` to select a directory. The default is the current directory.
+
+1. Preview actions with `chain-home watch --wake --dry-run`. This queries the Orca worktree list without sending messages or changing `watchdog.json`.
+2. Run `chain-home watch --wake` once or add `--daemon` to repeat until Ctrl+C. The minimum interval for `--interval-sec` is 10 seconds. The minimum stall threshold for `--timeout-sec` is one second.
+3. By default, after 10 minutes of inactivity a working session gets a question (`nudge`). After another five minutes without progress it gets an interrupting handoff (`interrupt`). Five minutes later, `escalate` stops automatic wakeups and notifies the owning bot once, except in its own home. Progress or leaving the working state resets the count. Automatic wakeups skip the caller and sessions with unknown activity times.
+4. Replace the sample address in `chain-home watch --target dispatch:example --force-wake` to send an immediate request. Add `--interrupt` to interrupt the session.
+
+These defaults belong in the user's `config.toml`. Repository `.chain-home.toml` files cannot override watchdog settings.
+
+```toml
+[watchdog]
+enabled = true
+stall_timeout_sec = 600
+check_interval_sec = 60
+wake_cooldown_sec = 300
+max_wakes_per_session = 2
+worker_max_stall_retries = 1
+auto_wake_in_ui = false
+```
+
+`chain-home run` measures silence on both CLI output streams. An engine's `idle_timeout_sec` overrides the global threshold in seconds. Zero disables it for that engine. An omitted value uses a positive `stall_timeout_sec` when `enabled` is true. Read-only runs and writes with an unchanged Git tree prefer another pool in the same tier. Explicit engines and runs without an alternate retry the same engine. A changed write or an exhausted retry budget produces `[ORCH-STALL-HALT]` and exit code 124. Inspect `workerStalls` and `sessionWakes` with `status --json`.
+
+Enable background wakeups with `chain-home ui --watch` or `auto_wake_in_ui = true`. Dashboard badges show idle minutes, wake count and escalation. The live `강제기상` button adds an interrupt after the first wake. `POST /api/wake` requires a loopback Host and `X-Chain-Home-Action: wake`. Any Origin must use HTTP loopback. Send up to 4096 bytes of JSON such as `{"address":"dispatch:example","interrupt":false}`.
 
 ## Local dashboard
 

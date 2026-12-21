@@ -47,6 +47,8 @@ pub struct UiArgs {
     open: bool,
     #[arg(long, help = "Orca CLI 자동 연동 비활성화")]
     no_orca: bool,
+    #[arg(long, help = "백그라운드 세션 공회전 감시 및 자동 기상 활성화")]
+    pub(super) watch: bool,
     #[arg(long, help = "외부 쿼터 프로브를 포함해 즉시 새로고침")]
     refresh: bool,
     #[arg(
@@ -77,6 +79,8 @@ struct DashboardSummary {
     unexpected_changes: usize,
     model_downgrades: usize,
     deletion_guards: usize,
+    worker_stalls: usize,
+    session_wakes: usize,
     blocked_stops: usize,
     hook_blocks: usize,
     duration_sec: f64,
@@ -92,6 +96,7 @@ pub(crate) struct DashboardSnapshot {
     mode: &'static str,
     workdir: PathBuf,
     summary: DashboardSummary,
+    watchdog: WatchdogSummary,
     pools: Vec<PoolStatus>,
     engines: Vec<EngineRow>,
     active_runs: Vec<ActiveRunRecord>,
@@ -102,10 +107,22 @@ pub(crate) struct DashboardSnapshot {
     recent: Vec<LedgerEvent>,
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchdogSummary {
+    enabled: bool,
+    stall_timeout_sec: u64,
+    auto_wake: bool,
+    stalled_sessions: usize,
+    stalled_workers: usize,
+    max_wakes_per_session: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct SnapshotOptions {
     pub(crate) disable_orca: bool,
     live: bool,
+    watch: bool,
     refresh: Option<bool>,
     orca: OrcaSnapshot,
 }
@@ -140,9 +157,39 @@ pub(crate) fn collect_snapshot(
     let s = status::status(state_dir, limit)?;
     let active_runs = read_active_runs(state_dir, &s.completed_ids)?;
     let milestones = milestones::discover(workdir, &cfg)?;
+    let generated_at = now();
+    let mut orca = options.orca;
+    let store = crate::watchdog::WatchdogStore::load(state_dir)?;
+    let policy = &cfg.watchdog;
+    let limit = if policy.enabled {
+        policy.stall_timeout_sec
+    } else {
+        0
+    };
+    orca.annotate_watchdog(&store, limit, generated_at);
+    let watchdog = WatchdogSummary {
+        enabled: policy.enabled,
+        stall_timeout_sec: limit,
+        auto_wake: options.live
+            && !options.disable_orca
+            && !orca::disabled()
+            && policy.enabled
+            && (options.watch || policy.auto_wake_in_ui),
+        stalled_sessions: orca.stalled_count(),
+        stalled_workers: active_runs
+            .iter()
+            .filter(|r| {
+                limit > 0
+                    && crate::watchdog::elapsed(generated_at, r.last_activity_at.max(r.started_at))
+                        >= limit
+            })
+            .count(),
+        max_wakes_per_session: policy.max_wakes_per_session,
+    };
     Ok(DashboardSnapshot {
+        watchdog,
         version: env!("CARGO_PKG_VERSION"),
-        generated_at: now(),
+        generated_at,
         mode: if options.live { "live" } else { "snapshot" },
         workdir: workdir.to_owned(),
         summary: DashboardSummary {
@@ -155,6 +202,8 @@ pub(crate) fn collect_snapshot(
             unexpected_changes: s.unexpected_changes,
             model_downgrades: s.model_downgrades,
             deletion_guards: s.deletion_guards,
+            worker_stalls: s.worker_stalls,
+            session_wakes: s.session_wakes,
             blocked_stops: s.blocked_stops,
             hook_blocks: s.hook_blocks,
             duration_sec: s.duration_sec,
@@ -165,7 +214,7 @@ pub(crate) fn collect_snapshot(
         active_runs,
         checklist: checklist::read_state_summary(workdir),
         milestones,
-        orca: options.orca,
+        orca,
         recent: s.recent,
     })
 }
@@ -183,6 +232,7 @@ impl UiArgs {
             self.limit,
             SnapshotOptions {
                 disable_orca: self.no_orca,
+                watch: self.watch,
                 live: !self.json && self.snapshot.is_none(),
                 refresh: Some(refresh),
                 orca,

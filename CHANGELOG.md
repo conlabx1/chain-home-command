@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.6.0] - 2026-12-21
+
+### 변경 사항
+
+1. `[watchdog]`과 엔진별 `idle_timeout_sec`으로 CLI 무출력을 감지합니다. 안전한 경우 다른 풀로 전환하거나 같은 엔진을 재시도합니다.
+2. `chain-home watch`에서 Orca 세션과 봇을 조회합니다. `--wake`는 `nudge -> interrupt -> escalate` 순서로 처리하며 진행이 확인되면 초기화합니다.
+3. `chain-home ui --watch`와 공회전 및 기상 배지, `강제기상` 버튼을 추가했습니다. 루프백 전용 `POST /api/wake`는 `X-Chain-Home-Action: wake`를 요구합니다.
+
+### English
+
+1. `[watchdog]` and per-engine `idle_timeout_sec` detect silent CLI workers. Safe retries prefer a different pool and otherwise reuse the engine.
+2. `chain-home watch` checks Orca sessions and bots. `--wake` follows `nudge -> interrupt -> escalate` and resets on progress.
+3. Added `chain-home ui --watch`, stall and wake badges, and the `강제기상` button. Loopback-only `POST /api/wake` requires `X-Chain-Home-Action: wake`.
+
 ## [2.5.2] - 2026-12-21
 
 ### 변경 사항

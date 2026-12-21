@@ -364,3 +364,79 @@ fn checklist_summary_skips_invalid_state_and_omits_evidence() {
         json!({"recorded":1,"attestations":0})
     );
 }
+
+#[test]
+fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
+    let base = "POST /api/wake HTTP/1.1\r\nHost: localhost:7420";
+    assert_eq!(route(base), Err("403 Forbidden"));
+    let request = format!("{base}\r\nx-CHAIN-HOME-Action: wake ");
+    for origin in [
+        "https://localhost",
+        "http://localhost.example",
+        "null",
+        "http://127.0.0.1:42/path",
+        "http://[::1]:+12",
+        "http://localhost\r\nOrigin: http://localhost",
+    ] {
+        assert_eq!(
+            route(&format!("{request}\r\nOrigin: {origin}")),
+            Err("403 Forbidden")
+        );
+    }
+    for origin in [
+        "http://localhost",
+        "http://127.0.0.1:7420",
+        "http://[::1]:1",
+    ] {
+        assert_eq!(
+            route(&format!("{request}\r\nOrigin: {origin}")),
+            Ok((Route::Wake, false))
+        );
+    }
+    for body in [
+        r#"{"address":"dispatch:../test"}"#,
+        r#"{"address":"bot:test"}"#,
+        "{}",
+        r#"{"address":"dispatch:x","interrupt":1}"#,
+    ] {
+        let header = format!("{request}\r\nContent-Length: {}", body.len());
+        assert_eq!(
+            server::read_wake(&header, &mut body.as_bytes()).unwrap_err(),
+            "400 Bad Request"
+        );
+    }
+    let body = r#"{"address":"dispatch:demo"}"#;
+    for len in ["4097", "100", "1", "-1", "27\r\nContent-Length: 27"] {
+        assert!(server::read_wake(
+            &format!("{request}\r\nContent-Length: {len}"),
+            &mut body.as_bytes()
+        )
+        .is_err());
+    }
+    let wire = format!("{request}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let mut reader = io::BufReader::new(wire.as_bytes());
+    let header = server::read_header(&mut reader).unwrap();
+    assert!(server::read_wake(&header, &mut reader).is_ok());
+}
+
+#[test]
+fn wake_http_statuses_without_network() {
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let request = |headers: &str, address: &str| {
+        let body = json!({"address":address}).to_string();
+        let wire=format!("POST /api/wake HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
+        let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
+        server.handle(&mut stream).unwrap();
+        String::from_utf8(stream.into_inner()[wire.len()..].to_vec()).unwrap()
+    };
+    let action = "X-Chain-Home-Action: wake\r\n";
+    assert!(request("", "dispatch:abc").starts_with("HTTP/1.1 403"));
+    assert!(request(
+        &format!("{action}Origin: http://other.example\r\n"),
+        "dispatch:abc"
+    )
+    .starts_with("HTTP/1.1 403"));
+    assert!(request(action, "dispatch:../x").starts_with("HTTP/1.1 400"));
+    assert!(request(action, "dispatch:abc").starts_with("HTTP/1.1 403"));
+}

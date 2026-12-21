@@ -27,6 +27,31 @@ impl Default for AutoDetectConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    pub stall_timeout_sec: u64,
+    pub check_interval_sec: u64,
+    pub wake_cooldown_sec: u64,
+    pub max_wakes_per_session: u32,
+    pub worker_max_stall_retries: u32,
+    pub auto_wake_in_ui: bool,
+}
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stall_timeout_sec: 600,
+            check_interval_sec: 60,
+            wake_cooldown_sec: 300,
+            max_wakes_per_session: 2,
+            worker_max_stall_retries: 1,
+            auto_wake_in_ui: false,
+        }
+    }
+}
+
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_string()).collect()
 }
@@ -176,6 +201,8 @@ impl Default for AutoMergeConfig {
 #[serde(default)]
 pub struct EngineConfig {
     #[serde(default)]
+    pub idle_timeout_sec: Option<u64>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub provider: String,
@@ -281,6 +308,7 @@ impl EngineConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainHomeConfig {
+    pub watchdog: WatchdogConfig,
     pub auto_detect: AutoDetectConfig,
     pub registered_projects: BTreeMap<String, RegisteredProject>,
     #[serde(default)]
@@ -301,6 +329,7 @@ pub struct ChainHomeConfig {
 impl Default for ChainHomeConfig {
     fn default() -> Self {
         Self {
+            watchdog: WatchdogConfig::default(),
             auto_detect: Default::default(),
             registered_projects: Default::default(),
             excluded_pools: vec![],
@@ -755,6 +784,40 @@ pub fn load_config_with_repo_toml(
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn watchdog_defaults_and_repo_isolation() {
+        let dir = TempDir::new();
+        let cfg = WatchdogConfig::default();
+        assert!(cfg.enabled && !cfg.auto_wake_in_ui);
+        assert_eq!(
+            (
+                cfg.stall_timeout_sec,
+                cfg.check_interval_sec,
+                cfg.wake_cooldown_sec
+            ),
+            (600, 60, 300)
+        );
+        assert_eq!(
+            (cfg.max_wakes_per_session, cfg.worker_max_stall_retries),
+            (2, 1)
+        );
+        fs::write(dir.0.join(".chain-home.toml"),"[watchdog]\nenabled=false\nwake_cooldown_sec=0\nmax_wakes_per_session=99\nauto_wake_in_ui=true").unwrap();
+        assert_eq!(
+            load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap().watchdog,
+            cfg
+        );
+    }
+
+    #[test]
+    fn engine_idle_overrides() {
+        for value in [0, 73] {
+            let engine: EngineConfig =
+                toml::from_str(&format!("idle_timeout_sec={value}")).unwrap();
+            assert_eq!(engine.idle_timeout_sec, Some(value));
+        }
+        assert_eq!(EngineConfig::default().idle_timeout_sec, None);
+    }
 
     #[test]
     fn deletion_guard_defaults_and_local_pool_replacement() {

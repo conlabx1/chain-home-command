@@ -12,7 +12,10 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -131,6 +134,8 @@ pub(crate) fn claude_error_limits(
 
 #[derive(Default)]
 pub(super) struct Output {
+    pub stalled: bool,
+    pub idle_sec: u64,
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -149,6 +154,11 @@ fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
 const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
 
 impl Output {
+    pub(super) fn print(&self) {
+        print!("{}", self.stdout);
+        eprint!("{}", self.stderr);
+    }
+
     pub(super) fn limit_hit(&self, engine: &EngineConfig, routed: bool) -> io::Result<bool> {
         let pattern = if self.code == 0 {
             &engine.fallback_on_exit0_pattern
@@ -246,6 +256,7 @@ pub(super) fn cli(name: &str) -> EngineConfig {
 }
 
 pub(super) struct Invocation<'a> {
+    pub idle_timeout: Option<Duration>,
     pub engine: &'a str,
     pub mode: &'a str,
     pub dir: &'a Path,
@@ -511,6 +522,16 @@ fn extract_cli_telemetry(
     }
 }
 
+fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
+    secrets.sort_by_key(|key| std::cmp::Reverse(key.len()));
+    move |mut s| {
+        for key in secrets.iter().filter(|k| !k.is_empty()) {
+            s = s.replace(key, "[REDACTED]");
+        }
+        s
+    }
+}
+
 impl Invocation<'_> {
     pub fn cli(&self, engine: &EngineConfig, run: &Run) -> io::Result<Output> {
         let cmd = executable(&engine.command, self.dir)
@@ -570,10 +591,18 @@ impl Invocation<'_> {
             .spawn()?;
         state.track_child(Some(child.id()));
         drop(state);
-        let (status, out, err) = collect_output(
+        let active = Arc::clone(&run.0);
+        let collected = collect_output_with_idle(
             &mut child,
             prepared.stdin.take(),
             engine.timeout_sec.map(Duration::from_secs),
+            self.idle_timeout,
+            Some(Arc::new(move || {
+                active
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .touch_activity()
+            })),
         )?;
         let mut state = run.lock();
         state.track_child(None);
@@ -581,15 +610,9 @@ impl Invocation<'_> {
             revoke_leaf_token(&state.dir, &id)?;
         }
         drop(state);
-        secrets.sort_by_key(|key| std::cmp::Reverse(key.len()));
-        let redact = |mut s: String| {
-            for key in secrets.iter().filter(|k| !k.is_empty()) {
-                s = s.replace(key, "[REDACTED]");
-            }
-            s
-        };
-        let mut stdout = String::from_utf8_lossy(&out).into_owned();
-        let stderr = String::from_utf8_lossy(&err).into_owned();
+        let redact = redactor(secrets);
+        let mut stdout = String::from_utf8_lossy(&collected.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&collected.stderr).into_owned();
         let stream = extract_cli_telemetry(self.engine, engine, &cmd, &prepared, &stdout, &stderr);
         if let Some(text) = stream.response {
             stdout = text;
@@ -599,8 +622,10 @@ impl Invocation<'_> {
         }
         Ok(Output {
             rate_limit_events: stream.rate_limit_events,
-            observed_models: stream.observed_models.into_iter().map(redact).collect(),
-            code: status,
+            observed_models: stream.observed_models.into_iter().map(&redact).collect(),
+            code: collected.code,
+            stalled: collected.stalled,
+            idle_sec: collected.idle_sec,
             stdout: redact(stdout),
             stderr: redact(stderr),
         })
@@ -612,19 +637,110 @@ pub(crate) fn collect_output(
     stdin: Option<Vec<u8>>,
     timeout: Option<Duration>,
 ) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
-    fn reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-        thread::spawn(move || {
-            let mut data = Vec::new();
-            pipe.read_to_end(&mut data).map(|_| data)
-        })
+    let result = collect_output_with_idle(child, stdin, timeout, None, None)?;
+    Ok((result.code, result.stdout, result.stderr))
+}
+
+#[derive(Default)]
+pub(super) struct CollectOutcome {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stalled: bool,
+    pub idle_sec: u64,
+}
+
+fn interrupt_tree(pid: u32) {
+    #[cfg(unix)]
+    match Command::new("/bin/kill")
+        .args(["-INT", &format!("-{pid}")])
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if !status.success() => {
+            eprintln!("chain-home: worker group interrupt returned {status}")
+        }
+        Err(e) => eprintln!("chain-home: could not interrupt worker group: {e}"),
+        Ok(_) => (),
     }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn stop_worker(
+    child: &mut std::process::Child,
+    stalled: bool,
+) -> io::Result<std::process::ExitStatus> {
+    if stalled {
+        interrupt_tree(child.id());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    kill_tree(child.id());
+    if let Err(e) = child.kill() {
+        eprintln!("chain-home: could not terminate worker: {e}");
+    }
+    child.wait()
+}
+
+fn spawn_pipe_reader(
+    mut pipe: impl Read + Send + 'static,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut data = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => return Ok(data),
+                Ok(n) => {
+                    last_activity_ms
+                        .fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    data.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    })
+}
+
+fn join_pipe<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
+    handle
+        .join()
+        .map_err(|_| io::Error::other("worker pipe thread panicked"))?
+}
+
+fn finish_input(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    match join_pipe(handle) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+pub(super) fn collect_output_with_idle(
+    child: &mut std::process::Child,
+    stdin: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> io::Result<CollectOutcome> {
     let started = Instant::now();
     let expired = || timeout.is_some_and(|limit| started.elapsed() >= limit);
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(io::Error::other("missing worker output pipe"));
     };
-    let output = reader(stdout);
-    let errors = reader(stderr);
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let output = spawn_pipe_reader(stdout, started, last_activity_ms.clone());
+    let errors = spawn_pipe_reader(stderr, started, last_activity_ms.clone());
+    let mut last_callback = 0;
+    let mut outcome = CollectOutcome::default();
     let input = child
         .stdin
         .take()
@@ -654,322 +770,53 @@ pub(crate) fn collect_output(
             }
             break status;
         }
-        if expired() {
-            kill_tree(child.id());
-            if let Err(e) = child.kill() {
-                eprintln!("chain-home: could not terminate worker: {e}");
+        let activity = last_activity_ms.load(Ordering::Relaxed);
+        let idle_elapsed = started
+            .elapsed()
+            .saturating_sub(Duration::from_millis(activity));
+        if activity.saturating_sub(last_callback) >= 15_000 {
+            if let Some(callback) = &on_activity {
+                callback();
             }
+            last_callback = started.elapsed().as_millis() as u64;
+        }
+        outcome.stalled = idle_timeout.is_some_and(|limit| idle_elapsed >= limit);
+        if outcome.stalled || expired() {
             timed_out = true;
-            break child.wait()?;
+            outcome.idle_sec = idle_elapsed.as_secs();
+            let status = stop_worker(child, outcome.stalled)?;
+            if outcome.stalled && !drain(false) {
+                kill_tree(child.id());
+            }
+            break status;
         }
         thread::sleep(Duration::from_millis(20));
     };
     // A detached descendant can keep a pipe open even after the process group exits.
     if !drain(false) {
-        return Ok((
-            if timed_out { 124 } else { 2 },
-            vec![],
-            b"worker pipes remained open\n".to_vec(),
-        ));
+        return Ok(CollectOutcome {
+            code: if timed_out { 124 } else { 2 },
+            stdout: vec![],
+            stderr: b"worker pipes remained open\n".to_vec(),
+            ..outcome
+        });
     }
     let code = if timed_out {
         124
     } else {
         exit.code().unwrap_or(130)
     };
-    fn join_pipe<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
-        handle
-            .join()
-            .map_err(|_| io::Error::other("worker pipe thread panicked"))?
-    }
     if let Some(input) = input {
-        if let Err(e) = join_pipe(input) {
-            if e.kind() != io::ErrorKind::BrokenPipe {
-                return Err(e);
-            }
-        }
+        finish_input(input)?;
     }
-    Ok((code, join_pipe(output)?, join_pipe(errors)?))
+    Ok(CollectOutcome {
+        code,
+        stdout: join_pipe(output)?,
+        stderr: join_pipe(errors)?,
+        ..outcome
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_are_selected_by_stem_and_explicit_secret() {
-        let mut engine = EngineConfig::default();
-        assert_eq!(
-            allowed_keys(Path::new("bin/codex.exe"), &engine),
-            ["OPENAI_API_KEY"]
-        );
-        assert_eq!(
-            allowed_keys(Path::new("Claude.CMD"), &engine),
-            ["ANTHROPIC_API_KEY"]
-        );
-        assert_eq!(
-            allowed_keys(Path::new("gemini"), &engine),
-            ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
-        );
-        assert!(allowed_keys(Path::new("custom"), &engine).is_empty());
-        engine.secret_env = "XAI_API_KEY".into();
-        engine.unset_env = vec!["ANTHROPIC_API_KEY".into()];
-        assert_eq!(allowed_keys(Path::new("claude"), &engine), ["XAI_API_KEY"]);
-        engine.unset_env.push(engine.secret_env.clone());
-        assert!(allowed_keys(Path::new("claude"), &engine).is_empty());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn executable_skips_an_extensionless_shim() {
-        let tmp = crate::test_support::TempDir::new();
-        let shim = tmp.0.join("cli");
-        let batch = shim.with_extension("CMD");
-        fs::write(&shim, "shim").unwrap();
-        fs::write(&batch, "batch").unwrap();
-        assert_eq!(
-            executable(shim.to_str().unwrap(), &tmp.0),
-            Some(batch.clone())
-        );
-        assert_eq!(executable(batch.to_str().unwrap(), &tmp.0), Some(batch));
-    }
-
-    #[test]
-    fn windows_candidates_preserve_explicit_names_and_filter_path_extensions() {
-        let extensions = ".cmd;;.exe;.js;.COM;.BAT;";
-        assert_eq!(
-            windows_candidates("cli".into(), extensions),
-            ["cli.CMD", "cli.EXE", "cli.COM", "cli.BAT"].map(PathBuf::from)
-        );
-        assert_eq!(
-            windows_candidates("cli.exe".into(), extensions),
-            [PathBuf::from("cli.exe")]
-        );
-    }
-
-    fn prepare(engine: &str, mode: &str, prompt: &str) -> PreparedCli {
-        let invocation = Invocation {
-            engine,
-            mode,
-            dir: Path::new("work"),
-            prompt,
-            prompt_file: None,
-            model: "",
-        };
-        prepare_cli(&invocation, &cli(engine), "run", None).unwrap()
-    }
-
-    #[test]
-    fn gemini_receives_the_prompt_over_stdin() {
-        for (mode, approval) in [("readonly", "plan"), ("write", "auto_edit")] {
-            let prepared = prepare("gemini", mode, "review this");
-            assert_eq!(prepared.argv, ["--approval-mode", approval, "--prompt", ""]);
-            assert_eq!(prepared.stdin.as_deref(), Some(b"review this".as_slice()));
-            assert!(!prepared.stream_json);
-        }
-    }
-
-    #[test]
-    fn agy_switches_to_stream_json_only_above_the_threshold() {
-        const RO_SETTINGS: &str =
-            r#"{"permissions":{"allow":["read_file","list_dir","grep_search","find_by_name"]}}"#;
-        let cases: &[(&str, &[&str])] = &[
-            ("readonly", &["--mode", "plan", "--settings", RO_SETTINGS]),
-            (
-                "write",
-                &["--mode", "accept-edits", "--dangerously-skip-permissions"],
-            ),
-        ];
-        for &(mode, prefix) in cases {
-            for len in [5, AGY_STREAM_JSON_THRESHOLD] {
-                let prompt = "p".repeat(len);
-                let prepared = prepare("agy", mode, &prompt);
-                let mut expected: Vec<&str> = prefix.to_vec();
-                expected.extend(["--print", prompt.as_str()]);
-                assert_eq!(prepared.argv, expected);
-                if mode == "readonly" {
-                    assert!(!prepared
-                        .argv
-                        .iter()
-                        .any(|arg| arg == "--dangerously-skip-permissions"));
-                }
-                assert!(prepared.stdin.is_none() && !prepared.stream_json);
-            }
-            let prompt = format!("\"line\"\n{}", "p".repeat(AGY_STREAM_JSON_THRESHOLD));
-            let prompt = &prompt[..AGY_STREAM_JSON_THRESHOLD + 1];
-            let prepared = prepare("agy", mode, prompt);
-            let mut expected: Vec<&str> = prefix.to_vec();
-            expected.extend([
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ]);
-            assert_eq!(prepared.argv, expected);
-            if mode == "readonly" {
-                assert!(!prepared
-                    .argv
-                    .iter()
-                    .any(|arg| arg == "--dangerously-skip-permissions"));
-            }
-            assert!(prepared.stream_json);
-            let input = String::from_utf8(prepared.stdin.unwrap()).unwrap();
-            assert!(input.ends_with('\n') && input.trim_end().lines().count() == 1);
-            let event: Value = serde_json::from_str(&input).unwrap();
-            assert_eq!(
-                event,
-                serde_json::json!({"event":"user","message":{"content":prompt}})
-            );
-        }
-        let long = "p".repeat(AGY_STREAM_JSON_THRESHOLD + 1);
-        assert!(!prepare("gemini", "readonly", &long).stream_json);
-    }
-
-    #[test]
-    fn agy_alias_accepts_both_print_flags_for_long_prompts() {
-        let prompt = "q".repeat(AGY_STREAM_JSON_THRESHOLD + 1);
-        let invocation = Invocation {
-            engine: "alias",
-            mode: "readonly",
-            dir: Path::new("."),
-            prompt: &prompt,
-            prompt_file: None,
-            model: "",
-        };
-        for flag in ["--print", "-p"] {
-            let cfg = EngineConfig {
-                command: "bin/AGY.exe".into(),
-                args: vec![flag.into(), "{prompt}".into()],
-                ..Default::default()
-            };
-            let prepared = prepare_cli(&invocation, &cfg, "id", None).unwrap();
-            assert_eq!(
-                prepared.argv,
-                [
-                    "--input-format",
-                    "stream-json",
-                    "--output-format",
-                    "stream-json"
-                ]
-            );
-            let message: Value = serde_json::from_slice(&prepared.stdin.unwrap()).unwrap();
-            assert_eq!(message["message"]["content"], prompt);
-        }
-    }
-
-    #[test]
-    fn claude_results_take_precedence_over_text_without_dropping_events() {
-        let frames = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","utilization":0.5,"resetsAt":500}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"first"},{"type":"thinking","text":"internal"}]}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"second"}]},"apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":400}}}"#;
-        let stream = extract_claude_stream_json(frames);
-        assert_eq!(stream.response.as_deref(), Some("first\nsecond"));
-        let events = stream.rate_limit_events;
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].rate_limit_type, "seven_day");
-        assert_eq!(events[0].utilization, Some(0.5));
-        assert_eq!(events[1].status, "rejected");
-        assert_eq!(events[1].resets_at, Some(400));
-        let result = r#"{"type":"result","result":"final"}"#;
-        let stream = extract_claude_stream_json(&format!("{frames}\n{result}"));
-        assert_eq!(stream.response.as_deref(), Some("final"));
-        assert_eq!(stream.rate_limit_events, events);
-        let plain = extract_claude_stream_json("plain text");
-        assert!(plain.response.is_none() && plain.rate_limit_events.is_empty());
-    }
-
-    #[test]
-    fn model_comparison_accepts_only_exact_names_and_date_snapshots() {
-        let opus = "claude-opus-6-0";
-        for actual in [
-            opus,
-            " CLAUDE-OPUS-6-0 ",
-            "claude-opus-6-0-20260601",
-            "claude-opus-6-0@20260601",
-            " <synthetic>",
-            " ",
-        ] {
-            assert!(models_match(opus, actual), "{actual}");
-        }
-        assert!(models_match(" ", opus));
-        for actual in [
-            "claude-opus-5-5",
-            "claude-opus-6-0-mini",
-            "claude-opus-6-0-2026060",
-            "claude-opus-6-0-202606011",
-            "claude-opus-6-0@2026060x",
-        ] {
-            assert!(!models_match(opus, actual), "{actual}");
-        }
-        assert!(!models_match("claude-sonnet-5-5", "claude-haiku-5-5"));
-    }
-
-    #[test]
-    fn openai_snapshots_require_a_complete_iso_date_suffix() {
-        let requested = "gpt-6.3-astra";
-        assert!(models_match(requested, "gpt-6.3-astra-2026-12-21"));
-        for actual in [
-            "gpt-6.3-astra-2026-12-2",
-            "gpt-6.3-astra-2026-12-211",
-            "gpt-6.3-astra-2026-1a-21",
-            "gpt-6.3-astra-mini",
-            "gpt-6-luna",
-        ] {
-            assert!(!models_match(requested, actual), "{actual}");
-        }
-    }
-
-    #[test]
-    fn assistant_models_preserve_an_earlier_downgrade() {
-        let stream = extract_claude_stream_json(
-            r#"{"type":"assistant","message":{"model":" claude-opus-5-5 "}}
-{"type":"assistant","message":{"model":"claude-opus-6-0"}}
-{"type":"assistant","message":{"model":"claude-opus-5-5"}}
-{"type":"result","modelUsage":{"claude-opus-6-0":{}}}"#,
-        );
-        assert_eq!(
-            stream.observed_models,
-            ["claude-opus-5-5", "claude-opus-6-0"]
-        );
-        assert_eq!(
-            detect_model_mismatch("claude-opus-6-0", &stream.observed_models).as_deref(),
-            Some("claude-opus-5-5")
-        );
-    }
-
-    #[test]
-    fn usage_requires_one_real_model_and_no_assistant_model() {
-        let stream = extract_claude_stream_json(
-            r#"{"type":"assistant","message":{"model":"<synthetic>"}}
-{"type":"result","modelUsage":{"only":{}}}"#,
-        );
-        assert_eq!(stream.observed_models, ["only"]);
-        let usage = r#"{"type":"result","modelUsage":{"requested":{},"helper":{}}}"#;
-        assert!(extract_claude_stream_json(usage).observed_models.is_empty());
-        let assistant = r#"{"type":"assistant","message":{"model":"requested"}}"#;
-        let stream = extract_claude_stream_json(&format!("{assistant}\n{usage}"));
-        assert_eq!(stream.observed_models, ["requested"]);
-        assert_eq!(
-            detect_model_mismatch("requested", &stream.observed_models),
-            None
-        );
-    }
-
-    #[test]
-    fn stream_json_response_is_the_final_result_event() {
-        let stdout = concat!(
-            "{\"event\":\"init\"}\n",
-            "{\"event\":\"result\",\"result\":{\"response\":\"first\"}}\n",
-            "\n",
-            "not json\n",
-            "{\"event\":\"message\",\"result\":{\"response\":\"ignored\"}}\n",
-            "{\"event\":\"result\",\"result\":{\"response\":\"final\\nanswer\"}}\n",
-        );
-        assert_eq!(
-            extract_stream_json_response(stdout).as_deref(),
-            Some("final\nanswer")
-        );
-        assert_eq!(extract_stream_json_response("plain text\n"), None);
-        assert_eq!(extract_stream_json_response("{\"event\":\"init\"}\n"), None);
-    }
-}
+#[path = "process_tests.rs"]
+mod tests;

@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.5.2
+# Chain Home Command 2.6.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -37,6 +37,13 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 1. Codex와 `openai`, `openai-*` 풀의 CLI 래퍼는 세션 rollout의 `token_usage_record.payload.model`을 확인한다. 유효한 사용 모델이 없으면 `turn_context.payload.model`을 사용한다. OpenAI의 `-YYYY-MM-DD` 접미사만 다른 스냅샷은 같은 모델로 본다.
 2. `[ORCH-MODEL-DOWNGRADE]`에서 요청 모델과 관측 모델을 확인한다. `--engine` 직접 지정은 경고만 표시한다. `--tier` 실행이 읽기 전용이거나 쓰기 전후 Git 변경이 없으면 제외한 풀과 OpenAI 계열을 건너뛰고 다른 공급자로 재시도할 수 있다. `[ORCH-DOWNGRADE-REROUTE]`에서 전환 대상을 확인한다.
 3. 세션 기록이 없으면 강등으로 판정하지 않는다. 서버가 다른 모델로 처리해도 메타데이터에 요청 모델명만 남기면 클라이언트에서 감지할 수 없다.
+
+## 공회전 확인과 복구
+
+1. `chain-home watch --json`으로 조회하고 `chain-home watch --wake --dry-run`으로 전송 계획을 확인한다. `--no-orca`는 CLI 워커만 조회한다.
+2. `chain-home watch --wake --daemon`은 사용자 `[watchdog]`의 `stall_timeout_sec`과 `wake_cooldown_sec`에 따라 `nudge -> interrupt -> escalate` 순서로 처리한다. 진행이 확인되면 기상 횟수를 초기화한다. 즉시 요청할 때는 `chain-home watch --target dispatch:example --force-wake`의 주소를 교체한다.
+3. CLI 워커 무출력 제한은 엔진별 `idle_timeout_sec`으로 지정하고 0으로 끈다. 읽기 전용 또는 Git 변경이 없는 쓰기 작업은 `worker_max_stall_retries` 안에서 다른 풀로 전환하거나 같은 엔진을 재시도한다. `[ORCH-STALL-HALT]`가 나오면 변경 내용과 종료 코드를 확인한다.
+4. `chain-home ui --watch` 또는 `auto_wake_in_ui = true`로 자동 기상을 켠다. 실시간 대시보드에서 공회전과 기상 배지를 확인하고 `강제기상`으로 수동 요청한다. `POST /api/wake`는 루프백 전용이며 `X-Chain-Home-Action: wake`가 필요하다.
 
 ## 사용량 조회
 

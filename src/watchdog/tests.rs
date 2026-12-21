@@ -1,0 +1,158 @@
+use super::*;
+use crate::test_support::TempDir;
+
+#[test]
+fn graduated_episode_and_recovery() {
+    let mut s = OrcaSession {
+        address: "dispatch:unit_watch".into(),
+        state: "working".into(),
+        started_at: 100,
+        ..Default::default()
+    };
+    let cfg = WatchdogConfig::default();
+    let mut state = SessionWatchState::default();
+    for (time, expected) in [
+        (700, WakeStage::Nudge),
+        (999, WakeStage::Cooldown),
+        (1000, WakeStage::Interrupt),
+        (1300, WakeStage::Escalate),
+        (1600, WakeStage::None),
+    ] {
+        let (stage, recovered) = state.observe(&s, &cfg, time);
+        assert_eq!(stage, expected);
+        assert!(!recovered);
+        if matches!(
+            stage,
+            WakeStage::Nudge | WakeStage::Interrupt | WakeStage::Escalate
+        ) {
+            state.mark(stage, time);
+        }
+    }
+    assert!(state.escalated);
+    assert_eq!(state.wake_count, 2);
+    s.updated_at = 1601;
+    assert_eq!(state.observe(&s, &cfg, 1601), (WakeStage::None, true));
+    assert_eq!(state.wake_count, 0);
+    assert!(!state.escalated && state.last_stage.is_empty());
+    assert_eq!(state.stall_episode_started_at, 0);
+    state.mark(WakeStage::Nudge, 1602);
+    s.state = "idle".into();
+    assert_eq!(state.observe(&s, &cfg, 1603), (WakeStage::None, true));
+    assert_eq!(state.last_wake_at, 0);
+}
+
+#[test]
+fn address_and_caller_boundaries() {
+    for valid in [
+        "orca_session_id:a_B-9",
+        "dispatch:x",
+        &format!("dispatch:{}", "a".repeat(119)),
+    ] {
+        assert!(orca::is_valid_orca_address(valid));
+    }
+    for invalid in [
+        "",
+        "orca_session_id:",
+        "dispatch:",
+        "bot:demo",
+        "--help",
+        "dispatch:../x",
+        "dispatch:a;b",
+        "dispatch:x\n",
+        " dispatch:a",
+        "dispatch:a b",
+        "dispatch:a$()",
+        "dispatch:한",
+        &format!("dispatch:{}", "a".repeat(120)),
+    ] {
+        assert!(!orca::is_valid_orca_address(invalid));
+    }
+    assert!(matches_caller("orca_session_id:x", Some("x"), None));
+    assert!(matches_caller("dispatch:y", None, Some("dispatch:y")));
+    assert!(!matches_caller("dispatch:x", Some("x"), None));
+    assert_eq!(elapsed(10, 11), 0);
+    assert_eq!(elapsed(10, 0), 0);
+}
+
+#[test]
+fn store_replaces_atomically_and_keeps_recent_state() {
+    let dir = TempDir::new();
+    let mut store = WatchdogStore::load(&dir.0).unwrap();
+    store.save(&dir.0).unwrap();
+    for n in 1..=140 {
+        let address = format!("dispatch:{n}");
+        store.sessions.insert(
+            address.clone(),
+            SessionWatchState {
+                address,
+                last_observed_progress_at: n,
+                ..Default::default()
+            },
+        );
+    }
+    store.save(&dir.0).unwrap();
+    let saved = WatchdogStore::load(&dir.0).unwrap();
+    assert_eq!(saved.sessions.len(), 128);
+    assert!(saved.sessions.contains_key("dispatch:13"));
+    assert!(!saved.sessions.contains_key("dispatch:12"));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn parse_includes_bot_home_and_skips_archive() {
+    let agents = json!([{"orcaSessionId":"demo","state":"working","updatedAt":100,"lastActivityAt":110,"interrupted":true}]);
+    let rows = orca::parse_sessions(&json!({"worktrees":[
+    {"isArchived":true,"agents":agents},
+    {"botHome":true,"botName":"owner","agents":agents},
+    {"agents":[{"address":"dispatch:check","state":"idle"}]}
+    ]}));
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].bot_home && rows[0].interrupted);
+    assert_eq!(rows[0].address, "orca_session_id:demo");
+    assert_eq!(rows[0].progress(), 110);
+    assert_eq!(rows[1].address, "dispatch:check");
+}
+
+#[test]
+fn readonly_pass_preserves_records_and_uses_latest_activity() {
+    let dir = TempDir::new();
+    let time = now();
+    for (id, pid, last) in [
+        ("inactive", 0, 0),
+        ("recent", std::process::id(), time),
+        ("legacy", std::process::id(), 0),
+    ] {
+        ledger::write_active_run(
+            &dir.0,
+            &ledger::ActiveRunRecord {
+                run_id: id.into(),
+                pid,
+                started_at: time - 1200,
+                last_activity_at: last,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let report = run_pass(
+        &dir.0,
+        &dir.0,
+        &WatchdogConfig::default(),
+        WatchOptions {
+            no_orca: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.workers.len(), 2);
+    assert!(report
+        .workers
+        .iter()
+        .any(|w| w.run_id == "legacy" && w.stalled));
+    assert!(report
+        .workers
+        .iter()
+        .any(|w| w.run_id == "recent" && !w.stalled));
+    assert!(dir.0.join("active-runs/inactive.json").exists());
+    assert!(!dir.0.join("watchdog.json").exists());
+}

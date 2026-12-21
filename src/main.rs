@@ -10,7 +10,7 @@ use chain_home_command::{
     runner::{self, RunArgs},
     selftest,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
-    status, ui, verify,
+    status, ui, verify, watchdog,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -56,6 +56,8 @@ enum Commands {
         about = "로컬 웹 비주얼라이저 서버 실행 또는 HTML 스냅샷·JSON 내보내기"
     )]
     Ui(ui::UiArgs),
+    #[command(about = "워커와 Orca 세션의 공회전 확인 및 단계별 기상")]
+    Watch(watchdog::WatchArgs),
     #[command(about = "사용 가능한 CLI·HTTP 엔진 목록, 별칭, 폴백 확인")]
     Engines {
         #[arg(long, help = "엔진 목록을 JSON으로 출력")]
@@ -405,6 +407,7 @@ fn run() -> io::Result<i32> {
         .ok_or_else(|| io::Error::other("choose a subcommand or --self-test"))?
     {
         Commands::Run(args) => return runner::run(args),
+        Commands::Watch(args) => watchdog::run(args)?,
         Commands::Ui(args) => ui::run_ui(args)?,
         Commands::Engines { json } => runner::engines(json)?,
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),

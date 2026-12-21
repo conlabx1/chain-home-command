@@ -833,3 +833,6 @@ mod quota;
 mod runner;
 #[path = "cli/ui.rs"]
 mod ui;
+#[cfg(unix)]
+#[path = "cli/watchdog.rs"]
+mod watchdog;

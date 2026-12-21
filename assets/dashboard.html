@@ -461,6 +461,10 @@ function runCard(parent, run) {
   add(tags, 'h3', '', run.engine);
   badge(tags, run.tier, 'blue mono');
   badge(tags, run.mode, 'mono');
+  const last = Math.max(run.startedAt, run.lastActivityAt || 0);
+  const idle = data.generatedAt - last;
+  const limit = data.watchdog.stallTimeoutSec;
+  if (last > 0 && limit > 0 && idle >= limit) stallBadge(tags, idle);
   add(top, 'time').dataset.start = run.startedAt;
   const info = add(card, 'div', 'row');
   badge(info, run.branch, 'mono');
@@ -470,6 +474,33 @@ function runCard(parent, run) {
   add(ids, 'span', '', run.runId);
   add(ids, 'span', '', 'PID ' + run.pid + (run.childPid ? ' / ' + run.childPid : ''));
 }
+function stallBadge(tags, idle) {
+  badge(tags, '공회전 ' + Math.floor(idle / 60) + '분', idle >= data.watchdog.stallTimeoutSec * 2 ? 'bad' : 'warn');
+}
+const waking = new Set();
+async function wakeAgent(agent, button) {
+  const address = agent.address;
+  if (waking.has(address)) return;
+  waking.add(address);
+  button.disabled = true;
+  try {
+    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(15000) : undefined;
+    const response = await fetch('/api/wake', {
+      method: 'POST', signal,
+      headers: {'Content-Type': 'application/json', 'X-Chain-Home-Action': 'wake'},
+      body: JSON.stringify({address, interrupt: agent.wakeCount > 0})
+    });
+    if (!response.ok || !(await response.json()).ok) throw Error('wake');
+    await load(true);
+  } catch {
+    byId('notice').textContent = '기상 요청 실패. Orca 연결과 세션 주소를 확인하세요.';
+  } finally {
+    waking.delete(address);
+    button.disabled = false;
+    workers();
+  }
+}
 function agentCard(parent, tree, agent) {
   const card = add(parent, 'article', 'card');
   const tags = add(card, 'div', 'row');
@@ -477,6 +508,16 @@ function agentCard(parent, tree, agent) {
   badge(tags, agent.agentType || 'Orca', 'blue');
   badge(tags, state, state === 'working' ? 'good signal' : '');
   badge(tags, agent.toolName, 'mono');
+  if (agent.stalled) stallBadge(tags, agent.idleSec);
+  if (agent.escalated) badge(tags, '에스컬레이션', 'bad');
+  else if (agent.wakeCount > 0) badge(tags, '기상 ' + agent.wakeCount + '/' + data.watchdog.maxWakesPerSession, 'warn');
+  const addr = agent.address || '';
+  if (!embedded && data.mode === 'live' && (state === 'working' || agent.stalled)
+      && addr.length <= 128 && /^(orca_session_id:|dispatch:)[a-zA-Z0-9_-]+$/.test(addr)) {
+    const button = add(tags, 'button', '', '강제기상');
+    button.disabled = waking.has(addr);
+    button.onclick = () => wakeAgent(agent, button);
+  }
   add(card, 'h3', '', agent.title || tree.bot || treeProject(tree));
   if (agent.summary) add(card, 'p', 'note', agent.summary);
   const info = add(card, 'div', 'row');

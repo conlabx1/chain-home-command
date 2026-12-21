@@ -1,4 +1,4 @@
-# Chain Home Command 2.5.2
+# Chain Home Command 2.6.0
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.5.2 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.5.2`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.6.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.6.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -99,6 +99,7 @@ jobs:
 | `static-audit [PATH]` | 커밋 전 변경분을 검사합니다. `--json`은 파일, 줄 번호와 위반 규칙을 출력합니다. |
 | `check-automerge [PATH]` | 자동 머지 대상인지, 수동 검토가 필요하면 그 이유가 무엇인지 확인합니다. 별칭은 `automerge`입니다. |
 | `run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`와 `--prompt` 또는 `--prompt-file`을 지정해 워커를 실행합니다. |
+| `watch` | CLI 워커와 Orca 세션의 공회전을 확인하고 기상을 요청합니다. |
 | `ui` | 로컬 대시보드에서 풀별 한도, 워커, 마일스톤과 최근 실행 장부를 확인합니다. |
 | `status [--limit N] [--json]` | 장부 전체의 실행 통계, 무변경률, 차단 건수와 최근 이벤트를 확인합니다. |
 | `check [PATH] [--json]` | 해당 경로에 가드를 적용하는지 확인하고 판정 이유를 읽습니다. |
@@ -157,6 +158,32 @@ chain-home checklist --mode release --strict-p0 --format json
 4. `--state`로 저장 위치를 바꿀 수 있습니다. 대시보드는 기본 파일 `docs/verification/launch-checklist-state.json`의 기록 건수만 표시합니다. 실행 예시는 `init`이 설치하는 `launch-checklist` 스킬에 있습니다.
 
 Orca와 agy 사용량을 반영하지 못하면 자동 재조회를 45초 보류합니다. 대시보드의 Orca 작업 조회는 성공 시 15초, 실패 시 45초 동안 결과를 재사용합니다. `--refresh`와 화면의 새로고침은 즉시 재시도합니다. 폴백 등급이 다르면 표준 오류의 `[ORCH-FALLBACK-SKIP]`에서 두 등급을 확인할 수 있습니다.
+
+## 공회전 감시와 기상
+
+`chain-home watch`는 실행 중인 CLI 워커와 Orca 세션을 조회합니다. `--json`으로 결과를 확인하고 `--no-orca`로 CLI 워커만 조회할 수 있습니다. `--workdir`의 기본값은 현재 폴더입니다.
+
+1. `chain-home watch --wake --dry-run`으로 다음 동작을 확인합니다. Orca 작업 목록만 조회하며 메시지를 보내거나 `watchdog.json`을 변경하지 않습니다.
+2. `chain-home watch --wake`는 한 번 실행합니다. `--daemon`을 추가하면 Ctrl+C까지 반복합니다. `--interval-sec`의 최솟값은 10초, `--timeout-sec`의 최솟값은 1초입니다.
+3. 기본 설정에서 작업 중인 세션이 10분간 멈추면 `nudge`로 진행 상황을 묻습니다. 5분 뒤에도 변화가 없으면 `interrupt`로 작업 재개를 요청합니다. 다시 5분이 지나면 `escalate`로 자동 기상을 멈추고 담당 봇이 있으면 한 번 알립니다. 봇 홈에는 다시 알리지 않습니다. 진행 시각이 갱신되거나 작업 상태를 벗어나면 횟수를 초기화합니다. 호출자 자신과 활동 시각이 없는 세션은 자동 기상에서 제외합니다.
+4. `chain-home watch --target dispatch:example --force-wake`에서 예시 주소를 실제 주소로 바꾸면 즉시 요청합니다. 중단 신호를 함께 보내려면 `--interrupt`를 추가합니다.
+
+사용자 `config.toml`의 기본값은 다음과 같습니다. 저장소 `.chain-home.toml`로 감시 설정을 변경할 수 없습니다.
+
+```toml
+[watchdog]
+enabled = true
+stall_timeout_sec = 600
+check_interval_sec = 60
+wake_cooldown_sec = 300
+max_wakes_per_session = 2
+worker_max_stall_retries = 1
+auto_wake_in_ui = false
+```
+
+`chain-home run`은 CLI 표준 출력과 표준 오류가 모두 멈춘 시간을 측정합니다. 엔진 설정의 `idle_timeout_sec`은 전역 제한을 초 단위로 재정의합니다. 0은 해당 엔진의 감시를 끕니다. 생략하면 전역 `enabled`가 켜져 있고 `stall_timeout_sec`이 양수일 때만 적용합니다. 읽기 전용이거나 Git 변경이 없는 쓰기 작업이면 같은 등급의 다른 풀을 우선 선택합니다. 대체 풀이 없거나 엔진을 직접 지정하면 같은 엔진을 재시도합니다. 변경된 쓰기 작업이나 재시도 한도 도달 시 `[ORCH-STALL-HALT]`와 종료 코드 124를 확인하세요. `status --json`에서 `workerStalls`와 `sessionWakes`를 확인할 수 있습니다.
+
+`chain-home ui --watch` 또는 `auto_wake_in_ui = true`로 실시간 감시와 자동 기상을 켭니다. 공회전 시간과 기상 횟수, 에스컬레이션 상태는 배지로 표시됩니다. 실시간 화면의 `강제기상`은 첫 요청 이후 중단 신호를 포함합니다. `POST /api/wake`는 루프백 Host와 `X-Chain-Home-Action: wake`를 요구합니다. Origin이 있으면 HTTP 루프백만 허용합니다. JSON 본문은 `{"address":"dispatch:example","interrupt":false}` 형식으로 최대 4096바이트입니다.
 
 ## 로컬 대시보드
 

@@ -21,3 +21,4 @@ pub mod selftest;
 mod test_support;
 pub mod ui;
 pub mod verify;
+pub mod watchdog;

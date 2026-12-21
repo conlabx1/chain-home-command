@@ -12,6 +12,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub(super) fn resolve_excluded_pools(
@@ -110,7 +111,40 @@ fn names(paths: Vec<PathBuf>) -> Vec<String> {
         .collect()
 }
 
+pub(super) enum StallRecovery<'a> {
+    Reroute(&'a TierCandidate),
+    RetrySame,
+}
+
+impl<'a> StallRecovery<'a> {
+    pub(super) fn next_engine(
+        self,
+        canonical: &'a str,
+        idle_sec: u64,
+        attempt: u32,
+        max: u32,
+    ) -> &'a str {
+        match self {
+            Self::Reroute(next) => {
+                eprintln!(
+                    "[ORCH-STALL-REROUTE] {canonical} -> {} (idle_sec={idle_sec})",
+                    next.engine
+                );
+                &next.engine
+            }
+            Self::RetrySame => {
+                eprintln!(
+                    "[ORCH-STALL-RETRY] {canonical} (attempt {attempt}/{max}, idle_sec={idle_sec})"
+                );
+                canonical
+            }
+        }
+    }
+}
+
 pub(super) struct AttemptPolicy<'a> {
+    pub max_stall_retries: u32,
+    pub default_idle_timeout: Option<Duration>,
     pub patch: bool,
     pub allow_deletions: bool,
     pub deletion_guard: &'a DeletionGuardConfig,
@@ -122,6 +156,31 @@ pub(super) struct AttemptPolicy<'a> {
 }
 
 impl AttemptPolicy<'_> {
+    pub(super) fn effective_idle_timeout(&self, engine: &EngineConfig) -> Option<Duration> {
+        match engine.idle_timeout_sec {
+            Some(0) => None,
+            Some(n) => Some(Duration::from_secs(n)),
+            None => self.default_idle_timeout,
+        }
+    }
+
+    pub(super) fn stall_recovery<'a>(
+        &self,
+        mode: &str,
+        pool: &str,
+        tier_queue: &'a [TierCandidate],
+        seen: &BTreeSet<String>,
+        retries: u32,
+    ) -> io::Result<Option<StallRecovery<'a>>> {
+        if retries >= self.max_stall_retries || !self.safe_to_retry(mode)? {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.alternate_pool_target(pool, tier_queue, seen)
+                .map_or(StallRecovery::RetrySame, StallRecovery::Reroute),
+        ))
+    }
+
     pub(super) fn matches_deletion_pool(&self, pool: &str) -> bool {
         let guard = self.deletion_guard;
         guard.enabled
@@ -329,6 +388,8 @@ mod tests {
 
         fn policy<'a>(&'a self, before: &'a Tree) -> AttemptPolicy<'a> {
             AttemptPolicy {
+                max_stall_retries: 1,
+                default_idle_timeout: Some(Duration::from_secs(600)),
                 patch: false,
                 allow_deletions: false,
                 protected_paths: &[],
@@ -350,6 +411,23 @@ mod tests {
             self.policy(before)
                 .inspect_deletion("write", "anthropic")
                 .unwrap()
+        }
+    }
+
+    #[test]
+    fn idle_limits_follow_engine_policy() {
+        let repo = Repo::new(&[("file", "text")]);
+        let tree = repo.tree();
+        let policy = repo.policy(&tree);
+        for (value, expected) in [(None, Some(600)), (Some(0), None), (Some(42), Some(42))] {
+            let engine = EngineConfig {
+                idle_timeout_sec: value,
+                ..Default::default()
+            };
+            assert_eq!(
+                policy.effective_idle_timeout(&engine),
+                expected.map(Duration::from_secs)
+            );
         }
     }
 

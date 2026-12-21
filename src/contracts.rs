@@ -81,9 +81,76 @@ pub(crate) fn automerge_eligible(
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeStage {
+    None,
+    Cooldown,
+    Nudge,
+    Interrupt,
+    Escalate,
+}
+
+pub(crate) fn decide_wake_stage(
+    is_working: bool,
+    idle_exceeded: bool,
+    in_cooldown: bool,
+    already_escalated: bool,
+    wake_count: u32,
+    max_wakes: u32,
+) -> WakeStage {
+    use WakeStage::*;
+    let stage = if !is_working || !idle_exceeded || already_escalated {
+        None
+    } else if in_cooldown {
+        Cooldown
+    } else if wake_count >= max_wakes {
+        Escalate
+    } else if wake_count == 0 {
+        Nudge
+    } else {
+        Interrupt
+    };
+    debug_assert_eq!(
+        stage == None,
+        !is_working || !idle_exceeded || already_escalated
+    );
+    debug_assert!(match stage {
+        None => true,
+        Cooldown => in_cooldown,
+        Escalate => !in_cooldown && wake_count >= max_wakes,
+        Nudge => !in_cooldown && wake_count == 0 && max_wakes > 0,
+        Interrupt => !in_cooldown && wake_count > 0 && wake_count < max_wakes,
+    });
+    stage
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn wake_stage_respects_bounds_and_escalation() {
+        let (working, idle, cool, done, count, max) = kani::any();
+        let stage = decide_wake_stage(working, idle, cool, done, count, max);
+        let ready = working && idle && !done;
+        kani::assert((stage == WakeStage::None) == !ready, "inactive");
+        kani::assert(
+            (stage == WakeStage::Cooldown) == (ready && cool),
+            "cooldown",
+        );
+        kani::assert(
+            (stage == WakeStage::Escalate) == (ready && !cool && count >= max),
+            "limit",
+        );
+        kani::assert(
+            (stage == WakeStage::Nudge) == (ready && !cool && count == 0 && max > 0),
+            "first",
+        );
+        kani::assert(
+            (stage == WakeStage::Interrupt) == (ready && !cool && count > 0 && count < max),
+            "retry",
+        );
+    }
 
     #[kani::proof]
     fn limits_are_exact_minima() {
@@ -137,6 +204,25 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_wake_inputs() {
+        for mask in 0..16 {
+            let [w, i, c, e] = [1, 2, 4, 8].map(|b| mask & b != 0);
+            for n in 0..=3 {
+                for max in 0..=3 {
+                    let expected = match mask {
+                        7 => WakeStage::Cooldown,
+                        3 if n >= max => WakeStage::Escalate,
+                        3 if n == 0 => WakeStage::Nudge,
+                        3 => WakeStage::Interrupt,
+                        _ => WakeStage::None,
+                    };
+                    assert_eq!(decide_wake_stage(w, i, c, e, n, max), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn all_guard_inputs() {

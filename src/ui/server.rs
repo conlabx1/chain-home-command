@@ -1,4 +1,8 @@
 use super::{orca, UiArgs, DASHBOARD};
+use crate::{
+    config::{load_global_config, state_dir_path},
+    watchdog,
+};
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -46,6 +50,69 @@ pub(super) enum Route {
     Home,
     Snapshot(bool),
     Health,
+    Wake,
+}
+
+fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut matches = header
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name));
+    let value = matches.next().map(|(_, v)| v.trim());
+    if matches.next().is_some() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn wake_allowed(header: &str) -> bool {
+    field(header, "X-Chain-Home-Action") == Ok(Some("wake"))
+        && match field(header, "Origin") {
+            Ok(None) => true,
+            Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
+            Err(()) => false,
+        }
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WakeRequest {
+    address: String,
+    #[serde(default)]
+    interrupt: bool,
+}
+
+pub(super) fn read_wake(header: &str, stream: &mut impl Read) -> Result<WakeRequest, &'static str> {
+    const BAD: &str = "400 Bad Request";
+    if field(header, "Transfer-Encoding") != Ok(None) {
+        return Err(BAD);
+    }
+    let size = field(header, "Content-Length")
+        .map_err(|_| BAD)?
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=4096).contains(n))
+        .ok_or(BAD)?;
+    let mut buf = vec![0; size];
+    let start = Instant::now();
+    let mut pos = 0;
+    while pos < size {
+        if start.elapsed() >= TIMEOUT {
+            return Err(BAD);
+        }
+        let n = stream.read(&mut buf[pos..]).map_err(|_| BAD)?;
+        if n == 0 {
+            return Err(BAD);
+        }
+        pos += n;
+    }
+    let request: WakeRequest = serde_json::from_slice(&buf).map_err(|_| BAD)?;
+    if !orca::is_valid_orca_address(&request.address) {
+        return Err(BAD);
+    }
+    Ok(request)
 }
 
 pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
@@ -66,6 +133,13 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
     if !valid || hosts.next().is_some() {
         return Err("403 Forbidden");
     }
+    if method == "POST" && target == "/api/wake" {
+        return if wake_allowed(header) {
+            Ok((Route::Wake, false))
+        } else {
+            Err("403 Forbidden")
+        };
+    }
     if !matches!(method, "GET" | "HEAD") {
         return Err("405 Method Not Allowed");
     }
@@ -84,18 +158,16 @@ pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
     let mut len: usize = 0;
     let start = Instant::now();
     while len < buf.len() && start.elapsed() < TIMEOUT {
-        let n = stream.read(&mut buf[len..])?;
-        if n == 0 {
+        if stream.read(&mut buf[len..len + 1])? == 0 {
             break;
         }
-        let offset = len.saturating_sub(3);
-        len += n;
-        for i in offset..len {
-            let rest = &buf[i..len];
-            if rest.starts_with(b"\r\n\r\n") || rest.starts_with(b"\n\n") {
-                return String::from_utf8(buf[..i].to_vec())
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
-            }
+        len += 1;
+        if let Some(head) = buf[..len]
+            .strip_suffix(b"\r\n\r\n")
+            .or_else(|| buf[..len].strip_suffix(b"\n\n"))
+        {
+            return String::from_utf8(head.to_vec())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
         }
     }
     Err(io::Error::new(
@@ -124,7 +196,7 @@ pub(super) fn respond(
     Ok(())
 }
 
-fn reject(stream: &mut TcpStream, status: &str) -> io::Result<()> {
+fn reject(stream: &mut impl Write, status: &str) -> io::Result<()> {
     respond(stream, status, "text/plain; charset=utf-8", &[], false)
 }
 
@@ -196,8 +268,9 @@ impl Server {
         Ok(serde_json::to_vec(&data)?)
     }
 
-    fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
-        let header = match read_header(&mut stream) {
+    pub(super) fn handle(&self, mut stream: impl Read + Write) -> io::Result<()> {
+        let mut reader = io::BufReader::new(&mut stream);
+        let header = match read_header(&mut reader) {
             Ok(header) => header,
             Err(_) => return reject(&mut stream, "400 Bad Request"),
         };
@@ -207,6 +280,37 @@ impl Server {
         };
         let data;
         let (mime, body) = match route {
+            Route::Wake => {
+                let req = match read_wake(&header, &mut reader) {
+                    Ok(req) => req,
+                    Err(status) => return reject(&mut stream, status),
+                };
+                if self.args.no_orca || orca::disabled() {
+                    return reject(&mut stream, "403 Forbidden");
+                }
+                match watchdog::wake_target(
+                    &self.dir,
+                    &state_dir_path(),
+                    &req.address,
+                    req.interrupt,
+                ) {
+                    Ok(result) => data = serde_json::to_vec(&result)?,
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                        return reject(&mut stream, "400 Bad Request")
+                    }
+                    Err(e) => {
+                        eprintln!("chain-home: manual wake failed: {e}");
+                        return respond(
+                            &mut stream,
+                            "502 Bad Gateway",
+                            JSON,
+                            br#"{"ok":false,"error":"wake failed"}"#,
+                            false,
+                        );
+                    }
+                }
+                (JSON, data.as_slice())
+            }
             Route::Home => ("text/html; charset=utf-8", DASHBOARD.as_bytes()),
             Route::Health => (JSON, br#"{"ok":true}"#.as_slice()),
             Route::Snapshot(refresh) => {
@@ -241,7 +345,9 @@ fn accept(server: &Arc<Server>, mut stream: TcpStream) -> io::Result<()> {
         return reject(&mut stream, "503 Service Unavailable");
     }
     thread::Builder::new().spawn(move || {
-        let _ = client.0.handle(stream);
+        if let Err(e) = client.0.handle(stream) {
+            eprintln!("chain-home: UI request failed: {e}");
+        }
     })?;
     Ok(())
 }
@@ -259,7 +365,9 @@ fn open_browser(url: &str) -> io::Result<()> {
     };
     let mut child = cmd.arg(url).spawn()?;
     thread::spawn(move || {
-        let _ = child.wait();
+        if let Err(e) = child.wait() {
+            eprintln!("chain-home: browser wait failed: {e}");
+        }
     });
     Ok(())
 }
@@ -280,7 +388,30 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
             eprintln!("chain-home: {e}");
         }
     }
+    let cfg = load_global_config()?.watchdog;
+    let monitor =
+        if !args.no_orca && !orca::disabled() && cfg.enabled && (args.watch || cfg.auto_wake_in_ui)
+        {
+            let shutdown = shutdown.clone();
+            let dir = dir.clone();
+            Some(thread::Builder::new().spawn(move || {
+                let state = state_dir_path();
+                let opts = watchdog::WatchOptions {
+                    wake: true,
+                    ..Default::default()
+                };
+                while !shutdown.load(Ordering::Relaxed) {
+                    if let Err(e) = watchdog::run_pass(&dir, &state, &cfg, opts) {
+                        eprintln!("chain-home: watchdog: {e}");
+                    }
+                    watchdog::wait_interval(&shutdown, cfg.check_interval_sec);
+                }
+            })?)
+        } else {
+            None
+        };
     let server = Arc::new(Server::new(args, dir));
+    let mut result = Ok(());
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -292,8 +423,17 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
                 thread::sleep(Duration::from_millis(100));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
         }
     }
-    Ok(())
+    shutdown.store(true, Ordering::Relaxed);
+    if let Some(worker) = monitor {
+        worker
+            .join()
+            .map_err(|_| io::Error::other("watchdog thread panicked"))?;
+    }
+    result
 }

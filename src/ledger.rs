@@ -69,6 +69,8 @@ pub struct ActiveRunRecord {
     pub pid: u32,
     pub child_pid: Option<u32>,
     pub started_at: i64,
+    #[serde(default)]
+    pub last_activity_at: i64,
 }
 
 pub fn write_active_run(dir: &Path, record: &ActiveRunRecord) -> io::Result<()> {
@@ -122,6 +124,14 @@ pub fn read_active_runs(
     dir: &Path,
     completed_ids: &BTreeSet<String>,
 ) -> io::Result<Vec<ActiveRunRecord>> {
+    inspect_active_runs(dir, completed_ids, true)
+}
+
+pub(crate) fn inspect_active_runs(
+    dir: &Path,
+    completed_ids: &BTreeSet<String>,
+    prune: bool,
+) -> io::Result<Vec<ActiveRunRecord>> {
     let entries = match fs::read_dir(dir.join("active-runs")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -143,8 +153,10 @@ pub fn read_active_runs(
             continue;
         };
         if completed_ids.contains(&record.run_id) || !process_alive(record.pid) {
-            if let Err(e) = remove_if_present(&path) {
-                eprintln!("chain-home: could not remove stale worker record: {e}");
+            if prune {
+                if let Err(e) = remove_if_present(&path) {
+                    eprintln!("chain-home: could not remove stale worker record: {e}");
+                }
             }
         } else {
             runs.push(record);
@@ -156,6 +168,10 @@ pub fn read_active_runs(
             .then(a.run_id.cmp(&b.run_id))
     });
     Ok(runs)
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 fn is_false(v: &bool) -> bool {
@@ -177,6 +193,10 @@ pub struct WorkerRunSummary {
     pub model_downgraded: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deletion_guarded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stalled: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub stall_recoveries: u32,
     pub workdir: String,
     #[serde(alias = "verdict", alias = "workerChangeVerdict")]
     pub change_verdict: String,

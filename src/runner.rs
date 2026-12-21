@@ -1,5 +1,6 @@
 mod codex;
 mod guard;
+mod listing;
 pub(crate) mod process;
 mod tree;
 
@@ -22,18 +23,19 @@ use crate::{
 use chrono::Utc;
 use clap::Args;
 use guard::{is_protected_path, resolve_excluded_pools, AttemptOutcome, AttemptPolicy};
+pub use listing::engines;
+pub(crate) use listing::{engine_list, inspect_engine_pools, EngineRow};
 pub(crate) use process::{
     claude_error_limits, collect_output, executable, process_group, ClaudeRateLimitEvent,
 };
 use process::{Invocation, Output};
-use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tree::Tree;
 
@@ -262,92 +264,6 @@ pub(crate) fn engine_entries() -> io::Result<BTreeMap<String, EngineConfig>> {
     Ok(Engines::new(&load_engine_config()?)?.entries)
 }
 
-#[derive(Serialize)]
-pub(crate) struct EngineRow {
-    name: String,
-    kind: String,
-    available: bool,
-    aliases: Vec<String>,
-    fallback_engine: String,
-    model: String,
-    tier: String,
-    provider_pool: String,
-    remaining_percent: Option<f64>,
-    in_cooldown: bool,
-}
-
-pub(crate) fn engine_list(dir: &Path) -> io::Result<Vec<EngineRow>> {
-    Ok(engine_entries()?
-        .into_iter()
-        .map(|(name, e)| EngineRow {
-            available: Engines::ready(&e, dir),
-            provider_pool: e.effective_pool(&name),
-            name,
-            kind: e.kind,
-            aliases: e.aliases,
-            fallback_engine: e.fallback_engine,
-            model: e.model.unwrap_or_default(),
-            tier: e.tier,
-            remaining_percent: None,
-            in_cooldown: false,
-        })
-        .collect())
-}
-
-pub(crate) fn inspect_engine_pools(
-    state_dir: &Path,
-    dir: &Path,
-    rows: &mut [EngineRow],
-    refresh: bool,
-    probe_orca: bool,
-) -> io::Result<BTreeMap<String, quota::PoolStatus>> {
-    let entries = rows
-        .iter()
-        .map(|row| {
-            let engine = EngineConfig {
-                provider_pool: row.provider_pool.clone(),
-                ..Default::default()
-            };
-            (row.name.clone(), engine)
-        })
-        .collect();
-    let pools = quota::inspect_pools_with_orca(state_dir, dir, &entries, refresh, probe_orca)?;
-    for row in rows {
-        if let Some(pool) = pools.get(&row.provider_pool) {
-            row.remaining_percent = pool.remaining_percent;
-            row.in_cooldown = pool.in_cooldown;
-        }
-    }
-    Ok(pools)
-}
-
-pub fn engines(json: bool) -> io::Result<()> {
-    let dir = env::current_dir()?;
-    let mut rows = engine_list(&dir)?;
-    if let Err(e) = inspect_engine_pools(&state_dir_path(), &dir, &mut rows, false, true) {
-        eprintln!("chain-home: {e}");
-    }
-    if json {
-        return print_json(&rows);
-    }
-    for r in rows {
-        println!(
-            "{} ({}) {}  모델 {}  등급 {}  풀 {}  잔여 {}  대기 {}  별칭 {}  폴백 {}",
-            r.name,
-            r.kind,
-            r.available,
-            r.model,
-            r.tier,
-            quota::display_pool(&r.provider_pool),
-            quota::percent(r.remaining_percent),
-            r.in_cooldown,
-            r.aliases.join(", "),
-            r.fallback_engine
-        );
-    }
-    Ok(())
-}
-
 struct Active {
     dir: PathBuf,
     worker: WorkerRunSummary,
@@ -361,6 +277,17 @@ impl Active {
     fn track_child(&mut self, pid: Option<u32>) {
         self.pid = pid;
         self.active_record.child_pid = pid;
+        self.touch_activity();
+    }
+
+    fn record_stall(&mut self) -> io::Result<()> {
+        self.worker.timestamp = now();
+        self.worker.stall_recoveries = self.worker.stall_recoveries.saturating_add(1);
+        self.event("worker_stall")
+    }
+
+    fn touch_activity(&mut self) {
+        self.active_record.last_activity_at = now();
         if let Err(e) = write_active_run(&self.dir, &self.active_record) {
             eprintln!("chain-home: {e}");
         }
@@ -468,6 +395,7 @@ impl Run {
             pid: std::process::id(),
             child_pid: None,
             started_at: worker.timestamp,
+            last_activity_at: worker.timestamp,
         };
         let active = Arc::new(Mutex::new(Active {
             dir: state_dir_path(),
@@ -592,6 +520,28 @@ fn execute_attempt(
     }
 }
 
+fn record_limits(
+    output: &Output,
+    state_dir: &Path,
+    pool: &str,
+    engine: &EngineConfig,
+    routed: bool,
+) -> io::Result<bool> {
+    if !output.rate_limit_events.is_empty() {
+        quota::record_claude_stream_events(state_dir, pool, &output.rate_limit_events)?;
+    }
+    let limited = output.limit_hit(engine, routed)?;
+    if limited {
+        quota::record_limit_hit(
+            state_dir,
+            pool,
+            output.reset_time(now()),
+            "limit hit during worker run",
+        )?;
+    }
+    Ok(limited)
+}
+
 fn attempts(
     registry: &Engines,
     tier_queue: &[TierCandidate],
@@ -601,6 +551,7 @@ fn attempts(
 ) -> io::Result<AttemptOutcome> {
     let state_dir = run.lock().dir.clone();
     let mut name = request.engine;
+    let mut stall_retries = 0u32;
     let mut seen = BTreeSet::new();
     let routed = !tier_queue.is_empty();
     loop {
@@ -608,20 +559,38 @@ fn attempts(
         seen.insert(canonical.to_string());
         let model = selected_model(engine, request.model);
         let pool = engine.effective_pool(canonical);
-        let output = execute_attempt(canonical, engine, request, run, &policy, model, &pool)?;
+        let attempt = Invocation {
+            idle_timeout: policy.effective_idle_timeout(engine),
+            ..*request
+        };
+        let output = execute_attempt(canonical, engine, &attempt, run, &policy, model, &pool)?;
+        if output.stalled {
+            let idle_sec = output.idle_sec;
+            let mode = request.mode;
+            eprintln!("[ORCH-WORKER-STALL] engine={canonical} idle_sec={idle_sec} mode={mode}");
+            if let Some(trip) = policy.inspect_deletion(mode, &pool)? {
+                trip.warn(canonical, &pool);
+                eprintln!("[ORCH-STALL-HALT] engine={canonical} idle_sec={idle_sec} mode={mode}");
+                run.lock().worker.stalled = true;
+                output.print();
+                return Ok(AttemptOutcome::DeletionBlocked);
+            }
+            let Some(recovery) =
+                policy.stall_recovery(mode, &pool, tier_queue, &seen, stall_retries)?
+            else {
+                eprintln!("[ORCH-STALL-HALT] engine={canonical} idle_sec={idle_sec} mode={mode}");
+                run.lock().worker.stalled = true;
+                output.print();
+                return Ok(AttemptOutcome::Completed(output.code));
+            };
+            run.lock().record_stall()?;
+            stall_retries += 1;
+            name =
+                recovery.next_engine(canonical, idle_sec, stall_retries, policy.max_stall_retries);
+            continue;
+        }
         let mismatch = run.lock().observe_models(model, &output.observed_models);
-        if !output.rate_limit_events.is_empty() {
-            quota::record_claude_stream_events(&state_dir, &pool, &output.rate_limit_events)?;
-        }
-        let limited = output.limit_hit(engine, routed)?;
-        if limited {
-            quota::record_limit_hit(
-                &state_dir,
-                &pool,
-                output.reset_time(now()),
-                "limit hit during worker run",
-            )?;
-        }
+        let limited = record_limits(&output, &state_dir, &pool, engine, routed)?;
         if let Some(actual) = &mismatch {
             eprintln!(
                 "[ORCH-MODEL-DOWNGRADE] engine={canonical} requested={model} actual={actual}"
@@ -641,8 +610,7 @@ fn attempts(
                     continue;
                 }
             }
-            print!("{}", output.stdout);
-            eprint!("{}", output.stderr);
+            output.print();
             return Ok(AttemptOutcome::DeletionBlocked);
         }
         if let Some(actual) = &mismatch {
@@ -655,8 +623,7 @@ fn attempts(
                 }
             }
         }
-        print!("{}", output.stdout);
-        eprint!("{}", output.stderr);
+        output.print();
         if !limited {
             return Ok(AttemptOutcome::Completed(output.code));
         }
@@ -857,6 +824,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     );
     let req = Invocation {
         engine: name,
+        idle_timeout: None,
         dir: &ctx.dir,
         prompt: &prompt,
         mode: &ctx.mode,
@@ -869,6 +837,10 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         &req,
         &run,
         AttemptPolicy {
+            max_stall_retries: ctx.cfg.watchdog.worker_max_stall_retries,
+            default_idle_timeout: (ctx.cfg.watchdog.enabled
+                && ctx.cfg.watchdog.stall_timeout_sec > 0)
+                .then(|| Duration::from_secs(ctx.cfg.watchdog.stall_timeout_sec)),
             patch: args.apply_patch,
             allow_deletions: args.allow_deletions,
             deletion_guard: &ctx.cfg.deletion_guard,
