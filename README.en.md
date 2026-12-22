@@ -4,6 +4,8 @@ Once installed, connected, and started with the local Web UI (`chain-home ui --o
 
 [한국어 문서](README.md)
 
+![Chain Home Control dashboard](assets/dashboard-preview.png)
+
 ## At a glance: background automation vs Web UI controls
 
 ### Runs automatically in the background

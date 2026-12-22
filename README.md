@@ -4,6 +4,8 @@
 
 [English documentation](README.en.md)
 
+![Chain Home Control 대시보드](assets/dashboard-preview.png)
+
 ## 한눈에 보기: 백그라운드 자동 vs Web UI 조작
 
 ### 켜두면 백그라운드에서 자동으로 돌아가는 것
