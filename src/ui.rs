@@ -6,8 +6,9 @@ mod tests;
 
 use crate::{
     checklist,
-    config::{load_config, state_dir_path},
+    config::load_config,
     ledger::{now, ActiveRunRecord, LedgerEvent},
+    modes,
     paths::{find_git_root, resolve_path},
     quota::{self, PoolStatus},
     runner::{self, EngineRow},
@@ -126,6 +127,8 @@ struct WatchdogSummary {
 
 #[derive(Default)]
 pub(crate) struct SnapshotOptions {
+    pub(crate) modes_dir: Option<PathBuf>,
+    pub(crate) codex_home: Option<PathBuf>,
     pub(crate) disable_orca: bool,
     live: bool,
     watch: bool,
@@ -193,9 +196,14 @@ pub(crate) fn collect_snapshot(
         ..Default::default()
     });
     let generated_at = now();
-    let session_modes = crate::modes::SessionModes::load(state_dir)?;
-    let persistent_models =
-        crate::modes::detected_persistent_models(&crate::modes::codex_home_dir());
+    let session_modes = match options.modes_dir.as_deref() {
+        Some(dir) => modes::SessionModes::load_persistent(dir, state_dir)?,
+        None => modes::SessionModes::load(state_dir)?,
+    };
+    let persistent_models = match options.codex_home.as_deref() {
+        Some(home) => modes::detected_persistent_models(home),
+        None => modes::detected_persistent_models(&modes::codex_home_dir()),
+    };
     let boosts = crate::boost::BoostStore::load(state_dir, generated_at)?;
     let engine_pools: Vec<(&str, &str)> = engines.iter().map(EngineRow::engine_pool).collect();
     let (mut s, active_runs) = crate::allocate::overlay_live_occupancy_with_orca(
@@ -260,12 +268,15 @@ impl UiArgs {
         dir: &Path,
         refresh: bool,
         orca: OrcaSnapshot,
+        paths: &modes::ModePaths,
     ) -> io::Result<DashboardSnapshot> {
         collect_snapshot(
             dir,
-            &state_dir_path(),
+            &paths.legacy_state_dir,
             self.limit,
             SnapshotOptions {
+                modes_dir: Some(paths.config_dir.clone()),
+                codex_home: Some(paths.codex_home.clone()),
                 disable_orca: self.no_orca,
                 watch: self.watch,
                 live: !self.json && self.snapshot.is_none(),
@@ -302,7 +313,12 @@ pub fn run_ui(args: UiArgs) -> io::Result<()> {
     if !args.json && args.snapshot.is_none() {
         return server::serve(args, dir);
     }
-    let snapshot = args.collect(&dir, args.refresh, orca::inspect(&dir, args.no_orca))?;
+    let snapshot = args.collect(
+        &dir,
+        args.refresh,
+        orca::inspect(&dir, args.no_orca),
+        &modes::ModePaths::from_env(),
+    )?;
     if let Some(path) = args.snapshot {
         let html = render_snapshot_html(&snapshot)?;
         let mut file = fs::File::create_new(path)?;

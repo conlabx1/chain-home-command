@@ -107,8 +107,20 @@ fn snapshot_displays_pace_and_clears_advice_when_fast_pools_change() {
     assert!(html.contains(r#"<span id="paceAdvice"></span>"#));
     assert!(!html.contains("innerHTML") && !html.contains("setTimeout("));
 
+    assert!(html.contains("~/.claude/settings.json") && html.contains("~/.codex/config.toml"));
     // Exercise the exported script with a minimal DOM when Node is available.
-    let check = r#"
+    match f.isolated("node").args(["-e", DASHBOARD_CHECK]).output() {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!("Node unavailable"),
+        Err(err) => panic!("{err}"),
+    }
+}
+
+const DASHBOARD_CHECK: &str = r#"
 const assert = require('node:assert/strict');
 const html = require('node:fs').readFileSync('pace.html', 'utf8');
 const element = () => ({
@@ -138,7 +150,7 @@ assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 
 assert.equal(ids.get('toggleUltracode').disabled, true);
 assert.equal(ids.get('togglePersistent').disabled, true);
 assert.equal(ids.get('togglePersistent').textContent, 'GPT Persistent · OFF');
-assert.equal(ids.get('togglePersistent').title, 'write 세션 자동 감지 모델(gpt-6.4-astra)에 -c model_reasoning_effort="persistent" 자동 적용');
+assert.equal(ids.get('togglePersistent').title, '모드를 영구 저장하고 ~/.codex/config.toml에 자동 동기화합니다. write 세션 자동 감지 모델(gpt-6.4-astra)에 -c model_reasoning_effort="persistent" 자동 적용');
 const advice = ids.get('paceAdvice');
 assert.equal(advice.className, 'badge warn');
 assert.equal(advice.textContent, '활성 풀 소진 빠름 · 경량 작업은 lite/fast 권장');
@@ -302,23 +314,13 @@ async function checkLiveRefresh() {
   await togglePost('togglePersistent', {gptAstraPersistent:true}, {claudeUltracode:true, gptAstraPersistent:true, updatedAt:11});
   assert.equal(ids.get('togglePersistent').className, 'mode-toggle active');
   assert.equal(ids.get('togglePersistent').textContent, 'GPT Persistent · ON');
-  assert.equal(ids.get('togglePersistent').title, 'write 세션 자동 감지 모델(gpt-6.4-astra)에 -c model_reasoning_effort="persistent" 자동 적용');
+  assert.equal(ids.get('togglePersistent').title, '모드를 영구 저장하고 ~/.codex/config.toml에 자동 동기화합니다. write 세션 자동 감지 모델(gpt-6.4-astra)에 -c model_reasoning_effort="persistent" 자동 적용');
   await togglePost('toggleUltracode', {claudeUltracode:false}, {claudeUltracode:false, gptAstraPersistent:true, updatedAt:12});
   assert.equal(ids.get('toggleUltracode').className, 'mode-toggle');
   assert.equal(ids.get('toggleUltracode').textContent, 'Claude UltraCode · OFF');
 }
 checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 "#;
-    match f.isolated("node").args(["-e", check]).output() {
-        Ok(out) => assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!("Node unavailable"),
-        Err(err) => panic!("{err}"),
-    }
-}
 
 #[test]
 fn snapshot_exports_and_command_guards() {

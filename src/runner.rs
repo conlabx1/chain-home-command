@@ -7,8 +7,8 @@ mod tree;
 use crate::{
     classifier::combined_protected_paths,
     config::{
-        load_config, load_engine_config, state_dir_path, ChainHomeConfig, EngineConfig,
-        ProtectedPathConfig,
+        config_dir_path, load_config, load_engine_config, state_dir_path, ChainHomeConfig,
+        EngineConfig, ProtectedPathConfig,
     },
     http_api,
     ledger::{
@@ -867,7 +867,8 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         ..Default::default()
     };
     let tier = args.tier.as_deref().unwrap_or(&engine.tier);
-    let session_modes = crate::modes::SessionModes::load(&state_dir_path())?;
+    let session_modes =
+        crate::modes::SessionModes::load_persistent(&config_dir_path(), &state_dir_path())?;
     let run = Run::start(worker, tier, engine, model)?;
     println!(
         "[PRE-STATUS] {}\n[ORCH-RUN-ID] {id}",

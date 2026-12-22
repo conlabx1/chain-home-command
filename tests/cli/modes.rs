@@ -92,20 +92,28 @@ args_write=["--sandbox","workspace-write"]
     )
     .unwrap();
 
+    check_worker_modes(&f, &claude_argv, &codex_argv);
+}
+
+fn worker(f: &Sandbox, engine: &str, mode: &str, model: &str) -> Output {
+    f.run(&[
+        "run",
+        "--engine",
+        engine,
+        "--mode",
+        mode,
+        "--model",
+        model,
+        "--workdir",
+        ".",
+        "--prompt",
+        "check",
+    ])
+}
+
+fn check_worker_modes(f: &Sandbox, claude_argv: &Path, codex_argv: &Path) {
     let run_worker = |engine: &str, mode: &str, model: &str| {
-        let out = f.run(&[
-            "run",
-            "--engine",
-            engine,
-            "--mode",
-            mode,
-            "--model",
-            model,
-            "--workdir",
-            ".",
-            "--prompt",
-            "check",
-        ]);
+        let out = worker(f, engine, mode, model);
         stdout(&out, 0);
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
@@ -113,13 +121,13 @@ args_write=["--sandbox","workspace-write"]
     // Modes OFF -> neither claude nor codex gets injected
     let err = run_worker("claude", "write", "claude-opus-5-6");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
-    assert!(!read_captured_argv(&claude_argv)
+    assert!(!read_captured_argv(claude_argv)
         .iter()
         .any(|a| a == "--settings"));
 
     let err = run_worker("codex", "write", "gpt-6.3-astra");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
-    let args = read_captured_argv(&codex_argv);
+    let args = read_captured_argv(codex_argv);
     assert!(args.iter().any(|a| a == "model_reasoning_effort=high"));
     assert!(!args.iter().any(|a| a.contains("persistent")));
 
@@ -143,26 +151,26 @@ args_write=["--sandbox","workspace-write"]
         ),
         "{err}"
     );
-    let args = read_captured_argv(&claude_argv);
+    let args = read_captured_argv(claude_argv);
     assert!(
         args.windows(2)
             .any(|w| w == ["--settings", r#"{"ultracode":true}"#]),
         "{args:?}"
     );
 
-    // Claude readonly -> skipped
-    let err = run_worker("claude", "readonly", "claude-opus-5-6");
-    assert!(!err.contains("[ORCH-MODE]"), "{err}");
-    assert!(!read_captured_argv(&claude_argv)
-        .iter()
-        .any(|a| a == "--settings"));
-
-    // Claude write + haiku -> skipped
-    let err = run_worker("claude", "write", "claude-haiku-5-5");
-    assert!(!err.contains("[ORCH-MODE]"), "{err}");
-    assert!(!read_captured_argv(&claude_argv)
-        .iter()
-        .any(|a| a == "--settings"));
+    for (mode, model) in [
+        ("readonly", "claude-opus-5-6"),
+        ("write", "claude-haiku-5-5"),
+    ] {
+        let err = run_worker("claude", mode, model);
+        assert!(!err.contains("[ORCH-MODE]"), "{err}");
+        let args = read_captured_argv(claude_argv);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--settings", r#"{"ultracode":false}"#]),
+            "{args:?}"
+        );
+    }
 
     // Codex write + gpt-6.3-astra -> deduped & injected, unrelated -c preserved
     let err = run_worker("codex", "write", "gpt-6.3-astra");
@@ -170,7 +178,7 @@ args_write=["--sandbox","workspace-write"]
         err.contains("[ORCH-MODE] engine=codex model=gpt-6.3-astra mode=write applied=persistent"),
         "{err}"
     );
-    let args = read_captured_argv(&codex_argv);
+    let args = read_captured_argv(codex_argv);
     assert!(
         args.windows(2)
             .any(|w| w == ["-c", "approval_policy=never"]),
@@ -189,14 +197,14 @@ args_write=["--sandbox","workspace-write"]
     // Codex readonly + gpt-6.3-astra -> skipped
     let err = run_worker("codex", "readonly", "gpt-6.3-astra");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
-    assert!(!read_captured_argv(&codex_argv)
+    assert!(!read_captured_argv(codex_argv)
         .iter()
         .any(|a| a.contains("persistent")));
 
     // Codex write + gpt-6.2-sol -> skipped
     let err = run_worker("codex", "write", "gpt-6.2-sol");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
-    assert!(!read_captured_argv(&codex_argv)
+    assert!(!read_captured_argv(codex_argv)
         .iter()
         .any(|a| a.contains("persistent")));
 }
@@ -262,27 +270,18 @@ args_write=["--sandbox","workspace-write"]
         0,
     );
 
-    // Future successor model auto-detected from CHAIN_HOME_CODEX_HOME/models_cache.json
-    let out = f.run(&[
-        "run",
-        "--engine",
-        "codex",
-        "--mode",
-        "write",
-        "--model",
-        "gpt-6.4-future",
-        "--workdir",
-        ".",
-        "--prompt",
-        "check",
-    ]);
+    check_future_and_invalid_modes(&f, &claude_argv, &codex_argv);
+}
+
+fn check_future_and_invalid_modes(f: &Sandbox, claude_argv: &Path, codex_argv: &Path) {
+    let out = worker(f, "codex", "write", "gpt-6.4-future");
     stdout(&out, 0);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("[ORCH-MODE] engine=codex model=gpt-6.4-future mode=write applied=persistent"),
         "{err}"
     );
-    let args = read_captured_argv(&codex_argv);
+    let args = read_captured_argv(codex_argv);
     assert!(args.iter().any(|a| a == "-ccustom=1"), "{args:?}");
     assert!(
         !args.iter().any(|a| a == "-cmodel_reasoning_effort=high"),
@@ -295,19 +294,7 @@ args_write=["--sandbox","workspace-write"]
     );
 
     // Non-inline --settings path emits [ORCH-MODE-SKIP] and preserves the flag
-    let out = f.run(&[
-        "run",
-        "--engine",
-        "claude",
-        "--mode",
-        "write",
-        "--model",
-        "claude-opus-5-6",
-        "--workdir",
-        ".",
-        "--prompt",
-        "check",
-    ]);
+    let out = worker(f, "claude", "write", "claude-opus-5-6");
     stdout(&out, 0);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -315,34 +302,112 @@ args_write=["--sandbox","workspace-write"]
         "{err}"
     );
     assert!(!err.contains("[ORCH-MODE] "), "{err}");
-    let args = read_captured_argv(&claude_argv);
+    let args = read_captured_argv(claude_argv);
     assert!(
         args.windows(2)
             .any(|w| w == ["--settings", "/tmp/custom.json"]),
         "{args:?}"
     );
 
-    // Corrupt modes.json fails cleanly before Run::start without recording worker_start or INTERRUPTED
+    let suppressed = worker(f, "claude", "write", "claude-haiku-5-5");
+    stdout(&suppressed, 0);
+    let err = String::from_utf8_lossy(&suppressed.stderr);
+    assert!(
+        err.contains("[ORCH-MODE-SKIP]")
+            && err.contains("mode=ultracode-off reason=non-inline-settings"),
+        "{err}"
+    );
+
     let ledger_path = f.0.join("state/ledger.jsonl");
     let before_ledger = fs::read_to_string(&ledger_path).unwrap_or_default();
-    fs::write(f.0.join("state/modes.json"), "{corrupt").unwrap();
-    let failed = f.run(&[
-        "run",
-        "--engine",
-        "codex",
-        "--mode",
-        "write",
-        "--model",
-        "gpt-6.4-future",
-        "--workdir",
-        ".",
-        "--prompt",
-        "check",
-    ]);
+    fs::write(f.0.join("settings/modes.json"), "{corrupt").unwrap();
+    let failed = worker(f, "codex", "write", "gpt-6.4-future");
     assert!(!failed.status.success());
     let out_text = String::from_utf8_lossy(&failed.stdout);
     assert!(!out_text.contains("[PRE-STATUS]"), "{out_text}");
     let after_ledger = fs::read_to_string(&ledger_path).unwrap_or_default();
     assert_eq!(after_ledger, before_ledger);
     assert!(!after_ledger.contains("INTERRUPTED"), "{after_ledger}");
+}
+
+#[test]
+fn sync_migrates_legacy_and_updates_both_cli_configs() -> std::io::Result<()> {
+    let f = Sandbox::new();
+    for dir in ["state", "claude", "codex"] {
+        fs::create_dir(f.0.join(dir))?;
+    }
+    let old = f.0.join("state/modes.json");
+    let new = f.0.join("settings/modes.json");
+    fs::write(
+        &old,
+        r#"{"claudeUltracode":true,"gptAstraPersistent":true,"updatedAt":123}"#,
+    )?;
+    assert_eq!(json_output(f.run(&["modes", "--json"]))["updatedAt"], 123);
+    assert!(old.exists() && !new.exists());
+    let synced = json_output(f.run(&["modes", "--sync", "--json"]));
+    assert_eq!(synced["claudePreviousUltracode"], "absent");
+    assert_eq!(synced["codexPreviousEffort"], "");
+    assert!(!old.exists());
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(new)?)?, synced);
+    assert_eq!(
+        fs::read_to_string(f.0.join("claude/settings.json"))?,
+        "{\"ultracode\": true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("codex/config.toml"))?,
+        "model_reasoning_effort = \"persistent\"\n"
+    );
+    assert_eq!(
+        json_output(f.run(&["ui", "--json", "--no-orca"]))["sessionModes"],
+        synced
+    );
+    Ok(())
+}
+
+#[test]
+fn sync_without_modes_is_read_only_and_rejects_toggles() -> std::io::Result<()> {
+    let f = Sandbox::new();
+    fs::create_dir(f.0.join("claude"))?;
+    fs::write(f.0.join("claude/settings.json"), "{bad")?;
+    assert_eq!(
+        json_output(f.run(&["modes", "--sync", "--json"]))["updatedAt"],
+        0
+    );
+    for flag in ["--clear-all", "--claude-ultracode", "--gpt-persistent"] {
+        let mut args = vec!["modes", "--sync", flag];
+        if flag != "--clear-all" {
+            args.push("on");
+        }
+        assert!(!f.run(&args).status.success());
+    }
+    assert_eq!(fs::read_dir(f.0.join("settings"))?.count(), 0);
+    assert!(!f.0.join("state/modes.json").exists());
+    Ok(())
+}
+
+#[test]
+fn corrupt_cli_config_prevents_any_mode_change() -> std::io::Result<()> {
+    for corrupt in ["claude/settings.json", "codex/config.toml"] {
+        let f = Sandbox::new();
+        stdout(&f.run(&["modes", "--clear-all"]), 0);
+        let path = f.0.join("settings/modes.json");
+        let before = fs::read(&path)?;
+        fs::create_dir(f.0.join("claude"))?;
+        fs::create_dir(f.0.join("codex"))?;
+        fs::write(f.0.join(corrupt), "{bad")?;
+        assert!(!f
+            .run(&[
+                "modes",
+                "--claude-ultracode",
+                "on",
+                "--gpt-persistent",
+                "on"
+            ])
+            .status
+            .success());
+        assert_eq!(fs::read(path)?, before);
+        assert_eq!(fs::read_to_string(f.0.join(corrupt))?, "{bad");
+        assert!(!f.0.join("settings/backups").exists());
+    }
+    Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "chain-home-command"
-version = "2.9.0"
+version = "2.9.1"
 rust-version = "1.89"
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -25,6 +25,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 subtle = "2.6"
 toml = "0.8"
+toml_edit = "0.22"
 unicode-normalization = "0.1"
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 

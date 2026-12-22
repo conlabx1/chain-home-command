@@ -240,6 +240,25 @@ pub(crate) fn should_apply_claude_ultracode(
     out
 }
 
+pub(crate) fn should_suppress_claude_ultracode(
+    enabled: bool,
+    is_write_mode: bool,
+    is_claude_cli: bool,
+    is_haiku_model: bool,
+) -> bool {
+    let suppress = enabled && is_claude_cli && (!is_write_mode || is_haiku_model);
+    debug_assert!(
+        !suppress
+            || !should_apply_claude_ultracode(
+                enabled,
+                is_write_mode,
+                is_claude_cli,
+                is_haiku_model
+            )
+    );
+    suppress
+}
+
 pub(crate) fn should_apply_gpt_astra_persistent(
     enabled: bool,
     is_write_mode: bool,
@@ -254,6 +273,18 @@ pub(crate) fn should_apply_gpt_astra_persistent(
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn claude_ultracode_partition() {
+        let (enabled, write, claude, haiku) = kani::any();
+        let apply = should_apply_claude_ultracode(enabled, write, claude, haiku);
+        let suppress = should_suppress_claude_ultracode(enabled, write, claude, haiku);
+        kani::assert(!(apply && suppress), "mutually exclusive");
+        kani::assert(
+            (apply || suppress) == (enabled && claude),
+            "exact partition",
+        );
+    }
 
     #[kani::proof]
     fn boosted_pool_slots_respect_cooldown_hard_floor_and_ceiling() {
@@ -577,6 +608,10 @@ mod tests {
             assert_eq!(
                 should_apply_claude_ultracode(enabled, write, cli, model_flag),
                 mask == 7
+            );
+            assert_eq!(
+                should_suppress_claude_ultracode(enabled, write, cli, model_flag),
+                enabled && cli && mask != 7
             );
             assert_eq!(
                 should_apply_gpt_astra_persistent(enabled, write, cli, model_flag),

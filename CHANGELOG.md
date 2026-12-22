@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.9.1] - 2026-12-22
+
+### 변경 사항
+
+1. 세션 모드를 설정 폴더의 `~/.config/chain-home/modes.json`에 영구 저장합니다. 모드를 변경하거나 `chain-home modes --sync`를 실행하면 기존 `state/modes.json`을 이관합니다.
+2. CLI와 대시보드에서 모드를 변경하면 `~/.claude/settings.json`과 `~/.codex/config.toml`을 자동 동기화합니다. 기존 파일의 최초 및 직전 상태를 백업하고 모드를 끄면 기록한 이전 값을 복원합니다.
+3. UltraCode를 켜도 Claude의 `haiku` 모델과 `readonly` 워커에는 `"ultracode":false`를 적용합니다. `chain-home modes --sync`로 저장된 모드를 다시 적용할 수 있습니다.
+
+### English
+
+1. Session modes persist in `~/.config/chain-home/modes.json`. Changing modes or running `chain-home modes --sync` migrates legacy `state/modes.json`.
+2. CLI and dashboard toggles automatically sync `~/.claude/settings.json` and `~/.codex/config.toml`, keep initial and latest backups of existing files, and restore recorded values when disabled.
+3. Claude workers suppress UltraCode for `haiku` models and `readonly` sessions. Run `chain-home modes --sync` to reapply saved modes.
+
 ## [2.9.0] - 2026-12-22
 
 ### 변경 사항

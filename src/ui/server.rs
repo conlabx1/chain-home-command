@@ -302,6 +302,7 @@ pub(super) struct Server {
     args: UiArgs,
     dir: PathBuf,
     pub(super) state_dir: PathBuf,
+    pub(super) mode_paths: modes::ModePaths,
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
@@ -320,6 +321,7 @@ impl Server {
             args,
             dir,
             state_dir: state_dir_path(),
+            mode_paths: modes::ModePaths::from_env(),
             cache: Mutex::new(None),
             orca_refreshing: AtomicUsize::new(0),
             clients: AtomicUsize::new(0),
@@ -361,14 +363,16 @@ impl Server {
 
     fn snapshot(&self, force: bool) -> io::Result<Vec<u8>> {
         let refresh = self.refresh.swap(false, Ordering::Relaxed) || force;
-        let data = self.args.collect(&self.dir, refresh, self.orca(refresh))?;
+        let data = self
+            .args
+            .collect(&self.dir, refresh, self.orca(refresh), &self.mode_paths)?;
         Ok(serde_json::to_vec(&data)?)
     }
 
     fn handle_modes(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
         let req = read_modes(header, reader).map_err(ApiError::Reject)?;
-        let session_modes = modes::set_modes(
-            &self.state_dir,
+        let session_modes = modes::set_modes_and_sync(
+            &self.mode_paths,
             req.claude_ultracode,
             req.gpt_astra_persistent,
             req.clear_all,

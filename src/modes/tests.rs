@@ -16,28 +16,42 @@ fn persistence_roundtrip_and_clear_all() -> io::Result<()> {
     let initial = SessionModes::load(&tmp.0)?;
     assert_eq!(initial, SessionModes::default());
 
-    let updated = set_modes(&tmp.0, Some(true), None, false, 1_700_000_000)?;
+    let updated = set_modes_and_sync(
+        &ModePaths::isolated(&tmp.0),
+        Some(true),
+        None,
+        false,
+        1_700_000_000,
+    )?;
     assert_eq!(
         updated,
         SessionModes {
             claude_ultracode: true,
             gpt_astra_persistent: false,
             updated_at: 1_700_000_000,
+            ..Default::default()
         }
     );
     assert_eq!(SessionModes::load(&tmp.0)?, updated);
 
-    let both = set_modes(&tmp.0, None, Some(true), false, 1_700_000_123)?;
+    let both = set_modes_and_sync(
+        &ModePaths::isolated(&tmp.0),
+        None,
+        Some(true),
+        false,
+        1_700_000_123,
+    )?;
     assert!(both.claude_ultracode && both.gpt_astra_persistent);
     assert_eq!(both.updated_at, 1_700_000_123);
 
-    let cleared = set_modes(&tmp.0, None, None, true, -5)?;
+    let cleared = set_modes_and_sync(&ModePaths::isolated(&tmp.0), None, None, true, -5)?;
     assert_eq!(
         cleared,
         SessionModes {
             claude_ultracode: false,
             gpt_astra_persistent: false,
             updated_at: 0,
+            ..Default::default()
         }
     );
     assert_eq!(SessionModes::load(&tmp.0)?, cleared);
@@ -50,6 +64,9 @@ fn load_and_set_fail_closed_without_overwriting_corrupt_file() -> io::Result<()>
     let path = tmp.0.join("modes.json");
     for bad in [
         "{not json",
+        r#"{"claudePreviousUltracode":"on"}"#,
+        r#"{"codexPreviousEffort":"hi gh"}"#,
+        r#"{"codexPreviousEffort":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm"}"#,
         r#"{"claudeUltracode":true,"extra":1}"#,
         r#"{"claudeUltracode":true,"updatedAt":-1}"#,
         r#"{"claudeUltracode":"yes"}"#,
@@ -57,9 +74,11 @@ fn load_and_set_fail_closed_without_overwriting_corrupt_file() -> io::Result<()>
         fs::write(&path, bad)?;
         let load_err = SessionModes::load(&tmp.0).unwrap_err();
         assert_eq!(load_err.kind(), io::ErrorKind::InvalidData, "{bad}");
-        let set_err = set_modes(&tmp.0, Some(true), None, false, 10).unwrap_err();
+        let set_err = set_modes_and_sync(&ModePaths::isolated(&tmp.0), Some(true), None, false, 10)
+            .unwrap_err();
         assert_eq!(set_err.kind(), io::ErrorKind::InvalidData, "{bad}");
-        let clear_err = set_modes(&tmp.0, None, None, true, 10).unwrap_err();
+        let clear_err =
+            set_modes_and_sync(&ModePaths::isolated(&tmp.0), None, None, true, 10).unwrap_err();
         assert_eq!(clear_err.kind(), io::ErrorKind::InvalidData, "{bad}");
         assert_eq!(fs::read_to_string(&path)?, bad);
     }
@@ -75,7 +94,7 @@ fn set_modes_rejects_invalid_flag_combinations() {
         (None, Some(false), true),
         (Some(true), Some(true), true),
     ] {
-        let err = set_modes(&tmp.0, u, p, clear, 10).unwrap_err();
+        let err = set_modes_and_sync(&ModePaths::isolated(&tmp.0), u, p, clear, 10).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
     assert!(!tmp.0.join("modes.json").exists());
@@ -134,6 +153,7 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
         claude_ultracode: true,
         gpt_astra_persistent: false,
         updated_at: 1,
+        ..Default::default()
     };
 
     let mut argv = vec![
@@ -184,7 +204,15 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
         serde_json::from_str::<Value>(merged).unwrap(),
         json!({"theme":"dark","ultracode":true})
     );
+}
 
+#[test]
+fn claude_non_inline_and_suppressed_settings() {
+    let claude = cli_engine("claude");
+    let enabled = SessionModes {
+        claude_ultracode: true,
+        ..Default::default()
+    };
     for non_inline in [
         vec![
             "-p".into(),
@@ -216,20 +244,30 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
 
     let mut ro = vec!["-p".into()];
     assert!(apply_to_argv(&mut ro, &claude, "readonly", "claude-opus-5-6", &enabled).is_empty());
-    assert_eq!(ro, ["-p"]);
+    assert_eq!(ro, ["-p", "--settings", r#"{"ultracode":false}"#]);
 
     let mut haiku = vec!["-p".into()];
     assert!(apply_to_argv(&mut haiku, &claude, "write", "claude-haiku-5-5", &enabled).is_empty());
-    assert_eq!(haiku, ["-p"]);
+    assert_eq!(haiku, ["-p", "--settings", r#"{"ultracode":false}"#]);
+    for (mode, model) in [("readonly", "opus"), ("write", "haiku")] {
+        let mut args = vec![r#"--settings={"theme":"light","ultracode":true}"#.into()];
+        assert!(apply_to_argv(&mut args, &claude, mode, model, &enabled).is_empty());
+        assert_eq!(args, [r#"--settings={"theme":"light","ultracode":false}"#]);
+        let mut off = Vec::new();
+        assert!(apply_to_argv(&mut off, &claude, mode, model, &SessionModes::default()).is_empty());
+        assert!(off.is_empty());
+    }
 }
 
 #[test]
 fn gpt_astra_persistent_dedups_preserves_other_configs_and_delimiter() {
+    let tmp = TempDir::new();
     let codex = cli_engine("codex");
     let enabled = SessionModes {
         claude_ultracode: false,
         gpt_astra_persistent: true,
         updated_at: 1,
+        ..Default::default()
     };
 
     let mut argv = vec![
@@ -250,12 +288,13 @@ fn gpt_astra_persistent_dedups_preserves_other_configs_and_delimiter() {
         "model_reasoning_effort=keep-positional".into(),
     ];
     assert_eq!(
-        apply_to_argv(
+        apply_to_argv_in(
             &mut argv,
             &codex,
             "write",
             "gpt-6.3-astra-2026-12-01",
-            &enabled
+            &enabled,
+            &tmp.0,
         ),
         ["persistent"]
     );
@@ -276,11 +315,27 @@ fn gpt_astra_persistent_dedups_preserves_other_configs_and_delimiter() {
     );
 
     let mut other_model = vec!["exec".into()];
-    assert!(apply_to_argv(&mut other_model, &codex, "write", "gpt-6.2-sol", &enabled).is_empty());
+    assert!(apply_to_argv_in(
+        &mut other_model,
+        &codex,
+        "write",
+        "gpt-6.2-sol",
+        &enabled,
+        &tmp.0
+    )
+    .is_empty());
     assert_eq!(other_model, ["exec"]);
 
     let mut ro = vec!["exec".into()];
-    assert!(apply_to_argv(&mut ro, &codex, "readonly", "gpt-6.3-astra", &enabled).is_empty());
+    assert!(apply_to_argv_in(
+        &mut ro,
+        &codex,
+        "readonly",
+        "gpt-6.3-astra",
+        &enabled,
+        &tmp.0
+    )
+    .is_empty());
     assert_eq!(ro, ["exec"]);
 }
 

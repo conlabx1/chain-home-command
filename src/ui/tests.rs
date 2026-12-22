@@ -7,6 +7,13 @@ use crate::{
 use serde_json::{json, Value};
 use server::{route, validate_loopback_host, Route};
 
+fn snapshot_options(root: &std::path::Path) -> SnapshotOptions {
+    SnapshotOptions {
+        codex_home: Some(root.join("codex")),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn dashboard_includes_quota_window_switch_controls() {
     let html = render_snapshot_html(&DashboardSnapshot::default()).unwrap();
@@ -49,7 +56,7 @@ fn snapshot_prunes_completed_ids_outside_the_visible_window_and_escapes_data() {
         },
     )
     .unwrap();
-    let snapshot = collect_snapshot(&dir.0, &dir.0, 0, Default::default()).unwrap();
+    let snapshot = collect_snapshot(&dir.0, &dir.0, 0, snapshot_options(&dir.0)).unwrap();
     assert_eq!(snapshot.summary.changed_workers, 1);
     assert!(snapshot.recent.is_empty());
     assert_eq!(snapshot.active_runs.len(), 1);
@@ -262,7 +269,11 @@ fn server_without_orca(tmp: &TempDir) -> server::Server {
         #[command(flatten)]
         ui: UiArgs,
     }
-    server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone())
+    let mut server =
+        server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone());
+    server.mode_paths = modes::ModePaths::isolated(&tmp.0);
+    server.state_dir = tmp.0.clone();
+    server
 }
 
 #[test]
@@ -345,7 +356,7 @@ fn checklist_summary_skips_invalid_state_and_omits_evidence() {
     let root = tmp.0.canonicalize().unwrap();
     let path = root.join("docs/verification/launch-checklist-state.json");
     let snapshot = || {
-        serde_json::to_value(collect_snapshot(&root, &root, 0, Default::default()).unwrap())
+        serde_json::to_value(collect_snapshot(&root, &root, 0, snapshot_options(&root)).unwrap())
             .unwrap()
     };
     assert!(snapshot().get("checklist").is_none());
@@ -538,7 +549,7 @@ fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()>
             - saved[0]["createdAt"].as_i64().expect("start"),
         7200
     );
-    let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, Default::default())?;
+    let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, snapshot_options(&tmp.0))?;
     assert_eq!(serde_json::to_value(snapshot)?["boosts"], saved);
     assert_eq!(
         request(r#"{"action":"clear","target":"openai"}"#, 200)?,
@@ -560,7 +571,7 @@ fn dashboard_includes_session_mode_toggles_and_strict_html_invariants() -> io::R
     );
     assert_eq!(value["persistentModels"], json!([]));
     let dir = TempDir::new();
-    let collected = collect_snapshot(&dir.0, &dir.0, 0, Default::default())?;
+    let collected = collect_snapshot(&dir.0, &dir.0, 0, snapshot_options(&dir.0))?;
     assert!(
         !collected.persistent_models.is_empty(),
         "collected persistent_models should default or detect models"
@@ -619,8 +630,11 @@ fn modes_http_requires_single_action_local_origin_and_bounded_json() {
 fn modes_http_works_without_orca_validates_payload_and_fails_closed_on_corrupt_file(
 ) -> io::Result<()> {
     let tmp = TempDir::new();
-    let mut server = server_without_orca(&tmp);
-    server.state_dir = tmp.0.clone();
+    let server = server_without_orca(&tmp);
+    fs::create_dir(&server.mode_paths.claude_home)?;
+    fs::create_dir(&server.mode_paths.codex_home)?;
+    let claude = server.mode_paths.claude_home.join("settings.json");
+    let codex = server.mode_paths.codex_home.join("config.toml");
     let request = |body: &str, code: u16| -> io::Result<Value> {
         let wire = format!(
             "POST /api/modes HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: modes\r\nContent-Length: {}\r\n\r\n{body}",
@@ -659,14 +673,28 @@ fn modes_http_works_without_orca_validates_payload_and_fails_closed_on_corrupt_f
     assert_eq!(both["claudeUltracode"], true);
     assert_eq!(both["gptAstraPersistent"], true);
 
-    let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, Default::default())?;
+    let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, snapshot_options(&tmp.0))?;
     assert_eq!(serde_json::to_value(snapshot)?["sessionModes"], both);
 
+    let settings = fs::read(&claude)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&settings)?["ultracode"],
+        true
+    );
+    let config = fs::read_to_string(&codex)?;
+    assert_eq!(config, "model_reasoning_effort = \"persistent\"\n");
+    let path = tmp.0.join("modes.json");
+    let before = fs::read(&path)?;
+    fs::write(&codex, "[broken")?;
+    request(r#"{"clearAll":true}"#, 500)?;
+    assert_eq!(fs::read(&path)?, before);
+    assert_eq!(fs::read(&claude)?, settings);
+    assert_eq!(fs::read_to_string(&codex)?, "[broken");
+    fs::write(&codex, config)?;
     let cleared = request(r#"{"clearAll":true}"#, 200)?;
     assert_eq!(cleared["claudeUltracode"], false);
     assert_eq!(cleared["gptAstraPersistent"], false);
 
-    let path = tmp.0.join("modes.json");
     let corrupt = "{corrupt-modes";
     fs::write(&path, corrupt)?;
     request(r#"{"claudeUltracode":true}"#, 500)?;

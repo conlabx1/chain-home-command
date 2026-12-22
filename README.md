@@ -1,4 +1,4 @@
-# Chain Home Command 2.9.0
+# Chain Home Command 2.9.1
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.9.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.9.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.9.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.9.1`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -105,7 +105,7 @@ jobs:
 | `check [PATH] [--json]` | 해당 경로에 가드를 적용하는지 확인하고 판정 이유를 읽습니다. |
 | `engines [--json]` | 엔진별 모델, 등급, 사용량 풀, 잔여율, 대기 여부와 폴백을 확인합니다. |
 | `quota status [--json] [--refresh] [--no-orca]` | 풀별 잔여량, 초기화 시각과 5시간 및 7일간 실행 횟수를 조회합니다. |
-| `modes [--claude-ultracode on\|off] [--gpt-astra-persistent\|--gpt-persistent on\|off] [--clear-all] [--json]` | `write` 워커 실행 시 자동 적용할 세션 모드를 조회하거나 전환합니다. |
+| `modes [--claude-ultracode on\|off] [--gpt-astra-persistent\|--gpt-persistent on\|off] [--clear-all] [--sync] [--json]` | 모드를 조회하거나 전환합니다. 전환하면 전역 CLI 설정과 워커 실행 인자에 반영됩니다. |
 | `scaffold [DIR]` | `docs/verification/`에 검증 템플릿 5종과 안내서를 생성합니다. `--force`는 기존 템플릿 교체, `--dry-run`은 미리보기입니다. [템플릿 안내서](templates/verification-standard/README.md) |
 
 ## 공급자 전환과 익명 리포트
@@ -217,9 +217,9 @@ chain-home quota boost --clear-all
 4. 실시간 대시보드에서 2시간, 4시간, 8시간 중 하나를 선택하고 풀의 집중 투입 또는 엔진 이름을 한 번 누릅니다. 게이지 아래에서 만료 시간을 확인하고 개별 또는 전체 해제할 수 있습니다. 오프라인 스냅샷은 읽기 전용입니다.
 5. 루프백 전용 `POST /api/boost`에는 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문이 필요합니다. 예시는 `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`입니다. 해제에는 `clear` 또는 `clearAll`을 사용합니다. Orca가 꺼져 있어도 동작합니다.
 
-## 세션 자동 적용 모드
+## 전역 CLI 설정과 워커 모드
 
-`chain-home modes`로 `write` 워커 실행 시 자동으로 주입할 세션 모드를 조회하거나 ON/OFF 전환합니다. 설정은 상태 폴더의 `modes.json`에 잠금과 원자적 쓰기로 저장합니다. 파일이 손상되었거나 알 수 없는 필드가 있으면 덮어쓰지 않고 오류로 종료합니다.
+`chain-home modes`로 전역 CLI 설정과 워커 실행 인자에 적용할 모드를 조회하거나 전환합니다. 설정은 `~/.config/chain-home/modes.json`에 영구 저장합니다. 모드 변경 또는 `chain-home modes --sync` 실행 시 기존 `state/modes.json`을 이관하고 `~/.claude/settings.json`과 `~/.codex/config.toml`을 동기화합니다. 기존 파일은 설정 폴더의 `backups`에 백업하며 모드를 끄면 기록한 이전 값을 복원합니다. 파일이 손상되었거나 알 수 없는 필드가 있으면 덮어쓰지 않고 오류로 종료합니다.
 
 ```sh
 chain-home modes
@@ -227,14 +227,16 @@ chain-home modes --claude-ultracode on
 chain-home modes --gpt-persistent on
 chain-home modes --gpt-astra-persistent on
 chain-home modes --json
+chain-home modes --sync
 chain-home modes --clear-all
 ```
 
-1. 두 모드 모두 `write` 모드 워커에만 적용합니다. `readonly` 실행에는 주입하지 않습니다.
-2. Claude UltraCode는 `claude` CLI이면서 모델 이름에 `haiku`가 포함되지 않은 경우에만 적용합니다. 기존 `--settings` 인자가 인라인 JSON 객체이면 `"ultracode":true`를 병합하고, 없으면 `--settings '{"ultracode":true}'`를 삽입합니다. 마지막 `--settings` 값이 파일 경로이거나 유효한 JSON 객체가 아니면 사용자 설정을 덮어쓰지 않고 `[ORCH-MODE-SKIP]`을 출력한 뒤 건너뜁니다.
-3. GPT Persistent(`--gpt-astra-persistent`, 별칭 `--gpt-persistent`)는 `codex` CLI에서 `~/.codex/models_cache.json`(`CHAIN_HOME_CODEX_HOME`)의 `supported_reasoning_levels`에 `"persistent"`가 포함된 GPT 모델(날짜 스냅샷 접미사 포함)을 자동 감지해 적용합니다. 캐시가 없거나 손상되었거나 해당 모델 항목이 없으면 `gpt-6.3-astra` 규칙으로 폴백합니다. 기존 `model_reasoning_effort` 재정의(`-c`, `--config`, `-c=...`, `--config=...`, `-cmodel_reasoning_effort=...`)만 제거하고 다른 설정 인자는 유지한 채 `-c model_reasoning_effort="persistent"`를 주입합니다.
-4. 적용된 모드는 표준 오류의 `[ORCH-MODE]`와 실행 중인 워커 카드의 배지로 표시합니다. `chain-home modes` 텍스트 출력에는 자동 감지된 Persistent 지원 모델 목록도 함께 표시합니다.
-5. 실시간 대시보드의 세션 자동 적용 바에서 Claude UltraCode와 GPT Persistent를 한 번 눌러 전환할 수 있으며, 툴팁에 스냅샷의 `persistentModels` 목록을 표시합니다. 오프라인 스냅샷에서는 비활성화됩니다. 루프백 전용 `POST /api/modes`에는 `X-Chain-Home-Action: modes` 헤더 하나와 JSON 본문(`{"claudeUltracode":true}`, `{"gptAstraPersistent":false}`, `{"clearAll":true}` 등)이 필요합니다. Orca가 꺼져 있어도 동작합니다.
+1. Claude UltraCode를 켜면 `claude` CLI의 `readonly` 워커와 모델 이름에 `haiku`가 포함된 워커에는 `"ultracode":false`를 지정합니다. 나머지 `write` 워커에는 `"ultracode":true`를 지정합니다. `--` 앞의 마지막 `--settings`가 인라인 JSON 객체이면 해당 값을 병합하고, 인자가 없으면 새로 추가합니다.
+2. 사용자 지정 엔진의 마지막 `--settings` 값이 파일 경로이거나 유효한 JSON 객체가 아니면 설정을 그대로 두고 `[ORCH-MODE-SKIP]`을 출력합니다. 이때 UltraCode가 켜져 있어도 `readonly` 또는 `haiku` 워커는 로그에 `mode=ultracode-off`를 표시하고 `"ultracode":false`를 추가하지 않습니다.
+3. GPT Persistent(`--gpt-astra-persistent`, 별칭 `--gpt-persistent`)는 `codex` CLI에서 `~/.codex/models_cache.json`(`CHAIN_HOME_CODEX_HOME`)의 `supported_reasoning_levels`에 `"persistent"`가 포함된 GPT 모델(날짜 스냅샷 접미사 포함)을 자동 감지해 적용합니다. 캐시가 없거나 손상되었거나 해당 모델 항목이 없으면 `gpt-6.3-astra` 규칙으로 폴백합니다. 지원 모델의 `write` 워커에서만 기존 `model_reasoning_effort` 재정의(`-c`, `--config`, `-c=...`, `--config=...`, `-cmodel_reasoning_effort=...`)만 제거하고 다른 설정 인자는 유지한 채 `-c model_reasoning_effort="persistent"`를 주입합니다.
+4. GPT Persistent를 켜면 `readonly` 워커나 미지원 모델은 Chain Home 엔진에 지정된 `-c model_reasoning_effort=...` 값을 유지합니다. 별도 지정 없이 실행하는 Codex는 `~/.codex/config.toml`에 동기화된 전역 값 `model_reasoning_effort = "persistent"`를 상속합니다.
+5. 적용된 모드는 표준 오류의 `[ORCH-MODE]`와 실행 중인 워커 카드의 배지로 표시합니다. `chain-home modes` 텍스트 출력에는 자동 감지된 Persistent 지원 모델 목록도 함께 표시합니다.
+6. 실시간 대시보드의 세션 자동 적용 바에서 Claude UltraCode와 GPT Persistent를 한 번 눌러 전환할 수 있으며, 툴팁에 스냅샷의 `persistentModels` 목록을 표시합니다. 오프라인 스냅샷에서는 비활성화됩니다. 루프백 전용 `POST /api/modes`에는 `X-Chain-Home-Action: modes` 헤더 하나와 JSON 본문(`{"claudeUltracode":true}`, `{"gptAstraPersistent":false}`, `{"clearAll":true}` 등)이 필요합니다. Orca가 꺼져 있어도 동작합니다.
 
 ## 등급과 사용량 풀
 

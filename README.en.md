@@ -1,4 +1,4 @@
-# Chain Home Command 2.9.0
+# Chain Home Command 2.9.1
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.9.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.9.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.9.1 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.9.1`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -105,7 +105,7 @@ jobs:
 | `check [PATH] [--json]` | See whether the guard applies to a path and why. |
 | `engines [--json]` | List engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
 | `quota status [--json] [--refresh] [--no-orca]` | Inspect quota, reset times, and run counts over five hours and seven days. |
-| `modes [--claude-ultracode on\|off] [--gpt-astra-persistent\|--gpt-persistent on\|off] [--clear-all] [--json]` | Inspect or toggle per-session automatic modes for `write` workers. |
+| `modes [--claude-ultracode on\|off] [--gpt-astra-persistent\|--gpt-persistent on\|off] [--clear-all] [--sync] [--json]` | Inspect or toggle modes that sync global CLI settings and set worker arguments. |
 | `scaffold [DIR]` | Create five verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
 
 ## Switching providers and exporting anonymous reports
@@ -217,9 +217,9 @@ chain-home quota boost --clear-all
 4. On the live dashboard, select 2, 4 or 8 hours and click a pool's 집중 투입 button or an available engine name once. Check expiry below the gauge and clear individual boosts or all boosts. Offline snapshots are read only.
 5. Loopback `POST /api/boost` requires a single `X-Chain-Home-Action: boost` header and a JSON body such as `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`. Use `clear` or `clearAll` to remove boosts. Orca is optional.
 
-## Per-session automatic modes
+## Global CLI settings and worker modes
 
-Run `chain-home modes` to view or toggle automatic session modes injected into eligible `write` workers. State is stored atomically under a lock in `modes.json` inside the state directory. Corrupt JSON, unknown fields, or negative timestamps fail closed without overwriting the file.
+Run `chain-home modes` to view or toggle modes that control global CLI settings and worker arguments. Modes persist in `~/.config/chain-home/modes.json`. Toggling a mode or running `chain-home modes --sync` migrates legacy `state/modes.json` and syncs `~/.claude/settings.json` and `~/.codex/config.toml`. Existing files are backed up in the configuration directory under `backups`. Disabling a mode restores its recorded previous value. Corrupt JSON, unknown fields, or negative timestamps fail closed without overwriting the file.
 
 ```sh
 chain-home modes
@@ -227,14 +227,16 @@ chain-home modes --claude-ultracode on
 chain-home modes --gpt-persistent on
 chain-home modes --gpt-astra-persistent on
 chain-home modes --json
+chain-home modes --sync
 chain-home modes --clear-all
 ```
 
-1. Both modes apply only to `write` workers. `readonly` runs are never modified.
-2. Claude UltraCode applies only to the `claude` CLI when the model name does not contain `haiku`. If the last `--settings` argument before `--` is an inline JSON object, `"ultracode":true` is merged into it; otherwise `--settings '{"ultracode":true}'` is inserted. If the last `--settings` value is a file path or non-object value, injection is skipped with `[ORCH-MODE-SKIP]` to avoid shadowing user settings.
-3. GPT Persistent (`--gpt-astra-persistent`, alias `--gpt-persistent`) applies to the `codex` CLI by auto-detecting models whose `supported_reasoning_levels` include `"persistent"` in `~/.codex/models_cache.json` (`CHAIN_HOME_CODEX_HOME`), including dated snapshot variants. When the cache is missing, invalid, or lacks an entry for the model, it falls back to `gpt-6.3-astra`. Prior `model_reasoning_effort` overrides before `--` (`-c`, `--config`, `-c=...`, `--config=...`, and `-cmodel_reasoning_effort=...`) are deduplicated while keeping unrelated flags intact, and `-c model_reasoning_effort="persistent"` is injected.
-4. Applied modes are logged to stderr as `[ORCH-MODE]` and shown as badges on active worker cards. `chain-home modes` text output also lists the detected persistent-capable models.
-5. On the live dashboard, click Claude UltraCode or GPT Persistent in the session mode bar to toggle ON or OFF; the GPT Persistent tooltip reflects `persistentModels` from the snapshot. Offline snapshots disable both buttons. Loopback `POST /api/modes` requires a single `X-Chain-Home-Action: modes` header and a JSON body such as `{"claudeUltracode":true}`, `{"gptAstraPersistent":false}`, or `{"clearAll":true}`. Orca is optional.
+1. When Claude UltraCode is on, Chain Home sets `"ultracode":false` for `readonly` Claude workers and models whose names contain `haiku`. It sets `"ultracode":true` for other `write` workers. Chain Home checks the last `--settings` before `--`. It merges the value into an inline JSON object or adds `--settings` if omitted.
+2. If a custom engine's last `--settings` value is a file path or another value that is not a JSON object, Chain Home leaves it intact and logs `[ORCH-MODE-SKIP]`. With UltraCode on, `readonly` and `haiku` workers then log `mode=ultracode-off` without adding an explicit `"ultracode":false` override.
+3. GPT Persistent (`--gpt-astra-persistent`, alias `--gpt-persistent`) applies to the `codex` CLI by auto-detecting models whose `supported_reasoning_levels` include `"persistent"` in `~/.codex/models_cache.json` (`CHAIN_HOME_CODEX_HOME`), including dated snapshot variants. When the cache is missing, invalid, or lacks an entry for the model, it falls back to `gpt-6.3-astra`. For `write` workers on supported models, Chain Home replaces existing `model_reasoning_effort` overrides before `--` (`-c`, `--config`, `-c=...`, `--config=...`, and `-cmodel_reasoning_effort=...`) with a single `-c model_reasoning_effort="persistent"`, preserving unrelated flags.
+4. When GPT Persistent is on, `readonly` workers and models without Persistent support keep any `-c model_reasoning_effort=...` set by the Chain Home engine. Codex runs without an explicit override inherit the global `model_reasoning_effort = "persistent"` synced to `~/.codex/config.toml`.
+5. Applied modes are logged to stderr as `[ORCH-MODE]` and shown as badges on active worker cards. `chain-home modes` text output also lists the detected persistent-capable models.
+6. On the live dashboard, click Claude UltraCode or GPT Persistent in the session mode bar to toggle ON or OFF. The GPT Persistent tooltip reflects `persistentModels` from the snapshot. Offline snapshots disable both buttons. Loopback `POST /api/modes` requires a single `X-Chain-Home-Action: modes` header and a JSON body such as `{"claudeUltracode":true}`, `{"gptAstraPersistent":false}`, or `{"clearAll":true}`. Orca is optional.
 
 ## Tiers and quota pools
 
