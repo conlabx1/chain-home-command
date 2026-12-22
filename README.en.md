@@ -1,25 +1,81 @@
 # Chain Home Command 2.9.3
 
-Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
-
-Direct edits are enabled and the stop gate is off by default. Fresh full installations register only `PreToolUse`. It still blocks writes and worker launches in protected paths and direct worker CLI calls in managed projects.
-
-The protected-path shell guard is a mistake-prevention guardrail, not an OS sandbox or full shell interpreter. Alongside redirections, Git and Python writes, and PowerShell cmdlets, it inspects `rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths (`rm -rf .`, `find . -delete`, `rsync --delete`). Dynamic scripts such as `node -e`, indirect `eval`, or arbitrary subprograms can still bypass static inspection, so pair it with OS sandboxing or filesystem permissions when hard isolation is required.
+Once installed, connected, and started with the local Web UI (`chain-home ui --open --watch`), protection, routing, stall monitoring, and pre-commit checks run mostly in the background. Day-to-day use comes down to a few buttons in the Web UI, so you do not need to memorize CLI flags.
 
 [한국어 문서](README.md)
 
-## Install
+## At a glance: background automation vs Web UI controls
 
-Install Git, then choose how to install the single `chain-home` executable.
+### Runs automatically in the background
+
+- Protected-path and destructive-command guard: the `PreToolUse` hook blocks writes and worker launches in protected paths, direct worker CLI calls inside managed repositories, and common destructive shell commands (`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths).
+- Quota- and pace-aware worker routing: `run --tier` and `allocate` choose engines across the four pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) using remaining quota, burn rate, active workers, and reservations, falling back within the same tier when a pool hits its limit.
+- Downgrade and excessive-deletion detection: checks Claude main-session `stream-json` frames and Codex local rollout logs for silent downgrades and excessive deletions, rerouting safely when the working tree is unchanged.
+- Stall monitoring and staged auto-wake: detects stalled CLI workers and Orca sessions, nudges, interrupts, and escalates in order, and logs results to the local ledger.
+- Zero-token pre-commit audit: when `--pre-commit` is installed, every `git commit` runs `chain-home static-audit --cached .` without calling a model.
+
+### Buttons you click in the Web UI
+
+- Session mode toggles: turn `Claude UltraCode` and `GPT Persistent` ON or OFF in one click. Settings persist in `~/.config/chain-home/modes.json` and sync to global CLI configs (`~/.claude/settings.json`, `~/.codex/config.toml`).
+- Runtime boost: pick 2, 4, or 8 hours and click a pool's boost button or an engine name to temporarily raise routing score and target slots, or clear it. Real quota values in `quota.json` stay untouched.
+- Force wake: click `강제기상` on a stalled session badge to send an immediate wake request (adding an interrupt signal after the first wake).
+- Refresh: trigger one extra manual poll after the current cycle on the dashboard that auto-refreshes every three seconds.
+
+## 3-step quick start
+
+### 1. Install
+
+Install Git, then install the single `chain-home` executable with one of the options below.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.9.3 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.9.3`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 2.9.3 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 2.9.3`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
-| Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
+| Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and put the binary on `PATH`. |
 
-Both installer scripts download the latest release by default and verify its SHA-256.
+### 2. Connect your repository and hosts (once)
+
+```sh
+chain-home init --mode full --host all
+chain-home init --pre-commit
+```
+
+For zero-token audits only, run `chain-home init` to install `lite` mode. Auto detection starts at 30 tracked Git files; in smaller repositories, run `touch .chain-home` at the root.
+
+### 3. Start the local Web UI
+
+```sh
+chain-home ui --open --watch
+```
+
+This starts the loopback dashboard with background stall monitoring and auto-wake enabled. If port 7420 is busy, add `--port 0`.
+
+## CLI commands to run when needed
+
+| Command | When to use it |
+| --- | --- |
+| `chain-home static-audit .` | Run fast regex and string first-pass checks on a diff with no model or API key. |
+| `chain-home checklist --mode release` | Check applicable launch checklist items (out of 50) and static warnings. |
+| `chain-home verify .` | Run discovered TLA+, Kani, and Lean 4 checks using locally installed tools. |
+| `chain-home report` | View an anonymous report of the last 30 days of downgrades, deletion guards, readonly changes, and cached quota. |
+| `chain-home status` | Inspect ledger statistics, no-change rates, blocked actions, and recent events. |
+
+Commands such as `run`, `allocate`, `watch`, `modes`, `quota`, `engines`, `check`, `check-automerge`, `scaffold`, and `hook` are normally called behind the scenes by hooks, agents, and the Web UI, or manually for advanced control.
+
+## Known limits
+
+- The protected-path shell guard is a mistake-prevention guardrail, not an OS sandbox or full shell interpreter. Dynamic scripts such as `node -e`, indirect `eval`, or arbitrary subprograms can still bypass static inspection, so pair it with OS sandboxing or filesystem permissions when hard isolation is required.
+- `static-audit` performs fast regex and string first-pass analysis rather than full AST parsing. Binaries, files larger than 512 KiB, submodules, unmerged entries, and unreadable files are skipped from content scanning and exposed via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`.
+- `verify` uses TLA+ to model protocol state machines and Kani to check small pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS or subprocess runtime behavior such as `/bin/kill` flag parsing.
+- `checklist` token-saving figures are heuristic estimates against a fixed `22,500`-token baseline, not measured runtime savings.
+
+## Detailed reference
+
+<details>
+<summary>Install options, host setup (Claude, Antigravity, Codex), and GitHub Actions</summary>
+
+Both installer scripts download the latest release by default and verify its SHA-256. On macOS and GNU/Linux, set `CHAIN_HOME_INSTALL_DIR` to change the default destination. The Windows installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`.
 
 `SHA256SUMS.txt` checks download integrity. For releases built with the provenance-enabled workflow, you can optionally verify GitHub Actions build provenance with `gh attestation verify` against either a downloaded archive (`.tar.gz` or `.zip`) or the installed binary:
 
@@ -30,20 +86,16 @@ gh attestation verify "$(command -v chain-home)" --repo conlabx1/chain-home-comm
 
 After an upgrade, rerun `chain-home init --mode full` to update the selected hosts’ hook binaries automatically. It leaves identical binaries untouched and requires no `--force` flag.
 
-## 30-second recipes
+You can also connect each host separately from the root of the Git repository:
 
-Start from the root of the Git repository you want to work in.
-
-### A. Check a diff with zero model tokens
+A. Zero-token checks only (`lite` mode installs configuration, host skills, and verification templates):
 
 ```sh
 chain-home init
 chain-home static-audit .
 ```
 
-The default `lite` mode installs configuration, host skills, and verification templates. You can run the check without a model or an API key.
-
-### B. Connect Claude Code hooks
+B. Connect Claude Code hooks (merges `PreToolUse` while preserving existing Claude settings):
 
 ```sh
 chain-home init --mode full --host claude --dry-run
@@ -51,18 +103,16 @@ chain-home init --mode full --host claude
 chain-home check .
 ```
 
-The first command previews the paths and hook commands. The second merges the hooks and preserves your Claude settings. Automatic detection starts at 30 tracked files by default. To opt in a smaller repository, run `touch .chain-home` at its root. `check .` shows whether the guard applies and why.
-
-### C. Connect the Antigravity plugin
+C. Connect the Antigravity plugin (registers `PreToolUse`, allows read-only queries such as `agy usage --json`):
 
 ```sh
 chain-home init --mode full --host antigravity
 chain-home check .
 ```
 
-The plugin registers `PreToolUse` and allows read-only queries such as `agy usage --json`. Older hook registrations can remain after an upgrade.
+Older hook registrations can remain after an upgrade.
 
-### D. Add Codex rules and check staged changes
+D. Add Codex rules and check staged changes (merges rules into `AGENTS.md` and installs `.chain-home.toml`):
 
 ```sh
 chain-home init --mode full --host codex
@@ -70,7 +120,9 @@ chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
 ```
 
-Codex setup merges the rules into `AGENTS.md` and installs `.chain-home.toml`. The optional `--pre-commit` flag also works in `lite` mode. It uses the Git hooks directory and runs `chain-home static-audit --cached .` on staged changes. It preserves a custom hook unless you pass `--force`. To keep your existing hook, add `chain-home static-audit --cached . || exit $?` to it.
+The optional `--pre-commit` flag also works in `lite` mode. It uses the Git hooks directory and runs `chain-home static-audit --cached .` on staged changes. It preserves a custom hook unless you pass `--force`. To keep your existing hook, add `chain-home static-audit --cached . || exit $?` to it.
+
+Direct edits are enabled and the stop gate is off by default. Fresh full installations register only `PreToolUse`. Alongside redirections, Git and Python writes, and PowerShell cmdlets, the protected-path shell guard inspects `rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths (`rm -rf .`, `find . -delete`, `rsync --delete`).
 
 This GitHub Actions example checks PRs against `main`. It checks out the PR head with full history so Git can find the common ancestor.
 
@@ -93,9 +145,9 @@ jobs:
       - run: chain-home static-audit --base origin/main
 ```
 
-## Everyday commands
+Everyday and helper command summary:
 
-| Command | When to use it |
+| Command | Purpose |
 | --- | --- |
 | `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. `--no-scaffold` skips the `docs/verification/` templates, and `--opt-in` creates a new `config.toml` with auto detection disabled. |
 | `static-audit [PATH]` | Run fast regex and string first-pass checks on a diff before committing. `--json` reports findings along with `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`. |
@@ -110,143 +162,10 @@ jobs:
 | `modes [--claude-ultracode on\|off] [--gpt-astra-persistent\|--gpt-persistent on\|off] [--clear-all] [--sync] [--json]` | Inspect or toggle modes that sync global CLI settings and set worker arguments. |
 | `scaffold [DIR]` | Create five verification templates and a guide in `docs/verification/`. Use `--force` to replace existing templates or `--dry-run` to preview changes. [Template guide](templates/verification-standard/README.md) |
 
-## Switching providers and exporting anonymous reports
+</details>
 
-```sh
-chain-home init --provider-neutral --dry-run
-chain-home init --provider-neutral
-chain-home report --format markdown
-chain-home report --since-days 7 --pool anthropic --engine claude --format json --output report.json
-```
-
-In `lite` mode, every host gets the shared rules in `AGENTS.md` without Claude hooks. Review `config.multi-provider.toml` in the user configuration directory and `.chain-home.example.toml` in the repository. Check model names and environment variables, then merge selected entries into `config.toml` and `.chain-home.toml` respectively. The same `--tier` can route between OpenAI, Gemini and Anthropic CLIs and a local OpenAI-compatible HTTP engine using `LOCAL_LLM_API_KEY`.
-
-`chain-home report` reads the last 30 days of downgrades, deletion guards and unexpected readonly changes plus cached quota status offline. Choose `markdown` (default), `text` or `json`. Use `--since-days 0` for all history, `--pool` for pools and their engines, and `--engine` for events only. Incident lists show the latest 50 per type. Reports omit paths, code, prompts, branches, notes and run IDs, and mask custom labels. `--output` rejects protected paths.
-
-Review event timestamps and engine counts before external sharing. `chain-home report --coarse-time` uses UTC dates for incidents and quota resets. The report generation timestamp retains its full precision.
-
-The dashboard uses `updatedAt` to show the age of each reading. Automatic probes become `stale` after 30 minutes, or after 5 minutes during retry backoff. Routing treats stale readings as unknown and still respects cooldowns.
-
-## Claude model downgrade detection
-
-For Claude `stream-json`, only main-session `assistant` frames count toward model downgrade checks. Subagent and sidechain frames still contribute rate-limit rejections to cooldowns. When these frames appear, the runner skips the `result.modelUsage` fallback.
-
-## Codex model downgrade detection
-
-For Codex and CLI wrappers in `openai` or `openai-*` pools, the runner locates the local rollout using the banner session ID or the JSON `thread.started` event. It checks every distinct `token_usage_record.payload.model` and falls back to `turn_context.payload.model` only when no usable usage model exists. An OpenAI snapshot with just a `-YYYY-MM-DD` suffix matches the requested model.
-
-A mismatch triggers `[ORCH-MODEL-DOWNGRADE]`. An explicit `--engine` run only warns. A `--tier` run can retry on another provider in the same tier when read-only or when the Git tree is unchanged after a write attempt. Retries skip excluded pools and the entire OpenAI family. Look for `[ORCH-DOWNGRADE-REROUTE]` to confirm a retry. The original incident remains in `status --json` and `report`.
-
-Missing session data does not trigger a warning. If the server silently routes to another model and echoes only the requested name in metadata, the client cannot detect the switch.
-
-## Formal verification
-
-Run `chain-home verify .` in a trusted repository to discover TLA+ configurations, Rust Kani harnesses and Lean 4 projects. Kani and Lake can execute project code. Select `--tool tla`, `--tool kani` or `--tool lean` to narrow the scope. Use `--json` for structured results. Missing tools count as SKIP and cause failure with `--strict`. A repository without specifications reports zero checks.
-
-TLA+ models protocol state machines and Kani verifies small pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS or subprocess runtime behavior such as `/bin/kill` flag parsing.
-
-TLC uses Java and the jar specified by `TLA2TOOLS_JAR`. The [RunnerGuard statechart](docs/verification/statecharts/RunnerGuard.md) describes the regular model and a deliberate fault. The faulty configuration passes only when TLC detects an invariant violation.
-
-## Launch checklist
-
-`chain-home checklist` filters 50 items by project capabilities and uses 28 local checks and saved verifications to narrow review. The default command is read-only and calls no model. Token-saving figures are heuristic estimates against a fixed `22,500`-token baseline, not measured runtime savings.
-
-At zero token cost, #20 flags empty `catch` blocks, `except: pass` and potential crashes. #27 flags files over 1,000 lines and warning suppressions. Both checks exclude test files and stop at the first line starting with `#[cfg(test)]` in Rust. Warnings include totals and up to four example paths.
-
-The [diff auditor](agents/diff-auditor.md) and [verification template](templates/verification-standard/lint-boundary.checklist.md) share nine quality rules covering boundary tests, typed states, resource management and other review decisions. The template includes optional `static-audit` rules to block new unchecked unwraps, forced casts and empty catch blocks.
-
-```sh
-chain-home checklist --mode dev --diff HEAD~1
-chain-home checklist --mode release --format ai-brief
-chain-home checklist --mode release --strict-p0 --format json
-```
-
-1. Select a repository with `--workdir` or `--repo`. Compare the last commit with `HEAD~1`. Use `WORKTREE` to include staged, unstaged and untracked paths in review selection. Static checks in Git repositories read tracked files.
-2. `--format ai-brief` lists only items needing review. Use text or JSON for blockers. Release mode exits with code 2 on P0 static failures. `--strict-p0` also blocks unverified P0 items and missing or expired P0 attestations.
-3. After verification, save the current HEAD with `chain-home checklist --record-pass 20,27 --evidence "tests reviewed"`. Record an owner check with `chain-home checklist --attest 39 --by owner --ttl-days 90`. Related changes invalidate these records.
-4. Override the state location with `--state`. The dashboard displays counts from `docs/verification/launch-checklist-state.json` only. The `launch-checklist` skill bundled with `init` includes more examples.
-
-Unsuccessful Orca and agy usage probes pause automatic retries for 45 seconds. The dashboard reuses Orca worktree results for 15 seconds on success and 45 seconds on failure. Manual refresh and `--refresh` retry immediately. A fallback tier mismatch prints `[ORCH-FALLBACK-SKIP]` with both tiers to stderr.
-
-## Stall monitoring and wakeups
-
-`chain-home watch` checks active CLI workers and Orca sessions. Use `--json` for structured results, `--no-orca` for CLI workers only, and `--workdir` to select a directory. The default is the current directory.
-
-1. Preview actions with `chain-home watch --wake --dry-run`. This queries the Orca worktree list without sending messages or changing `watchdog.json`.
-2. Run `chain-home watch --wake` once or add `--daemon` to repeat until Ctrl+C. The minimum interval for `--interval-sec` is 10 seconds. The minimum stall threshold for `--timeout-sec` is one second.
-3. By default, after 10 minutes of inactivity a working session gets a question (`nudge`). After another five minutes without progress it gets an interrupting handoff (`interrupt`). Five minutes later, `escalate` stops automatic wakeups and notifies the owning bot once, except in its own home. Progress or leaving the working state resets the count. Automatic wakeups skip the caller and sessions with unknown activity times.
-4. Replace the sample address in `chain-home watch --target dispatch:example --force-wake` to send an immediate request. Add `--interrupt` to interrupt the session.
-
-These defaults belong in the user's `config.toml`. Repository `.chain-home.toml` files cannot override watchdog settings.
-
-```toml
-[watchdog]
-enabled = true
-stall_timeout_sec = 600
-check_interval_sec = 60
-wake_cooldown_sec = 300
-max_wakes_per_session = 2
-worker_max_stall_retries = 1
-auto_wake_in_ui = false
-```
-
-`chain-home run` measures silence on both CLI output streams. An engine's `idle_timeout_sec` overrides the global threshold in seconds. Zero disables it for that engine. An omitted value uses a positive `stall_timeout_sec` when `enabled` is true. Read-only runs and writes with an unchanged Git tree prefer another pool in the same tier. Explicit engines and runs without an alternate retry the same engine. A changed write or an exhausted retry budget produces `[ORCH-STALL-HALT]` and exit code 124. Inspect `workerStalls` and `sessionWakes` with `status --json`.
-
-Enable background wakeups with `chain-home ui --watch` or `auto_wake_in_ui = true`. Dashboard badges show idle minutes, wake count and escalation. The live `강제기상` button adds an interrupt after the first wake. `POST /api/wake` requires a loopback Host and `X-Chain-Home-Action: wake`. Any Origin must use HTTP loopback. Send up to 4096 bytes of JSON such as `{"address":"dispatch:example","interrupt":false}`.
-
-## Local dashboard
-
-Run `chain-home ui --open` to start the loopback server and open the dashboard. It refreshes every three seconds. Clicking refresh during a poll queues one manual refresh after the poll finishes. If port 7420 is busy, add `--port 0` to choose a free port. Press Ctrl+C to stop.
-
-Use `chain-home ui --snapshot out.html` to create a new offline file or `chain-home ui --json` to print the data. Use `ui --no-orca` to skip Orca tasks, messages and Claude usage queries. Exports include local paths and run history.
-
-Optionally place `.chain-home-milestones.json` in the repository root, working directory or a registered project. Omit `progress` to calculate it from completed steps.
-
-```json
-{"project":"Demo","milestones":[{"title":"Release","steps":[{"label":"Build","done":true},{"label":"Review","done":false}]}]}
-```
-
-## Runtime boosts
-
-Run `chain-home quota boost` to list active boosts. Specify a pool or engine to add 80 routing points and request a pool capacity of 8 slots for 4 hours by default. Setting or clearing a boost updates only `boosts.json` in the state directory. The real quota percentage and burn rate in `quota.json` stay unchanged.
-
-```sh
-chain-home quota boost
-chain-home quota boost openai --scope pool --until 2h
-chain-home quota boost claude --scope engine --score 50 --max-slots 6 --until 1d
-chain-home quota boost --json
-chain-home quota boost --clear claude --scope engine
-chain-home quota boost --clear-all
-```
-
-1. Supply just `--score` or `--max-slots` to adjust one setting. Use minutes, hours, days, Unix seconds or an RFC3339 timestamp with `--until`. All formats allow durations from 60s to 30 days. Setting the same scope and target replaces the previous boost.
-2. Pool and engine bonuses add up to 200 points. The larger slot request wins, up to 16. Only capacity gained in eligible pools raises the global limit, up to 16 or the existing limit if higher.
-3. Cooldown and the 5% hard floor on fresh readings block boosts. Above 5% through 15%, the slot request is capped at 2. Routing respects `excluded_pools` and tier boundaries. An engine boost expands capacity only when that engine is eligible for the requested tier. When you omit the task count, only a positive score bonus automatically includes an emergency engine. Slot increases alone preserve its priority.
-4. On the live dashboard, select 2, 4 or 8 hours and click a pool's 집중 투입 button or an available engine name once. Check expiry below the gauge and clear individual boosts or all boosts. Offline snapshots are read only.
-5. Loopback `POST /api/boost` requires a single `X-Chain-Home-Action: boost` header and a JSON body such as `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`. Use `clear` or `clearAll` to remove boosts. Orca is optional.
-
-## Global CLI settings and worker modes
-
-Run `chain-home modes` to view or toggle modes that control global CLI settings and worker arguments. Modes persist in `~/.config/chain-home/modes.json`. Toggling a mode or running `chain-home modes --sync` migrates legacy `state/modes.json` and syncs `~/.claude/settings.json` and `~/.codex/config.toml`. Existing files are backed up in the configuration directory under `backups`. Disabling a mode restores its recorded previous value. Corrupt JSON, unknown fields, or negative timestamps fail closed without overwriting the file.
-
-```sh
-chain-home modes
-chain-home modes --claude-ultracode on
-chain-home modes --gpt-persistent on
-chain-home modes --gpt-astra-persistent on
-chain-home modes --json
-chain-home modes --sync
-chain-home modes --clear-all
-```
-
-1. When Claude UltraCode is on, Chain Home sets `"ultracode":false` for `readonly` Claude workers and models whose names contain `haiku`. It sets `"ultracode":true` for other `write` workers. Chain Home checks the last `--settings` before `--`. It merges the value into an inline JSON object or adds `--settings` if omitted.
-2. If a custom engine's last `--settings` value is a file path or another value that is not a JSON object, Chain Home leaves it intact and logs `[ORCH-MODE-SKIP]`. With UltraCode on, `readonly` and `haiku` workers then log `mode=ultracode-off` without adding an explicit `"ultracode":false` override.
-3. GPT Persistent (`--gpt-astra-persistent`, alias `--gpt-persistent`) applies to the `codex` CLI by auto-detecting models whose `supported_reasoning_levels` include `"persistent"` in `~/.codex/models_cache.json` (`CHAIN_HOME_CODEX_HOME`), including dated snapshot variants. When the cache is missing, invalid, or lacks an entry for the model, it falls back to `gpt-6.3-astra`. For `write` workers on supported models, Chain Home replaces existing `model_reasoning_effort` overrides before `--` (`-c`, `--config`, `-c=...`, `--config=...`, and `-cmodel_reasoning_effort=...`) with a single `-c model_reasoning_effort="persistent"`, preserving unrelated flags.
-4. When GPT Persistent is on, `readonly` workers and models without Persistent support keep any `-c model_reasoning_effort=...` set by the Chain Home engine. Codex runs without an explicit override inherit the global `model_reasoning_effort = "persistent"` synced to `~/.codex/config.toml`.
-5. Applied modes are logged to stderr as `[ORCH-MODE]` and shown as badges on active worker cards. `chain-home modes` text output also lists the detected persistent-capable models.
-6. On the live dashboard, click Claude UltraCode or GPT Persistent in the session mode bar to toggle ON or OFF. The GPT Persistent tooltip reflects `persistentModels` from the snapshot. Offline snapshots disable both buttons. Loopback `POST /api/modes` requires a single `X-Chain-Home-Action: modes` header and a JSON body such as `{"claudeUltracode":true}`, `{"gptAstraPersistent":false}`, or `{"clearAll":true}`. Orca is optional.
-
-## Tiers and quota pools
+<details>
+<summary>Tiers, quota pools, parallel allocation, burn rate, and manual overrides</summary>
 
 ```sh
 chain-home quota
@@ -262,6 +181,10 @@ When the Orca CLI is available, `orca account list --json` supplies session and 
 Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable.
 
 The Antigravity probe times out after 12 seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
+
+The dashboard uses `updatedAt` to show the age of each reading. Automatic probes become `stale` after 30 minutes, or after 5 minutes during retry backoff. Routing treats stale readings as unknown and still respects cooldowns.
+
+Unsuccessful Orca and agy usage probes pause automatic retries for 45 seconds. The dashboard reuses Orca worktree results for 15 seconds on success and 45 seconds on failure. Manual refresh and `--refresh` retry immediately. A fallback tier mismatch prints `[ORCH-FALLBACK-SKIP]` with both tiers to stderr.
 
 The following example configures engines in `~/.config/chain-home/config.toml`.
 
@@ -284,7 +207,7 @@ provider_pool = "agy-gemini"
 2. The router ranks ready engines by remaining quota, runs in the last five hours, pace and priority. Usage at or above `quota_threshold` (80 by default) moves an engine behind healthy candidates. Lower `priority` values improve its score. Empty pools and pools in cooldown are excluded.
 3. `[ORCH-ROUTE]` on stderr shows the selection and any known pace adjustment. When a worker hits a limit, its pool enters cooldown until reset or for 30 minutes if the reset is unknown. The runner tries an eligible `fallback_engine` in the same tier first, then other candidates in that tier. `[ORCH-FALLBACK]` shows each switch.
 
-### Planning and reserving parallel work
+Planning and reserving parallel work (`allocate`):
 
 `allocate` plans assignments for ready engines without launching workers. It defaults to the `deep` tier and `write` mode. Use `--mode readonly` for reviews or `--apply-patch` to include HTTP engines for writes.
 
@@ -315,7 +238,7 @@ openai = 3
 
 Cooldown blocks allocation. Without a slot boost, fresh quota at or below the reserve threshold (15% by default) gives zero slots. Stale or unknown readings and weekly protection limit the base capacity to one slot.
 
-### Reading the burn rate
+Reading the burn rate:
 
 Burn rate divides the fraction of quota used by the fraction of time elapsed. With 60% of a five-hour quota and 15% of its time left, the rate is 0.47x and slack is +45 percentage points. Slack of at least +12 points counts as surplus. A deficit of 8 points or more counts as fast. The range between them is balanced.
 
@@ -325,7 +248,7 @@ The dashboard bar shows remaining pool quota. Its vertical marker shows the time
 
 `quota status --json` and `ui --json` include `fiveHourResetsAt`, `weeklyResetsAt` and `pace` for each pool. When pace is unavailable, `pace.status` is `unknown` and the adjustment is zero.
 
-### Manual quota overrides
+Manual quota overrides:
 
 ```sh
 chain-home quota set openai 35 --until 2030-01-01T00:00:00Z --note "reserved"
@@ -335,22 +258,159 @@ chain-home quota clear --all
 
 Use a remaining percentage from 0 to 100 and an optional expiry in Unix seconds or RFC3339 format. Clearing stored entries allows local readings to appear again.
 
-## Opt into strict mode
-
-Place these keys before the first table in your user `config.toml` or `local.toml`. Repository `.chain-home.toml` files cannot change hook policy or worker engines.
-
-```toml
-direct_edit_guard = true
-stop_gate_mode = "once"
-stop_gate_max_retry = 1
-```
-
-The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
-
-## Details
+</details>
 
 <details>
-<summary>Audit rules, staged changes, and branch comparisons</summary>
+<summary>Runtime boosts, global session modes, and loopback APIs</summary>
+
+Runtime boosts:
+
+Run `chain-home quota boost` to list active boosts. Specify a pool or engine to add 80 routing points and request a pool capacity of 8 slots for 4 hours by default. Setting or clearing a boost updates only `boosts.json` in the state directory. The real quota percentage and burn rate in `quota.json` stay unchanged.
+
+```sh
+chain-home quota boost
+chain-home quota boost openai --scope pool --until 2h
+chain-home quota boost claude --scope engine --score 50 --max-slots 6 --until 1d
+chain-home quota boost --json
+chain-home quota boost --clear claude --scope engine
+chain-home quota boost --clear-all
+```
+
+1. Supply just `--score` or `--max-slots` to adjust one setting. Use minutes, hours, days, Unix seconds or an RFC3339 timestamp with `--until`. All formats allow durations from 60s to 30 days. Setting the same scope and target replaces the previous boost.
+2. Pool and engine bonuses add up to 200 points. The larger slot request wins, up to 16. Only capacity gained in eligible pools raises the global limit, up to 16 or the existing limit if higher.
+3. Cooldown and the 5% hard floor on fresh readings block boosts. Above 5% through 15%, the slot request is capped at 2. Routing respects `excluded_pools` and tier boundaries. An engine boost expands capacity only when that engine is eligible for the requested tier. When you omit the task count, only a positive score bonus automatically includes an emergency engine. Slot increases alone preserve its priority.
+4. On the live dashboard, select 2, 4 or 8 hours and click a pool's 집중 투입 button or an available engine name once. Check expiry below the gauge and clear individual boosts or all boosts. Offline snapshots are read only.
+5. Loopback `POST /api/boost` requires a single `X-Chain-Home-Action: boost` header and a JSON body such as `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`. Use `clear` or `clearAll` to remove boosts. Orca is optional.
+
+Global CLI settings and worker modes:
+
+Run `chain-home modes` to view or toggle modes that control global CLI settings and worker arguments. Modes persist in `~/.config/chain-home/modes.json`. Toggling a mode or running `chain-home modes --sync` migrates legacy `state/modes.json` and syncs `~/.claude/settings.json` and `~/.codex/config.toml`. Existing files are backed up in the configuration directory under `backups`. Disabling a mode restores its recorded previous value. Corrupt JSON, unknown fields, or negative timestamps fail closed without overwriting the file.
+
+```sh
+chain-home modes
+chain-home modes --claude-ultracode on
+chain-home modes --gpt-persistent on
+chain-home modes --gpt-astra-persistent on
+chain-home modes --json
+chain-home modes --sync
+chain-home modes --clear-all
+```
+
+1. When Claude UltraCode is on, Chain Home sets `"ultracode":false` for `readonly` Claude workers and models whose names contain `haiku`. It sets `"ultracode":true` for other `write` workers. Chain Home checks the last `--settings` before `--`. It merges the value into an inline JSON object or adds `--settings` if omitted.
+2. If a custom engine's last `--settings` value is a file path or another value that is not a JSON object, Chain Home leaves it intact and logs `[ORCH-MODE-SKIP]`. With UltraCode on, `readonly` and `haiku` workers then log `mode=ultracode-off` without adding an explicit `"ultracode":false` override.
+3. GPT Persistent (`--gpt-astra-persistent`, alias `--gpt-persistent`) applies to the `codex` CLI by auto-detecting models whose `supported_reasoning_levels` include `"persistent"` in `~/.codex/models_cache.json` (`CHAIN_HOME_CODEX_HOME`), including dated snapshot variants. When the cache is missing, invalid, or lacks an entry for the model, it falls back to `gpt-6.3-astra`. For `write` workers on supported models, Chain Home replaces existing `model_reasoning_effort` overrides before `--` (`-c`, `--config`, `-c=...`, `--config=...`, and `-cmodel_reasoning_effort=...`) with a single `-c model_reasoning_effort="persistent"`, preserving unrelated flags.
+4. When GPT Persistent is on, `readonly` workers and models without Persistent support keep any `-c model_reasoning_effort=...` set by the Chain Home engine. Codex runs without an explicit override inherit the global `model_reasoning_effort = "persistent"` synced to `~/.codex/config.toml`.
+5. Applied modes are logged to stderr as `[ORCH-MODE]` and shown as badges on active worker cards. `chain-home modes` text output also lists the detected persistent-capable models.
+6. On the live dashboard, click Claude UltraCode or GPT Persistent in the session mode bar to toggle ON or OFF. The GPT Persistent tooltip reflects `persistentModels` from the snapshot. Offline snapshots disable both buttons. Loopback `POST /api/modes` requires a single `X-Chain-Home-Action: modes` header and a JSON body such as `{"claudeUltracode":true}`, `{"gptAstraPersistent":false}`, or `{"clearAll":true}`. Orca is optional.
+
+</details>
+
+<details>
+<summary>Stall monitoring, downgrade detection (Claude, Codex), and dashboard options</summary>
+
+Stall monitoring and wakeups:
+
+`chain-home watch` checks active CLI workers and Orca sessions. Use `--json` for structured results, `--no-orca` for CLI workers only, and `--workdir` to select a directory. The default is the current directory.
+
+1. Preview actions with `chain-home watch --wake --dry-run`. This queries the Orca worktree list without sending messages or changing `watchdog.json`.
+2. Run `chain-home watch --wake` once or add `--daemon` to repeat until Ctrl+C. The minimum interval for `--interval-sec` is 10 seconds. The minimum stall threshold for `--timeout-sec` is one second.
+3. By default, after 10 minutes of inactivity a working session gets a question (`nudge`). After another five minutes without progress it gets an interrupting handoff (`interrupt`). Five minutes later, `escalate` stops automatic wakeups and notifies the owning bot once, except in its own home. Progress or leaving the working state resets the count. Automatic wakeups skip the caller and sessions with unknown activity times.
+4. Replace the sample address in `chain-home watch --target dispatch:example --force-wake` to send an immediate request. Add `--interrupt` to interrupt the session.
+
+These defaults belong in the user's `config.toml`. Repository `.chain-home.toml` files cannot override watchdog settings.
+
+```toml
+[watchdog]
+enabled = true
+stall_timeout_sec = 600
+check_interval_sec = 60
+wake_cooldown_sec = 300
+max_wakes_per_session = 2
+worker_max_stall_retries = 1
+auto_wake_in_ui = false
+```
+
+`chain-home run` measures silence on both CLI output streams. An engine's `idle_timeout_sec` overrides the global threshold in seconds. Zero disables it for that engine. An omitted value uses a positive `stall_timeout_sec` when `enabled` is true. Read-only runs and writes with an unchanged Git tree prefer another pool in the same tier. Explicit engines and runs without an alternate retry the same engine. A changed write or an exhausted retry budget produces `[ORCH-STALL-HALT]` and exit code 124. Inspect `workerStalls` and `sessionWakes` with `status --json`.
+
+Enable background wakeups with `chain-home ui --watch` or `auto_wake_in_ui = true`. Dashboard badges show idle minutes, wake count and escalation. The live `강제기상` button adds an interrupt after the first wake. `POST /api/wake` requires a loopback Host and `X-Chain-Home-Action: wake`. Any Origin must use HTTP loopback. Send up to 4096 bytes of JSON such as `{"address":"dispatch:example","interrupt":false}`.
+
+Claude model downgrade detection:
+
+For Claude `stream-json`, only main-session `assistant` frames count toward model downgrade checks. Subagent and sidechain frames still contribute rate-limit rejections to cooldowns. When these frames appear, the runner skips the `result.modelUsage` fallback.
+
+Codex model downgrade detection:
+
+For Codex and CLI wrappers in `openai` or `openai-*` pools, the runner locates the local rollout using the banner session ID or the JSON `thread.started` event. It checks every distinct `token_usage_record.payload.model` and falls back to `turn_context.payload.model` only when no usable usage model exists. An OpenAI snapshot with just a `-YYYY-MM-DD` suffix matches the requested model.
+
+A mismatch triggers `[ORCH-MODEL-DOWNGRADE]`. An explicit `--engine` run only warns. A `--tier` run can retry on another provider in the same tier when read-only or when the Git tree is unchanged after a write attempt. Retries skip excluded pools and the entire OpenAI family. Look for `[ORCH-DOWNGRADE-REROUTE]` to confirm a retry. The original incident remains in `status --json` and `report`.
+
+Missing session data does not trigger a warning. If the server silently routes to another model and echoes only the requested name in metadata, the client cannot detect the switch.
+
+Local dashboard options:
+
+Run `chain-home ui --open` to start the loopback server and open the dashboard. It refreshes every three seconds. Clicking refresh during a poll queues one manual refresh after the poll finishes. If port 7420 is busy, add `--port 0` to choose a free port. Press Ctrl+C to stop.
+
+Use `chain-home ui --snapshot out.html` to create a new offline file or `chain-home ui --json` to print the data. Use `ui --no-orca` to skip Orca tasks, messages and Claude usage queries. Exports include local paths and run history.
+
+Optionally place `.chain-home-milestones.json` in the repository root, working directory or a registered project. Omit `progress` to calculate it from completed steps.
+
+```json
+{"project":"Demo","milestones":[{"title":"Release","steps":[{"label":"Build","done":true},{"label":"Review","done":false}]}]}
+```
+
+</details>
+
+<details>
+<summary>Launch checklist, formal verification, provider switching, and anonymous reports</summary>
+
+Launch checklist:
+
+`chain-home checklist` filters 50 items by project capabilities and uses 28 local checks and saved verifications to narrow review. The default command is read-only and calls no model. Token-saving figures are heuristic estimates against a fixed `22,500`-token baseline, not measured runtime savings.
+
+At zero token cost, #20 flags empty `catch` blocks, `except: pass` and potential crashes. #27 flags files over 1,000 lines and warning suppressions. Both checks exclude test files and stop at the first line starting with `#[cfg(test)]` in Rust. Warnings include totals and up to four example paths.
+
+The [diff auditor](agents/diff-auditor.md) and [verification template](templates/verification-standard/lint-boundary.checklist.md) share nine quality rules covering boundary tests, typed states, resource management and other review decisions. The template includes optional `static-audit` rules to block new unchecked unwraps, forced casts and empty catch blocks.
+
+```sh
+chain-home checklist --mode dev --diff HEAD~1
+chain-home checklist --mode release --format ai-brief
+chain-home checklist --mode release --strict-p0 --format json
+```
+
+1. Select a repository with `--workdir` or `--repo`. Compare the last commit with `HEAD~1`. Use `WORKTREE` to include staged, unstaged and untracked paths in review selection. Static checks in Git repositories read tracked files.
+2. `--format ai-brief` lists only items needing review. Use text or JSON for blockers. Release mode exits with code 2 on P0 static failures. `--strict-p0` also blocks unverified P0 items and missing or expired P0 attestations.
+3. After verification, save the current HEAD with `chain-home checklist --record-pass 20,27 --evidence "tests reviewed"`. Record an owner check with `chain-home checklist --attest 39 --by owner --ttl-days 90`. Related changes invalidate these records.
+4. Override the state location with `--state`. The dashboard displays counts from `docs/verification/launch-checklist-state.json` only. The `launch-checklist` skill bundled with `init` includes more examples.
+
+Formal verification:
+
+Run `chain-home verify .` in a trusted repository to discover TLA+ configurations, Rust Kani harnesses and Lean 4 projects. Kani and Lake can execute project code. Select `--tool tla`, `--tool kani` or `--tool lean` to narrow the scope. Use `--json` for structured results. Missing tools count as SKIP and cause failure with `--strict`. A repository without specifications reports zero checks.
+
+TLC uses Java and the jar specified by `TLA2TOOLS_JAR`. The [RunnerGuard statechart](docs/verification/statecharts/RunnerGuard.md) describes the regular model and a deliberate fault. The faulty configuration passes only when TLC detects an invariant violation.
+
+`chain-home scaffold` installs `feature-map.template.md` to map features to evidence, `verify-cli.contract.md` for verification command inputs and outputs, `lint-boundary.checklist.md` for lint coverage, `statechart-and-tla.template.md` for state transitions and TLA+ models, and `rust-kani-contracts.template.md` for Rust policy functions.
+
+Switching providers and exporting anonymous reports:
+
+```sh
+chain-home init --provider-neutral --dry-run
+chain-home init --provider-neutral
+chain-home report --format markdown
+chain-home report --since-days 7 --pool anthropic --engine claude --format json --output report.json
+```
+
+In `lite` mode, every host gets the shared rules in `AGENTS.md` without Claude hooks. Review `config.multi-provider.toml` in the user configuration directory and `.chain-home.example.toml` in the repository. Check model names and environment variables, then merge selected entries into `config.toml` and `.chain-home.toml` respectively. The same `--tier` can route between OpenAI, Gemini and Anthropic CLIs and a local OpenAI-compatible HTTP engine using `LOCAL_LLM_API_KEY`.
+
+`chain-home report` reads the last 30 days of downgrades, deletion guards and unexpected readonly changes plus cached quota status offline. Choose `markdown` (default), `text` or `json`. Use `--since-days 0` for all history, `--pool` for pools and their engines, and `--engine` for events only. Incident lists show the latest 50 per type. Reports omit paths, code, prompts, branches, notes and run IDs, and mask custom labels. `--output` rejects protected paths.
+
+Review event timestamps and engine counts before external sharing. `chain-home report --coarse-time` uses UTC dates for incidents and quota resets. The report generation timestamp retains its full precision.
+
+</details>
+
+<details>
+<summary>Audit rules, merge eligibility, strict mode, worker TOML config, and hook commands</summary>
+
+Audit rules, staged changes, and branch comparisons:
 
 `static-audit` performs fast regex and string first-pass analysis rather than full AST parsing. Binaries, files larger than 512 KiB, submodules, unmerged entries, and unreadable files are excluded from content scanning and reported via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`. When files are skipped, text output also appends a coverage summary with per-reason counts and up to 10 skipped paths.
 
@@ -383,10 +443,7 @@ pattern = '\bdbg!\s*\('
 message = "Remove debug output before review"
 ```
 
-</details>
-
-<details>
-<summary>Merge eligibility and exit codes</summary>
+Merge eligibility and exit codes:
 
 By default, `chain-home check-automerge . --base main` requires a passing static audit, at most 5 changed files, and at most 200 added plus deleted lines. A high-risk path or a newly added high-risk symbol requires manual review. Risky paths include guard settings and markers, authentication, payments, package manifests, and GitHub workflows. For renames the check covers both the old and new paths.
 
@@ -396,10 +453,19 @@ The static audit skips the contents of binaries and files larger than 512 KiB. T
 
 Use `[automerge]` to adjust `max_files`, `max_lines`, and the risk patterns. Both checks exit with 0 for a pass, 1 for findings or manual review, and 2 for an execution error.
 
-</details>
+Opt into strict mode:
 
-<details>
-<summary>CLI and HTTP workers, credentials, and configuration order</summary>
+Place these keys before the first table in your user `config.toml` or `local.toml`. Repository `.chain-home.toml` files cannot change hook policy or worker engines.
+
+```toml
+direct_edit_guard = true
+stop_gate_mode = "once"
+stop_gate_max_retry = 1
+```
+
+The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
+
+CLI and HTTP workers, credentials, and configuration order:
 
 ```sh
 chain-home run --engine auto --mode readonly --workdir . --prompt "Review the current diff."
@@ -442,10 +508,7 @@ limit_pattern = "(?i)rate limit|quota"
 
 The runner tries `fallback_engine` when standard output or error matches the configured regex. Use `limit_pattern` after a nonzero exit and `fallback_on_exit0_pattern` after a successful exit. For a custom HTTP engine, set `kind = "http"`, `provider`, `endpoint`, `model`, and either `api_key_env` or `api_key_cmd`.
 
-</details>
-
-<details>
-<summary>Host integration commands and self-test</summary>
+Host integration commands and self-test:
 
 | Invocation | Purpose |
 | --- | --- |
@@ -454,13 +517,6 @@ The runner tries `fallback_engine` when standard output or error matches the con
 | `chain-home leaf-token issue --run-id ID --mode write --workdir .` | Issue a write token scoped to the current directory and its descendants. Revoke it with `leaf-token revoke --run-id ID`. |
 | `chain-home resolve-path PATH` | Resolve home directories, relative paths, and existing symlinks. |
 | `chain-home --self-test` | Exercise default and strict modes, audits, tier selection, hook installation, and the ledger in an isolated repository. |
-
-</details>
-
-<details>
-<summary>The five verification templates</summary>
-
-`chain-home scaffold` installs `feature-map.template.md` to map features to evidence, `verify-cli.contract.md` for verification command inputs and outputs, `lint-boundary.checklist.md` for lint coverage, `statechart-and-tla.template.md` for state transitions and TLA+ models, and `rust-kani-contracts.template.md` for Rust policy functions.
 
 </details>
 
