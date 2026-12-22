@@ -8,6 +8,7 @@ pub mod config;
 pub mod contracts;
 pub mod hooks;
 pub mod ledger;
+pub mod modes;
 pub mod paths;
 pub mod quota;
 pub mod report;

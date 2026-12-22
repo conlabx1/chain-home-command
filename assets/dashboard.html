@@ -83,6 +83,11 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 .strip { margin-top:10px; font-size:13px }
 .strip summary { padding:11px 16px; font-weight:600 }
 .strip summary small { float:right; font-weight:400 }
+.mode-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:10px 16px }
+.mode-title { font-weight:600 }
+.mode-toggle { min-height:28px; padding:3px 10px; font-size:12px; border-radius:16px }
+.mode-toggle.active { color:var(--surface); background:var(--accent); border-color:var(--accent) }
+.mode-toggle.active:enabled:hover { color:var(--surface); filter:brightness(1.1) }
 #engines { display:grid; gap:9px; padding:0 16px 14px }
 .tier { min-width:76px; color:var(--muted) }
 .workspace { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr); gap:18px }
@@ -191,6 +196,13 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
       </div>
     </div>
     <div id="pools"></div>
+    <div class="strip mode-bar" id="sessionModes">
+      <div class="row"><span class="mode-title">세션 자동 적용</span><small>write 워커 실행 시 자동 주입</small></div>
+      <div class="row">
+        <button type="button" class="mode-toggle" id="toggleUltracode" aria-pressed="false" disabled title="write 세션 claude CLI(haiku 제외)에 --settings '{&quot;ultracode&quot;:true}' 자동 적용">Claude UltraCode · OFF</button>
+        <button type="button" class="mode-toggle" id="togglePersistent" aria-pressed="false" disabled title="write 세션 자동 감지 모델(gpt-6.3-astra)에 -c model_reasoning_effort=&quot;persistent&quot; 자동 적용">GPT Persistent · OFF</button>
+      </div>
+    </div>
     <details class="strip" id="engineStrip" open><summary>엔진·티어 현황 <small id="ready"></small></summary><div id="engines"></div></details>
   </section>
   <div class="workspace">
@@ -258,8 +270,56 @@ for (const b of durationButtons) {
   });
 }
 const boosting = new Set();
+const togglingModes = new Set();
 let pendingBoostRefresh = false;
-const liveBoosts = () => !embedded && data.mode === 'live';
+const liveBoosts = () => !embedded && data && data.mode === 'live';
+const toggleUltracode = byId('toggleUltracode');
+const togglePersistent = byId('togglePersistent');
+function renderSessionModes() {
+  const modes = (data && data.sessionModes) || {claudeUltracode:false, gptAstraPersistent:false};
+  const models = (data && Array.isArray(data.persistentModels) && data.persistentModels.length)
+    ? data.persistentModels : ['gpt-6.3-astra'];
+  if (togglePersistent) {
+    togglePersistent.title = 'write 세션 자동 감지 모델(' + models.join(', ') + ')에 -c model_reasoning_effort="persistent" 자동 적용';
+  }
+  const specs = [
+    [toggleUltracode, 'claudeUltracode', 'Claude UltraCode', Boolean(modes.claudeUltracode)],
+    [togglePersistent, 'gptAstraPersistent', 'GPT Persistent', Boolean(modes.gptAstraPersistent)]
+  ];
+  for (const [btn, key, label, on] of specs) {
+    if (!btn) continue;
+    btn.textContent = label + ' · ' + (on ? 'ON' : 'OFF');
+    btn.className = on ? 'mode-toggle active' : 'mode-toggle';
+    btn.setAttribute('aria-pressed', String(on));
+    btn.disabled = !liveBoosts() || togglingModes.has(key);
+  }
+}
+async function toggleMode(key) {
+  if (!liveBoosts() || togglingModes.has(key)) return;
+  const modes = data.sessionModes || {claudeUltracode:false, gptAstraPersistent:false};
+  const next = !Boolean(modes[key]);
+  togglingModes.add(key);
+  renderSessionModes();
+  try {
+    const response = await fetch('/api/modes', {
+      method:'POST',
+      headers:{'Content-Type':'application/json', 'X-Chain-Home-Action':'modes'},
+      body:JSON.stringify({[key]: next})
+    });
+    if (!response.ok) throw Error(String(response.status));
+    const payload = await response.json();
+    data.sessionModes = payload.sessionModes || {...modes, [key]: next};
+    pendingBoostRefresh = true;
+    await load(false);
+  } catch (err) {
+    byId('notice').textContent = '세션 모드 변경 실패. 서버 연결을 확인하세요. (' + err.message + ')';
+  } finally {
+    togglingModes.delete(key);
+    renderSessionModes();
+  }
+}
+if (toggleUltracode) toggleUltracode.addEventListener('click', () => toggleMode('claudeUltracode'));
+if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMode('gptAstraPersistent'));
 const boostClearAll = byId('boostClearAll');
 boostClearAll.onclick = () => postBoost({action:'clearAll'});
 async function postBoost(request) {
@@ -576,6 +636,7 @@ function runCard(parent, run) {
   add(tags, 'h3', '', run.engine);
   badge(tags, run.tier, 'blue mono');
   badge(tags, run.mode, 'mono');
+  for (const label of run.sessionModes || []) badge(tags, label, 'blue mono');
   const last = Math.max(run.startedAt, run.lastActivityAt || 0);
   const idle = data.generatedAt - last;
   const limit = data.watchdog.stallTimeoutSec;
@@ -791,6 +852,7 @@ function display(snapshot) {
   byId('updated').textContent = '기준 ' + timestamp(data.generatedAt);
   projects();
   quotas();
+  renderSessionModes();
   workspace();
   statusLabel();
 }

@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.8.1
+# Chain Home Command 2.9.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -38,6 +38,12 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 2. `boosts.json`에만 저장하며 `quota.json`의 실제 잔여율과 소진 페이스를 바꾸지 않는다. 대기 중이거나 최신 잔여율이 5% 이하이면 부스트를 적용하지 않는다. `excluded_pools`와 요청 등급을 유지한다. 엔진이 해당 등급의 후보일 때만 엔진 부스트로 슬롯을 늘린다. `[ORCH-ROUTE]`의 `boost=+80`과 `allocate` 결과를 확인한다.
 3. 실시간 대시보드에서 2시간, 4시간, 8시간 중 하나를 고르고 풀의 집중 투입이나 엔진 이름을 한 번 누른다. 게이지 아래에서 만료 시간을 확인한다. 개별 해제와 전체 해제는 화면 또는 `chain-home quota boost --clear openai`, `chain-home quota boost --clear-all`로 처리한다.
 4. 루프백 `POST /api/boost`에 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문을 보낸다. `action`은 `set`, `clear`, `clearAll` 중 하나다. Orca를 꺼도 사용할 수 있다.
+
+## 세션 자동 적용 모드
+
+1. `chain-home modes`로 현재 상태와 자동 감지된 Persistent 지원 모델 목록을 조회하고 `--claude-ultracode on|off`, `--gpt-astra-persistent on|off`(별칭 `--gpt-persistent`), `--clear-all`, `--json`으로 전환한다. 상태는 `modes.json`에 저장하며 손상된 파일은 덮어쓰지 않고 오류를 반환한다.
+2. `write` 모드 워커에만 자동 주입한다. Claude UltraCode는 `haiku`를 제외한 `claude` CLI에 `--settings '{"ultracode":true}'`를 삽입하거나 인라인 JSON 설정에 병합한다. 비인라인 설정 경로가 있으면 `[ORCH-MODE-SKIP]`으로 건너뛴다. GPT Persistent는 `~/.codex/models_cache.json`(`CHAIN_HOME_CODEX_HOME`)에서 `"persistent"`를 지원하는 GPT 모델을 자동 감지하고(캐시가 없거나 항목이 없으면 `gpt-6.3-astra`로 폴백) 기존 `model_reasoning_effort` 재정의만 정리한 뒤 `-c model_reasoning_effort="persistent"`를 주입한다.
+3. 실시간 대시보드에서 Claude UltraCode와 GPT Persistent를 한 번 눌러 전환한다. 루프백 `POST /api/modes`에는 `X-Chain-Home-Action: modes` 헤더 하나와 JSON 본문을 보낸다. Orca를 꺼도 사용할 수 있다. 적용 결과는 `[ORCH-MODE]`와 실행 중인 워커 배지에서 확인한다.
 
 ## 병렬 배정
 

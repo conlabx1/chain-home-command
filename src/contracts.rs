@@ -229,6 +229,28 @@ pub(crate) fn available_worker_slots(
     out
 }
 
+pub(crate) fn should_apply_claude_ultracode(
+    enabled: bool,
+    is_write_mode: bool,
+    is_claude_cli: bool,
+    is_haiku_model: bool,
+) -> bool {
+    let out = enabled && is_write_mode && is_claude_cli && !is_haiku_model;
+    debug_assert!(!out || (enabled && is_write_mode && is_claude_cli && !is_haiku_model));
+    out
+}
+
+pub(crate) fn should_apply_gpt_astra_persistent(
+    enabled: bool,
+    is_write_mode: bool,
+    is_codex_cli: bool,
+    is_gpt_6_3_astra: bool,
+) -> bool {
+    let out = enabled && is_write_mode && is_codex_cli && is_gpt_6_3_astra;
+    debug_assert!(!out || (enabled && is_write_mode && is_codex_cli && is_gpt_6_3_astra));
+    out
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -338,6 +360,22 @@ mod kani_proofs {
         kani::assert(
             eligible == !(files > mf || lines > ml || !passed || risk),
             "merge eligibility",
+        );
+    }
+
+    #[kani::proof]
+    fn session_mode_eligibility_respects_boundaries() {
+        let (enabled, write, claude, haiku) = kani::any();
+        let ultra = should_apply_claude_ultracode(enabled, write, claude, haiku);
+        kani::assert(
+            ultra == (enabled && write && claude && !haiku),
+            "ultracode eligibility",
+        );
+        let (enabled, write, codex, astra) = kani::any();
+        let persistent = should_apply_gpt_astra_persistent(enabled, write, codex, astra);
+        kani::assert(
+            persistent == (enabled && write && codex && astra),
+            "persistent eligibility",
         );
     }
 }
@@ -529,6 +567,21 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn all_session_mode_inputs() {
+        for mask in 0..16 {
+            let [enabled, write, cli, model_flag] = [1, 2, 4, 8].map(|bit| mask & bit != 0);
+            assert_eq!(
+                should_apply_claude_ultracode(enabled, write, cli, model_flag),
+                mask == 7
+            );
+            assert_eq!(
+                should_apply_gpt_astra_persistent(enabled, write, cli, model_flag),
+                mask == 15
+            );
         }
     }
 }

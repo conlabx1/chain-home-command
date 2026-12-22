@@ -71,6 +71,8 @@ pub struct ActiveRunRecord {
     pub started_at: i64,
     #[serde(default)]
     pub last_activity_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_modes: Vec<String>,
 }
 
 pub fn write_active_run(dir: &Path, record: &ActiveRunRecord) -> io::Result<()> {

@@ -263,12 +263,14 @@ pub(super) struct Invocation<'a> {
     pub prompt: &'a str,
     pub prompt_file: Option<&'a Path>,
     pub model: &'a str,
+    pub session_modes: &'a crate::modes::SessionModes,
 }
 
 struct PreparedCli {
     argv: Vec<String>,
     stdin: Option<Vec<u8>>,
     stream_json: bool,
+    applied_modes: Vec<String>,
 }
 
 fn prepare_cli(
@@ -331,8 +333,16 @@ fn prepare_cli(
             argv,
             stdin: Some(input),
             stream_json,
+            applied_modes: Vec::new(),
         });
     }
+    let applied_modes = crate::modes::apply_to_argv(
+        &mut argv,
+        engine,
+        invocation.mode,
+        invocation.model,
+        invocation.session_modes,
+    );
     let templated = args
         .iter()
         .any(|s| s.contains("{prompt}") || s.contains("{prompt_file}"));
@@ -344,6 +354,7 @@ fn prepare_cli(
         argv,
         stdin: stdin.then(|| invocation.prompt.as_bytes().to_vec()),
         stream_json,
+        applied_modes,
     })
 }
 
@@ -532,6 +543,19 @@ fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
     }
 }
 
+fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[String]) {
+    run.set_session_modes(applied.to_vec());
+    if !applied.is_empty() {
+        eprintln!(
+            "[ORCH-MODE] engine={} model={} mode={} applied={}",
+            invocation.engine,
+            invocation.model,
+            invocation.mode,
+            applied.join(",")
+        );
+    }
+}
+
 impl Invocation<'_> {
     pub fn cli(&self, engine: &EngineConfig, run: &Run) -> io::Result<Output> {
         let cmd = executable(&engine.command, self.dir)
@@ -548,6 +572,7 @@ impl Invocation<'_> {
         }
         let id = run.id();
         let mut prepared = prepare_cli(self, engine, &id, prompt_file.as_deref())?;
+        record_session_modes(self, run, &prepared.applied_modes);
         command.args(&prepared.argv);
         let mut secrets: Vec<_> = PROVIDER_KEYS
             .into_iter()

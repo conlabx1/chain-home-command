@@ -831,6 +831,9 @@ mod checklist;
 mod codex_downgrade;
 #[path = "cli/commands.rs"]
 mod commands;
+#[cfg(unix)]
+#[path = "cli/modes.rs"]
+mod modes;
 #[path = "cli/quota.rs"]
 mod quota;
 #[cfg(unix)]

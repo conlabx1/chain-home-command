@@ -84,7 +84,13 @@ fn snapshot_displays_pace_and_clears_advice_when_fast_pools_change() {
         "secondary":{"used_percent":40,"window_minutes":10080,"resets_at":time+483840}
     }});
     fs::write(sessions.join("rollout-pace.jsonl"), limits.to_string()).unwrap();
+    fs::write(
+        f.0.join("codex/models_cache.json"),
+        json!({"models":[{"slug":"gpt-6.4-astra","supported_reasoning_levels":[{"effort":"persistent"}]}]}).to_string(),
+    )
+    .unwrap();
     let data = json_output(f.run(&["ui", "--json"]));
+    assert_eq!(data["persistentModels"], json!(["gpt-6.4-astra"]));
     let pool = data["pools"]
         .as_array()
         .unwrap()
@@ -124,8 +130,15 @@ assert.equal(ids.get('pause').disabled, true);
 const headings = ids.get('pools').children.map(card => card.children[0].children[0].textContent);
 assert(headings.includes('Fable/Mythos') && !headings.includes('anthropic-mythos'));
 const runs = element();
-runCard(runs, {model:'test', providerPool:'anthropic-mythos'});
+runCard(runs, {model:'test', providerPool:'anthropic-mythos', sessionModes:['ultracode','persistent']});
 assert(runs.children[0].children[1].children.some(e => e.textContent === 'test · Fable/Mythos'));
+const runTags = runs.children[0].children[0].children[0].children;
+assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 'ultracode'));
+assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 'persistent'));
+assert.equal(ids.get('toggleUltracode').disabled, true);
+assert.equal(ids.get('togglePersistent').disabled, true);
+assert.equal(ids.get('togglePersistent').textContent, 'GPT Persistent · OFF');
+assert.equal(ids.get('togglePersistent').title, 'write 세션 자동 감지 모델(gpt-6.4-astra)에 -c model_reasoning_effort="persistent" 자동 적용');
 const advice = ids.get('paceAdvice');
 assert.equal(advice.className, 'badge warn');
 assert.equal(advice.textContent, '활성 풀 소진 빠름 · 경량 작업은 lite/fast 권장');
@@ -264,6 +277,35 @@ async function checkLiveRefresh() {
   await post(engineButtons()[0], {...preset,...e,durationSec:7200}, [{...fields,...e}]);
   await post(ids.get('boostClearAll'), {action:'clearAll'}, []);
   assert.equal(ids.get('boostClearAll').hidden, true);
+  assert.equal(ids.get('toggleUltracode').disabled, false);
+  assert.equal(ids.get('togglePersistent').disabled, false);
+  const togglePost = async (id, expected, next) => {
+    const btn = ids.get(id);
+    const done = btn.onclick();
+    btn.onclick();
+    assert.equal(requests.length, 1);
+    const {url,opts,resolve} = requests.shift();
+    assert.equal(url, '/api/modes');
+    assert.equal(opts.method, 'POST');
+    assert.equal(opts.headers['X-Chain-Home-Action'], 'modes');
+    assert.equal(opts.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(opts.body), expected);
+    data.sessionModes = next;
+    resolve({ok:true, json:async () => ({ok:true,sessionModes:next})});
+    await new Promise(resolve => setImmediate(resolve));
+    await finish(regular);
+    await done;
+  };
+  await togglePost('toggleUltracode', {claudeUltracode:true}, {claudeUltracode:true, gptAstraPersistent:false, updatedAt:10});
+  assert.equal(ids.get('toggleUltracode').className, 'mode-toggle active');
+  assert.equal(ids.get('toggleUltracode').textContent, 'Claude UltraCode · ON');
+  await togglePost('togglePersistent', {gptAstraPersistent:true}, {claudeUltracode:true, gptAstraPersistent:true, updatedAt:11});
+  assert.equal(ids.get('togglePersistent').className, 'mode-toggle active');
+  assert.equal(ids.get('togglePersistent').textContent, 'GPT Persistent · ON');
+  assert.equal(ids.get('togglePersistent').title, 'write 세션 자동 감지 모델(gpt-6.4-astra)에 -c model_reasoning_effort="persistent" 자동 적용');
+  await togglePost('toggleUltracode', {claudeUltracode:false}, {claudeUltracode:false, gptAstraPersistent:true, updatedAt:12});
+  assert.equal(ids.get('toggleUltracode').className, 'mode-toggle');
+  assert.equal(ids.get('toggleUltracode').textContent, 'Claude UltraCode · OFF');
 }
 checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 "#;

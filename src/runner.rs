@@ -397,7 +397,15 @@ impl Run {
         state.active_record.engine = engine.into();
         state.active_record.model = model.into();
         state.active_record.provider_pool = pool.into();
+        state.active_record.session_modes.clear();
         state.track_child(child_pid);
+    }
+    pub(super) fn set_session_modes(&self, modes: Vec<String>) {
+        let mut state = self.lock();
+        state.active_record.session_modes = modes;
+        if let Err(e) = write_active_run(&state.dir, &state.active_record) {
+            eprintln!("chain-home: {e}");
+        }
     }
 
     fn start(
@@ -420,6 +428,7 @@ impl Run {
             child_pid: None,
             started_at: worker.timestamp,
             last_activity_at: worker.timestamp,
+            session_modes: Vec::new(),
         };
         let active = Arc::new(Mutex::new(Active {
             dir: state_dir_path(),
@@ -858,6 +867,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         ..Default::default()
     };
     let tier = args.tier.as_deref().unwrap_or(&engine.tier);
+    let session_modes = crate::modes::SessionModes::load(&state_dir_path())?;
     let run = Run::start(worker, tier, engine, model)?;
     println!(
         "[PRE-STATUS] {}\n[ORCH-RUN-ID] {id}",
@@ -871,6 +881,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         mode: &ctx.mode,
         prompt_file: ctx.prompt_file.as_deref(),
         model,
+        session_modes: &session_modes,
     };
     let outcome = attempts(
         &registry,

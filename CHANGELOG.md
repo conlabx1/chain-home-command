@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.9.0] - 2026-12-22
+
+### 변경 사항
+
+1. `chain-home modes`로 세션별 자동 적용 모드(Claude UltraCode, GPT Persistent)를 조회하고 ON/OFF 전환할 수 있습니다. `--gpt-astra-persistent`와 별칭 `--gpt-persistent`를 지원하며 텍스트 출력에 자동 감지된 Persistent 지원 모델 목록을 함께 표시합니다. 상태는 `modes.json`에 잠금과 원자적 쓰기로 저장하며 손상된 파일은 덮어쓰지 않고 오류로 중단합니다.
+2. `write` 워커 실행 시 조건을 만족하면 인자를 자동 주입합니다. Claude UltraCode는 `haiku`를 제외한 `claude` CLI에 `--settings '{"ultracode":true}'`를 추가하거나 기존 인라인 JSON 설정에 병합하며, 비인라인 설정 경로가 있으면 덮어쓰지 않고 `[ORCH-MODE-SKIP]`으로 건너뜁니다. GPT Persistent는 `~/.codex/models_cache.json`(`CHAIN_HOME_CODEX_HOME`)에서 `"persistent"`를 지원하는 GPT 모델을 자동 감지하고(캐시가 없거나 항목이 없으면 `gpt-6.3-astra`로 폴백), 기존 `model_reasoning_effort` 재정의만 정리한 뒤 `-c model_reasoning_effort="persistent"`를 주입합니다. 적용 내역은 `[ORCH-MODE]`와 실행 중인 워커 배지로 표시합니다.
+3. 실시간 대시보드에 Claude UltraCode와 GPT Persistent 1클릭 전환 바와 `POST /api/modes`(`X-Chain-Home-Action: modes`) 엔드포인트를 추가했습니다. 대시보드 스냅샷에 `persistentModels`를 포함해 감지된 모델 목록을 툴팁으로 표시하며 Orca가 꺼져 있어도 동작합니다.
+
+### English
+
+1. Added `chain-home modes` to view and toggle per-session automatic modes (Claude UltraCode and GPT Persistent, via `--gpt-astra-persistent` or its `--gpt-persistent` alias), printing detected persistent-capable models in text output. State persists atomically under a lock in `modes.json` and fails closed without overwriting corrupt files.
+2. Automatic argument injection runs only for `write` workers that match the model and CLI rules. Claude UltraCode injects or merges `--settings '{"ultracode":true}'` for non-haiku `claude` CLI runs and skips non-inline settings paths with `[ORCH-MODE-SKIP]`. GPT Persistent auto-detects GPT models supporting `"persistent"` from `~/.codex/models_cache.json` (`CHAIN_HOME_CODEX_HOME`, falling back to `gpt-6.3-astra`), deduplicates prior `model_reasoning_effort` overrides, and injects `-c model_reasoning_effort="persistent"`. Applied modes appear in `[ORCH-MODE]` logs and active worker badges.
+3. Added one-click Claude UltraCode and GPT Persistent toggles to Chain Home Control along with `persistentModels` in the dashboard snapshot and loopback `POST /api/modes` (`X-Chain-Home-Action: modes`), which works without Orca.
+
 ## [2.8.1] - 2026-12-22
 
 ### 변경 사항

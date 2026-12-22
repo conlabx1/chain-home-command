@@ -52,6 +52,7 @@ fn windows_candidates_preserve_explicit_names_and_filter_path_extensions() {
 }
 
 fn prepare(engine: &str, mode: &str, prompt: &str) -> PreparedCli {
+    let session_modes = crate::modes::SessionModes::default();
     let invocation = Invocation {
         idle_timeout: None,
         engine,
@@ -60,6 +61,7 @@ fn prepare(engine: &str, mode: &str, prompt: &str) -> PreparedCli {
         prompt,
         prompt_file: None,
         model: "",
+        session_modes: &session_modes,
     };
     prepare_cli(&invocation, &cli(engine), "run", None).unwrap()
 }
@@ -133,6 +135,7 @@ fn agy_switches_to_stream_json_only_above_the_threshold() {
 #[test]
 fn agy_alias_accepts_both_print_flags_for_long_prompts() {
     let prompt = "q".repeat(AGY_STREAM_JSON_THRESHOLD + 1);
+    let session_modes = crate::modes::SessionModes::default();
     let invocation = Invocation {
         idle_timeout: None,
         engine: "alias",
@@ -141,6 +144,7 @@ fn agy_alias_accepts_both_print_flags_for_long_prompts() {
         prompt: &prompt,
         prompt_file: None,
         model: "",
+        session_modes: &session_modes,
     };
     for flag in ["--print", "-p"] {
         let cfg = EngineConfig {

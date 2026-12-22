@@ -6,6 +6,7 @@ use chain_home_command::{
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
+    modes,
     paths::{find_git_root, resolve_path},
     quota, report,
     runner::{self, RunArgs},
@@ -69,6 +70,10 @@ enum Commands {
     },
     #[command(about = "풀별 잔여 한도와 대기 시간 조회 및 수동 설정")]
     Quota(QuotaArgs),
+    #[command(
+        about = "세션별 자동 모드(Claude UltraCode, GPT Astra Persistent) 조회 및 ON/OFF 전환"
+    )]
+    Modes(modes::ModesArgs),
     #[command(about = "경로·코드·개인정보 없는 익명 강등·삭제·한도 감사 리포트 출력")]
     Report(report::ReportArgs),
     #[command(about = "저장소의 TLA+·Kani·Lean 4 형식 검증 명세와 신뢰 기반 점검 실행")]
@@ -420,6 +425,7 @@ fn run() -> io::Result<i32> {
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
         Commands::Allocate(args) => allocate::run(args)?,
         Commands::Quota(args) => args.run()?,
+        Commands::Modes(args) => modes::run_modes(args)?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => report::run(args)?,
         Commands::Init {

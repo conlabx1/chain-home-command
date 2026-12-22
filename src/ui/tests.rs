@@ -549,3 +549,127 @@ fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()>
     assert!(!tmp.0.join("quota.json").exists());
     Ok(())
 }
+
+#[test]
+fn dashboard_includes_session_mode_toggles_and_strict_html_invariants() -> io::Result<()> {
+    let snapshot = DashboardSnapshot::default();
+    let value = serde_json::to_value(&snapshot)?;
+    assert_eq!(
+        value["sessionModes"],
+        json!({"claudeUltracode":false,"gptAstraPersistent":false,"updatedAt":0})
+    );
+    assert_eq!(value["persistentModels"], json!([]));
+    let dir = TempDir::new();
+    let collected = collect_snapshot(&dir.0, &dir.0, 0, Default::default())?;
+    assert!(
+        !collected.persistent_models.is_empty(),
+        "collected persistent_models should default or detect models"
+    );
+    let html = render_snapshot_html(&snapshot)?;
+    for id in ["sessionModes", "toggleUltracode", "togglePersistent"] {
+        assert!(html.contains(&format!(r#"id="{id}""#)), "missing {id}");
+    }
+    assert!(html.contains(r#"id="toggleUltracode" aria-pressed="false" disabled "#));
+    assert!(html.contains(r#"id="togglePersistent" aria-pressed="false" disabled "#));
+    assert!(html.contains("GPT Persistent · OFF"));
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains(" onclick="));
+    assert_eq!(html.matches("</script>").count(), 2);
+    Ok(())
+}
+
+#[test]
+fn modes_http_requires_single_action_local_origin_and_bounded_json() {
+    let base = "POST /api/modes HTTP/1.1\r\nHost: localhost";
+    let action = "X-Chain-Home-Action: modes";
+    for headers in [
+        String::new(),
+        "X-Chain-Home-Action: boost".into(),
+        format!("{action}\r\n{action}"),
+        format!("{action}\r\nOrigin: http://localhost.example"),
+        format!("{action}\r\nOrigin: http://localhost\r\nOrigin: http://localhost"),
+    ] {
+        assert_eq!(route(&format!("{base}\r\n{headers}")), Err("403 Forbidden"));
+    }
+    let header = format!("{base}\r\n{action}\r\nOrigin: http://127.0.0.1:7420");
+    assert_eq!(route(&header), Ok((Route::Modes, false)));
+    let body = r#"{"claudeUltracode":true}"#;
+    let len = format!("Content-Length: {}", body.len());
+    for fields in [
+        "",
+        "Content-Length: 0",
+        "Content-Length: 4097",
+        "Content-Length: 4096",
+        &format!("{len}\r\n{len}"),
+        &format!("{len}\r\nTransfer-Encoding: chunked"),
+    ] {
+        assert!(
+            server::read_modes(&format!("{header}\r\n{fields}"), &mut body.as_bytes()).is_err()
+        );
+    }
+    let padded = format!("{body:4096}");
+    assert!(server::read_modes(
+        &format!("{header}\r\nContent-Length: 4096"),
+        &mut padded.as_bytes()
+    )
+    .is_ok());
+}
+
+#[test]
+fn modes_http_works_without_orca_validates_payload_and_fails_closed_on_corrupt_file(
+) -> io::Result<()> {
+    let tmp = TempDir::new();
+    let mut server = server_without_orca(&tmp);
+    server.state_dir = tmp.0.clone();
+    let request = |body: &str, code: u16| -> io::Result<Value> {
+        let wire = format!(
+            "POST /api/modes HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: modes\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
+        server.handle(&mut stream)?;
+        let bytes = stream.into_inner();
+        let response = std::str::from_utf8(&bytes[wire.len()..]).map_err(io::Error::other)?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+        if code != 200 {
+            return Ok(Value::Null);
+        }
+        let value: Value = serde_json::from_str(response.split_once("\r\n\r\n").expect("body").1)?;
+        assert_eq!(value["ok"], true);
+        Ok(value["sessionModes"].clone())
+    };
+    for bad in [
+        "{}",
+        r#"{"clearAll":true,"claudeUltracode":true}"#,
+        r#"{"clearAll":true,"gptAstraPersistent":false}"#,
+        r#"{"claudeUltracode":true,"extra":1}"#,
+        r#"{"claudeUltracode":"on"}"#,
+    ] {
+        request(bad, 400)?;
+    }
+    let saved = request(r#"{"claudeUltracode":true}"#, 200)?;
+    assert_eq!(saved["claudeUltracode"], true);
+    assert_eq!(saved["gptAstraPersistent"], false);
+    assert!(saved["updatedAt"].as_i64().unwrap_or(-1) >= 0);
+
+    let both = request(r#"{"gptAstraPersistent":true}"#, 200)?;
+    assert_eq!(both["claudeUltracode"], true);
+    assert_eq!(both["gptAstraPersistent"], true);
+
+    let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, Default::default())?;
+    assert_eq!(serde_json::to_value(snapshot)?["sessionModes"], both);
+
+    let cleared = request(r#"{"clearAll":true}"#, 200)?;
+    assert_eq!(cleared["claudeUltracode"], false);
+    assert_eq!(cleared["gptAstraPersistent"], false);
+
+    let path = tmp.0.join("modes.json");
+    let corrupt = "{corrupt-modes";
+    fs::write(&path, corrupt)?;
+    request(r#"{"claudeUltracode":true}"#, 500)?;
+    assert_eq!(fs::read_to_string(&path)?, corrupt);
+    Ok(())
+}

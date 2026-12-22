@@ -2,9 +2,10 @@ use super::{orca, UiArgs, DASHBOARD};
 use crate::{
     boost,
     config::{load_global_config, state_dir_path},
-    ledger, watchdog,
+    ledger, modes, watchdog,
 };
 use std::{
+    borrow::Cow,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
@@ -53,6 +54,7 @@ pub(super) enum Route {
     Health,
     Wake,
     Boost,
+    Modes,
 }
 
 fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
@@ -133,6 +135,22 @@ impl BoostRequest {
     }
 }
 
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ModesRequest {
+    claude_ultracode: Option<bool>,
+    gpt_astra_persistent: Option<bool>,
+    #[serde(default)]
+    clear_all: bool,
+}
+
+pub(super) fn read_modes(
+    header: &str,
+    stream: &mut impl Read,
+) -> Result<ModesRequest, &'static str> {
+    read_json_body(header, stream)
+}
+
 pub(super) fn read_boost(
     header: &str,
     stream: &mut impl Read,
@@ -203,6 +221,7 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
         let (action, route) = match target {
             "/api/wake" => ("wake", Route::Wake),
             "/api/boost" => ("boost", Route::Boost),
+            "/api/modes" => ("modes", Route::Modes),
             _ => return Err("405 Method Not Allowed"),
         };
         return if action_allowed(header, action) {
@@ -289,6 +308,11 @@ pub(super) struct Server {
     clients: AtomicUsize,
 }
 
+enum ApiError {
+    Reject(&'static str),
+    Json(&'static str, &'static [u8]),
+}
+
 impl Server {
     pub(super) fn new(args: UiArgs, dir: PathBuf) -> Self {
         Server {
@@ -341,6 +365,58 @@ impl Server {
         Ok(serde_json::to_vec(&data)?)
     }
 
+    fn handle_modes(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
+        let req = read_modes(header, reader).map_err(ApiError::Reject)?;
+        let session_modes = modes::set_modes(
+            &self.state_dir,
+            req.claude_ultracode,
+            req.gpt_astra_persistent,
+            req.clear_all,
+            ledger::now(),
+        )
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidInput {
+                ApiError::Reject("400 Bad Request")
+            } else {
+                eprintln!("chain-home: modes update failed: {e}");
+                ApiError::Reject("500 Internal Server Error")
+            }
+        })?;
+        serde_json::to_vec(&serde_json::json!({"ok":true,"sessionModes":session_modes}))
+            .map_err(|_| ApiError::Reject("500 Internal Server Error"))
+    }
+
+    fn handle_boost(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
+        let req = read_boost(header, reader).map_err(ApiError::Reject)?;
+        let boosts = req.apply(&self.state_dir).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidInput {
+                ApiError::Reject("400 Bad Request")
+            } else {
+                eprintln!("chain-home: boost failed: {e}");
+                ApiError::Reject("500 Internal Server Error")
+            }
+        })?;
+        serde_json::to_vec(&serde_json::json!({"ok":true,"boosts":boosts}))
+            .map_err(|_| ApiError::Reject("500 Internal Server Error"))
+    }
+
+    fn handle_wake(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
+        let req = read_wake(header, reader).map_err(ApiError::Reject)?;
+        if self.args.no_orca || orca::disabled() {
+            return Err(ApiError::Reject("403 Forbidden"));
+        }
+        let result = watchdog::wake_target(&self.dir, &self.state_dir, &req.address, req.interrupt)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidInput {
+                    ApiError::Reject("400 Bad Request")
+                } else {
+                    eprintln!("chain-home: manual wake failed: {e}");
+                    ApiError::Json("502 Bad Gateway", br#"{"ok":false,"error":"wake failed"}"#)
+                }
+            })?;
+        serde_json::to_vec(&result).map_err(|_| ApiError::Reject("500 Internal Server Error"))
+    }
+
     pub(super) fn handle(&self, mut stream: impl Read + Write) -> io::Result<()> {
         let mut reader = io::BufReader::new(&mut stream);
         let header = match read_header(&mut reader) {
@@ -351,68 +427,34 @@ impl Server {
             Ok(request) => request,
             Err(status) => return reject(&mut stream, status),
         };
-        let data;
-        let (mime, body) = match route {
-            Route::Boost => {
-                let req = match read_boost(&header, &mut reader) {
-                    Ok(req) => req,
-                    Err(status) => return reject(&mut stream, status),
-                };
-                match req.apply(&self.state_dir) {
-                    Ok(boosts) => {
-                        data = serde_json::to_vec(&serde_json::json!({"ok":true,"boosts":boosts}))?
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                        return reject(&mut stream, "400 Bad Request")
-                    }
-                    Err(e) => {
-                        eprintln!("chain-home: boost failed: {e}");
-                        return reject(&mut stream, "500 Internal Server Error");
-                    }
-                }
-                (JSON, data.as_slice())
-            }
-            Route::Wake => {
-                let req = match read_wake(&header, &mut reader) {
-                    Ok(req) => req,
-                    Err(status) => return reject(&mut stream, status),
-                };
-                if self.args.no_orca || orca::disabled() {
-                    return reject(&mut stream, "403 Forbidden");
-                }
-                match watchdog::wake_target(&self.dir, &self.state_dir, &req.address, req.interrupt)
-                {
-                    Ok(result) => data = serde_json::to_vec(&result)?,
-                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                        return reject(&mut stream, "400 Bad Request")
-                    }
-                    Err(e) => {
-                        eprintln!("chain-home: manual wake failed: {e}");
-                        return respond(
-                            &mut stream,
-                            "502 Bad Gateway",
-                            JSON,
-                            br#"{"ok":false,"error":"wake failed"}"#,
-                            false,
-                        );
-                    }
-                }
-                (JSON, data.as_slice())
-            }
-            Route::Home => ("text/html; charset=utf-8", DASHBOARD.as_bytes()),
-            Route::Health => (JSON, br#"{"ok":true}"#.as_slice()),
-            Route::Snapshot(refresh) => {
-                data = match self.snapshot(refresh) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        eprintln!("chain-home: {e}");
-                        return reject(&mut stream, "500 Internal Server Error");
-                    }
-                };
-                (JSON, data.as_slice())
-            }
+        let result: Result<(&str, Cow<'static, [u8]>), ApiError> = match route {
+            Route::Modes => self
+                .handle_modes(&header, &mut reader)
+                .map(|b| (JSON, Cow::Owned(b))),
+            Route::Boost => self
+                .handle_boost(&header, &mut reader)
+                .map(|b| (JSON, Cow::Owned(b))),
+            Route::Wake => self
+                .handle_wake(&header, &mut reader)
+                .map(|b| (JSON, Cow::Owned(b))),
+            Route::Home => Ok((
+                "text/html; charset=utf-8",
+                Cow::Borrowed(DASHBOARD.as_bytes()),
+            )),
+            Route::Health => Ok((JSON, Cow::Borrowed(br#"{"ok":true}"#))),
+            Route::Snapshot(refresh) => self
+                .snapshot(refresh)
+                .map(|b| (JSON, Cow::Owned(b)))
+                .map_err(|e| {
+                    eprintln!("chain-home: {e}");
+                    ApiError::Reject("500 Internal Server Error")
+                }),
         };
-        respond(&mut stream, "200 OK", mime, body, head)
+        match result {
+            Ok((mime, body)) => respond(&mut stream, "200 OK", mime, &body, head),
+            Err(ApiError::Reject(status)) => reject(&mut stream, status),
+            Err(ApiError::Json(status, body)) => respond(&mut stream, status, JSON, body, false),
+        }
     }
 }
 

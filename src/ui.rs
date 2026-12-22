@@ -98,6 +98,10 @@ pub(crate) struct DashboardSnapshot {
     summary: DashboardSummary,
     watchdog: WatchdogSummary,
     #[serde(default)]
+    session_modes: crate::modes::SessionModes,
+    #[serde(default)]
+    persistent_models: Vec<String>,
+    #[serde(default)]
     boosts: Vec<crate::boost::RuntimeBoost>,
     pools: Vec<PoolStatus>,
     engines: Vec<EngineRow>,
@@ -129,11 +133,43 @@ pub(crate) struct SnapshotOptions {
     orca: OrcaSnapshot,
 }
 
+fn watchdog_summary(
+    policy: &crate::config::WatchdogConfig,
+    options: &SnapshotOptions,
+    active_runs: &[ActiveRunRecord],
+    generated_at: i64,
+) -> WatchdogSummary {
+    let limit = if policy.enabled {
+        policy.stall_timeout_sec
+    } else {
+        0
+    };
+    WatchdogSummary {
+        enabled: policy.enabled,
+        stall_timeout_sec: limit,
+        auto_wake: options.live
+            && !options.disable_orca
+            && !orca::disabled()
+            && policy.enabled
+            && (options.watch || policy.auto_wake_in_ui),
+        stalled_sessions: options.orca.stalled_count(),
+        stalled_workers: active_runs
+            .iter()
+            .filter(|r| {
+                limit > 0
+                    && crate::watchdog::elapsed(generated_at, r.last_activity_at.max(r.started_at))
+                        >= limit
+            })
+            .count(),
+        max_wakes_per_session: policy.max_wakes_per_session,
+    }
+}
+
 pub(crate) fn collect_snapshot(
     workdir: &Path,
     state_dir: &Path,
     limit: usize,
-    options: SnapshotOptions,
+    mut options: SnapshotOptions,
 ) -> io::Result<DashboardSnapshot> {
     let (cfg, mut pools, engines) = if let Some(refresh) = options.refresh {
         let cfg = load_config(find_git_root(workdir).as_deref())?;
@@ -157,6 +193,9 @@ pub(crate) fn collect_snapshot(
         ..Default::default()
     });
     let generated_at = now();
+    let session_modes = crate::modes::SessionModes::load(state_dir)?;
+    let persistent_models =
+        crate::modes::detected_persistent_models(&crate::modes::codex_home_dir());
     let boosts = crate::boost::BoostStore::load(state_dir, generated_at)?;
     let engine_pools: Vec<(&str, &str)> = engines.iter().map(EngineRow::engine_pool).collect();
     let (mut s, active_runs) = crate::allocate::overlay_live_occupancy_with_orca(
@@ -169,36 +208,20 @@ pub(crate) fn collect_snapshot(
     )?;
     s.recent.truncate(limit);
     let milestones = milestones::discover(workdir, &cfg)?;
-    let mut orca = options.orca;
     let store = crate::watchdog::WatchdogStore::load(state_dir)?;
-    let policy = &cfg.watchdog;
-    let limit = if policy.enabled {
-        policy.stall_timeout_sec
+    let stall_limit = if cfg.watchdog.enabled {
+        cfg.watchdog.stall_timeout_sec
     } else {
         0
     };
-    orca.annotate_watchdog(&store, limit, generated_at);
-    let watchdog = WatchdogSummary {
-        enabled: policy.enabled,
-        stall_timeout_sec: limit,
-        auto_wake: options.live
-            && !options.disable_orca
-            && !orca::disabled()
-            && policy.enabled
-            && (options.watch || policy.auto_wake_in_ui),
-        stalled_sessions: orca.stalled_count(),
-        stalled_workers: active_runs
-            .iter()
-            .filter(|r| {
-                limit > 0
-                    && crate::watchdog::elapsed(generated_at, r.last_activity_at.max(r.started_at))
-                        >= limit
-            })
-            .count(),
-        max_wakes_per_session: policy.max_wakes_per_session,
-    };
+    options
+        .orca
+        .annotate_watchdog(&store, stall_limit, generated_at);
+    let watchdog = watchdog_summary(&cfg.watchdog, &options, &active_runs, generated_at);
     Ok(DashboardSnapshot {
         watchdog,
+        session_modes,
+        persistent_models,
         version: env!("CARGO_PKG_VERSION"),
         generated_at,
         mode: if options.live { "live" } else { "snapshot" },
@@ -226,7 +249,7 @@ pub(crate) fn collect_snapshot(
         active_runs,
         checklist: checklist::read_state_summary(workdir),
         milestones,
-        orca,
+        orca: options.orca,
         recent: s.recent,
     })
 }
