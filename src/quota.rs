@@ -8,6 +8,7 @@ use crate::{
     runner,
     status::print_json,
 };
+pub use probes::record_claude_stream_events;
 use probes::{
     probe_agy_usage, probe_claude_sessions, probe_codex_sessions, probe_orca_claude_usage,
 };
@@ -487,80 +488,6 @@ impl QuotaStore {
 
 fn earliest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.into_iter().chain(b).min()
-}
-
-pub fn record_claude_stream_events(
-    state_dir: &Path,
-    pool: &str,
-    events: &[ClaudeRateLimitEvent],
-) -> io::Result<()> {
-    if events.is_empty() {
-        return Ok(());
-    }
-    let time = now();
-    let mut cache = PoolCache::new("claude-stream", time);
-    let mut rejected = false;
-    let mut rejected_reset = None;
-    for event in events {
-        if event.resets_at.is_some_and(|t| t <= time) {
-            continue;
-        }
-        if let Some(u) = event.utilization {
-            cache.window_with_reset(
-                &event.rate_limit_type,
-                ((1.0 - u) * 100.0).clamp(0.0, 100.0),
-                event.resets_at,
-                None,
-            );
-        }
-        cache.resets_at = earliest(cache.resets_at, event.resets_at);
-        if event.rejected() {
-            rejected = true;
-            rejected_reset = rejected_reset.max(event.resets_at);
-        }
-    }
-    if rejected {
-        cache.remaining_percent = Some(0.0);
-        cache.resets_at = rejected_reset.or(cache.resets_at);
-        cache.cooldown_until = cache.resets_at.or(Some(time + DEFAULT_COOLDOWN_SEC));
-    }
-    if cache.remaining_percent.is_some() || cache.resets_at.is_some() {
-        QuotaStore::update(state_dir, |store| {
-            if let Some(previous) = store
-                .pools
-                .get_mut(pool)
-                .filter(|p| p.source == "claude-stream")
-            {
-                previous.expire(time);
-                for (kind, value, reset, duration, missing) in [
-                    (
-                        "five_hour",
-                        previous.five_hour_remaining,
-                        previous.five_hour_resets_at,
-                        previous.five_hour_window_sec,
-                        cache.five_hour_remaining.is_none(),
-                    ),
-                    (
-                        "seven_day",
-                        previous.weekly_remaining,
-                        previous.weekly_resets_at,
-                        previous.weekly_window_sec,
-                        cache.weekly_remaining.is_none(),
-                    ),
-                ] {
-                    if let Some(remaining) = value.filter(|_| missing) {
-                        cache.window_with_reset(kind, remaining, reset, duration);
-                        if !rejected {
-                            cache.resets_at =
-                                earliest(cache.resets_at, reset.or(previous.resets_at));
-                        }
-                    }
-                }
-            }
-            store.pools.insert(pool.into(), cache);
-        })?;
-    }
-    Ok(())
 }
 
 pub fn record_limit_hit(

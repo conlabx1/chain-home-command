@@ -1,6 +1,6 @@
 use super::{
-    earliest, PoolCache, QuotaStore, AGY_CACHE_TTL_SEC, AGY_PROBE_TIMEOUT_SEC, ORCA_CACHE_TTL_SEC,
-    ORCA_PROBE_TIMEOUT_SEC,
+    earliest, ClaudeRateLimitEvent, PoolCache, QuotaStore, AGY_CACHE_TTL_SEC,
+    AGY_PROBE_TIMEOUT_SEC, DEFAULT_COOLDOWN_SEC, ORCA_CACHE_TTL_SEC, ORCA_PROBE_TIMEOUT_SEC,
 };
 use crate::{child_env::clean_with_credentials, runner};
 use serde_json::Value;
@@ -426,6 +426,93 @@ pub(super) fn apply_orca_claude_usage(result: &Value, store: &mut QuotaStore, no
     changed
 }
 
+pub fn record_claude_stream_events(
+    state_dir: &Path,
+    pool: &str,
+    events: &[ClaudeRateLimitEvent],
+) -> io::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let time = crate::ledger::now();
+    let mut cache = PoolCache::new("claude-stream", time);
+    let mut rejected = false;
+    let mut rejected_reset = None;
+    for event in events {
+        if event.resets_at.is_some_and(|t| t <= time) {
+            continue;
+        }
+        if let Some(u) = event.utilization.filter(|v| v.is_finite()) {
+            cache.window_with_reset(
+                &event.rate_limit_type,
+                ((1.0 - u) * 100.0).clamp(0.0, 100.0),
+                event.resets_at,
+                None,
+            );
+        }
+        cache.resets_at = earliest(cache.resets_at, event.resets_at);
+        if event.rejected() {
+            rejected = true;
+            rejected_reset = rejected_reset.max(event.resets_at);
+        }
+    }
+    if rejected {
+        cache.remaining_percent = Some(0.0);
+        cache.resets_at = rejected_reset.or(cache.resets_at);
+        cache.cooldown_until = cache.resets_at.or(Some(time + DEFAULT_COOLDOWN_SEC));
+    }
+    if cache.remaining_percent.is_some() || cache.resets_at.is_some() {
+        QuotaStore::update(state_dir, |store| {
+            if let Some(previous) = store.pools.get_mut(pool) {
+                previous.expire(time);
+                if previous.active_manual(time) {
+                    return;
+                }
+                if !rejected
+                    && cache.remaining_percent.is_none()
+                    && (previous.remaining_percent.is_some() || previous.cooldown_until.is_some())
+                {
+                    if previous.resets_at.is_none() && cache.resets_at.is_some() {
+                        previous.resets_at = cache.resets_at;
+                    }
+                    return;
+                }
+                if matches!(previous.source.as_str(), "claude-stream" | "orca-claude") {
+                    for (kind, value, reset, duration, missing) in [
+                        (
+                            "five_hour",
+                            previous.five_hour_remaining,
+                            previous.five_hour_resets_at,
+                            previous.five_hour_window_sec,
+                            cache.five_hour_remaining.is_none(),
+                        ),
+                        (
+                            "seven_day",
+                            previous.weekly_remaining,
+                            previous.weekly_resets_at,
+                            previous.weekly_window_sec,
+                            cache.weekly_remaining.is_none(),
+                        ),
+                    ] {
+                        if let Some(remaining) = value.filter(|_| missing) {
+                            cache.window_with_reset(kind, remaining, reset, duration);
+                            if !rejected {
+                                cache.resets_at =
+                                    earliest(cache.resets_at, reset.or(previous.resets_at));
+                            }
+                        }
+                    }
+                    if !rejected && cache.remaining_percent == Some(0.0) {
+                        cache.cooldown_until = previous.cooldown_until.or(cache.resets_at);
+                    }
+                }
+            }
+            store.pools.insert(pool.into(), cache);
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn probe_orca_claude_usage(
     dir: &Path,
     store: &mut QuotaStore,
@@ -436,24 +523,47 @@ pub(super) fn probe_orca_claude_usage(
     if !enabled || env::var("CHAIN_HOME_DISABLE_ORCA_PROBE").ok().as_deref() == Some("1") {
         return false;
     }
+    probe_orca_claude_usage_with(store, now_ts, force_refresh, || {
+        let timeout = Duration::from_secs(ORCA_PROBE_TIMEOUT_SEC);
+        crate::ui::orca::query_cli(dir, &["account", "list"], timeout)
+    })
+}
+
+pub(super) fn probe_orca_claude_usage_with(
+    store: &mut QuotaStore,
+    now_ts: i64,
+    force_refresh: bool,
+    query: impl FnOnce() -> Option<Value>,
+) -> bool {
     let fresh = |cache: &PoolCache| {
         cache.source == "orca-claude"
             && now_ts.saturating_sub(cache.updated_at) < ORCA_CACHE_TTL_SEC
             && cache.resets_at.is_none_or(|t| t > now_ts)
             && cache.cooldown_until.is_none_or(|t| t > now_ts)
     };
-    if !force_refresh
-        && store.pools.get("anthropic").is_some_and(fresh)
-        && store
-            .pools
-            .get("anthropic-mythos")
-            .is_none_or(|s| s.source != "orca-claude" || fresh(s))
-    {
+    let anth_updated = store
+        .pools
+        .get("anthropic")
+        .filter(|a| a.source == "orca-claude")
+        .map_or(0, |a| a.updated_at);
+    let mythos_ready = store.pools.get("anthropic-mythos").is_none_or(|s| {
+        if s.source == "orca-claude" {
+            fresh(s)
+        } else {
+            let mut active = s.clone();
+            active.expire(now_ts);
+            let anth_fresh_for_partial = now_ts.saturating_sub(anth_updated) < ORCA_CACHE_TTL_SEC
+                && (s.updated_at > now_ts || anth_updated >= s.updated_at);
+            active.active_manual(now_ts)
+                || active.remaining_percent.is_some()
+                || active.cooldown_until.is_some()
+                || anth_fresh_for_partial
+        }
+    });
+    if !force_refresh && store.pools.get("anthropic").is_some_and(fresh) && mythos_ready {
         return false;
     }
     probe_with_backoff(store, "orca-claude", now_ts, force_refresh, |store| {
-        let timeout = Duration::from_secs(ORCA_PROBE_TIMEOUT_SEC);
-        crate::ui::orca::query_cli(dir, &["account", "list"], timeout)
-            .is_some_and(|result| apply_orca_claude_usage(&result, store, now_ts))
+        query().is_some_and(|result| apply_orca_claude_usage(&result, store, now_ts))
     })
 }

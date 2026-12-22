@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.8.1] - 2026-12-22
+
+### 변경 사항
+
+1. 사용률(`utilization`)이 없거나 유한하지 않은 `claude-stream` 부분 이벤트가 기존 `orca-claude` 또는 `claude-stream` 잔여량과 수동 설정을 지우지 않도록 수정했습니다. 기존 초기화 시각이 비어 있을 때만 보충하고, 5시간 창만 들어온 경우 기존 `orca-claude` 주간 창과 기간을 함께 유지합니다.
+2. `anthropic` 캐시가 최신 상태여도 `anthropic-mythos`(Fable/Mythos)에 잔여량이 비어 있는 최신 `claude-stream` 기록이 남아 있으면 `--refresh` 없이 Orca 사용량을 다시 조회해 복구합니다. Orca 응답에 Fable 항목이 없을 때는 `anthropic` 조회 시각이 갱신된 뒤 TTL 동안 반복 조회하지 않습니다.
+
+### English
+
+1. Prevented partial or non-finite `claude-stream` events without utilization from clearing existing `orca-claude`, `claude-stream`, or active manual overrides. Missing `resetsAt` values are still backfilled, and single-window stream updates now preserve the other window and duration from `orca-claude`.
+2. Allowed `orca-claude` probes to recover partial `anthropic-mythos` (Fable/Mythos) entries with null remaining percent even while `anthropic` is still fresh, without looping when Orca responds without Fable fields within the cache TTL.
+
 ## [2.8.0] - 2026-12-22
 
 ### 변경 사항

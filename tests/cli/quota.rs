@@ -854,3 +854,68 @@ fn failed_probes_are_cached_and_refresh_retries_both() {
     assert_eq!(saved["pools"]["agy-gemini"]["source"], "agy-usage");
     assert_eq!(saved["pools"]["anthropic"]["source"], "orca-claude");
 }
+
+#[test]
+fn quota_json_recovers_partial_mythos_stream_on_fresh_anthropic_without_refresh() {
+    let f = Sandbox::new();
+    let time = now();
+    let response = json!({"ok":true,"result":{"rateLimits":{"claude":{
+        "status":"ok","updatedAt":(time - 20) * 1000,
+        "session":{"usedPercent":20,"windowMinutes":300,"resetsAt":time + 9_000},
+        "fableWeekly":{"usedPercent":39,"windowMinutes":10080,"resetsAt":time + 302_400}
+    }}}});
+    fs::write(f.repo().join("response.json"), response.to_string()).unwrap();
+    let binary = mock(
+        &f,
+        "orca-recover",
+        r#"echo call >> orca-calls
+test "$*" = "account list --json"
+cat response.json"#,
+        r#"echo call >> orca-calls
+if not "%~1 %~2 %~3"=="account list --json" exit /b 1
+if not "%~4"=="" exit /b 1
+type response.json"#,
+    );
+    fs::create_dir_all(f.0.join("state")).unwrap();
+    fs::write(
+        f.0.join("state/quota.json"),
+        json!({"pools":{
+            "anthropic":{
+                "source":"orca-claude",
+                "updatedAt":time - 60,
+                "remainingPercent":80.0,
+                "fiveHourRemaining":80.0,
+                "fiveHourResetsAt":time + 9_000,
+                "fiveHourWindowSec":18_000,
+                "resetsAt":time + 9_000
+            },
+            "anthropic-mythos":{
+                "source":"claude-stream",
+                "updatedAt":time - 10,
+                "remainingPercent":null,
+                "resetsAt":time + 302_400
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let run = || {
+        json_output(
+            f.command()
+                .env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
+                .env("ORCA_CLI_COMMAND", &binary)
+                .args(["quota", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let recovered = run();
+    assert_eq!(recovered["anthropic-mythos"]["source"], "orca-claude");
+    assert_eq!(recovered["anthropic-mythos"]["remainingPercent"], 61.0);
+    assert_eq!(recovered["anthropic-mythos"]["weeklyRemaining"], 61.0);
+    let calls = f.repo().join("orca-calls");
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    let cached = run();
+    assert_eq!(cached["anthropic-mythos"]["remainingPercent"], 61.0);
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 1);
+}

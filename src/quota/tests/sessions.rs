@@ -183,3 +183,276 @@ fn claude_rejections_are_scoped_and_only_future_resets_survive() {
     }
     assert!(probe_claude_sessions(&home.0, 900).is_empty());
 }
+
+#[test]
+fn partial_claude_stream_preserves_orca_stream_and_manual_overrides() -> io::Result<()> {
+    let dir = TempDir::new();
+    let time = now();
+    let mut orca = PoolCache::new("orca-claude", time - 90);
+    orca.window_with_reset(
+        "weekly",
+        61.0,
+        Some(time + 302_400),
+        Some(WEEKLY_WINDOW_SEC),
+    );
+    orca.resets_at = Some(time + 302_400);
+    let mut stream = PoolCache::new("claude-stream", time - 60);
+    stream.window_with_reset("5h", 82.0, Some(time + 7_200), Some(FIVE_HOUR_WINDOW_SEC));
+    stream.resets_at = Some(time + 7_200);
+    let mut manual = PoolCache::new("manual", time - 30);
+    manual.remaining_percent = Some(42.0);
+    manual.resets_at = Some(time + 3_600);
+    manual.note = "pinned".into();
+    QuotaStore::update(&dir.0, |store| {
+        store.pools.insert("anthropic-mythos".into(), orca.clone());
+        store.pools.insert("anthropic".into(), stream.clone());
+        store.pools.insert("manual-pool".into(), manual.clone());
+    })?;
+
+    let partial = ClaudeRateLimitEvent {
+        rate_limit_type: "seven_day".into(),
+        status: "allowed".into(),
+        utilization: None,
+        resets_at: Some(time + 200_000),
+    };
+    record_claude_stream_events(&dir.0, "anthropic-mythos", std::slice::from_ref(&partial))?;
+    record_claude_stream_events(&dir.0, "anthropic", std::slice::from_ref(&partial))?;
+    record_claude_stream_events(&dir.0, "manual-pool", std::slice::from_ref(&partial))?;
+
+    let rejected = ClaudeRateLimitEvent {
+        rate_limit_type: "five_hour".into(),
+        status: "rejected".into(),
+        utilization: Some(1.0),
+        resets_at: Some(time + 1_800),
+    };
+    record_claude_stream_events(&dir.0, "manual-pool", &[rejected])?;
+
+    let saved = QuotaStore::load(&dir.0)?;
+    assert_eq!(saved.pools["anthropic-mythos"], orca);
+    assert_eq!(saved.pools["anthropic"], stream);
+    assert_eq!(saved.pools["manual-pool"], manual);
+    Ok(())
+}
+
+#[test]
+fn partial_claude_stream_backfills_missing_reset_and_ignores_non_finite() -> io::Result<()> {
+    let dir = TempDir::new();
+    let time = now();
+    let mut no_reset = PoolCache::new("orca-claude", time - 45);
+    no_reset.window_with_reset("weekly", 61.0, None, Some(WEEKLY_WINDOW_SEC));
+    let mut with_reset = PoolCache::new("orca-claude", time - 45);
+    with_reset.window_with_reset(
+        "weekly",
+        61.0,
+        Some(time + 302_400),
+        Some(WEEKLY_WINDOW_SEC),
+    );
+    with_reset.resets_at = Some(time + 302_400);
+    QuotaStore::update(&dir.0, |store| {
+        store.pools.insert("no-reset".into(), no_reset.clone());
+        store.pools.insert("with-reset".into(), with_reset.clone());
+    })?;
+
+    let backfill = ClaudeRateLimitEvent {
+        rate_limit_type: "seven_day".into(),
+        status: "allowed".into(),
+        utilization: None,
+        resets_at: Some(time + 10_000),
+    };
+    record_claude_stream_events(&dir.0, "no-reset", &[backfill])?;
+    let updated = QuotaStore::load(&dir.0)?.pools["no-reset"].clone();
+    assert_eq!(updated.source, "orca-claude");
+    assert_eq!(updated.remaining_percent, Some(61.0));
+    assert_eq!(updated.weekly_remaining, Some(61.0));
+    assert_eq!(updated.weekly_window_sec, Some(WEEKLY_WINDOW_SEC));
+    assert_eq!(updated.updated_at, no_reset.updated_at);
+    assert_eq!(updated.resets_at, Some(time + 10_000));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let non_finite = ClaudeRateLimitEvent {
+            rate_limit_type: "seven_day".into(),
+            status: "allowed".into(),
+            utilization: Some(bad),
+            resets_at: Some(time + 12_000),
+        };
+        record_claude_stream_events(&dir.0, "with-reset", &[non_finite])?;
+    }
+    assert_eq!(QuotaStore::load(&dir.0)?.pools["with-reset"], with_reset);
+    Ok(())
+}
+
+#[test]
+fn five_hour_claude_stream_preserves_orca_weekly_window_and_duration() -> io::Result<()> {
+    let dir = TempDir::new();
+    let time = now();
+    let weekly_reset = time + 302_400;
+    let five_reset = time + 9_000;
+    let mut orca = PoolCache::new("orca-claude", time - 60);
+    orca.window_with_reset("weekly", 61.0, Some(weekly_reset), Some(WEEKLY_WINDOW_SEC));
+    orca.resets_at = Some(weekly_reset);
+    QuotaStore::update(&dir.0, |store| {
+        store.pools.insert("anthropic-mythos".into(), orca);
+    })?;
+
+    let event = ClaudeRateLimitEvent {
+        rate_limit_type: "five_hour".into(),
+        status: "allowed".into(),
+        utilization: Some(0.25),
+        resets_at: Some(five_reset),
+    };
+    record_claude_stream_events(&dir.0, "anthropic-mythos", &[event])?;
+
+    let saved = QuotaStore::load(&dir.0)?.pools["anthropic-mythos"].clone();
+    assert_eq!(saved.source, "claude-stream");
+    assert_eq!(saved.five_hour_remaining, Some(75.0));
+    assert_eq!(saved.five_hour_resets_at, Some(five_reset));
+    assert_eq!(saved.weekly_remaining, Some(61.0));
+    assert_eq!(saved.weekly_resets_at, Some(weekly_reset));
+    assert_eq!(saved.weekly_window_sec, Some(WEEKLY_WINDOW_SEC));
+    assert_eq!(saved.remaining_percent, Some(61.0));
+    assert_eq!(saved.resets_at, Some(five_reset));
+    Ok(())
+}
+
+#[test]
+fn orca_probe_recovers_partial_mythos_on_fresh_anthropic_without_looping() {
+    let time = 1_700_000_000_i64;
+    let make_store = || {
+        let mut anth = PoolCache::new("orca-claude", time - 60);
+        anth.window_with_reset("5h", 80.0, Some(time + 9_000), Some(FIVE_HOUR_WINDOW_SEC));
+        anth.resets_at = Some(time + 9_000);
+        let mut mythos = PoolCache::new("claude-stream", time - 10);
+        mythos.resets_at = Some(time + 302_400);
+        let mut store = QuotaStore::default();
+        store.pools.insert("anthropic".into(), anth);
+        store.pools.insert("anthropic-mythos".into(), mythos);
+        store
+    };
+
+    let mut store = make_store();
+    let mut calls = 0;
+    let payload = json!({"rateLimits":{"claude":{
+        "status":"ok","updatedAt":(time - 20) * 1000,
+        "session":{"usedPercent":20,"windowMinutes":300,"resetsAt":time + 9_000},
+        "fableWeekly":{"usedPercent":39,"windowMinutes":10080,"resetsAt":time + 302_400}
+    }}});
+    assert!(probes::probe_orca_claude_usage_with(
+        &mut store,
+        time,
+        false,
+        || {
+            calls += 1;
+            Some(payload.clone())
+        }
+    ));
+    assert_eq!(calls, 1);
+    let recovered = &store.pools["anthropic-mythos"];
+    assert_eq!(recovered.source, "orca-claude");
+    assert_eq!(recovered.remaining_percent, Some(61.0));
+    assert_eq!(recovered.weekly_remaining, Some(61.0));
+    assert_eq!(recovered.weekly_window_sec, Some(WEEKLY_WINDOW_SEC));
+    assert!(!probes::probe_orca_claude_usage_with(
+        &mut store,
+        time + 5,
+        false,
+        || {
+            calls += 1;
+            Some(payload.clone())
+        }
+    ));
+    assert_eq!(calls, 1);
+
+    let mut no_fable_store = make_store();
+    let mut no_fable_calls = 0;
+    let no_fable = json!({"rateLimits":{"claude":{
+        "status":"ok","updatedAt":time * 1000,
+        "session":{"usedPercent":20,"windowMinutes":300,"resetsAt":time + 9_000}
+    }}});
+    assert!(probes::probe_orca_claude_usage_with(
+        &mut no_fable_store,
+        time,
+        false,
+        || {
+            no_fable_calls += 1;
+            Some(no_fable.clone())
+        }
+    ));
+    assert_eq!(no_fable_calls, 1);
+    assert_eq!(no_fable_store.pools["anthropic"].updated_at, time);
+    assert_eq!(
+        no_fable_store.pools["anthropic-mythos"].remaining_percent,
+        None
+    );
+    assert!(!probes::probe_orca_claude_usage_with(
+        &mut no_fable_store,
+        time + 5,
+        false,
+        || {
+            no_fable_calls += 1;
+            Some(no_fable.clone())
+        }
+    ));
+    assert_eq!(no_fable_calls, 1);
+
+    let mut skewed_store = make_store();
+    skewed_store
+        .pools
+        .get_mut("anthropic-mythos")
+        .unwrap()
+        .updated_at = time + 500;
+    let mut skewed_calls = 0;
+    assert!(!probes::probe_orca_claude_usage_with(
+        &mut skewed_store,
+        time + 5,
+        false,
+        || {
+            skewed_calls += 1;
+            Some(no_fable.clone())
+        }
+    ));
+    assert_eq!(skewed_calls, 0);
+
+    let mut manual_store = make_store();
+    let mut manual = PoolCache::new("manual", time + 10);
+    manual.resets_at = Some(time + 3_600);
+    manual_store.pools.insert("anthropic-mythos".into(), manual);
+    let mut manual_calls = 0;
+    assert!(!probes::probe_orca_claude_usage_with(
+        &mut manual_store,
+        time + 5,
+        false,
+        || {
+            manual_calls += 1;
+            Some(payload.clone())
+        }
+    ));
+    assert_eq!(manual_calls, 0);
+}
+
+#[test]
+fn allowed_five_hour_stream_preserves_zero_weekly_cooldown() {
+    let dir = TempDir::new();
+    let time = now();
+    let mut weekly_zero = PoolCache::new("orca-claude", time - 10);
+    weekly_zero.window_with_reset("weekly", 0.0, Some(time + 600), Some(WEEKLY_WINDOW_SEC));
+    weekly_zero.resets_at = Some(time + 600);
+    weekly_zero.cool_if_empty();
+    QuotaStore::update(&dir.0, |s| {
+        s.pools.insert("anthropic-mythos".into(), weekly_zero);
+    })
+    .unwrap();
+
+    let five_hour = ClaudeRateLimitEvent {
+        rate_limit_type: "five_hour".into(),
+        status: "allowed".into(),
+        utilization: Some(0.2),
+        resets_at: Some(time + 300),
+    };
+    record_claude_stream_events(&dir.0, "anthropic-mythos", &[five_hour]).unwrap();
+
+    let saved = QuotaStore::load(&dir.0).unwrap().pools["anthropic-mythos"].clone();
+    assert_eq!(saved.remaining_percent, Some(0.0));
+    assert_eq!(saved.weekly_remaining, Some(0.0));
+    assert_eq!(saved.five_hour_remaining, Some(80.0));
+    assert_eq!(saved.cooldown_until, Some(time + 600));
+}
