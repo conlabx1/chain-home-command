@@ -384,13 +384,34 @@ impl AuditArgs {
             let r = evaluate_static_audit(&root, &options, &cfg.static_audit)?;
             if self.json {
                 status::print_json(&r)?;
-            } else if r.passed {
-                println!("[STATIC-DIFF-AUDIT] PASS");
             } else {
-                println!("[STATIC-DIFF-AUDIT] FAIL ({}건)", r.findings.len());
-                for f in r.findings {
-                    let line = f.line.map(|n| format!(":{n}")).unwrap_or_default();
-                    println!("{}{} [{}] {}", f.path, line, f.rule, f.message);
+                if r.passed {
+                    println!("[STATIC-DIFF-AUDIT] PASS");
+                } else {
+                    println!("[STATIC-DIFF-AUDIT] FAIL ({}건)", r.findings.len());
+                    for f in &r.findings {
+                        let line = f.line.map(|n| format!(":{n}")).unwrap_or_default();
+                        println!("{}{} [{}] {}", f.path, line, f.rule, f.message);
+                    }
+                }
+                if !r.coverage_complete {
+                    let breakdown = r
+                        .skip_reasons
+                        .iter()
+                        .map(|(reason, count)| format!("{}={count}", reason.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "검사 범위: 스캔 {}건, 제외 {}건 ({breakdown})",
+                        r.scanned_files,
+                        r.skipped_files.len()
+                    );
+                    for skipped in r.skipped_files.iter().take(10) {
+                        println!("- {} ({})", skipped.path, skipped.reason.as_str());
+                    }
+                    if r.skipped_files.len() > 10 {
+                        println!("... (+{} more)", r.skipped_files.len() - 10);
+                    }
                 }
             }
             Ok(r.passed)

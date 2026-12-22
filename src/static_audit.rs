@@ -2,7 +2,7 @@ use crate::config::StaticAuditConfig;
 use regex::Regex;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -25,10 +25,42 @@ pub struct Finding {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    TooLarge,
+    Binary,
+    Submodule,
+    Unmerged,
+    Unreadable,
+}
+
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::Binary => "binary",
+            Self::Submodule => "submodule",
+            Self::Unmerged => "unmerged",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkippedFile {
+    pub path: String,
+    pub reason: SkipReason,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AuditResult {
     pub passed: bool,
     pub findings: Vec<Finding>,
+    pub scanned_files: usize,
+    pub skipped_files: Vec<SkippedFile>,
+    pub skip_reasons: BTreeMap<SkipReason, usize>,
+    pub coverage_complete: bool,
 }
 
 pub(crate) struct Change {
@@ -36,6 +68,7 @@ pub(crate) struct Change {
     pub old_path: Option<String>,
     pub new_file: bool,
     pub scan: bool,
+    pub skip_reason: Option<SkipReason>,
     pub content: Vec<String>,
     pub added: BTreeSet<usize>,
     pub removed: usize,
@@ -185,36 +218,131 @@ fn added_ranges(patch: &[u8]) -> io::Result<(BTreeSet<usize>, usize)> {
     Ok((added, removed))
 }
 
-fn blob_bytes(root: &Path, oid: &str) -> io::Result<Option<Vec<u8>>> {
+fn classify_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, SkipReason> {
+    if bytes.len() as u64 > FILE_LIMIT {
+        Err(SkipReason::TooLarge)
+    } else if bytes.contains(&0) {
+        Err(SkipReason::Binary)
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn blob_bytes(root: &Path, oid: &str) -> io::Result<Result<Vec<u8>, SkipReason>> {
     let size = checked(root, &["cat-file", "-s", oid].map(OsStr::new))?;
     let size = String::from_utf8_lossy(&size)
         .trim()
         .parse::<u64>()
         .map_err(|_| invalid("invalid blob size"))?;
     if size > FILE_LIMIT {
-        return Ok(None);
+        return Ok(Err(SkipReason::TooLarge));
     }
-    checked(root, &["cat-file", "blob", oid].map(OsStr::new)).map(Some)
+    checked(root, &["cat-file", "blob", oid].map(OsStr::new)).map(classify_bytes)
 }
 
-fn working_bytes(file: &Path, tracked: bool) -> io::Result<Option<Vec<u8>>> {
-    let meta = fs::symlink_metadata(file)?;
-    if meta.is_file() && meta.len() <= FILE_LIMIT {
-        fs::read(file).map(Some)
+fn working_bytes(file: &Path, tracked: bool) -> Result<Vec<u8>, SkipReason> {
+    let Ok(meta) = fs::symlink_metadata(file) else {
+        return Err(SkipReason::Unreadable);
+    };
+    if meta.is_file() {
+        if meta.len() > FILE_LIMIT {
+            return Err(SkipReason::TooLarge);
+        }
+        fs::read(file)
+            .map_err(|_| SkipReason::Unreadable)
+            .and_then(classify_bytes)
     } else if tracked && meta.is_symlink() {
-        Ok(Some(
-            fs::read_link(file)?
-                .as_os_str()
-                .as_encoded_bytes()
-                .to_owned(),
-        ))
+        fs::read_link(file)
+            .map(|p| p.as_os_str().as_encoded_bytes().to_owned())
+            .map_err(|_| SkipReason::Unreadable)
+            .and_then(classify_bytes)
     } else {
-        Ok(None)
+        Err(SkipReason::Unreadable)
     }
 }
 
-fn scannable(bytes: &[u8]) -> bool {
-    bytes.len() as u64 <= FILE_LIMIT && !bytes.contains(&0)
+fn collect_untracked_changes(root: &Path) -> io::Result<Vec<Change>> {
+    let untracked = checked(
+        root,
+        &[
+            "ls-files".as_ref(),
+            "--others".as_ref(),
+            "--exclude-standard".as_ref(),
+            "-z".as_ref(),
+        ],
+    )?;
+    let mut out = Vec::new();
+    for name in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = os_path(name)?;
+        match working_bytes(&root.join(&path), false) {
+            Ok(bytes) => {
+                let lines = content(&bytes);
+                out.push(Change {
+                    path: path.to_string_lossy().into_owned(),
+                    old_path: None,
+                    new_file: true,
+                    scan: true,
+                    skip_reason: None,
+                    added: (1..=lines.len()).collect(),
+                    removed: 0,
+                    content: lines,
+                });
+            }
+            Err(reason) => out.push(Change {
+                path: path.to_string_lossy().into_owned(),
+                old_path: None,
+                new_file: true,
+                scan: false,
+                skip_reason: Some(reason),
+                added: BTreeSet::new(),
+                removed: 0,
+                content: vec![],
+            }),
+        }
+    }
+    Ok(out)
+}
+
+fn populate_tracked_diff(
+    root: &Path,
+    common: &[&OsStr],
+    old: Option<&Path>,
+    path: &Path,
+    data: Vec<u8>,
+    change: &mut Change,
+) -> io::Result<()> {
+    let mut args = common.to_vec();
+    args.extend(
+        [
+            "--numstat",
+            "-z",
+            "--patch",
+            "--unified=0",
+            "--inter-hunk-context=0",
+            "--no-color",
+            "--",
+        ]
+        .map(OsStr::new),
+    );
+    if let Some(p) = old {
+        args.push(p.as_os_str());
+    }
+    args.push(path.as_os_str());
+    let diff = checked(root, &args)?;
+    if diff.starts_with(b"-\t-\t") {
+        change.skip_reason = Some(SkipReason::Binary);
+        return Ok(());
+    }
+    change.scan = true;
+    let patch = diff
+        .windows(2)
+        .position(|p| p == b"\0\0")
+        .map_or(diff.as_slice(), |i| &diff[i + 2..]);
+    (change.added, change.removed) = added_ranges(patch)?;
+    if !change.added.is_empty() {
+        change.content = content(&data);
+    }
+    Ok(())
 }
 
 pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Change>> {
@@ -259,81 +387,37 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
         } else {
             (None, first)
         };
-        let data = if from == ":160000" || to == "160000" || status == "U" {
-            None
+        let data = if status == "U" {
+            Err(SkipReason::Unmerged)
+        } else if from == ":160000" || to == "160000" {
+            Err(SkipReason::Submodule)
         } else if status == "D" {
             blob_bytes(&root, old_id)?
         } else if options.cached {
             blob_bytes(&root, new_id)?
         } else {
-            working_bytes(&root.join(&path), true)?
+            working_bytes(&root.join(&path), true)
         };
         let mut change = Change {
             path: path.to_string_lossy().into_owned(),
             old_path: old.as_ref().map(|p| p.to_string_lossy().into_owned()),
             new_file: status == "A",
             scan: false,
+            skip_reason: None,
             content: vec![],
             added: BTreeSet::new(),
             removed: 0,
         };
-        if let Some(data) = data.filter(|b| scannable(b)) {
-            let mut args = common.clone();
-            args.extend(
-                [
-                    "--numstat",
-                    "-z",
-                    "--patch",
-                    "--unified=0",
-                    "--inter-hunk-context=0",
-                    "--no-color",
-                    "--",
-                ]
-                .map(OsStr::new),
-            );
-            if let Some(ref p) = old {
-                args.push(p.as_os_str());
+        match data {
+            Ok(bytes) => {
+                populate_tracked_diff(&root, &common, old.as_deref(), &path, bytes, &mut change)?
             }
-            args.push(path.as_os_str());
-            let diff = checked(&root, &args)?;
-            if !diff.starts_with(b"-\t-\t") {
-                change.scan = true;
-                let patch = diff
-                    .windows(2)
-                    .position(|p| p == b"\0\0")
-                    .map_or(diff.as_slice(), |i| &diff[i + 2..]);
-                (change.added, change.removed) = added_ranges(patch)?;
-                if !change.added.is_empty() {
-                    change.content = content(&data);
-                }
-            }
+            Err(reason) => change.skip_reason = Some(reason),
         }
         result.push(change);
     }
     if !options.cached {
-        let untracked = checked(
-            &root,
-            &[
-                "ls-files".as_ref(),
-                "--others".as_ref(),
-                "--exclude-standard".as_ref(),
-                "-z".as_ref(),
-            ],
-        )?;
-        for name in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-            let path = os_path(name)?;
-            let data = working_bytes(&root.join(&path), false)?.filter(|b| scannable(b));
-            let lines = data.as_deref().map(content).unwrap_or_default();
-            result.push(Change {
-                path: path.to_string_lossy().into_owned(),
-                old_path: None,
-                new_file: true,
-                scan: data.is_some(),
-                added: (1..=lines.len()).collect(),
-                removed: 0,
-                content: lines,
-            });
-        }
+        result.extend(collect_untracked_changes(&root)?);
     }
     Ok(result)
 }
@@ -585,6 +669,89 @@ impl AuditPatterns {
     }
 }
 
+fn audit_one_change(
+    change: &Change,
+    config: &StaticAuditConfig,
+    patterns: &AuditPatterns,
+    custom: &[(&crate::config::CustomAuditRule, Regex, Option<Regex>)],
+    findings: &mut Vec<Finding>,
+) {
+    let lower = change.path.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let md = lower.ends_with(".md");
+    let markdown = md || lower.ends_with(".markdown") || lower.ends_with(".mdx");
+    let prose = markdown || matches!(ext, "txt" | "rst" | "adoc");
+    let test = test_file(&change.path);
+    let mut add = |rule: &str, line: Option<usize>, message: &str| {
+        findings.push(Finding {
+            rule: rule.into(),
+            path: change.path.clone(),
+            line,
+            message: message.into(),
+        })
+    };
+    let normalized = change.path.replace('\\', "/");
+    if config.new_md
+        && change.new_file
+        && md
+        && !config
+            .allowed_new_md_prefixes
+            .iter()
+            .any(|prefix| matches_allowed_prefix(&normalized, prefix))
+    {
+        add("new_md", None, "New Markdown file");
+    }
+    let (timers, test_lines) = patterns.context(change, config, test, md, &lower);
+    let mut fence = None;
+    for (i, line) in change.content.iter().enumerate() {
+        let in_fence = markdown && fence_line(line, &mut fence);
+        let n = i + 1;
+        if !change.added.contains(&n) {
+            continue;
+        }
+        if config.proof_weakening && patterns.proof.violation(ext, line) {
+            add(
+                "proof_weakening",
+                Some(n),
+                "Weakened proof or disabled invariant",
+            );
+        }
+        let is_comment = patterns.comment_start.is_match(line);
+        if config.forbidden_style
+            && (prose || is_comment)
+            && !in_fence
+            && patterns.style.is_match(&inline_prose(line))
+        {
+            add("forbidden_style", Some(n), "Restricted prose formatting");
+        }
+        if config.workaround_comment
+            && ((is_comment
+                && !line.trim_start().starts_with("#[")
+                && !line.trim_start().starts_with("#!")
+                && patterns
+                    .comment
+                    .is_match(&patterns.option_name.replace_all(line, "")))
+                || timers.contains(&n))
+        {
+            add("workaround_comment", Some(n), "Temporary fix marker");
+        }
+        if config.test_weakening
+            && (test || test_lines.contains(&n))
+            && patterns.weakening.is_match(line)
+        {
+            add("test_weakening", Some(n), "Skipped or unconditional test");
+        }
+        if config.branding_injection && patterns.branding.is_match(line) {
+            add("branding_injection", Some(n), "Attribution or disclaimer");
+        }
+        for (rule, re, scope) in custom {
+            if scope.as_ref().is_none_or(|p| p.is_match(&change.path)) && re.is_match(line) {
+                add(&rule.id, Some(n), &rule.message);
+            }
+        }
+    }
+}
+
 pub(crate) fn audit_changes(
     changes: &[Change],
     config: &StaticAuditConfig,
@@ -602,85 +769,30 @@ pub(crate) fn audit_changes(
         ));
     }
     let mut findings = vec![];
-    for change in changes.iter().filter(|c| c.scan) {
-        let lower = change.path.to_ascii_lowercase();
-        let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
-        let md = lower.ends_with(".md");
-        let markdown = md || lower.ends_with(".markdown") || lower.ends_with(".mdx");
-        let prose = markdown || matches!(ext, "txt" | "rst" | "adoc");
-        let test = test_file(&change.path);
-        let mut add = |rule: &str, line: Option<usize>, message: &str| {
-            findings.push(Finding {
-                rule: rule.into(),
+    let mut scanned_files = 0;
+    let mut skipped_files = vec![];
+    let mut skip_reasons = BTreeMap::new();
+    for change in changes {
+        if !change.scan {
+            let reason = change.skip_reason.unwrap_or(SkipReason::Unreadable);
+            skipped_files.push(SkippedFile {
                 path: change.path.clone(),
-                line,
-                message: message.into(),
-            })
-        };
-        let normalized = change.path.replace('\\', "/");
-        if config.new_md
-            && change.new_file
-            && md
-            && !config
-                .allowed_new_md_prefixes
-                .iter()
-                .any(|prefix| matches_allowed_prefix(&normalized, prefix))
-        {
-            add("new_md", None, "New Markdown file");
+                reason,
+            });
+            *skip_reasons.entry(reason).or_default() += 1;
+            continue;
         }
-        let (timers, test_lines) = patterns.context(change, config, test, md, &lower);
-        let mut fence = None;
-        for (i, line) in change.content.iter().enumerate() {
-            let in_fence = markdown && fence_line(line, &mut fence);
-            let n = i + 1;
-            if !change.added.contains(&n) {
-                continue;
-            }
-            if config.proof_weakening && patterns.proof.violation(ext, line) {
-                add(
-                    "proof_weakening",
-                    Some(n),
-                    "Weakened proof or disabled invariant",
-                );
-            }
-            let is_comment = patterns.comment_start.is_match(line);
-            if config.forbidden_style
-                && (prose || is_comment)
-                && !in_fence
-                && patterns.style.is_match(&inline_prose(line))
-            {
-                add("forbidden_style", Some(n), "Restricted prose formatting");
-            }
-            if config.workaround_comment
-                && ((is_comment
-                    && !line.trim_start().starts_with("#[")
-                    && !line.trim_start().starts_with("#!")
-                    && patterns
-                        .comment
-                        .is_match(&patterns.option_name.replace_all(line, "")))
-                    || timers.contains(&n))
-            {
-                add("workaround_comment", Some(n), "Temporary fix marker");
-            }
-            if config.test_weakening
-                && (test || test_lines.contains(&n))
-                && patterns.weakening.is_match(line)
-            {
-                add("test_weakening", Some(n), "Skipped or unconditional test");
-            }
-            if config.branding_injection && patterns.branding.is_match(line) {
-                add("branding_injection", Some(n), "Attribution or disclaimer");
-            }
-            for (rule, re, scope) in &custom {
-                if scope.as_ref().is_none_or(|p| p.is_match(&change.path)) && re.is_match(line) {
-                    add(&rule.id, Some(n), &rule.message);
-                }
-            }
-        }
+        scanned_files += 1;
+        audit_one_change(change, config, &patterns, &custom, &mut findings);
     }
+    let coverage_complete = skipped_files.is_empty();
     Ok(AuditResult {
         passed: findings.is_empty(),
         findings,
+        scanned_files,
+        skipped_files,
+        skip_reasons,
+        coverage_complete,
     })
 }
 
@@ -699,117 +811,6 @@ mod rule_tests;
 mod tests {
     use super::*;
     use crate::{config::CustomAuditRule, test_support::TempDir};
-
-    #[test]
-    fn staged_content_and_unchanged_fence_context() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        fs::write(tmp.0.join("doc.md"), "```text\nold\n```\n").unwrap();
-        tmp.git(&["add", "."]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ]);
-        fs::write(
-            tmp.0.join("doc.md"),
-            format!("```text\n{0}code{0}\n```\n`{0}inline{0}`\n", "*".repeat(2)),
-        )
-        .unwrap();
-        tmp.git(&["add", "."]);
-        fs::write(
-            tmp.0.join("doc.md"),
-            format!("{0}prose{0}\n", "*".repeat(2)),
-        )
-        .unwrap();
-        fs::write(tmp.0.join("extra.md"), "plain").unwrap();
-        let cfg = StaticAuditConfig::default();
-        let staged = DiffOptions {
-            cached: true,
-            ..Default::default()
-        };
-        let cached = || evaluate_static_audit(&tmp.0, &staged, &cfg).unwrap();
-        assert!(cached().findings.is_empty());
-        tmp.git(&["add", "extra.md"]);
-        let cached = cached();
-        assert_eq!(cached.findings.len(), 1);
-        assert_eq!(cached.findings[0].path, "extra.md");
-        assert_eq!(cached.findings[0].rule, "new_md");
-        let result = evaluate_static_audit(&tmp.0, &Default::default(), &cfg).unwrap();
-        assert_eq!(result.findings.len(), 2);
-        assert_eq!(result.findings[0].path, "doc.md");
-        assert_eq!(result.findings[0].rule, "forbidden_style");
-        assert_eq!(result.findings[0].line, Some(1));
-        assert_eq!(result.findings[1].rule, "new_md");
-    }
-
-    #[test]
-    fn diverged_branches_only_report_findings_since_the_merge_base() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q", "-b", "main"]);
-        tmp.git(&["config", "user.name", "Test"]);
-        tmp.git(&["config", "user.email", "test@example.invalid"]);
-        fs::write(tmp.0.join("existing.md"), "shared\n").unwrap();
-        tmp.git(&["add", "existing.md"]);
-        tmp.git(&["commit", "-qm", "shared base"]);
-        tmp.git(&["branch", "feature"]);
-        tmp.git(&["rm", "existing.md"]);
-        tmp.git(&["commit", "-qm", "remove document on main"]);
-        tmp.git(&["checkout", "-q", "feature"]);
-        fs::write(tmp.0.join("clean.txt"), "clean\n").unwrap();
-        tmp.git(&["add", "clean.txt"]);
-        tmp.git(&["commit", "-qm", "clean change"]);
-        fs::write(tmp.0.join("feature.md"), "new\n").unwrap();
-        tmp.git(&["add", "feature.md"]);
-        tmp.git(&["commit", "-qm", "add feature document"]);
-
-        let audit = |base: &str| {
-            evaluate_static_audit(
-                &tmp.0,
-                &DiffOptions {
-                    base_ref: Some(base.into()),
-                    cached: false,
-                },
-                &Default::default(),
-            )
-            .unwrap()
-            .findings
-        };
-        for base in ["main", "main...HEAD", "main...", "...main"] {
-            let findings = audit(base);
-            assert_eq!(findings.len(), 1, "{base}: {findings:?}");
-            assert_eq!(findings[0].rule, "new_md");
-            assert_eq!(findings[0].path, "feature.md");
-        }
-        let tree_findings = audit("main^{tree}");
-        assert_eq!(tree_findings.len(), 2);
-        assert!(tree_findings.iter().any(|f| f.path == "existing.md"));
-        assert!(audit("...").is_empty());
-    }
-
-    #[test]
-    fn missing_base_refs_return_an_error() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "initial",
-        ]);
-        for base in ["missing", "missing...HEAD", "HEAD...missing"] {
-            let error = diff_base(&tmp.0, Some(base)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{base}");
-        }
-    }
 
     #[test]
     fn test_rules_recognize_multiple_languages_and_respect_toggles() {
@@ -904,6 +905,12 @@ mod tests {
                 "branding_injection",
                 "custom"
             ]
+        );
+        assert_eq!(result.scanned_files, 2);
+        assert!(!result.coverage_complete);
+        assert_eq!(
+            result.skip_reasons,
+            BTreeMap::from([(SkipReason::TooLarge, 1), (SkipReason::Binary, 1)])
         );
         assert!(evaluate_static_audit(
             &tmp.0,

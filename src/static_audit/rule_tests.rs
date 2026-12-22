@@ -7,6 +7,7 @@ fn new_file(path: &str, lines: &[String]) -> Change {
         old_path: None,
         new_file: true,
         scan: true,
+        skip_reason: None,
         content: lines.to_vec(),
         added: (1..=lines.len()).collect(),
         removed: 0,
@@ -367,4 +368,170 @@ fn documented_flags_and_attributes_preserve_comment_detection() {
             ("workaround_comment", Some(7))
         ]
     );
+}
+
+#[test]
+fn staged_content_and_unchanged_fence_context() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    fs::write(tmp.0.join("doc.md"), "```text\nold\n```\n").unwrap();
+    tmp.git(&["add", "."]);
+    tmp.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    fs::write(
+        tmp.0.join("doc.md"),
+        format!("```text\n{0}code{0}\n```\n`{0}inline{0}`\n", "*".repeat(2)),
+    )
+    .unwrap();
+    tmp.git(&["add", "."]);
+    fs::write(
+        tmp.0.join("doc.md"),
+        format!("{0}prose{0}\n", "*".repeat(2)),
+    )
+    .unwrap();
+    fs::write(tmp.0.join("extra.md"), "plain").unwrap();
+    let cfg = StaticAuditConfig::default();
+    let staged = DiffOptions {
+        cached: true,
+        ..Default::default()
+    };
+    let cached = || evaluate_static_audit(&tmp.0, &staged, &cfg).unwrap();
+    assert!(cached().findings.is_empty());
+    tmp.git(&["add", "extra.md"]);
+    let cached = cached();
+    assert_eq!(cached.findings.len(), 1);
+    assert_eq!(cached.findings[0].path, "extra.md");
+    assert_eq!(cached.findings[0].rule, "new_md");
+    let result = evaluate_static_audit(&tmp.0, &Default::default(), &cfg).unwrap();
+    assert_eq!(result.findings.len(), 2);
+    assert_eq!(result.findings[0].path, "doc.md");
+    assert_eq!(result.findings[0].rule, "forbidden_style");
+    assert_eq!(result.findings[0].line, Some(1));
+    assert_eq!(result.findings[1].rule, "new_md");
+}
+
+#[test]
+fn diverged_branches_only_report_findings_since_the_merge_base() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q", "-b", "main"]);
+    tmp.git(&["config", "user.name", "Test"]);
+    tmp.git(&["config", "user.email", "test@example.invalid"]);
+    fs::write(tmp.0.join("existing.md"), "shared\n").unwrap();
+    tmp.git(&["add", "existing.md"]);
+    tmp.git(&["commit", "-qm", "shared base"]);
+    tmp.git(&["branch", "feature"]);
+    tmp.git(&["rm", "existing.md"]);
+    tmp.git(&["commit", "-qm", "remove document on main"]);
+    tmp.git(&["checkout", "-q", "feature"]);
+    fs::write(tmp.0.join("clean.txt"), "clean\n").unwrap();
+    tmp.git(&["add", "clean.txt"]);
+    tmp.git(&["commit", "-qm", "clean change"]);
+    fs::write(tmp.0.join("feature.md"), "new\n").unwrap();
+    tmp.git(&["add", "feature.md"]);
+    tmp.git(&["commit", "-qm", "add feature document"]);
+
+    let audit = |base: &str| {
+        evaluate_static_audit(
+            &tmp.0,
+            &DiffOptions {
+                base_ref: Some(base.into()),
+                cached: false,
+            },
+            &Default::default(),
+        )
+        .unwrap()
+        .findings
+    };
+    for base in ["main", "main...HEAD", "main...", "...main"] {
+        let findings = audit(base);
+        assert_eq!(findings.len(), 1, "{base}: {findings:?}");
+        assert_eq!(findings[0].rule, "new_md");
+        assert_eq!(findings[0].path, "feature.md");
+    }
+    let tree_findings = audit("main^{tree}");
+    assert_eq!(tree_findings.len(), 2);
+    assert!(tree_findings.iter().any(|f| f.path == "existing.md"));
+    assert!(audit("...").is_empty());
+}
+
+#[test]
+fn missing_base_refs_return_an_error() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    tmp.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "initial",
+    ]);
+    for base in ["missing", "missing...HEAD", "HEAD...missing"] {
+        let error = diff_base(&tmp.0, Some(base)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{base}");
+    }
+}
+
+#[test]
+fn skip_reasons_cover_large_binary_deleted_and_unreadable_entries() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    fs::write(tmp.0.join(".gitattributes"), "opaque.bin -diff\n").unwrap();
+    fs::write(tmp.0.join("deleted.txt"), "bye\n").unwrap();
+    fs::write(tmp.0.join("opaque.bin"), "before\n").unwrap();
+    fs::write(tmp.0.join("normal.rs"), "fn a() {}\n").unwrap();
+    tmp.git(&["add", "."]);
+    tmp.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    fs::remove_file(tmp.0.join("deleted.txt")).unwrap();
+    fs::write(tmp.0.join("opaque.bin"), "after\n").unwrap();
+    fs::write(tmp.0.join("normal.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    fs::write(tmp.0.join("huge.dat"), vec![b'x'; FILE_LIMIT as usize + 1]).unwrap();
+    fs::write(tmp.0.join("nul.bin"), b"abc\0def").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing-target", tmp.0.join("untracked-link")).unwrap();
+
+    let result = evaluate_static_audit(&tmp.0, &Default::default(), &Default::default()).unwrap();
+    assert!(result.passed);
+    assert_eq!(result.scanned_files, 2);
+    assert!(!result.coverage_complete);
+    assert!(result.skipped_files.contains(&SkippedFile {
+        path: "opaque.bin".into(),
+        reason: SkipReason::Binary
+    }));
+    assert!(result.skipped_files.contains(&SkippedFile {
+        path: "nul.bin".into(),
+        reason: SkipReason::Binary
+    }));
+    assert!(result.skipped_files.contains(&SkippedFile {
+        path: "huge.dat".into(),
+        reason: SkipReason::TooLarge
+    }));
+    assert_eq!(result.skip_reasons.get(&SkipReason::Binary), Some(&2));
+    assert_eq!(result.skip_reasons.get(&SkipReason::TooLarge), Some(&1));
+    #[cfg(unix)]
+    {
+        assert!(result.skipped_files.contains(&SkippedFile {
+            path: "untracked-link".into(),
+            reason: SkipReason::Unreadable,
+        }));
+        assert_eq!(result.skip_reasons.get(&SkipReason::Unreadable), Some(&1));
+    }
+    assert!(!result.skipped_files.iter().any(|f| f.path == "deleted.txt"));
 }

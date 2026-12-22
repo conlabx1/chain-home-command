@@ -776,3 +776,80 @@ fn repo_config_cannot_bypass_globally_protected_paths() {
         Value::Null
     );
 }
+
+#[test]
+fn shell_guard_blocks_protected_mutations_and_recursive_ancestor_deletes() {
+    let mut f = Fixture::new();
+    f.cfg.direct_edit_guard = false;
+    f.cfg.protected_paths.push(ProtectedPathConfig {
+        path: "vault".into(),
+        allow_exceptions: vec!["public".into()],
+    });
+    let run_cmd = |cmd: &str| {
+        f.send(
+            HookEvent::PreToolUse,
+            json!({"toolCall":{"name":"run_command","args":{"CommandLine":cmd}}}),
+        )
+    };
+    for blocked in [
+        "truncate -s 0 vault/secret.txt",
+        "rsync -a src/ vault/",
+        "rsync -a --delete src/ .",
+        "rsync -a --del src/ .",
+        "curl -o vault/data.json https://example.com/a",
+        "curl --output=vault/data.json https://example.com/a",
+        "curl -O --output-dir vault https://example.com/file.txt",
+        "find . -delete",
+        "find . -exec rm -rf {} +",
+        "find . -execdir rm -rf {} \\;",
+        "rm -rf .",
+        "rm --recursive .",
+    ] {
+        assert_eq!(run_cmd(blocked)["decision"], "deny", "{blocked}");
+    }
+    for allowed in [
+        "rsync --dry-run -a src/ vault/",
+        "rsync -an src/ vault/",
+        "rsync -a src/ user@host:/srv/vault",
+        "find . -name '*.tmp'",
+        "find build -name -delete",
+        "find . -exec echo -delete \\;",
+        "rm -rf build",
+        "rm -rf vault/public",
+        "rm -f scratch.txt",
+        "curl https://example.com/file.txt",
+    ] {
+        assert_eq!(run_cmd(allowed), Value::Null, "{allowed}");
+    }
+}
+
+#[test]
+fn recursive_delete_checks_relative_protected_path_against_command_cwd_outside_git() {
+    let mut f = Fixture::new();
+    f.cfg.direct_edit_guard = false;
+    f.cfg.registered_projects.clear();
+    f.cfg.protected_paths.push(ProtectedPathConfig {
+        path: "vault".into(),
+        allow_exceptions: vec![],
+    });
+    let other_dir = TempDir::new();
+    assert!(find_git_root(&f.tmp.0).is_none());
+    assert!(find_git_root(&other_dir.0).is_none());
+
+    let run_in_other = |cmd: &str| {
+        f.send(
+            HookEvent::PreToolUse,
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": cmd,
+                        "Cwd": other_dir.0
+                    }
+                }
+            }),
+        )
+    };
+    assert_eq!(run_in_other("rm -rf .")["decision"], "deny");
+    assert_eq!(run_in_other("rm -rf safe_sub"), Value::Null);
+}

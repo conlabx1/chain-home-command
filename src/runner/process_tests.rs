@@ -383,3 +383,92 @@ fn either_pipe_keeps_child_alive() {
     assert_eq!(out.code, 0);
     assert_eq!(out.stderr, b"xxxx");
 }
+
+#[test]
+fn process_group_kill_args_rejects_unsafe_pids_and_uses_end_of_options() {
+    for invalid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
+        assert_eq!(process_group_kill_args("KILL", invalid), None, "{invalid}");
+        assert_eq!(process_group_kill_args("INT", invalid), None, "{invalid}");
+    }
+    assert_eq!(
+        process_group_kill_args("KILL", 12345),
+        Some(["-s".into(), "KILL".into(), "--".into(), "-12345".into()])
+    );
+    assert_eq!(
+        process_group_kill_args("INT", 12345),
+        Some(["-s".into(), "INT".into(), "--".into(), "-12345".into()])
+    );
+    assert_eq!(
+        process_group_kill_args("KILL", 2),
+        Some(["-s".into(), "KILL".into(), "--".into(), "-2".into()])
+    );
+    assert_eq!(
+        process_group_kill_args("INT", i32::MAX as u32),
+        Some([
+            "-s".into(),
+            "INT".into(),
+            "--".into(),
+            format!("-{}", i32::MAX)
+        ])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_tree_and_interrupt_tree_signal_isolated_process_groups() {
+    let tmp = crate::test_support::TempDir::new();
+    let pid_file = tmp.0.join("grandchild.pid");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "sleep 30 & echo $! > \"$1\"; exec sleep 30",
+        "sh",
+        pid_file.to_str().unwrap(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    process_group(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let grandchild_pid: u32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "grandchild pid file timed out");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(crate::ledger::process_alive(grandchild_pid));
+    kill_tree(child.id());
+    let _ = child.wait().unwrap();
+    let dead_deadline = Instant::now() + Duration::from_secs(3);
+    while crate::ledger::process_alive(grandchild_pid) && Instant::now() < dead_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!crate::ledger::process_alive(grandchild_pid));
+
+    let ready_file = tmp.0.join("int.ready");
+    let mut int_cmd = Command::new("/bin/sh");
+    int_cmd
+        .args([
+            "-c",
+            "trap 'exit 42' INT; touch \"$1\"; sleep 30 & wait",
+            "sh",
+            ready_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    process_group(&mut int_cmd);
+    let mut int_child = int_cmd.spawn().unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.is_file() && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready_file.is_file());
+    interrupt_tree(int_child.id());
+    let status = int_child.wait().unwrap();
+    assert!(!status.success());
+}

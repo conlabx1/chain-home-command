@@ -1,8 +1,10 @@
-# Chain Home Command 2.9.2
+# Chain Home Command 2.9.3
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
 기본 설정은 직접 수정을 허용하고 종료 검사를 끕니다. `full`로 새로 설치하는 호스트 훅은 `PreToolUse` 하나입니다. 보호 경로에 대한 쓰기와 워커 실행, 관리 대상에서 워커 CLI를 직접 실행하는 명령은 계속 차단합니다.
+
+보호 경로 셸 가드는 일상적인 실수를 줄이는 안전장치로 동작하며 운영체제 샌드박스나 완전한 셸 인터프리터 역할은 수행하지 않습니다. 리다이렉션, Git 및 Python 파일 쓰기, PowerShell cmdlet과 함께 `rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete` 및 보호 경로를 포함하는 상위 디렉터리 재귀 삭제(`rm -rf .`, `find . -delete`, `rsync --delete` 등)를 검사합니다. `node -e`, 동적 `eval`, 임의 스크립트나 간접 실행을 통한 우회에는 구조적 한계가 있으므로 강한 격리가 필요하면 OS 샌드박스나 권한 분리를 함께 사용하세요.
 
 [English documentation](README.en.md)
 
@@ -12,8 +14,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.9.2 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.9.2`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.9.3 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.9.3`을 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -96,7 +98,7 @@ jobs:
 | 명령 | 언제 사용하나요? |
 | --- | --- |
 | `init` | 저장소를 준비합니다. `--target-dir`로 경로를, `--host`로 도구를 선택합니다. 기본 호스트는 `all`입니다. `--dry-run`으로 변경을 미리 봅니다. `--no-scaffold`는 `docs/verification/` 템플릿 생성을 건너뛰고, `--opt-in`은 새 `config.toml`을 자동 감지가 꺼진 상태로 만듭니다. |
-| `static-audit [PATH]` | 커밋 전 변경분을 검사합니다. `--json`은 파일, 줄 번호와 위반 규칙을 출력합니다. |
+| `static-audit [PATH]` | 커밋 전 변경분을 정규식과 문자열 기반으로 빠르게 1차 검사합니다. `--json`은 위반 항목과 함께 `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`를 출력합니다. |
 | `check-automerge [PATH]` | 자동 머지 대상인지, 수동 검토가 필요하면 그 이유가 무엇인지 확인합니다. 별칭은 `automerge`입니다. |
 | `run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`와 `--prompt` 또는 `--prompt-file`을 지정해 워커를 실행합니다. |
 | `watch` | CLI 워커와 Orca 세션의 공회전을 확인하고 기상을 요청합니다. |
@@ -141,11 +143,13 @@ Codex와 `openai`, `openai-*` 풀의 CLI 래퍼는 실행 배너의 세션 ID �
 
 신뢰하는 저장소에서 `chain-home verify .`를 실행하면 TLA+ 설정과 Rust Kani 하네스, Lean 4 프로젝트를 찾고 설치된 도구로 검사합니다. Kani와 Lake는 프로젝트 코드를 실행할 수 있습니다. `--tool tla`, `--tool kani`, `--tool lean`으로 범위를 고르고 `--json`으로 결과를 저장할 수 있습니다. 도구가 없으면 SKIP으로 집계하며 `--strict`에서는 실패로 처리합니다. 명세가 없는 경우 검사 건수는 0입니다.
 
+TLA+는 프로토콜 상태 머신을 모델링하고 Kani는 `src/contracts.rs`의 순수 정책 결정 함수를 검증합니다. 두 도구 모두 `/bin/kill` 플래그 파싱이나 하위 프로세스 제어 같은 임의의 운영체제 런타임 동작까지 자동으로 증명하지는 않습니다.
+
 TLC는 Java와 `TLA2TOOLS_JAR`로 지정한 파일을 사용합니다. [RunnerGuard 상태도](docs/verification/statecharts/RunnerGuard.md)의 정상 구성과 오류 구성을 함께 검사합니다. 오류 구성은 불변식 위반이 확인되어야 통과합니다.
 
 ## 출시 전 체크리스트
 
-`chain-home checklist`는 50개 항목에서 프로젝트에 해당하는 항목을 고르고, 28개 정적 검사와 검증 이력으로 검토 범위를 좁힙니다. 기본 실행은 읽기 전용입니다. 모델을 호출하지 않으며 토큰 절감률은 추정치입니다.
+`chain-home checklist`는 50개 항목에서 프로젝트에 해당하는 항목을 고르고, 28개 정적 검사와 검증 이력으로 검토 범위를 좁힙니다. 기본 실행은 읽기 전용이며 모델을 호출하지 않습니다. 출력되는 토큰 절감 수치는 고정 기준선 `22,500`토큰 대비 휴리스틱 추정치이며 런타임 실측 절감값이 아닙니다.
 
 20번은 빈 `catch`, `except: pass`와 종료 위험 지점을, 27번은 1,000줄 초과 파일과 경고 억제 지시문을 0토큰으로 찾습니다. 두 검사는 테스트 파일을 제외하고 Rust 파일은 줄 시작의 첫 `#[cfg(test)]` 앞까지만 읽습니다. 경고에는 전체 건수와 예시 파일을 최대 4개 표시합니다.
 
@@ -347,6 +351,8 @@ stop_gate_max_retry = 1
 
 <details>
 <summary>정적 감사 규칙, 스테이징 검사, 브랜치 비교</summary>
+
+`static-audit`은 전체 AST 파싱 대신 정규식과 문자열 기반으로 변경분을 빠르게 1차 점검합니다. 바이너리, 512 KiB 초과 파일, 서브모듈, 병합 충돌(unmerged), 읽기 불가 파일은 내용 스캔에서 제외되며 결과에 `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`로 노출됩니다. 제외 파일이 있으면 텍스트 출력에도 스캔 건수, 사유별 제외 건수와 최대 10개 경로를 함께 표시합니다.
 
 기본 검사는 HEAD와 현재 작업 트리를 비교하고 미추적 파일도 확인합니다. `--cached`는 인덱스에 스테이징된 내용만 읽습니다. 새 파일은 `git add` 이후 포함되며, 그 뒤에 수정한 내용은 다시 스테이징할 때 포함됩니다.
 

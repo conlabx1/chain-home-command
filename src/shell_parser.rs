@@ -33,6 +33,7 @@ pub struct ShellCommandInspection {
     pub raw_worker_target_dir: Option<PathBuf>,
     pub raw_worker_blocked: bool,
     pub shell_write_targets: Vec<PathBuf>,
+    pub shell_recursive_delete_targets: Vec<PathBuf>,
     pub has_run_worker_wrapper: bool,
     pub has_orca_worker_start: bool,
     pub has_git_diff_or_status: bool,
@@ -45,13 +46,14 @@ pub struct ShellCommandInspection {
     pub(crate) checks: Vec<(CheckKind, PathBuf)>,
 }
 
+mod commands;
 mod lexer;
 use lexer::{render_literal, variable_char, Lexer, Part, Separator, Token, Word};
 
 #[derive(Clone)]
-struct Context {
-    cwd: PathBuf,
-    vars: HashMap<String, String>,
+pub(super) struct Context {
+    pub(super) cwd: PathBuf,
+    pub(super) vars: HashMap<String, String>,
 }
 
 fn command_name(s: &str) -> &str {
@@ -319,7 +321,7 @@ static PY_TARGET: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PY_ARGV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sys\.argv\[(\d+)\]").unwrap());
 
-struct Inspector<'a> {
+pub(super) struct Inspector<'a> {
     result: ShellCommandInspection,
     config: &'a ChainHomeConfig,
     base: &'a Path,
@@ -332,7 +334,7 @@ impl Inspector<'_> {
         }
     }
 
-    fn write(&mut self, path: &str, ctx: &Context) {
+    pub(super) fn write(&mut self, path: &str, ctx: &Context) {
         if path.is_empty()
             || path == "/dev/null"
             || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
@@ -343,6 +345,24 @@ impl Inspector<'_> {
         let resolved = resolve_path(path, Some(&ctx.cwd));
         if !self.result.shell_write_targets.contains(&resolved) {
             self.result.shell_write_targets.push(resolved);
+        }
+    }
+
+    pub(super) fn recursive_delete(&mut self, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        self.result.checks.clear();
+        let resolved = resolve_path(path, Some(&ctx.cwd));
+        if !self
+            .result
+            .shell_recursive_delete_targets
+            .contains(&resolved)
+        {
+            self.result.shell_recursive_delete_targets.push(resolved);
         }
     }
     fn expand(&mut self, w: &Word, ctx: &Context, depth: u8) -> String {
@@ -525,82 +545,6 @@ impl Inspector<'_> {
             return;
         }
         self.command(cmd, args, &local, &bodies);
-    }
-
-    fn file_command(&mut self, cmd: &str, args: &[&str], ctx: &Context) {
-        let mut paths = Vec::new();
-        let mut target = None;
-        let mut directory = None;
-        let mut args = args.iter().copied();
-        while let Some(arg) = args.next() {
-            if arg == "--" {
-                paths.extend(args);
-                break;
-            }
-            if !arg.starts_with('-') || arg == "-" {
-                paths.push(arg);
-                continue;
-            }
-            if cmd == "patch" && matches!(arg, "--dry-run" | "--check") {
-                return;
-            }
-            let (key, attached) = if arg.starts_with("--") {
-                arg.split_once('=')
-                    .map_or((arg, None), |(k, v)| (k, Some(v)))
-            } else {
-                let takes_value = match cmd {
-                    "touch" => "rtdA",
-                    "cp" | "mv" => "tS",
-                    "patch" => "diopFrBDVYz",
-                    _ => "",
-                };
-                let Some(i) = arg.find(|c| takes_value.contains(c)) else {
-                    continue;
-                };
-                let suffix = &arg[i + 1..];
-                (&arg[i..=i], (!suffix.is_empty()).then_some(suffix))
-            };
-            let mut value = || attached.or_else(|| args.next());
-            match (cmd, key) {
-                ("cp" | "mv", "t" | "--target-directory") | ("patch", "o" | "--output") => {
-                    target = value()
-                }
-                ("patch", "d" | "--directory") => directory = value(),
-                ("touch", "r" | "t" | "d" | "A" | "--reference" | "--date")
-                | ("cp" | "mv", "S" | "--suffix")
-                | (
-                    "patch",
-                    "i" | "p" | "F" | "r" | "B" | "D" | "V" | "Y" | "z" | "--input" | "--strip"
-                    | "--fuzz" | "--reject-file" | "--prefix" | "--ifdef" | "--version-control"
-                    | "--basename-prefix" | "--suffix",
-                ) => {
-                    value();
-                }
-                _ => (),
-            }
-        }
-        match cmd {
-            "cp" => {
-                if let Some(dest) = target.or_else(|| paths.pop()) {
-                    self.write(dest, ctx);
-                }
-            }
-            "patch" => {
-                let mut patch_ctx = ctx.clone();
-                if let Some(dir) = directory {
-                    patch_ctx.cwd = resolve_path(dir, Some(&ctx.cwd));
-                }
-                self.write(
-                    target.or_else(|| paths.first().copied()).unwrap_or("."),
-                    &patch_ctx,
-                );
-            }
-            _ => {
-                for path in paths.into_iter().chain(target) {
-                    self.write(path, ctx);
-                }
-            }
-        }
     }
 
     fn git_command(&mut self, args: &[&str], ctx: &Context) {
@@ -836,9 +780,8 @@ impl Inspector<'_> {
             return;
         }
         match cmd {
-            "tee" | "touch" | "cp" | "mv" | "rm" | "unlink" | "patch" => {
-                self.file_command(cmd, &names, ctx)
-            }
+            "tee" | "touch" | "cp" | "mv" | "rm" | "unlink" | "patch" | "truncate" | "rsync"
+            | "curl" | "find" => self.file_command(cmd, &names, ctx),
             "dd" => {
                 for path in names.iter().filter_map(|s| s.strip_prefix("of=")) {
                     self.write(path, ctx);

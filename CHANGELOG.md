@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.9.3] - 2026-12-22
+
+### 변경 사항
+
+1. Unix 프로세스 그룹 종료(`kill_tree`)와 중단(`interrupt_tree`)에서 `pid <= 1` 또는 `i32` 범위를 넘는 잘못된 PID를 거부하고 `/bin/kill -s <SIG> -- -<pid>` 형식으로 옵션 종결자(`--`)를 명시해 신호 전달 안전성을 높였습니다. 비리눅스 Unix의 `process_alive`도 `pid == 0`과 `i32` 초과 값을 차단하고 `/bin/kill -s 0 -- <pid>`를 사용합니다.
+2. `static-audit`의 `AuditResult`에 `scanned_files`, `skipped_files`, `skip_reasons`(`too_large`, `binary`, `submodule`, `unmerged`, `unreadable`), `coverage_complete` 필드를 추가했습니다. 제외 파일이 있으면 텍스트 출력에도 스캔 건수, 사유별 집계, 최대 10개 경로와 초과 건수를 표시합니다.
+3. 보호 경로 셸 가드를 `src/shell_parser/commands.rs`로 분리하고 `truncate`, `rsync`(`--dry-run`/`-n` 및 원격 목적지 제외, `--delete` 재귀 삭제 포함), `curl` (`-o`, `--output`, `-O`, `--output-dir`), `find -delete`, `rm -r/-R/--recursive`를 검사하도록 보강했습니다. 보호 경로를 포함하는 상위 디렉터리의 재귀 삭제(`rm -rf .`, `find . -delete`, `rsync --delete` 등)를 `PreToolUse`에서 차단합니다.
+4. `src/contracts.rs`에서 직전 불리언 식을 그대로 반복하던 중복 `debug_assert!`를 정리하고 기존 교차 불변식과 모든 `#[cfg(kani)]` 증명은 유지했습니다.
+5. `chain-home checklist` 텍스트 출력에 토큰 절감 수치가 고정 기준선 `22,500`토큰 대비 휴리스틱 추정치임을 명시하고, 한국어 및 영어 README에 셸 가드, 정적 감사, 형식 검증, 체크리스트 추정치의 실제 적용 범위를 반영했습니다.
+
+### English
+
+1. Hardened Unix process-group signaling in `kill_tree` and `interrupt_tree` to reject `pid <= 1` or PIDs outside `i32` and invoke `/bin/kill -s <SIG> -- -<pid>` with end-of-options (`--`). Updated `process_alive` on non-Linux Unix to reject `pid == 0` or out-of-range PIDs and call `/bin/kill -s 0 -- <pid>`.
+2. Extended `AuditResult` in `static-audit` with `scanned_files`, `skipped_files`, `skip_reasons` (`too_large`, `binary`, `submodule`, `unmerged`, `unreadable`), and `coverage_complete`. When files are excluded, text output now appends a partial-coverage summary and lists up to 10 skipped files.
+3. Split shell command target extraction into `src/shell_parser/commands.rs` and hardened protected-path inspection for `truncate`, `rsync` (ignoring `--dry-run`/`-n` and remote destinations, handling `--delete`), `curl` (`-o`, `--output`, `-O`, `--output-dir`), `find -delete`, and recursive `rm`. `PreToolUse` now blocks recursive deletion of ancestor directories containing protected paths (`rm -rf .`, `find . -delete`, `rsync --delete`).
+4. Removed tautological `debug_assert!` statements from `src/contracts.rs` while keeping cross-invariants and all `#[cfg(kani)]` harnesses intact.
+5. Clarified in `chain-home checklist` text output that token-saving figures are heuristic estimates against a fixed `22,500`-token baseline, and updated both READMEs to state exact coverage and limits for the shell guard, static audit, formal verification, and checklist estimates.
+
 ## [2.9.2] - 2026-12-22
 
 ### 변경 사항

@@ -1,5 +1,5 @@
 use crate::{
-    classifier::{classify_path, protected},
+    classifier::{classify_path, contains_protected_path, protected},
     config::{load_config, state_dir_path, ChainHomeConfig},
     ledger::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
@@ -419,10 +419,22 @@ impl Call {
             }
         }
         for path in self.write_targets() {
-            let c = classify_target(path);
-            if c.worker_blocked_protected_path {
+            if classify_target(path).worker_blocked_protected_path {
                 return Some("The write target is protected.");
             }
+        }
+        for path in &self.shell.shell_recursive_delete_targets {
+            let c = classify_path(&path.to_string_lossy(), None, cfg, false);
+            let hits_protected = [Some(base), Some(&self.cwd), c.repo_root.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|root| contains_protected_path(path, Some(root), &cfg.protected_paths));
+            if hits_protected {
+                return Some("The recursive delete target contains a protected path.");
+            }
+        }
+        for path in self.write_targets() {
+            let c = classify_target(path);
             if cfg.direct_edit_guard && c.enforced && !is_verified_leaf_worker(dir, Some(path)) {
                 return Some("Use chain-home run (or ./bin/chain-home run) with --mode write for changes in this project.");
             }

@@ -98,7 +98,7 @@ fn is_active_run_alive_for_caller(dir: &Path, run_id: &str, caller_pid: u32) -> 
 }
 
 pub fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if pid == 0 || i32::try_from(pid).is_err() {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -108,7 +108,7 @@ pub fn process_alive(pid: u32) -> bool {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
+            .args(["-s", "0", "--", &pid.to_string()])
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
@@ -643,7 +643,9 @@ mod tests {
         let completed = BTreeSet::from(["done".to_owned()]);
         let read = || read_active_runs(&dir.0, &completed).unwrap();
         assert!(read().is_empty());
-        assert!(!process_alive(0));
+        assert!(
+            !process_alive(0) && !process_alive(u32::MAX) && !process_alive(i32::MAX as u32 + 1)
+        );
         let pid = std::process::id();
         for (id, pid, time) in [
             ("b", pid, 1),

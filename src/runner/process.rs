@@ -67,12 +67,26 @@ pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
     })
 }
 
+#[cfg(any(unix, test))]
+pub(super) fn process_group_kill_args(signal: &str, pid: u32) -> Option<[String; 4]> {
+    if pid <= 1 || i32::try_from(pid).is_err() {
+        return None;
+    }
+    Some(["-s".into(), signal.into(), "--".into(), format!("-{pid}")])
+}
+
 pub(super) fn kill_tree(pid: u32) {
     #[cfg(unix)]
-    let result = Command::new("/bin/kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stderr(Stdio::null())
-        .status();
+    let result = {
+        let Some(args) = process_group_kill_args("KILL", pid) else {
+            eprintln!("chain-home: refusing to terminate invalid worker process group pid={pid}");
+            return;
+        };
+        Command::new("/bin/kill")
+            .args(&args)
+            .stderr(Stdio::null())
+            .status()
+    };
     #[cfg(windows)]
     let result = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -693,16 +707,22 @@ pub(super) struct CollectOutcome {
 
 fn interrupt_tree(pid: u32) {
     #[cfg(unix)]
-    match Command::new("/bin/kill")
-        .args(["-INT", &format!("-{pid}")])
-        .stderr(Stdio::null())
-        .status()
     {
-        Ok(status) if !status.success() => {
-            eprintln!("chain-home: worker group interrupt returned {status}")
+        let Some(args) = process_group_kill_args("INT", pid) else {
+            eprintln!("chain-home: refusing to interrupt invalid worker process group pid={pid}");
+            return;
+        };
+        match Command::new("/bin/kill")
+            .args(&args)
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if !status.success() => {
+                eprintln!("chain-home: worker group interrupt returned {status}")
+            }
+            Err(e) => eprintln!("chain-home: could not interrupt worker group: {e}"),
+            Ok(_) => (),
         }
-        Err(e) => eprintln!("chain-home: could not interrupt worker group: {e}"),
-        Ok(_) => (),
     }
     #[cfg(not(unix))]
     let _ = pid;

@@ -54,6 +54,24 @@ pub(crate) fn protected(path: &Path, base: Option<&Path>, paths: &[ProtectedPath
     })
 }
 
+pub(crate) fn contains_protected_path(
+    target: &Path,
+    base: Option<&Path>,
+    paths: &[ProtectedPathConfig],
+) -> bool {
+    let target = resolve_path(&target.to_string_lossy(), base);
+    paths.iter().any(|p| {
+        if p.path.is_empty() {
+            return false;
+        }
+        let parent = resolve_path(&p.path, base);
+        is_path_equal_or_inside(&parent, &target)
+            && !p.allow_exceptions.iter().any(|s| {
+                !s.is_empty() && is_path_equal_or_inside(&parent, &resolve_path(s, Some(&parent)))
+            })
+    })
+}
+
 pub(crate) fn registered_match<'a>(
     path: &Path,
     base: Option<&Path>,

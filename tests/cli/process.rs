@@ -462,7 +462,15 @@ fn direct_exit_does_not_wait_for_a_grandchild_holding_pipes() {
     let out = run(&f, "actor", "readonly");
     assert!(started.elapsed() < Duration::from_secs(6));
     assert!(stdout(&out, 0).contains("finished"));
-    let timed = tool(&f, "timed", "sleep 12 &\nsleep 0.85\nexit 0");
+    let pid_file = f.0.join("grandchild.pid");
+    let timed = tool(
+        &f,
+        "timed",
+        &format!(
+            "sleep 30 &\necho $! > \"{}\"\nsleep 0.85\nexit 0",
+            pid_file.display()
+        ),
+    );
     config(
         &f,
         format!("[engines.timed]\ncommand={timed:?}\ntimeout_sec=1"),
@@ -471,6 +479,16 @@ fn direct_exit_does_not_wait_for_a_grandchild_holding_pipes() {
     stdout(&run(&f, "timed", "readonly"), 124);
     assert!(started.elapsed() < Duration::from_secs(6));
     assert_eq!(records(&f).last().unwrap()["exitCode"], 124);
+    let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while chain_home_command::ledger::process_alive(grandchild_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!chain_home_command::ledger::process_alive(grandchild_pid));
 }
 
 #[test]

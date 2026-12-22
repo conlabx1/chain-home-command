@@ -299,9 +299,9 @@ fn missing_git_policy_does_not_fall_back_to_untracked_toml() {
 
 #[test]
 fn untracked_binary_and_oversized_files_each_require_manual_review() {
-    for (name, contents) in [
-        ("binary.bin", b"left\0right".to_vec()),
-        ("large.dat", vec![b'a'; 512 * 1024 + 1]),
+    for (name, contents, reason) in [
+        ("binary.bin", b"left\0right".to_vec(), "binary"),
+        ("large.dat", vec![b'a'; 512 * 1024 + 1], "too_large"),
     ] {
         let f = Sandbox::new();
         fs::write(f.repo().join(name), contents).unwrap();
@@ -310,8 +310,43 @@ fn untracked_binary_and_oversized_files_each_require_manual_review() {
         assert!(report.contains(&format!(
             "unscanned file (binary or exceeds size limit): {name}"
         )));
-        assert!(stdout(&f.run(&["static-audit"]), 0).contains("PASS"));
+        let text = stdout(&f.run(&["static-audit"]), 0);
+        assert!(text.contains("[STATIC-DIFF-AUDIT] PASS"));
+        assert!(text.contains("검사 범위: 스캔 0건, 제외 1건"));
+        assert!(text.contains(&format!("- {name} ({reason})")));
+        let data: Value =
+            serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 0)).unwrap();
+        assert_eq!(data["passed"], true);
+        assert_eq!(data["scanned_files"], 0);
+        assert_eq!(data["coverage_complete"], false);
+        assert_eq!(data["skip_reasons"][reason], 1);
+        assert_eq!(
+            data["skipped_files"],
+            json!([{"path": name, "reason": reason}])
+        );
     }
+}
+
+#[test]
+fn static_audit_text_truncates_skipped_files_list_beyond_ten() {
+    let f = Sandbox::new();
+    fs::write(f.repo().join("clean.rs"), "fn ok() {}\n").unwrap();
+    for i in 0..12 {
+        fs::write(f.repo().join(format!("bin_{i:02}.dat")), b"a\0b").unwrap();
+    }
+    let text = stdout(&f.run(&["static-audit"]), 0);
+    assert!(text.contains("[STATIC-DIFF-AUDIT] PASS"));
+    assert!(text.contains("검사 범위: 스캔 1건, 제외 12건 (binary=12)"));
+    assert!(text.contains("- bin_00.dat (binary)"));
+    assert!(text.contains("- bin_09.dat (binary)"));
+    assert!(!text.contains("- bin_10.dat (binary)"));
+    assert!(text.contains("... (+2 more)"));
+    let data: Value =
+        serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 0)).unwrap();
+    assert_eq!(data["scanned_files"], 1);
+    assert_eq!(data["coverage_complete"], false);
+    assert_eq!(data["skipped_files"].as_array().unwrap().len(), 12);
+    assert_eq!(data["skip_reasons"]["binary"], 12);
 }
 
 #[test]

@@ -377,67 +377,76 @@ impl Report<'_> {
                     );
                 }
             }
-            ChecklistFormat::Text => {
-                let c = &self.counts;
-                let e = &self.token_efficiency;
-                let caps = self
-                    .capabilities
-                    .keys()
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                println!(
-                    "[LAUNCH-CHECKLIST] repo={name} profile={} mode={mode} sha={:.7}",
-                    self.profile,
-                    self.head_sha.as_deref().unwrap_or("no-git")
-                );
-                println!(
-                    "활성 기능 플래그: {}",
-                    if caps.is_empty() { "none" } else { &caps }
-                );
-                println!("요약(총 50개): 적용 {} / 비대상(N/A) {} | 0토큰 해결 {} (정적통과 {}, 캐시통과 {}, 오너확인 {}, diff미해당 {})",c["applicable"],c["na"],e.zero_token_resolved,c["det_pass"],c["cached_pass"],c["attested_pass"],c["unchanged_skip"]);
-                println!(
-                    "정적 경고 {} | 정적 실패 {} | 오너 확인 대기 {} | AI 점검 필요 {}\nAI {tiers}",
-                    c["det_warn"], c["det_fail"], c["attestation_pending"], c["ai_needed"]
-                );
-                println!("토큰 절감 추산: 항목 {:.1}% 축소(50 -> {}), 예상 프롬프트 토큰 {} -> {} ({:.1}% 절감)",e.item_reduction_pct,e.ai_items_remaining,e.naive_prompt_tokens_est,e.optimized_prompt_tokens_est,e.estimated_token_saving_pct);
-                for (i, r) in self
-                    .items
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.status,
-                            "DET_FAIL" | "DET_WARN" | "ATTESTATION_PENDING" | "AI_NEEDED"
-                        )
-                    })
-                    .enumerate()
-                {
-                    if i == 0 {
-                        println!("\n조치 및 점검 대상:");
-                    }
-                    let files = if r.matched_files.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", first(&r.matched_files, 3))
-                    };
-                    let tier = if r.tier == "none" {
-                        String::new()
-                    } else {
-                        format!(" tier={}", r.tier)
-                    };
-                    println!(
-                        "- #{:02} {}({}) [{}] {}{tier}: {}{files}",
-                        r.id, r.name, r.name_ko, r.severity, r.status, r.reason
-                    );
-                }
-                if self.release_blocked {
-                    println!(
-                        "\n릴리스 차단(P0 {}건): 종료 코드 2",
-                        self.p0_blockers.len()
-                    );
-                }
-            }
+            ChecklistFormat::Text => self.print_text(&name, mode, &tiers),
         }
         Ok(())
+    }
+
+    fn print_text(&self, name: &str, mode: &str, tiers: &str) {
+        let c = &self.counts;
+        let e = &self.token_efficiency;
+        let caps = self
+            .capabilities
+            .keys()
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "[LAUNCH-CHECKLIST] repo={name} profile={} mode={mode} sha={:.7}",
+            self.profile,
+            self.head_sha.as_deref().unwrap_or("no-git")
+        );
+        println!(
+            "활성 기능 플래그: {}",
+            if caps.is_empty() { "none" } else { &caps }
+        );
+        println!("요약(총 50개): 적용 {} / 비대상(N/A) {} | 0토큰 해결 {} (정적통과 {}, 캐시통과 {}, 오너확인 {}, diff미해당 {})",c["applicable"],c["na"],e.zero_token_resolved,c["det_pass"],c["cached_pass"],c["attested_pass"],c["unchanged_skip"]);
+        println!(
+            "정적 경고 {} | 정적 실패 {} | 오너 확인 대기 {} | AI 점검 필요 {}\nAI {tiers}",
+            c["det_warn"], c["det_fail"], c["attestation_pending"], c["ai_needed"]
+        );
+        println!(
+            "토큰 절감 휴리스틱 추정(실측값 아님, 고정 기준선 22,500토큰 대비): 항목 {:.1}% 축소(50 -> {}), 추정 프롬프트 토큰 {} -> {} ({:.1}% 절감 추정)",
+            e.item_reduction_pct,
+            e.ai_items_remaining,
+            e.naive_prompt_tokens_est,
+            e.optimized_prompt_tokens_est,
+            e.estimated_token_saving_pct
+        );
+        for (i, r) in self
+            .items
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    "DET_FAIL" | "DET_WARN" | "ATTESTATION_PENDING" | "AI_NEEDED"
+                )
+            })
+            .enumerate()
+        {
+            if i == 0 {
+                println!("\n조치 및 점검 대상:");
+            }
+            let files = if r.matched_files.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", first(&r.matched_files, 3))
+            };
+            let tier = if r.tier == "none" {
+                String::new()
+            } else {
+                format!(" tier={}", r.tier)
+            };
+            println!(
+                "- #{:02} {}({}) [{}] {}{tier}: {}{files}",
+                r.id, r.name, r.name_ko, r.severity, r.status, r.reason
+            );
+        }
+        if self.release_blocked {
+            println!(
+                "\n릴리스 차단(P0 {}건): 종료 코드 2",
+                self.p0_blockers.len()
+            );
+        }
     }
 }

@@ -20,11 +20,7 @@ pub(crate) fn should_restore_path(
     is_protected: bool,
     is_untracked: bool,
 ) -> bool {
-    let out = auto_restore && is_write_mode && !was_dirty && !is_protected && !is_untracked;
-    debug_assert!(
-        !out || (auto_restore && is_write_mode && !was_dirty && !is_protected && !is_untracked)
-    );
-    out
+    auto_restore && is_write_mode && !was_dirty && !is_protected && !is_untracked
 }
 
 pub(crate) fn can_reroute_after_deletion(
@@ -34,16 +30,7 @@ pub(crate) fn can_reroute_after_deletion(
     has_unrestored: bool,
     tree_matches_before: bool,
 ) -> bool {
-    let out =
-        routed && !restore_failed && !touched_protected && !has_unrestored && tree_matches_before;
-    debug_assert!(
-        !out || (routed
-            && !restore_failed
-            && !touched_protected
-            && !has_unrestored
-            && tree_matches_before)
-    );
-    out
+    routed && !restore_failed && !touched_protected && !has_unrestored && tree_matches_before
 }
 
 pub(crate) fn is_safe_reroute_pool(
@@ -53,17 +40,10 @@ pub(crate) fn is_safe_reroute_pool(
     same_pool: bool,
     already_seen: bool,
 ) -> bool {
-    let out = !target_excluded
+    !target_excluded
         && !same_pool
         && !already_seen
-        && !(current_is_anthropic && target_is_anthropic);
-    debug_assert!(
-        !out || (!target_excluded
-            && !same_pool
-            && !already_seen
-            && !(current_is_anthropic && target_is_anthropic))
-    );
-    out
+        && !(current_is_anthropic && target_is_anthropic)
 }
 
 pub(crate) fn automerge_eligible(
@@ -74,11 +54,7 @@ pub(crate) fn automerge_eligible(
     audit_passed: bool,
     has_risk_reasons: bool,
 ) -> bool {
-    let out = audit_passed && files <= max_files && lines <= max_lines && !has_risk_reasons;
-    debug_assert!(
-        !out || (audit_passed && files <= max_files && lines <= max_lines && !has_risk_reasons)
-    );
-    out
+    audit_passed && files <= max_files && lines <= max_lines && !has_risk_reasons
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,9 +211,7 @@ pub(crate) fn should_apply_claude_ultracode(
     is_claude_cli: bool,
     is_haiku_model: bool,
 ) -> bool {
-    let out = enabled && is_write_mode && is_claude_cli && !is_haiku_model;
-    debug_assert!(!out || (enabled && is_write_mode && is_claude_cli && !is_haiku_model));
-    out
+    enabled && is_write_mode && is_claude_cli && !is_haiku_model
 }
 
 pub(crate) fn should_suppress_claude_ultracode(
@@ -265,9 +239,7 @@ pub(crate) fn should_apply_gpt_astra_persistent(
     is_codex_cli: bool,
     is_gpt_6_3_astra: bool,
 ) -> bool {
-    let out = enabled && is_write_mode && is_codex_cli && is_gpt_6_3_astra;
-    debug_assert!(!out || (enabled && is_write_mode && is_codex_cli && is_gpt_6_3_astra));
-    out
+    enabled && is_write_mode && is_codex_cli && is_gpt_6_3_astra
 }
 
 #[cfg(kani)]

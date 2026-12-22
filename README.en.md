@@ -1,8 +1,10 @@
-# Chain Home Command 2.9.2
+# Chain Home Command 2.9.3
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
 Direct edits are enabled and the stop gate is off by default. Fresh full installations register only `PreToolUse`. It still blocks writes and worker launches in protected paths and direct worker CLI calls in managed projects.
+
+The protected-path shell guard is a mistake-prevention guardrail, not an OS sandbox or full shell interpreter. Alongside redirections, Git and Python writes, and PowerShell cmdlets, it inspects `rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths (`rm -rf .`, `find . -delete`, `rsync --delete`). Dynamic scripts such as `node -e`, indirect `eval`, or arbitrary subprograms can still bypass static inspection, so pair it with OS sandboxing or filesystem permissions when hard isolation is required.
 
 [한국어 문서](README.md)
 
@@ -12,8 +14,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.9.2 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.9.2`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.9.3 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.9.3`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -96,7 +98,7 @@ jobs:
 | Command | When to use it |
 | --- | --- |
 | `init` | Set up a repository. Choose its path with `--target-dir` and the host with `--host` (default `all`). Preview changes with `--dry-run`. `--no-scaffold` skips the `docs/verification/` templates, and `--opt-in` creates a new `config.toml` with auto detection disabled. |
-| `static-audit [PATH]` | Check a diff before committing. `--json` reports the file, line, and rule for each finding. |
+| `static-audit [PATH]` | Run fast regex and string first-pass checks on a diff before committing. `--json` reports findings along with `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`. |
 | `check-automerge [PATH]` | Check merge eligibility and see why a change needs manual review. Alias: `automerge`. |
 | `run` | Start a worker with `--tier` or `--engine`, `--mode`, `--workdir` and either `--prompt` or `--prompt-file`. |
 | `watch` | Check CLI worker and Orca session stalls and request wakeups. |
@@ -141,11 +143,13 @@ Missing session data does not trigger a warning. If the server silently routes t
 
 Run `chain-home verify .` in a trusted repository to discover TLA+ configurations, Rust Kani harnesses and Lean 4 projects. Kani and Lake can execute project code. Select `--tool tla`, `--tool kani` or `--tool lean` to narrow the scope. Use `--json` for structured results. Missing tools count as SKIP and cause failure with `--strict`. A repository without specifications reports zero checks.
 
+TLA+ models protocol state machines and Kani verifies small pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS or subprocess runtime behavior such as `/bin/kill` flag parsing.
+
 TLC uses Java and the jar specified by `TLA2TOOLS_JAR`. The [RunnerGuard statechart](docs/verification/statecharts/RunnerGuard.md) describes the regular model and a deliberate fault. The faulty configuration passes only when TLC detects an invariant violation.
 
 ## Launch checklist
 
-`chain-home checklist` filters 50 items by project capabilities and uses 28 local checks and saved verifications to narrow review. The default command is read-only and calls no model. Token savings are estimates.
+`chain-home checklist` filters 50 items by project capabilities and uses 28 local checks and saved verifications to narrow review. The default command is read-only and calls no model. Token-saving figures are heuristic estimates against a fixed `22,500`-token baseline, not measured runtime savings.
 
 At zero token cost, #20 flags empty `catch` blocks, `except: pass` and potential crashes. #27 flags files over 1,000 lines and warning suppressions. Both checks exclude test files and stop at the first line starting with `#[cfg(test)]` in Rust. Warnings include totals and up to four example paths.
 
@@ -347,6 +351,8 @@ The direct edit guard applies to managed projects. To enable end-of-turn checks,
 
 <details>
 <summary>Audit rules, staged changes, and branch comparisons</summary>
+
+`static-audit` performs fast regex and string first-pass analysis rather than full AST parsing. Binaries, files larger than 512 KiB, submodules, unmerged entries, and unreadable files are excluded from content scanning and reported via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`. When files are skipped, text output also appends a coverage summary with per-reason counts and up to 10 skipped paths.
 
 By default, the audit compares the working tree with HEAD and includes untracked files. `--cached` reads the staged contents from the index. A new file is included after `git add`. Later edits to that file are included the next time you stage it.
 

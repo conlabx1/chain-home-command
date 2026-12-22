@@ -645,3 +645,122 @@ fn build_and_test_commands_require_a_command_position() {
         assert!(!inspect(s, &tmp.0).has_test_command, "{s}");
     }
 }
+
+#[test]
+fn truncate_rsync_curl_find_and_recursive_rm_targets() {
+    let tmp = TempDir::new();
+    let res = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|p| resolve_path(p, Some(&tmp.0)))
+            .collect::<Vec<_>>()
+    };
+
+    for (script, expected) in [
+        ("truncate -s 0 vault/secret.txt", &["vault/secret.txt"][..]),
+        (
+            "truncate --size=0 --reference other.txt -- -weird.txt a.txt",
+            &["-weird.txt", "a.txt"],
+        ),
+        ("truncate -cs0 target.log", &["target.log"]),
+        ("rsync -av src/ dst/", &["dst/"]),
+        ("rsync -a --exclude '*.tmp' --exclude=bar src dst", &["dst"]),
+        ("rsync -a -e 'ssh -p 22' src local_dst", &["local_dst"]),
+        (
+            "curl -sS -o vault/out.txt https://example.com/file",
+            &["vault/out.txt"],
+        ),
+        (
+            "curl -ovault/a.txt --output=vault/b.txt https://example.com/x",
+            &["vault/a.txt", "vault/b.txt"],
+        ),
+        (
+            "curl -O --output-dir vault https://example.com/dl/item.bin?v=1",
+            &["vault/item.bin"],
+        ),
+        (
+            "curl --remote-name --output-dir=vault https://example.com",
+            &["vault"],
+        ),
+        ("curl -o - https://example.com/file", &[]),
+        ("rsync -anv src/ dst/", &[]),
+        ("rsync --dry-run -av src/ dst/", &[]),
+        ("rsync -av src/ user@host:/remote/dst", &[]),
+        ("rsync -av src/ host:dst", &[]),
+        ("find . -name '*.tmp'", &[]),
+    ] {
+        assert_eq!(
+            inspect(script, &tmp.0).shell_write_targets,
+            res(expected),
+            "{script}"
+        );
+    }
+
+    let r_rm = inspect("rm -rf . sub -- -dir", &tmp.0);
+    assert_eq!(r_rm.shell_write_targets, res(&[".", "sub", "-dir"]));
+    assert_eq!(
+        r_rm.shell_recursive_delete_targets,
+        res(&[".", "sub", "-dir"])
+    );
+    let r_rm_nonrec = inspect("rm -f file.txt", &tmp.0);
+    assert_eq!(r_rm_nonrec.shell_write_targets, res(&["file.txt"]));
+    assert!(r_rm_nonrec.shell_recursive_delete_targets.is_empty());
+
+    let r_find = inspect("find . sub -name '*.tmp' -delete", &tmp.0);
+    assert_eq!(r_find.shell_write_targets, res(&[".", "sub"]));
+    assert_eq!(r_find.shell_recursive_delete_targets, res(&[".", "sub"]));
+    assert!(inspect("find . -name '*.tmp'", &tmp.0)
+        .shell_recursive_delete_targets
+        .is_empty());
+
+    let r_rsync_del = inspect("rsync -a --delete src/ dst/", &tmp.0);
+    assert_eq!(r_rsync_del.shell_write_targets, res(&["dst/"]));
+    assert_eq!(r_rsync_del.shell_recursive_delete_targets, res(&["dst/"]));
+}
+
+#[test]
+fn find_expression_walker_rsync_del_rm_abbrev_and_curl_output_dir() {
+    let tmp = TempDir::new();
+    let res = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|p| resolve_path(p, Some(&tmp.0)))
+            .collect::<Vec<_>>()
+    };
+
+    for safe in [
+        "find build -name -delete",
+        "find . -exec echo -delete \\;",
+        "find . -fprintf out.txt -delete",
+    ] {
+        let r = inspect(safe, &tmp.0);
+        assert!(r.shell_recursive_delete_targets.is_empty(), "{safe}");
+        assert!(r.shell_write_targets.is_empty(), "{safe}");
+    }
+
+    for (script, expected) in [
+        ("find . -exec rm -rf {} +", &["."][..]),
+        ("find . -execdir rm -rf {} \\;", &["."]),
+        ("find -O3 build -delete", &["build"]),
+        ("find -D stat build -delete", &["build"]),
+        ("find -- build -delete", &["build"]),
+        ("rsync -a --del src/ .", &["."]),
+        ("rm --rec foo", &["foo"]),
+        ("rm --recurs bar", &["bar"]),
+        ("find . -exec find . -exec rm -rf {} + \\;", &["."]),
+    ] {
+        let r = inspect(script, &tmp.0);
+        assert_eq!(r.shell_recursive_delete_targets, res(expected), "{script}");
+        assert_eq!(r.shell_write_targets, res(expected), "{script}");
+    }
+
+    let r_curl = inspect(
+        "curl -O --output-dir protected https://example.com/a --output-dir",
+        &tmp.0,
+    );
+    assert_eq!(r_curl.shell_write_targets, res(&["protected/a"]));
+
+    // Deeply nested find -exec must remain bounded and never overflow the stack.
+    let deep = "find . -exec find . -exec find . -exec find . -exec find . -exec find . -exec rm -rf {} + \\; \\; \\; \\; \\;";
+    let _ = inspect(deep, &tmp.0);
+}
