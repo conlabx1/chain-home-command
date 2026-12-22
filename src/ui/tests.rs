@@ -825,7 +825,7 @@ fn workflow_new_live_child_drops_previous_completion() {
 fn write_sample_workflow(tmp: &TempDir, worktree: &str, now_ts: i64) -> io::Result<PathBuf> {
     let claude_home = tmp.0.join("claude");
     let slug = workflows::claude_project_slug(worktree);
-    assert_eq!(slug, "-Users-foo--orca-bots-bot");
+    assert_eq!(slug, "-Users-example--orca-bots-bot");
     let session = claude_home.join("projects").join(&slug).join("sess-1");
     let wf_dir = session.join("subagents/workflows/wf_123");
     let scripts_dir = session.join("workflows/scripts");
@@ -884,7 +884,7 @@ fn write_sample_workflow(tmp: &TempDir, worktree: &str, now_ts: i64) -> io::Resu
 fn workflow_discovery_parses_journal_tail_script_caps_agents_and_prevents_false_stall(
 ) -> io::Result<()> {
     let tmp = TempDir::new();
-    let worktree = "/Users/foo/.orca/bots/bot";
+    let worktree = "/Users/example/.orca/bots/bot";
     let now_ts = crate::ledger::now();
     let claude_home = write_sample_workflow(&tmp, worktree, now_ts)?;
     let mut snapshot = orca::parse_worktrees(&json!({"worktrees":[
