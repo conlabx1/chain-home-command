@@ -1,7 +1,7 @@
 use chain_home_command::{
     allocate,
     automerge::evaluate_automerge,
-    checklist,
+    boost, checklist,
     config::{load_config, load_config_with_repo_toml},
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
@@ -246,6 +246,8 @@ struct QuotaArgs {
 
 #[derive(Subcommand)]
 enum QuotaCommand {
+    #[command(about = "풀 또는 엔진의 임시 부스트 조회, 설정 및 해제")]
+    Boost(boost::BoostArgs),
     #[command(about = "풀별 사용량과 초기화 시각 조회")]
     Status,
     #[command(about = "풀의 잔여 비율 지정")]
@@ -269,6 +271,7 @@ enum QuotaCommand {
 impl QuotaArgs {
     fn run(self) -> io::Result<()> {
         match self.command.unwrap_or(QuotaCommand::Status) {
+            QuotaCommand::Boost(args) => boost::run_quota_boost(args, self.json),
             QuotaCommand::Status => {
                 quota::run_quota_status_with_options(self.json, self.refresh, !self.no_orca)
             }

@@ -1,4 +1,4 @@
-# Chain Home Command 2.7.0
+# Chain Home Command 2.8.0
 
 Edit up to three files directly and check the diff with `chain-home static-audit .` and the project tests. The audit runs without a model or API key. For larger changes or cross-reviews, use `run --tier` to select a worker by available quota.
 
@@ -12,8 +12,8 @@ Install Git, then choose how to install the single `chain-home` executable.
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.7.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
-| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.7.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
+| macOS or GNU/Linux | From this repository, run `bash install.sh` and add `$HOME/.local/bin` to your `PATH`. To pin a version and destination, use `bash install.sh --version 2.8.0 --prefix "$HOME/bin"`. Set `CHAIN_HOME_INSTALL_DIR` to change the default destination. |
+| Windows x64 | From the repository root, run `.\install.ps1` in PowerShell, or pin a version with `.\install.ps1 -Version 2.8.0`. The installer adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the x86_64 or arm64 tar.gz for macOS or GNU/Linux, or the x64 ZIP for Windows. Compare its SHA-256 with its entry in `SHA256SUMS.txt`, then extract the executable to a directory on `PATH`. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -197,6 +197,25 @@ Optionally place `.chain-home-milestones.json` in the repository root, working d
 {"project":"Demo","milestones":[{"title":"Release","steps":[{"label":"Build","done":true},{"label":"Review","done":false}]}]}
 ```
 
+## Runtime boosts
+
+Run `chain-home quota boost` to list active boosts. Specify a pool or engine to add 80 routing points and request a pool capacity of 8 slots for 4 hours by default. Setting or clearing a boost updates only `boosts.json` in the state directory. The real quota percentage and burn rate in `quota.json` stay unchanged.
+
+```sh
+chain-home quota boost
+chain-home quota boost openai --scope pool --until 2h
+chain-home quota boost claude --scope engine --score 50 --max-slots 6 --until 1d
+chain-home quota boost --json
+chain-home quota boost --clear claude --scope engine
+chain-home quota boost --clear-all
+```
+
+1. Supply just `--score` or `--max-slots` to adjust one setting. Use minutes, hours, days, Unix seconds or an RFC3339 timestamp with `--until`. All formats allow durations from 60s to 30 days. Setting the same scope and target replaces the previous boost.
+2. Pool and engine bonuses add up to 200 points. The larger slot request wins, up to 16. Only capacity gained in eligible pools raises the global limit, up to 16 or the existing limit if higher.
+3. Cooldown and the 5% hard floor on fresh readings block boosts. Above 5% through 15%, the slot request is capped at 2. Routing respects `excluded_pools` and tier boundaries. An engine boost expands capacity only when that engine is eligible for the requested tier. When you omit the task count, only a positive score bonus automatically includes an emergency engine. Slot increases alone preserve its priority.
+4. On the live dashboard, select 2, 4 or 8 hours and click a pool's 집중 투입 button or an available engine name once. Check expiry below the gauge and clear individual boosts or all boosts. Offline snapshots are read only.
+5. Loopback `POST /api/boost` requires a single `X-Chain-Home-Action: boost` header and a JSON body such as `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`. Use `clear` or `clearAll` to remove boosts. Orca is optional.
+
 ## Tiers and quota pools
 
 ```sh
@@ -264,7 +283,7 @@ active_load_penalty = 12
 openai = 3
 ```
 
-Pools in cooldown or with fresh quota at or below the reserve threshold (15% by default) receive no slots. Stale or unknown readings and weekly protection limit a pool to one slot.
+Cooldown blocks allocation. Without a slot boost, fresh quota at or below the reserve threshold (15% by default) gives zero slots. Stale or unknown readings and weekly protection limit the base capacity to one slot.
 
 ### Reading the burn rate
 

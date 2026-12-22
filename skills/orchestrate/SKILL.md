@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.7.0
+# Chain Home Command 2.8.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -31,6 +31,13 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 5. 한 번의 실행에서 여러 풀을 제외하려면 `--exclude-pool anthropic --exclude-pool agy-3p`처럼 반복 지정한다. 전역 설정, 등록 프로젝트, 저장소의 `excluded_pools`와 합쳐 자동 선택, 직접 지정, 폴백에 적용한다. 저장소 설정은 제외할 풀을 추가만 할 수 있다.
 6. Claude `stream-json`에서 요청 모델과 응답 모델이 다르면 `[ORCH-MODEL-DOWNGRADE]`가 표시된다. 풀 이름이 `anthropic`으로 시작하는 사용자 지정 래퍼에도 적용된다. 등급을 지정한 실행에서 읽기 전용이거나 Git 변경이 감지되지 않으면 다른 풀로 전환할 수 있다. `[ORCH-DOWNGRADE-REROUTE]`로 전환 여부를 확인하고 `status --json`의 `modelDowngrades`로 누적 건수를 확인한다.
 7. 기본 `[deletion_guard]`는 `anthropic`, `anthropic-mythos`, `agy-3p` 풀에서 Git 추적 파일을 3개 이상 삭제하거나 삭제량이 300줄과 추가량의 3배를 모두 초과하면 `[ORCH-DELETION-GUARD]`를 표시한다. `write` 모드에서만 실행 전 변경이 없던 추적 파일 중 보호 경로 밖의 삭제 대상을 자동 복구한다. 같은 경로에 다시 만든 미추적 파일은 보존한다. 등급 지정 실행에서 원상 복구 후 다른 계열의 풀로 전환하면 `[ORCH-DELETION-REROUTE]`가 표시된다. `EXCESSIVE_DELETION`으로 중단되면 `unrestored`와 Git 변경 내역을 확인한다. 복구 실패 시 `restore_error`에서 원인을 확인한다. `--allow-deletions`는 임의로 쓰지 않는다. 대량 삭제가 실제로 필요하면 삭제 목적, 지울 파일과 기능, 삭제 뒤 영향과 되돌리는 방법을 쉬운 말로 먼저 설명하고 오너 승인을 받은 뒤에만 해당 실행에 지정한다.
+
+## 임시 부스트
+
+1. `chain-home quota boost`로 목록을 조회한다. `chain-home quota boost openai --scope pool --until 2h`로 풀을 지정하거나 `chain-home quota boost claude --scope engine`으로 엔진을 지정한다. 기본값은 4시간, 가점 80점, 목표 8슬롯이다. `--score`와 `--max-slots` 중 하나만 지정할 수도 있다.
+2. `boosts.json`에만 저장하며 `quota.json`의 실제 잔여율과 소진 페이스를 바꾸지 않는다. 대기 중이거나 최신 잔여율이 5% 이하이면 부스트를 적용하지 않는다. `excluded_pools`와 요청 등급을 유지한다. 엔진이 해당 등급의 후보일 때만 엔진 부스트로 슬롯을 늘린다. `[ORCH-ROUTE]`의 `boost=+80`과 `allocate` 결과를 확인한다.
+3. 실시간 대시보드에서 2시간, 4시간, 8시간 중 하나를 고르고 풀의 집중 투입이나 엔진 이름을 한 번 누른다. 게이지 아래에서 만료 시간을 확인한다. 개별 해제와 전체 해제는 화면 또는 `chain-home quota boost --clear openai`, `chain-home quota boost --clear-all`로 처리한다.
+4. 루프백 `POST /api/boost`에 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문을 보낸다. `action`은 `set`, `clear`, `clearAll` 중 하나다. Orca를 꺼도 사용할 수 있다.
 
 ## 병렬 배정
 

@@ -169,6 +169,56 @@ pub(crate) fn compute_pool_slot_cap(
     out
 }
 
+pub(crate) const MAX_BOOST_SLOTS: usize = 16;
+pub(crate) const BOOST_HARD_FLOOR_PCT: u8 = 5;
+
+// Rounding up preserves comparisons against inclusive integer thresholds.
+pub(crate) fn remaining_pct_u8(remaining: Option<f64>) -> (bool, u8) {
+    match remaining {
+        Some(v) if v.is_finite() => (true, v.clamp(0.0, 100.0).ceil() as u8),
+        _ => (false, 0),
+    }
+}
+
+pub(crate) fn is_boost_hard_floored(remaining: Option<f64>) -> bool {
+    let (known, pct) = remaining_pct_u8(remaining);
+    known && pct <= BOOST_HARD_FLOOR_PCT
+}
+
+pub(crate) fn boost_overrides_priority(boost_active: bool, score_bonus: f64) -> bool {
+    boost_active && score_bonus.is_finite() && score_bonus > 0.0
+}
+
+pub(crate) fn compute_boosted_pool_slot_cap(
+    base_cap: usize,
+    in_cooldown: bool,
+    stale: bool,
+    remaining_known: bool,
+    remaining_pct: u8,
+    boost_max_slots: Option<usize>,
+    hard_ceiling: usize,
+) -> usize {
+    let Some(requested) = boost_max_slots else {
+        return base_cap;
+    };
+    let fresh = remaining_known && !stale;
+    let floor = fresh && remaining_pct <= BOOST_HARD_FLOOR_PCT;
+    let target = requested.min(hard_ceiling);
+    let out = if in_cooldown || hard_ceiling == 0 || floor {
+        0
+    } else if requested == 0 {
+        base_cap
+    } else if fresh && remaining_pct <= 15 {
+        base_cap.max(target.min(2))
+    } else {
+        base_cap.max(target)
+    };
+    debug_assert!(!in_cooldown || out == 0);
+    debug_assert!(!floor || out == 0);
+    debug_assert!(out <= base_cap.max(hard_ceiling));
+    out
+}
+
 pub(crate) fn available_worker_slots(
     cap: usize,
     active_workers: usize,
@@ -182,6 +232,23 @@ pub(crate) fn available_worker_slots(
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn boosted_pool_slots_respect_cooldown_hard_floor_and_ceiling() {
+        let (base, cool, stale, known, pct, slots, ceiling) = kani::any();
+        let out = compute_boosted_pool_slot_cap(base, cool, stale, known, pct, slots, ceiling);
+        assert!(out <= base.max(ceiling));
+        if slots.is_none() {
+            assert_eq!(out, base);
+        } else if cool || ceiling == 0 || (known && !stale && pct <= BOOST_HARD_FLOOR_PCT) {
+            assert_eq!(out, 0);
+        } else {
+            assert!(out >= base);
+            if known && !stale && pct <= 15 {
+                assert!(out <= base.max(2));
+            }
+        }
+    }
 
     #[kani::proof]
     fn pool_slots_respect_cooldown_reserve_and_cap() {
@@ -278,6 +345,79 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_percent_preserves_inclusive_boundaries() {
+        for (value, pct) in [
+            (-1.0, 0),
+            (0.0, 0),
+            (5.0, 5),
+            (5.1, 6),
+            (5.5, 6),
+            (15.0, 15),
+            (15.1, 16),
+            (15.5, 16),
+            (100.0, 100),
+            (101.0, 100),
+        ] {
+            assert_eq!(remaining_pct_u8(Some(value)), (true, pct));
+            assert_eq!(is_boost_hard_floored(Some(value)), value <= 5.0);
+        }
+        for remaining in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            assert_eq!(remaining_pct_u8(remaining), (false, 0));
+            assert!(!is_boost_hard_floored(remaining));
+        }
+    }
+
+    #[test]
+    fn only_an_active_positive_finite_bonus_overrides_priority() {
+        assert!(boost_overrides_priority(true, 0.1));
+        assert!(!boost_overrides_priority(false, 80.0));
+        for bonus in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(!boost_overrides_priority(true, bonus));
+        }
+    }
+
+    #[test]
+    fn boosted_slots_all_percentages_and_flags() {
+        let bounds = [0, 1, 2, 4, 8, 16, 17, usize::MAX];
+        for pct in 0..=u8::MAX {
+            for flags in 0..8 {
+                let [cool, stale, known] = [1, 2, 4].map(|bit| flags & bit != 0);
+                for slots in std::iter::once(None).chain(bounds.map(Some)) {
+                    for ceiling in bounds {
+                        for base in bounds {
+                            let expected = match slots {
+                                None => base,
+                                Some(_) if cool || ceiling == 0 || (known && !stale && pct < 6) => {
+                                    0
+                                }
+                                Some(n) => {
+                                    let limit = if known && !stale && pct < 16 {
+                                        2
+                                    } else {
+                                        usize::MAX
+                                    };
+                                    base.max(n.min(limit).min(ceiling))
+                                }
+                            };
+                            assert_eq!(
+                                compute_boosted_pool_slot_cap(
+                                    base, cool, stale, known, pct, slots, ceiling
+                                ),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn pool_capacity_boundaries() {

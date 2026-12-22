@@ -440,3 +440,112 @@ fn wake_http_statuses_without_network() {
     assert!(request(action, "dispatch:../x").starts_with("HTTP/1.1 400"));
     assert!(request(action, "dispatch:abc").starts_with("HTTP/1.1 403"));
 }
+
+#[test]
+fn dashboard_boost_controls_are_below_gauge_and_snapshot_has_array() -> io::Result<()> {
+    let snapshot = DashboardSnapshot::default();
+    assert_eq!(serde_json::to_value(&snapshot)?["boosts"], json!([]));
+    let html = render_snapshot_html(&snapshot)?;
+    for id in ["boostDuration", "boostClearAll", "engineStrip"] {
+        assert!(html.contains(&format!(r#"id="{id}""#)));
+    }
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains(" onclick="));
+    assert_eq!(html.matches("</script>").count(), 2);
+    assert!(
+        html.find("const gauge = paint").expect("gauge")
+            < html.find("boostBadge(load,").expect("footer")
+    );
+    Ok(())
+}
+
+#[test]
+fn boost_http_requires_single_action_local_origin_and_bounded_json() {
+    let base = "POST /api/boost HTTP/1.1\r\nHost: localhost";
+    let action = "X-Chain-Home-Action: boost";
+    for headers in [
+        String::new(),
+        "X-Chain-Home-Action: wake".into(),
+        format!("{action}\r\n{action}"),
+        format!("{action}\r\nOrigin: http://localhost.example"),
+        format!("{action}\r\nOrigin: http://localhost\r\nOrigin: http://localhost"),
+    ] {
+        assert_eq!(route(&format!("{base}\r\n{headers}")), Err("403 Forbidden"));
+    }
+    let header = format!("{base}\r\n{action}\r\nOrigin: http://[::1]:9000");
+    assert_eq!(route(&header), Ok((Route::Boost, false)));
+    let body = r#"{"action":"clearAll"}"#;
+    let len = format!("Content-Length: {}", body.len());
+    for fields in [
+        "",
+        "Content-Length: 0",
+        "Content-Length: 4097",
+        "Content-Length: 4096",
+        &format!("{len}\r\n{len}"),
+        &format!("{len}\r\nTransfer-Encoding: chunked"),
+    ] {
+        assert!(
+            server::read_boost(&format!("{header}\r\n{fields}"), &mut body.as_bytes()).is_err()
+        );
+    }
+    let padded = format!("{body:4096}");
+    assert!(server::read_boost(
+        &format!("{header}\r\nContent-Length: 4096"),
+        &mut padded.as_bytes()
+    )
+    .is_ok());
+}
+
+#[test]
+fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let mut server = server_without_orca(&tmp);
+    server.state_dir = tmp.0.clone();
+    let request = |body: &str, code: u16| -> io::Result<Value> {
+        let wire=format!("POST /api/boost HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: boost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
+        server.handle(&mut stream)?;
+        let bytes = stream.into_inner();
+        let response = std::str::from_utf8(&bytes[wire.len()..]).map_err(io::Error::other)?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{response}"
+        );
+        if code != 200 {
+            return Ok(Value::Null);
+        }
+        let value: Value = serde_json::from_str(response.split_once("\r\n\r\n").expect("body").1)?;
+        assert_eq!(value["ok"], true);
+        Ok(value["boosts"].clone())
+    };
+    for bad in [
+        r#"{"action":"set"}"#,
+        r#"{"action":"clear"}"#,
+        r#"{"action":"other"}"#,
+        r#"{"action":"clearAll","extra":0}"#,
+        r#"{"action":"set","target":"openai","durationSec":1}"#,
+        r#"{"action":"set","target":"openai","scoreBonus":201}"#,
+        r#"{"action":"clearAll"}x"#,
+    ] {
+        request(bad, 400)?;
+    }
+    let set = r#"{"action":"set","scope":"pool","target":"openai","scoreBonus":80,"maxSlots":8,"durationSec":7200}"#;
+    let saved = request(set, 200)?;
+    assert_eq!(saved[0]["target"], "openai");
+    assert_eq!(saved[0]["maxSlots"], 8);
+    assert_eq!(
+        saved[0]["expiresAt"].as_i64().expect("expiry")
+            - saved[0]["createdAt"].as_i64().expect("start"),
+        7200
+    );
+    let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, Default::default())?;
+    assert_eq!(serde_json::to_value(snapshot)?["boosts"], saved);
+    assert_eq!(
+        request(r#"{"action":"clear","target":"openai"}"#, 200)?,
+        json!([])
+    );
+    request(set, 200)?;
+    assert_eq!(request(r#"{"action":"clearAll"}"#, 200)?, json!([]));
+    assert!(!tmp.0.join("quota.json").exists());
+    Ok(())
+}

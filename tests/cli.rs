@@ -822,6 +822,8 @@ fn shell_tool(path: PathBuf, body: &str) -> PathBuf {
 #[cfg(unix)]
 #[path = "cli/allocate.rs"]
 mod allocate;
+#[path = "cli/boost.rs"]
+mod boost;
 #[path = "cli/checklist.rs"]
 mod checklist;
 #[cfg(unix)]

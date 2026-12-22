@@ -1,7 +1,8 @@
 use super::{orca, UiArgs, DASHBOARD};
 use crate::{
+    boost,
     config::{load_global_config, state_dir_path},
-    watchdog,
+    ledger, watchdog,
 };
 use std::{
     io::{self, Read, Write},
@@ -51,6 +52,7 @@ pub(super) enum Route {
     Snapshot(bool),
     Health,
     Wake,
+    Boost,
 }
 
 fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
@@ -67,8 +69,8 @@ fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
     Ok(value)
 }
 
-fn wake_allowed(header: &str) -> bool {
-    field(header, "X-Chain-Home-Action") == Ok(Some("wake"))
+fn action_allowed(header: &str, expected: &str) -> bool {
+    field(header, "X-Chain-Home-Action") == Ok(Some(expected))
         && match field(header, "Origin") {
             Ok(None) => true,
             Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
@@ -84,7 +86,72 @@ pub(super) struct WakeRequest {
     interrupt: bool,
 }
 
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+enum BoostAction {
+    Set,
+    Clear,
+    ClearAll,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct BoostRequest {
+    action: BoostAction,
+    scope: Option<boost::BoostScope>,
+    target: Option<String>,
+    score_bonus: Option<f64>,
+    max_slots: Option<usize>,
+    duration_sec: Option<i64>,
+    until: Option<String>,
+    note: Option<String>,
+}
+
+impl BoostRequest {
+    fn apply(self, dir: &std::path::Path) -> io::Result<Vec<boost::RuntimeBoost>> {
+        let now = ledger::now();
+        let target = || {
+            self.target
+                .as_deref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing boost target"))
+        };
+        match self.action {
+            BoostAction::Set => boost::set_boost(
+                dir,
+                self.scope,
+                target()?,
+                self.score_bonus,
+                self.max_slots,
+                self.until.as_deref(),
+                self.duration_sec,
+                self.note.as_deref(),
+                now,
+            ),
+            BoostAction::Clear => boost::clear_boost(dir, self.scope, target()?, now),
+            BoostAction::ClearAll => boost::clear_all_boosts(dir, now),
+        }
+    }
+}
+
+pub(super) fn read_boost(
+    header: &str,
+    stream: &mut impl Read,
+) -> Result<BoostRequest, &'static str> {
+    read_json_body(header, stream)
+}
+
 pub(super) fn read_wake(header: &str, stream: &mut impl Read) -> Result<WakeRequest, &'static str> {
+    let request: WakeRequest = read_json_body(header, stream)?;
+    if !orca::is_valid_orca_address(&request.address) {
+        return Err("400 Bad Request");
+    }
+    Ok(request)
+}
+
+fn read_json_body<T: serde::de::DeserializeOwned>(
+    header: &str,
+    stream: &mut impl Read,
+) -> Result<T, &'static str> {
     const BAD: &str = "400 Bad Request";
     if field(header, "Transfer-Encoding") != Ok(None) {
         return Err(BAD);
@@ -108,11 +175,10 @@ pub(super) fn read_wake(header: &str, stream: &mut impl Read) -> Result<WakeRequ
         }
         pos += n;
     }
-    let request: WakeRequest = serde_json::from_slice(&buf).map_err(|_| BAD)?;
-    if !orca::is_valid_orca_address(&request.address) {
+    if start.elapsed() >= TIMEOUT {
         return Err(BAD);
     }
-    Ok(request)
+    serde_json::from_slice(&buf).map_err(|_| BAD)
 }
 
 pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
@@ -133,9 +199,14 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
     if !valid || hosts.next().is_some() {
         return Err("403 Forbidden");
     }
-    if method == "POST" && target == "/api/wake" {
-        return if wake_allowed(header) {
-            Ok((Route::Wake, false))
+    if method == "POST" {
+        let (action, route) = match target {
+            "/api/wake" => ("wake", Route::Wake),
+            "/api/boost" => ("boost", Route::Boost),
+            _ => return Err("405 Method Not Allowed"),
+        };
+        return if action_allowed(header, action) {
+            Ok((route, false))
         } else {
             Err("403 Forbidden")
         };
@@ -211,6 +282,7 @@ impl Drop for OrcaRefreshGuard<'_> {
 pub(super) struct Server {
     args: UiArgs,
     dir: PathBuf,
+    pub(super) state_dir: PathBuf,
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
@@ -223,6 +295,7 @@ impl Server {
             refresh: AtomicBool::new(args.refresh),
             args,
             dir,
+            state_dir: state_dir_path(),
             cache: Mutex::new(None),
             orca_refreshing: AtomicUsize::new(0),
             clients: AtomicUsize::new(0),
@@ -280,6 +353,25 @@ impl Server {
         };
         let data;
         let (mime, body) = match route {
+            Route::Boost => {
+                let req = match read_boost(&header, &mut reader) {
+                    Ok(req) => req,
+                    Err(status) => return reject(&mut stream, status),
+                };
+                match req.apply(&self.state_dir) {
+                    Ok(boosts) => {
+                        data = serde_json::to_vec(&serde_json::json!({"ok":true,"boosts":boosts}))?
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                        return reject(&mut stream, "400 Bad Request")
+                    }
+                    Err(e) => {
+                        eprintln!("chain-home: boost failed: {e}");
+                        return reject(&mut stream, "500 Internal Server Error");
+                    }
+                }
+                (JSON, data.as_slice())
+            }
             Route::Wake => {
                 let req = match read_wake(&header, &mut reader) {
                     Ok(req) => req,
@@ -288,12 +380,8 @@ impl Server {
                 if self.args.no_orca || orca::disabled() {
                     return reject(&mut stream, "403 Forbidden");
                 }
-                match watchdog::wake_target(
-                    &self.dir,
-                    &state_dir_path(),
-                    &req.address,
-                    req.interrupt,
-                ) {
+                match watchdog::wake_target(&self.dir, &self.state_dir, &req.address, req.interrupt)
+                {
                     Ok(result) => data = serde_json::to_vec(&result)?,
                     Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                         return reject(&mut stream, "400 Bad Request")

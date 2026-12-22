@@ -162,6 +162,7 @@ fn stale_unknown_cooldown_and_low_quota_limit_capacity() -> io::Result<()> {
     let mut s = Scenario::new()?;
     for (remaining, stale, cooldown, slots) in [
         (Some(15.0), false, false, 0),
+        (Some(15.5), false, false, 1),
         (Some(16.0), false, false, 1),
         (Some(90.0), true, false, 1),
         (None, false, false, 1),
@@ -292,5 +293,154 @@ fn concurrent_reservations_do_not_double_book() -> io::Result<()> {
     })?;
     assert_eq!(total, 8);
     assert_eq!(s.plan(&[])?.total_reserved_slots, 8);
+    Ok(())
+}
+
+fn save_boost(
+    s: &Scenario,
+    scope: &str,
+    target: &str,
+    pool: &str,
+    score: f64,
+    slots: Option<usize>,
+) -> io::Result<()> {
+    let now = ledger::now();
+    ledger::atomic_json(
+        &s.dir.0.join("boosts.json"),
+        &json!({"boosts":[{
+            "scope":scope,"target":target,"pool":pool,"scoreBonus":score,"maxSlots":slots,
+            "createdAt":now,"expiresAt":now+600
+        }]}),
+    )
+}
+
+#[test]
+fn boosted_capacity_only_expands_eligible_pools_and_respects_floor() -> io::Result<()> {
+    let mut s = Scenario::new()?;
+    save_boost(&s, "pool", "openai", "openai", 80.0, Some(8))?;
+    let plan = s.plan(&[])?;
+    assert_eq!(plan.max_total_concurrent, 12);
+    assert_eq!(plan.allocated_count, 12);
+    assert_eq!(
+        plan.assignments
+            .iter()
+            .filter(|a| a.pool == "openai")
+            .count(),
+        8
+    );
+    for args in [["--tier", "security"], ["--exclude-pool", "openai"]] {
+        assert_eq!(s.plan(&args)?.max_total_concurrent, 8);
+    }
+    save_boost(&s, "pool", "openai", "openai", 80.0, Some(16))?;
+    assert_eq!(s.plan(&[])?.max_total_concurrent, 16);
+    for (r, slots) in [
+        (5.0, 0),
+        (5.5, 2),
+        (6.0, 2),
+        (15.0, 2),
+        (15.5, 16),
+        (16.0, 16),
+    ] {
+        s.pools.get_mut("openai").expect("pool").remaining_percent = Some(r);
+        let plan = s.plan(&[])?;
+        assert_eq!(
+            plan.pools
+                .iter()
+                .find(|p| p.pool == "openai")
+                .expect("openai")
+                .max_slots,
+            slots
+        );
+        if slots == 0 {
+            assert!(plan.assignments.iter().all(|a| a.pool != "openai"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn engine_slots_stay_in_tier_and_boosted_emergency_can_run_without_task_count() -> io::Result<()> {
+    let mut s = Scenario::new()?;
+    s.engines.get_mut("alias").expect("alias").tier = "fast".into();
+    save_boost(&s, "engine", "alias", "openai", 80.0, Some(8))?;
+    assert_eq!(s.plan(&[])?.max_total_concurrent, 8);
+    let fast = s.plan(&["--tier", "fast"])?;
+    assert_eq!(fast.allocated_count, 8);
+    assert!(fast.assignments.iter().all(|a| a.engine == "alias"));
+    save_boost(&s, "engine", "c", "agy-3p", 80.0, Some(8))?;
+    let plan = s.plan(&[])?;
+    assert_eq!(plan.assignments[0].engine, "c");
+    assert!(plan.assignments[0].emergency);
+    assert_eq!(plan.max_total_concurrent, 12);
+    Ok(())
+}
+
+#[test]
+fn engine_capacity_moves_with_the_live_engine() -> io::Result<()> {
+    let mut s = Scenario::new()?;
+    for (name, pool) in [("a", "new-pool"), ("alias", "old-pool")] {
+        s.engines.get_mut(name).expect("engine").provider_pool = pool.into();
+        s.pools.insert(
+            pool.into(),
+            PoolStatus {
+                pool: pool.into(),
+                remaining_percent: Some(85.0),
+                ..Default::default()
+            },
+        );
+    }
+    save_boost(&s, "engine", "a", "old-pool", 0.0, Some(8))?;
+    let plan = s.plan(&[])?;
+    let cap = |name| {
+        plan.pools
+            .iter()
+            .find(|p| p.pool == name)
+            .expect("pool")
+            .max_slots
+    };
+    assert_eq!(cap("old-pool"), 4);
+    assert_eq!(cap("new-pool"), 8);
+    assert_eq!(plan.max_total_concurrent, 12);
+    Ok(())
+}
+
+#[test]
+fn slot_only_emergency_stays_overflow_and_keeps_priority() -> io::Result<()> {
+    let mut s = Scenario::new()?;
+    save_boost(&s, "engine", "c", "agy-3p", 0.0, Some(8))?;
+    let plan = s.plan(&[])?;
+    assert_eq!(plan.max_total_concurrent, 8);
+    assert!(plan.assignments.iter().all(|a| !a.emergency));
+    let explicit = s.plan(&["--include-emergency"])?;
+    assert_eq!(explicit.max_total_concurrent, 12);
+    assert_eq!(explicit.assignments[0].engine, "a");
+    for engine in s.engines.values_mut().filter(|e| e.priority < 100) {
+        engine.priority = 99;
+    }
+    let overflow = s.plan(&["--tasks", "9"])?;
+    assert_eq!(overflow.assignments.len(), 9);
+    assert!(overflow.assignments[..8].iter().all(|a| !a.emergency));
+    assert!(overflow.assignments[8].emergency);
+    Ok(())
+}
+
+#[test]
+fn score_only_emergency_requires_remaining_above_floor_for_auto_inclusion() -> io::Result<()> {
+    let mut s = Scenario::new()?;
+    // Leave a base slot available so the slot cap cannot hide a selection error.
+    s.cfg.allocation.min_remaining_percent = 0;
+    save_boost(&s, "engine", "c", "agy-3p", 80.0, None)?;
+    let args = ["--exclude-pool", "openai", "--exclude-pool", "anthropic"];
+    for pct in [4.0, 5.0] {
+        s.pools.get_mut("agy-3p").expect("pool").remaining_percent = Some(pct);
+        assert_eq!(s.plan(&args)?.allocated_count, 0);
+        assert!(s
+            .plan(&["--include-emergency"])?
+            .pools
+            .iter()
+            .any(|p| p.pool == "agy-3p" && p.reason == "배정 가능"));
+    }
+    s.pools.get_mut("agy-3p").expect("pool").remaining_percent = Some(5.5);
+    assert_eq!(s.plan(&args)?.allocated_count, 1);
     Ok(())
 }

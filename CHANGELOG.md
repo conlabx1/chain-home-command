@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.8.0] - 2026-12-22
+
+### 변경 사항
+
+1. `chain-home quota boost`로 풀과 엔진의 라우팅 점수와 슬롯을 일시적으로 높일 수 있습니다. 실제 잔여율과 페이스를 유지하며 대기 시간, 최신 잔여율 5% 보호선, 제외 풀과 등급을 지킵니다.
+2. 실시간 대시보드에서 풀 또는 엔진을 한 번 눌러 부스트를 설정하고 개별 또는 전체 해제할 수 있습니다. `POST /api/boost`는 Orca 없이도 동작합니다.
+
+### English
+
+1. `chain-home quota boost` temporarily raises routing scores and slot targets while preserving measured quota and pace. Cooldowns, the 5% floor for fresh readings, excluded pools and tier boundaries still apply.
+2. The live dashboard offers one-click pool and engine boosts, expiry timers and individual or bulk clearing. `POST /api/boost` works without Orca.
+
 ## [2.7.0] - 2026-12-21
 
 ### 변경 사항

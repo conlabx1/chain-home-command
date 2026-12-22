@@ -1,0 +1,608 @@
+use super::*;
+use crate::test_support::TempDir;
+
+#[test]
+fn allocation_defaults_overrides_and_repo_isolation() -> io::Result<()> {
+    let dir = TempDir::new();
+    let load = || load_from(&dir.0, &dir.0, Some(&dir.0));
+    let defaults = load()?.allocation;
+    assert_eq!(
+        defaults,
+        AllocationConfig {
+            max_concurrent_per_pool: 4,
+            max_total_concurrent: 8,
+            min_remaining_percent: 15,
+            active_load_penalty: 12,
+            reservation_ttl_sec: 120,
+            pool_max_concurrent: BTreeMap::new(),
+        }
+    );
+    fs::write(
+        dir.0.join("config.toml"),
+        "[allocation.pool_max_concurrent]\nOpenAI=2\nANTHROPIC=3",
+    )?;
+    fs::write(
+        dir.0.join("local.toml"),
+        "[allocation.pool_max_concurrent]\nOPENAI=1",
+    )?;
+    fs::write(dir.0.join(".chain-home.toml"), "[allocation]\nmax_total_concurrent=50\nmin_remaining_percent=0\n[allocation.pool_max_concurrent]\nopenai=30")?;
+    assert_eq!(
+        load()?.allocation,
+        AllocationConfig {
+            pool_max_concurrent: BTreeMap::from([("openai".into(), 1), ("anthropic".into(), 3)]),
+            ..defaults
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn watchdog_defaults_and_repo_isolation() {
+    let dir = TempDir::new();
+    let cfg = WatchdogConfig::default();
+    assert!(cfg.enabled && !cfg.auto_wake_in_ui);
+    assert_eq!(
+        (
+            cfg.stall_timeout_sec,
+            cfg.check_interval_sec,
+            cfg.wake_cooldown_sec
+        ),
+        (600, 60, 300)
+    );
+    assert_eq!(
+        (cfg.max_wakes_per_session, cfg.worker_max_stall_retries),
+        (2, 1)
+    );
+    fs::write(dir.0.join(".chain-home.toml"),"[watchdog]\nenabled=false\nwake_cooldown_sec=0\nmax_wakes_per_session=99\nauto_wake_in_ui=true").unwrap();
+    assert_eq!(
+        load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap().watchdog,
+        cfg
+    );
+}
+
+#[test]
+fn engine_idle_overrides() {
+    for value in [0, 73] {
+        let engine: EngineConfig = toml::from_str(&format!("idle_timeout_sec={value}")).unwrap();
+        assert_eq!(engine.idle_timeout_sec, Some(value));
+    }
+    assert_eq!(EngineConfig::default().idle_timeout_sec, None);
+}
+
+#[test]
+fn deletion_guard_defaults_and_local_pool_replacement() {
+    let dir = TempDir::new();
+    let load = || load_from(&dir.0, &dir.0, None).unwrap().deletion_guard;
+    let guard = load();
+    assert!(guard.enabled && guard.auto_restore);
+    assert_eq!(guard.pools, ["anthropic", "anthropic-mythos", "agy-3p"]);
+    assert_eq!((guard.max_deleted_files, guard.max_deleted_lines), (2, 300));
+    fs::write(
+        dir.0.join("config.toml"),
+        "[deletion_guard]\npools=['first']",
+    )
+    .unwrap();
+    let local = dir.0.join("local.toml");
+    fs::write(&local, "[deletion_guard]\npools=['second']").unwrap();
+    assert_eq!(load().pools, ["second"]);
+    fs::write(local, "[deletion_guard]\npools=[]").unwrap();
+    assert!(load().pools.is_empty());
+}
+
+#[test]
+fn repo_can_only_enable_proof_guard() {
+    let mut cfg = ChainHomeConfig::default();
+    let path = Path::new(".chain-home.toml");
+    assert!(cfg.static_audit.proof_weakening);
+    for (initial, requested) in [(true, false), (false, false), (false, true)] {
+        cfg.static_audit.proof_weakening = initial;
+        merge_repo(
+            &mut cfg,
+            path,
+            &format!("[static_audit]\nproof_weakening={requested}"),
+        )
+        .unwrap();
+        assert_eq!(cfg.static_audit.proof_weakening, initial || requested);
+    }
+}
+
+#[test]
+fn repo_deletion_guard_only_tightens_user_settings() {
+    let path = Path::new(".chain-home.toml");
+    let mut cfg = ChainHomeConfig::default();
+    merge_repo(
+        &mut cfg,
+        path,
+        r#"[deletion_guard]
+enabled=false
+auto_restore=false
+max_deleted_files=9
+max_deleted_lines=999
+pools=['anthropic']"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.deletion_guard, DeletionGuardConfig::default());
+
+    cfg.deletion_guard.enabled = false;
+    cfg.deletion_guard.auto_restore = false;
+    let tighten = r#"[deletion_guard]
+enabled=true
+auto_restore=true
+max_deleted_files=0
+max_deleted_lines=50
+pools=['anthropic','other']"#;
+    merge_repo(&mut cfg, path, tighten).unwrap();
+    let guard = &cfg.deletion_guard;
+    assert!(guard.enabled && guard.auto_restore);
+    assert_eq!((guard.max_deleted_files, guard.max_deleted_lines), (0, 50));
+    assert_eq!(
+        guard.pools,
+        ["anthropic", "anthropic-mythos", "agy-3p", "other"]
+    );
+    cfg.deletion_guard.pools.clear();
+    merge_repo(&mut cfg, path, tighten).unwrap();
+    assert!(cfg.deletion_guard.pools.is_empty());
+}
+
+#[test]
+fn local_prefixes_and_command_argv_replace_the_previous_layer() {
+    let dir = TempDir::new();
+    fs::write(dir.0.join("config.toml"), "[static_audit]\nallowed_new_md_prefixes=['first/']\n[engines.actor]\napi_key_cmd=['cmd','old']\nmax_tokens=42").unwrap();
+    fs::write(dir.0.join("local.toml"), "[static_audit]\nallowed_new_md_prefixes=[]\n[engines.actor]\napi_key_cmd=['cmd','new']\nleaf_token=true").unwrap();
+    let cfg = load_from(&dir.0, &dir.0, None).unwrap();
+    assert!(cfg.static_audit.allowed_new_md_prefixes.is_empty());
+    assert_eq!(cfg.engines["actor"].api_key_cmd, ["cmd", "new"]);
+    assert_eq!(cfg.engines["actor"].max_tokens, Some(42));
+    assert_eq!(cfg.engines["actor"].leaf_token, Some(true));
+    fs::write(
+        dir.0.join("local.toml"),
+        "[engines.actor]\nleaf_token=false",
+    )
+    .unwrap();
+    let cfg = load_from(&dir.0, &dir.0, None).unwrap();
+    assert_eq!(cfg.engines["actor"].leaf_token, Some(false));
+    assert_eq!(EngineConfig::default().leaf_token, None);
+}
+
+#[test]
+fn loads_all_layers_in_order_and_merges_local_project_fields() {
+    let tmp = TempDir::new();
+    fs::write(tmp.0.join("projects.json"), r#"{"autoDetect":{"minGitTrackedFiles":12},"registeredProjects":{"sample":{"paths":["/one"],"worktreeNames":["one"]}},"botHomeProjects":{"/bot":"sample"},"exemptPaths":["/exempt"],"orcaWorkspacesRoot":"/trees"}"#).unwrap();
+    fs::write(
+        tmp.0.join("config.toml"),
+        "[auto_detect]\nenabled = false\n[static_audit]\nnew_md = false",
+    )
+    .unwrap();
+    fs::write(
+        tmp.0.join("local.toml"),
+        "[registered_projects.sample]\npaths=['/two']\n[auto_detect]\nmin_git_tracked_files = 9",
+    )
+    .unwrap();
+    fs::write(
+        tmp.0.join(".chain-home.toml"),
+        "[auto_detect]\nmin_git_tracked_files = 4\n[registered_projects.sample]\npaths=['/three']",
+    )
+    .unwrap();
+    let cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+    assert_eq!(cfg.registered_projects["sample"].paths, ["/one", "/two"]);
+    assert_eq!(cfg.registered_projects["sample"].worktree_names, ["one"]);
+    assert_eq!(cfg.auto_detect.min_git_tracked_files, 4);
+    assert!(!cfg.auto_detect.enabled);
+    assert_eq!(cfg.bot_home_projects["/bot"], "sample");
+    assert_eq!(cfg.workspaces_roots, ["/trees"]);
+    assert!(!cfg.static_audit.new_md);
+    assert!(cfg.static_audit.test_weakening);
+}
+
+#[test]
+fn repo_cannot_relax_or_replace_user_policy() {
+    let tmp = TempDir::new();
+    fs::write(
+        tmp.0.join("config.toml"),
+        r#"
+exempt_paths = ["sandbox"]
+workspaces_roots = ["trees"]
+protected_paths = [{path = "private", allow_exceptions = ["shared"]}]
+direct_edit_guard = true
+stop_gate_mode = "once"
+stop_gate_max_retry = 2
+[registered_projects.app]
+paths = ["src"]
+[bot_home_projects]
+bot = "app"
+[engines.actor]
+command = "tool"
+leaf_token = true
+[static_audit]
+custom_rules = [{id = "local", pattern = "checked", message = "denied"}]
+[automerge]
+extra_high_risk_paths = ["sensitive"]
+extra_high_risk_symbols = ["critical"]
+"#,
+    )
+    .unwrap();
+    let global = load_from(&tmp.0, &tmp.0, None).unwrap();
+    fs::write(tmp.0.join(".chain-home.toml"), r#"
+exempt_paths = ["."]
+workspaces_roots = []
+protected_paths = [{path = "private", allow_exceptions = ["."]}]
+direct_edit_guard = false
+stop_gate_mode = "off"
+stop_gate_max_retry = 500
+[registered_projects.app]
+paths = []
+[bot_home_projects]
+bot = "different"
+[engines.actor]
+command = "other"
+leaf_token = false
+[engines.injected]
+command = "other"
+[auto_detect]
+enabled = false
+min_git_tracked_files = 10000
+marker_files = []
+opt_out_marker_files = ["Cargo.toml"]
+[static_audit]
+new_md = false
+allowed_new_md_prefixes = ["docs/"]
+forbidden_style = false
+workaround_comment = false
+test_weakening = false
+branding_injection = false
+custom_rules = [{id = "local", pattern = "weaker"}, {id = "local", pattern = "checked", path_pattern = "one"}]
+[automerge]
+max_files = 10000
+max_lines = 10000
+high_risk_paths = []
+high_risk_symbols = []
+extra_high_risk_paths = []
+extra_high_risk_symbols = []
+"#).unwrap();
+    let merged = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+    assert_eq!(
+        serde_json::to_value(merged).unwrap(),
+        serde_json::to_value(global).unwrap()
+    );
+}
+
+#[test]
+fn lightweight_defaults_cannot_be_overridden_by_a_repository() {
+    let tmp = TempDir::new();
+    fs::write(
+        tmp.0.join(".chain-home.toml"),
+        r#"
+direct_edit_guard = true
+stop_gate_mode = "once"
+stop_gate_max_retry = 10
+[engines.test]
+tier = "security"
+"#,
+    )
+    .unwrap();
+    let cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+    assert!(!cfg.direct_edit_guard);
+    assert_eq!(cfg.stop_gate_mode, "off");
+    assert_eq!(cfg.stop_gate_max_retry, 1);
+    assert!(cfg.engines.is_empty());
+    for invalid in [
+        "stop_gate_mode='ONCE'",
+        "[engines.e]\ntier='other'",
+        "[engines.e]\nquota_threshold=101",
+    ] {
+        fs::write(tmp.0.join("config.toml"), invalid).unwrap();
+        assert_eq!(
+            load_from(&tmp.0, &tmp.0, None).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn pools_follow_commands_models_and_overrides() {
+    for (cmd, model, name, pool) in [
+        ("bin/CODEX.exe", "", "test", "openai"),
+        ("Claude.CMD", "FaBle", "test", "anthropic-mythos"),
+        ("claude", "", "Mythos", "anthropic-mythos"),
+        ("claude", "other", "test", "anthropic"),
+        ("AGY", "Claude", "test", "agy-3p"),
+        ("agy", "GPT", "test", "agy-3p"),
+        ("agy", "", "test", "agy-gemini"),
+        ("gemini", "", "test", "google"),
+        ("other", "", "MyTool", "MyTool"),
+    ] {
+        let mut e = EngineConfig {
+            command: cmd.into(),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        assert_eq!(e.effective_pool(name), pool);
+        e.kind = "http".into();
+        e.provider = "vendor".into();
+        assert_eq!(e.effective_pool(name), "vendor");
+        e.provider_pool = "custom".into();
+        assert_eq!(e.effective_pool(name), "custom");
+    }
+}
+
+#[test]
+fn repo_can_only_add_checks_or_tighten_limits() {
+    let tmp = TempDir::new();
+    fs::write(
+        tmp.0.join("local.toml"),
+        r#"
+[auto_detect]
+enabled = false
+marker_files = ["user"]
+[static_audit]
+new_md = false
+forbidden_style = false
+workaround_comment = false
+test_weakening = false
+branding_injection = false
+custom_rules = [{id = "local", pattern = "check", path_pattern = "src", message = "detail"}]
+[automerge]
+extra_high_risk_paths = ["user"]
+extra_high_risk_symbols = ["old"]
+"#,
+    )
+    .unwrap();
+    let path = tmp.0.join(".chain-home.toml");
+    fs::write(
+        &path,
+        r#"
+[auto_detect]
+enabled = true
+min_git_tracked_files = 0
+marker_files = ["repo", "user", "repo"]
+[static_audit]
+new_md = true
+forbidden_style = true
+workaround_comment = true
+test_weakening = true
+branding_injection = true
+custom_rules = [{id = "local", pattern = "check"}, {id = "new", pattern = "more"}]
+[automerge]
+max_files = 2
+max_lines = 0
+extra_high_risk_paths = ["user", "repo", "repo"]
+extra_high_risk_symbols = ["new", "new", "old"]
+"#,
+    )
+    .unwrap();
+    let mut cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+    assert!(cfg.auto_detect.enabled);
+    assert_eq!(cfg.auto_detect.min_git_tracked_files, 1);
+    assert_eq!(
+        cfg.auto_detect.marker_files,
+        [".chain-home", "user", "repo"]
+    );
+    let audit = &cfg.static_audit;
+    assert!(audit.new_md && audit.forbidden_style && audit.workaround_comment);
+    assert!(audit.test_weakening && audit.branding_injection);
+    assert_eq!(audit.custom_rules.len(), 2);
+    assert_eq!(audit.custom_rules[0].id, "local");
+    assert_eq!(audit.custom_rules[0].message, "detail");
+    assert_eq!(audit.custom_rules[0].path_pattern, None);
+    assert_eq!(audit.custom_rules[1].pattern, "more");
+    assert_eq!(cfg.automerge.max_files, 2);
+    assert_eq!(cfg.automerge.max_lines, 0);
+    assert_eq!(cfg.automerge.extra_high_risk_paths, ["user", "repo"]);
+    assert_eq!(cfg.automerge.extra_high_risk_symbols, ["old", "new"]);
+    cfg.auto_detect.min_git_tracked_files = 0;
+    let before = serde_json::to_value(&cfg).unwrap();
+    merge_repo(
+        &mut cfg,
+        &path,
+        "[auto_detect]\nmin_git_tracked_files=10\n[static_audit]\ncustom_rules=[]",
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(&cfg).unwrap(), before);
+    assert!(merge_repo(&mut cfg, &path, "[automerge]\nmax_lines=-1")
+        .unwrap_err()
+        .to_string()
+        .contains(".chain-home.toml"));
+}
+
+#[test]
+fn repo_exclusions_can_only_extend_global_exclusions() {
+    let path = Path::new(".chain-home.toml");
+    let mut cfg = ChainHomeConfig {
+        excluded_pools: vec!["anthropic".into()],
+        ..Default::default()
+    };
+    merge_repo(
+        &mut cfg,
+        path,
+        r#"excluded_pools = ["agy-3p", "anthropic"]"#,
+    )
+    .unwrap();
+    merge_repo(&mut cfg, path, "excluded_pools = []").unwrap();
+    assert_eq!(cfg.excluded_pools, ["anthropic", "agy-3p"]);
+}
+
+#[test]
+fn guard_configuration_and_markers_require_review() {
+    let paths = AutoMergeConfig::default().high_risk_paths;
+    for file in [
+        ".chain-home.toml",
+        ".chain-home",
+        ".no-chain-home",
+        ".legacy-orchestrate",
+        ".no-legacy-orchestrate",
+    ] {
+        assert!(
+            paths.iter().any(|p| !p.is_empty() && file.contains(p)),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn local_overlay_merges_named_rules_protected_exceptions_and_engine_options() {
+    let tmp = TempDir::new();
+    fs::write(
+        tmp.0.join("config.toml"),
+        r#"
+[[static_audit.custom_rules]]
+id = "marker"
+pattern = "before"
+message = "detail"
+[[protected_paths]]
+path = "area"
+allow_exceptions = ["one"]
+[engines.sample]
+command = "tool"
+args = ["read"]
+timeout = 12
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.0.join("local.toml"),
+        r#"
+[[static_audit.custom_rules]]
+id = "marker"
+pattern = "after"
+[[protected_paths]]
+path = "area"
+allow_exceptions = ["one","two"]
+[engines.sample]
+args = ["read","more"]
+"#,
+    )
+    .unwrap();
+    let cfg = load_from(&tmp.0, &tmp.0, None).unwrap();
+    let rules = cfg.static_audit.custom_rules;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        (&*rules[0].pattern, &*rules[0].message),
+        ("after", "detail")
+    );
+    assert_eq!(cfg.protected_paths[0].allow_exceptions, ["one", "two"]);
+    assert_eq!(cfg.engines["sample"].args, ["read", "more"]);
+    assert_eq!(cfg.engines["sample"].options["timeout"], 12);
+    assert_eq!(cfg.engines["sample"].command, "tool");
+}
+
+#[test]
+fn repo_layer_cannot_remove_or_weaken_global_protected_paths() {
+    let tmp = TempDir::new();
+    let repo = TempDir::new();
+    fs::write(
+        tmp.0.join("config.toml"),
+        "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one']\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.0.join("local.toml"),
+        "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one','two']\n",
+    )
+    .unwrap();
+    let global = ProtectedPathConfig {
+        path: "area".into(),
+        allow_exceptions: strings(&["one", "two"]),
+    };
+    for (layer, expected) in [
+            ("protected_paths = []\n", vec![global.clone()]),
+            (
+                "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one','two','three']\n[[protected_paths]]\npath = 'extra'\n",
+                vec![
+                    global.clone(),
+                    ProtectedPathConfig {
+                        path: "extra".into(),
+                        allow_exceptions: vec![],
+                    },
+                ],
+            ),
+            (
+                "[[protected_paths]]\npath = 'area'\nallow_exceptions = ['one']\n",
+                vec![ProtectedPathConfig {
+                    path: "area".into(),
+                    allow_exceptions: strings(&["one"]),
+                }],
+            ),
+        ] {
+            fs::write(repo.0.join(".chain-home.toml"), layer).unwrap();
+            let cfg = load_from(&tmp.0, &tmp.0, Some(&repo.0)).unwrap();
+            assert_eq!(cfg.protected_paths, expected, "{layer}");
+        }
+    assert_eq!(
+        load_from(&tmp.0, &tmp.0, None).unwrap().protected_paths,
+        [global]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_root_resolves_symlinked_executable() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new();
+    let plugin = tmp.0.join("plugin");
+    let other = tmp.0.join("other");
+    let local = tmp.0.join("local/bin");
+    for dir in [plugin.join("bin"), other.join("bin"), local.clone()] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(plugin.join("hooks.json"), "{}").unwrap();
+    fs::write(plugin.join("bin/chain-home-guard"), "").unwrap();
+    fs::write(other.join("bin/tool"), "").unwrap();
+    symlink(
+        plugin.join("bin/chain-home-guard"),
+        local.join("chain-home"),
+    )
+    .unwrap();
+    symlink(
+        plugin.join("bin/chain-home-guard"),
+        tmp.0.join("chain-home"),
+    )
+    .unwrap();
+    symlink(other.join("bin/tool"), local.join("tool")).unwrap();
+    symlink(tmp.0.join("missing/bin/tool"), local.join("dangling")).unwrap();
+    let canonical_plugin = fs::canonicalize(&plugin).unwrap();
+    assert_eq!(
+        installed_root(&local.join("chain-home")),
+        Some(canonical_plugin.clone())
+    );
+    assert_eq!(
+        installed_root(&tmp.0.join("chain-home")),
+        Some(canonical_plugin)
+    );
+    assert!(installed_root(&local.join("tool")).is_none());
+    assert!(installed_root(&local.join("dangling")).is_none());
+}
+
+#[test]
+fn invalid_layer_returns_filename_and_plugin_layout_requires_marker() {
+    let tmp = TempDir::new();
+    assert!(installed_root(&tmp.0.join("bin/tool")).is_none());
+    fs::create_dir(tmp.0.join("state")).unwrap();
+    assert!(installed_root(&tmp.0.join("bin/tool")).is_none());
+    fs::write(tmp.0.join("hooks.json"), "{}").unwrap();
+    assert_eq!(installed_root(&tmp.0.join("bin/tool")), Some(tmp.0.clone()));
+    assert!(installed_root(&tmp.0.join("other/tool")).is_none());
+    fs::write(tmp.0.join("local.toml"), "x=[").unwrap();
+    assert!(load_from(&tmp.0, &tmp.0, None)
+        .unwrap_err()
+        .to_string()
+        .contains("local.toml"));
+}
+
+#[test]
+fn invalid_allocation_bounds_are_rejected() {
+    let tmp = TempDir::new();
+    for (body, expected) in [
+        (
+            "[allocation]\nmin_remaining_percent = 101",
+            "min_remaining_percent",
+        ),
+        (
+            "[allocation]\nreservation_ttl_sec = 0",
+            "reservation_ttl_sec",
+        ),
+    ] {
+        fs::write(tmp.0.join("local.toml"), body).unwrap();
+        let err = load_from(&tmp.0, &tmp.0, None).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}

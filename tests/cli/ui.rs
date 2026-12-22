@@ -107,6 +107,7 @@ const assert = require('node:assert/strict');
 const html = require('node:fs').readFileSync('pace.html', 'utf8');
 const element = () => ({
   children: [], dataset: {}, style: {}, value: '', disabled: false,
+  addEventListener(name, fn) { this["on" + name] = fn; },
   append(child) { this.children.push(child); },
   replaceChildren() { this.children = []; },
   cloneNode: element, removeAttribute() {}, setAttribute() {}
@@ -166,7 +167,17 @@ const shown = ids.get('pools').children.map(c => c.children[0].children[0].textC
 assert(!shown.includes('google') && shown.includes('local-llm'));
 
 async function checkLiveRefresh() {
+  assert.equal(ids.get('boostControls').hidden, true);
   ids.delete('chain-home-snapshot');
+  data.mode = 'live';
+  data.engines = [
+    {name:'test', tier:'fast', available:true, provider_pool:'agy-gemini'},
+    {name:'blocked', tier:'fast', available:true, in_cooldown:true},
+    {name:'offline', tier:'fast', available:false},
+    {name:'untiered', tier:'', available:true}
+  ];
+  const durationButton = Object.assign(element(), {dataset:{duration:'7200'}});
+  document.querySelectorAll = selector => selector === '#boostDuration button' ? [durationButton] : [];
   const icon = {tag:'svg'};
   const refresh = Object.assign(element(), {
     firstElementChild: icon,
@@ -213,6 +224,46 @@ async function checkLiveRefresh() {
   assert.equal(refresh.disabled, false);
   assert.equal(refresh.textContent, '새로고침');
   assert.equal(requests.length, 0);
+  const pool = () => ids.get('pools').children.find(c => c.children[0].children[0].textContent === 'agy-gemini');
+  const engineButtons = () => ids.get('engines').children.flatMap(row => row.children)
+    .filter(e => e.className.startsWith('engine-btn'));
+  const post = async (button, expected, next) => {
+    const done = button.onclick();
+    button.onclick();
+    assert.equal(requests.length, 1);
+    const {url,opts,resolve} = requests.shift();
+    assert.equal(url, '/api/boost');
+    assert.equal(opts.method, 'POST');
+    assert.equal(opts.headers['X-Chain-Home-Action'], 'boost');
+    assert.equal(opts.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(opts.body), expected);
+    data.boosts = next;
+    resolve({ok:true, json:async () => ({ok:true,boosts:next})});
+    await new Promise(resolve => setImmediate(resolve));
+    await finish(regular);
+    await done;
+  };
+  assert.equal(ids.get('boostControls').hidden, false);
+  assert.equal(ids.get('boostClearAll').hidden, true);
+  assert.equal(engineButtons().length, 1);
+  const preset = {action:'set', scoreBonus:80, maxSlots:8, durationSec:14400};
+  const p = {scope:'pool',target:'agy-gemini'};
+  const e = {scope:'engine',target:'test'};
+  const fields = {pool:p.target, scoreBonus:80, maxSlots:8, expiresAt:data.generatedAt+7200};
+  await post(pool().children[0].children[1], {...preset,...p}, [{...fields,...p}]);
+  assert(pool().className.includes('boosted'));
+  assert.equal(pool().children[0].children[1].textContent, '해제');
+  assert.equal(ids.get('boostClearAll').hidden, false);
+  await post(pool().children[0].children[1], {action:'clear',...p}, []);
+  durationButton.onclick();
+  await post(engineButtons()[0], {...preset,...e,durationSec:7200}, [{...fields,...e}]);
+  assert.equal(engineButtons()[0].className, 'engine-btn boosted');
+  const footer = pool().children.find(el => el.className === 'load');
+  const clear = footer.children.flatMap(el => el.children).find(el => el.className === 'mini-clear');
+  await post(clear, {action:'clear',...e}, []);
+  await post(engineButtons()[0], {...preset,...e,durationSec:7200}, [{...fields,...e}]);
+  await post(ids.get('boostClearAll'), {action:'clearAll'}, []);
+  assert.equal(ids.get('boostClearAll').hidden, true);
 }
 checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 "#;

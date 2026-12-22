@@ -1,6 +1,10 @@
 use crate::{
+    boost::BoostStore,
     config::{load_config, state_dir_path, AllocationConfig, ChainHomeConfig, EngineConfig},
-    contracts::{available_worker_slots, compute_pool_slot_cap},
+    contracts::{
+        available_worker_slots, boost_overrides_priority, compute_boosted_pool_slot_cap,
+        compute_pool_slot_cap, is_boost_hard_floored, remaining_pct_u8, MAX_BOOST_SLOTS,
+    },
     ledger::{self, ActiveRunRecord, LedgerEvent, WorkerRunSummary},
     paths::{find_git_root, resolve_path},
     quota::{self, PoolStatus, TierCandidate},
@@ -276,7 +280,11 @@ fn working_counts(dir: &Path, disabled: bool) -> Counts {
     counts
 }
 
-fn set_capacity(pool: &mut PoolStatus, cfg: &AllocationConfig) {
+fn set_capacity(
+    pool: &mut PoolStatus,
+    cfg: &AllocationConfig,
+    boost_max_slots: Option<usize>,
+) -> usize {
     let max = cfg
         .pool_max_concurrent
         .get(&pool.pool)
@@ -288,16 +296,26 @@ fn set_capacity(pool: &mut PoolStatus, cfg: &AllocationConfig) {
         })
         .copied()
         .unwrap_or(cfg.max_concurrent_per_pool);
-    let cap = compute_pool_slot_cap(
+    let (remaining_known, remaining_pct) = remaining_pct_u8(pool.remaining_percent);
+    let base_cap = compute_pool_slot_cap(
         pool.in_cooldown,
         pool.stale,
-        pool.remaining_percent.is_some(),
-        pool.remaining_percent.unwrap_or_default() as u8,
+        remaining_known,
+        remaining_pct,
         cfg.min_remaining_percent,
         pool.pace.weekly_protected,
         pool.pace.status == "surplus",
         pool.pace.status == "fast",
         max,
+    );
+    let cap = compute_boosted_pool_slot_cap(
+        base_cap,
+        pool.in_cooldown,
+        pool.stale,
+        remaining_known,
+        remaining_pct,
+        boost_max_slots,
+        MAX_BOOST_SLOTS,
     );
     pool.max_slots = Some(cap);
     pool.available_slots = Some(available_worker_slots(
@@ -305,6 +323,7 @@ fn set_capacity(pool: &mut PoolStatus, cfg: &AllocationConfig) {
         pool.active_workers,
         pool.reserved_slots,
     ));
+    cap.saturating_sub(base_cap)
 }
 
 fn add_count(counts: &mut Counts, name: &str, count: usize) {
@@ -323,7 +342,9 @@ fn populate(
     cfg: &AllocationConfig,
     mut active: Counts,
     store: &Reservations,
-) {
+    boosts: &BoostStore,
+    active_engines: &[(&str, &str)],
+) -> Counts {
     for record in runs {
         add_count(&mut active, &record.provider_pool, 1);
     }
@@ -337,12 +358,17 @@ fn populate(
     for name in active.keys().chain(reserved.keys()) {
         pools.entry(name.clone()).or_default();
     }
+    let mut extra = Counts::new();
     for (name, pool) in pools {
         pool.pool.clone_from(name);
         pool.active_workers = active.get(name).copied().unwrap_or_default();
         pool.reserved_slots = reserved.get(name).copied().unwrap_or_default();
-        set_capacity(pool, cfg);
+        let added = set_capacity(pool, cfg, boosts.pool_slot_boost(name, active_engines));
+        if added > 0 {
+            extra.insert(name.clone(), added);
+        }
     }
+    extra
 }
 
 pub(crate) fn overlay_live_occupancy(
@@ -350,6 +376,8 @@ pub(crate) fn overlay_live_occupancy(
     workdir: &Path,
     pools: &mut Pools,
     cfg: &ChainHomeConfig,
+    boosts: &BoostStore,
+    active_engines: &[(&str, &str)],
 ) -> io::Result<()> {
     let counts = working_counts(workdir, orca::disabled());
     populate(
@@ -358,16 +386,19 @@ pub(crate) fn overlay_live_occupancy(
         &cfg.allocation,
         counts,
         &Reservations::load(state_dir, ledger::now())?,
+        boosts,
+        active_engines,
     );
     Ok(())
 }
 
 pub(crate) fn overlay_live_occupancy_with_orca(
     state_dir: &Path,
-    _workdir: &Path,
     pools: &mut Pools,
     cfg: &ChainHomeConfig,
     snapshot: &orca::OrcaSnapshot,
+    boosts: &BoostStore,
+    active_engines: &[(&str, &str)],
 ) -> io::Result<(status::Status, Vec<ActiveRunRecord>)> {
     let summary = status::status(state_dir, usize::MAX)?;
     let runs = ledger::read_active_runs(state_dir, &summary.completed_ids)?;
@@ -377,6 +408,8 @@ pub(crate) fn overlay_live_occupancy_with_orca(
         &cfg.allocation,
         snapshot.working_worker_counts(),
         &Reservations::load(state_dir, ledger::now())?,
+        boosts,
+        active_engines,
     );
     Ok((summary, runs))
 }
@@ -446,6 +479,7 @@ fn distribute(
     rows: &mut BTreeMap<String, PoolCapacityRow>,
     target: usize,
     penalty: u8,
+    boosts: &BoostStore,
 ) -> Vec<AllocationSlot> {
     let mut assignments = Vec::new();
     for slot in 1..=target {
@@ -456,14 +490,22 @@ fn distribute(
                 if row.assigned_here >= row.available_slots {
                     return None;
                 }
-                let overflow = c.emergency() && !args.include_emergency;
+                let eff = boosts.effective_for_engine(&c.tier.engine, &c.tier.pool);
+                let boost_active = eff.active && !is_boost_hard_floored(c.tier.remaining_percent);
+                let overrides_priority = boost_overrides_priority(boost_active, eff.score_bonus);
+                let overflow = c.emergency() && !args.include_emergency && !overrides_priority;
+                let effective_priority = if overrides_priority {
+                    c.engine.priority.min(0)
+                } else {
+                    c.engine.priority
+                };
                 let load = row
                     .active_workers
                     .saturating_add(row.reserved_slots)
                     .saturating_add(row.assigned_here);
-                let score = c.base
+                let score = c.base + if boost_active { eff.score_bonus } else { 0.0 }
                     - crate::quota::load_penalty(load, penalty)
-                    - f64::from(c.engine.priority);
+                    - f64::from(effective_priority);
                 Some((overflow, score, c))
             })
             .min_by(|a, b| {
@@ -495,15 +537,23 @@ fn plan_allocations(
     }
     let excluded = runner::excluded_pools(cfg, workdir, &args.exclude_pool);
     let cfg = &cfg.allocation;
+    let boosts = BoostStore::load(dir, ledger::now())?;
     let mut candidates = Vec::new();
     for (name, engine) in engines {
-        if engine.tier != args.tier
-            || !engine.supports_mode(&args.mode, args.apply_patch)
-            || (engine.priority >= 100 && !args.include_emergency && args.tasks.is_none())
-        {
+        if engine.tier != args.tier || !engine.supports_mode(&args.mode, args.apply_patch) {
             continue;
         }
         let tier = TierCandidate::from_engine(name, engine, &pools);
+        if engine.priority >= 100 && args.tasks.is_none() && !args.include_emergency {
+            let eff = boosts.effective_for_engine(name, &tier.pool);
+            let boost_promotes = boost_overrides_priority(
+                eff.active && !is_boost_hard_floored(tier.remaining_percent),
+                eff.score_bonus,
+            );
+            if tier.in_cooldown || !boost_promotes {
+                continue;
+            }
+        }
         if pools.contains_key(&tier.pool)
             && !excluded.contains(&tier.pool)
             && runner::Engines::ready(engine, workdir)
@@ -515,8 +565,20 @@ fn plan_allocations(
     // Probes and readiness checks may invoke other programs. Only lock the local transaction.
     let calculate = || {
         let mut store = Reservations::load(dir, ledger::now())?;
-        populate(&live_workers(dir)?, &mut pools, cfg, counts, &store);
-        let mut plan = allocate_slots(args, cfg, &pools, &candidates, &excluded);
+        let active_engines: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.tier.engine.as_str(), c.tier.pool.as_str()))
+            .collect();
+        let extra = populate(
+            &live_workers(dir)?,
+            &mut pools,
+            cfg,
+            counts,
+            &store,
+            &boosts,
+            &active_engines,
+        );
+        let mut plan = allocate_slots(args, cfg, &pools, &candidates, &excluded, &boosts, &extra);
         if args.reserve {
             store.reserve(dir, &mut plan, cfg.reservation_ttl_sec, ledger::now())?;
         }
@@ -535,7 +597,10 @@ fn allocate_slots(
     pools: &Pools,
     candidates: &[Candidate<'_>],
     excluded: &BTreeSet<String>,
+    boosts: &BoostStore,
+    extra: &Counts,
 ) -> AllocationPlan {
+    let mut extra_boost_slots = 0usize;
     let mut rows = BTreeMap::new();
     let (mut active, mut reserved, mut available) = (0usize, 0usize, 0usize);
     for (name, p) in pools {
@@ -543,12 +608,18 @@ fn allocate_slots(
         let row = pool_row(p, excluded.contains(name), eligible);
         active = active.saturating_add(row.active_workers);
         reserved = reserved.saturating_add(row.reserved_slots);
-        if eligible {
+        if eligible && !row.excluded {
+            extra_boost_slots =
+                extra_boost_slots.saturating_add(extra.get(name).copied().unwrap_or_default());
             available = available.saturating_add(row.available_slots);
         }
         rows.insert(name.clone(), row);
     }
-    let global_remaining = available_worker_slots(cfg.max_total_concurrent, active, reserved);
+    let effective_total_cap = cfg
+        .max_total_concurrent
+        .saturating_add(extra_boost_slots)
+        .min(MAX_BOOST_SLOTS.max(cfg.max_total_concurrent));
+    let global_remaining = available_worker_slots(effective_total_cap, active, reserved);
     let total_available_slots = available.min(global_remaining);
     let target = args.tasks.unwrap_or(total_available_slots);
     let assignments = distribute(
@@ -557,6 +628,7 @@ fn allocate_slots(
         &mut rows,
         target.min(total_available_slots),
         cfg.active_load_penalty,
+        boosts,
     );
     AllocationPlan {
         tier: args.tier.clone(),
@@ -567,7 +639,7 @@ fn allocate_slots(
         total_active_workers: active,
         total_reserved_slots: reserved,
         total_available_slots,
-        max_total_concurrent: cfg.max_total_concurrent,
+        max_total_concurrent: effective_total_cap,
         reservation_id: None,
         assignments,
         pools: rows.into_values().collect(),

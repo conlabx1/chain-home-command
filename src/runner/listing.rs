@@ -18,6 +18,12 @@ pub(crate) struct EngineRow {
     in_cooldown: bool,
 }
 
+impl EngineRow {
+    pub(crate) fn engine_pool(&self) -> (&str, &str) {
+        (&self.name, &self.provider_pool)
+    }
+}
+
 pub(crate) fn engine_list(dir: &Path) -> io::Result<Vec<EngineRow>> {
     Ok(engine_entries()?
         .into_iter()

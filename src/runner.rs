@@ -224,8 +224,38 @@ impl Engines {
         let (mode, dir, excluded) = (ctx.mode.as_str(), ctx.dir.as_path(), &ctx.excluded);
         let state = state_dir_path();
         let mut pools = quota::inspect_pools(&state, dir, &self.entries, false)?;
-        crate::allocate::overlay_live_occupancy(&state, dir, &mut pools, &ctx.cfg)?;
-        if !self.entries.values().any(|e| e.tier == tier) {
+        let boosts = crate::boost::BoostStore::load(&state, now())?;
+        let tiered = self.entries.values().any(|e| e.tier == tier);
+        let ready: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(name, e)| {
+                !tiered
+                    || (e.tier == tier
+                        && e.supports_mode(mode, patch)
+                        && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
+                        && Self::ready(e, dir))
+            })
+            .map(|(n, e)| (n.as_str(), e))
+            .collect();
+        let engine_pools: Vec<_> = ready
+            .iter()
+            .map(|(name, e)| e.effective_pool(name))
+            .collect();
+        let active_engines: Vec<_> = ready
+            .iter()
+            .zip(&engine_pools)
+            .map(|((name, _), pool)| (*name, pool.as_str()))
+            .collect();
+        crate::allocate::overlay_live_occupancy(
+            &state,
+            dir,
+            &mut pools,
+            &ctx.cfg,
+            &boosts,
+            &active_engines,
+        )?;
+        if !tiered {
             if tier == "security" {
                 return Err(io::Error::other("no security tier engine configured"));
             }
@@ -234,24 +264,14 @@ impl Engines {
             candidate.pace_adjustment = 0.0;
             return Ok(vec![candidate]);
         }
-        let ready: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(name, e)| {
-                e.tier == tier
-                    && e.supports_mode(mode, patch)
-                    && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
-                    && Self::ready(e, dir)
-            })
-            .map(|(n, e)| (n.as_str(), e))
-            .collect();
-        let ranked = quota::select_tier_candidates_with_penalty(
+        let ranked = quota::select_tier_candidates_with_boosts(
             tier,
             mode,
             patch,
             &ready,
             &pools,
             ctx.cfg.allocation.active_load_penalty,
+            &boosts,
         )
         .map_err(|err| unavailable(&err.to_string(), excluded))?;
         if ranked.is_empty() {
@@ -754,8 +774,13 @@ fn select_engine<'a>(
         } else {
             String::new()
         };
+        let boost = if first.boosted {
+            format!(" boost=+{:.0}", first.boost_bonus)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "[ORCH-ROUTE] tier={tier} engine={} pool={} remaining={}{}",
+            "[ORCH-ROUTE] tier={tier} engine={} pool={} remaining={}{}{boost}",
             first.engine,
             first.pool,
             quota::percent(first.remaining_percent),

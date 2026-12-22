@@ -1,4 +1,4 @@
-# Chain Home Command 2.7.0
+# Chain Home Command 2.8.0
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.7.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.7.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.8.0 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.8.0`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -197,6 +197,25 @@ auto_wake_in_ui = false
 {"project":"Demo","milestones":[{"title":"Release","steps":[{"label":"Build","done":true},{"label":"Review","done":false}]}]}
 ```
 
+## 임시 부스트
+
+`chain-home quota boost`로 활성 목록을 확인합니다. 풀이나 엔진을 지정하면 기본 4시간 동안 라우팅 점수를 80점 높이고 풀의 목표 슬롯 수를 8개로 설정합니다. 설정과 해제는 상태 폴더의 `boosts.json`에만 저장합니다. `quota.json`의 실제 잔여율과 소진 페이스는 그대로 유지됩니다.
+
+```sh
+chain-home quota boost
+chain-home quota boost openai --scope pool --until 2h
+chain-home quota boost claude --scope engine --score 50 --max-slots 6 --until 1d
+chain-home quota boost --json
+chain-home quota boost --clear claude --scope engine
+chain-home quota boost --clear-all
+```
+
+1. `--score`만 주면 점수만, `--max-slots`만 주면 슬롯만 지정합니다. `--until`은 분, 시간, 일 단위 또는 Unix 초, RFC3339 시각을 받습니다. 모든 형식에서 허용 기간은 60초~30일입니다. 같은 대상과 범위를 다시 지정하면 기존 설정이 교체됩니다.
+2. 풀과 엔진의 가점은 합계 200점까지, 슬롯은 둘 중 큰 값을 적용합니다. 슬롯 목표는 최대 16개입니다. 전체 상한은 배정 가능한 풀에서 늘어난 슬롯 수만큼 최대 16개까지 높아집니다. 기존 상한이 더 높으면 유지합니다.
+3. 대기 중이거나 최신 잔여율이 5% 이하인 풀에는 부스트가 적용되지 않습니다. 5% 초과 15% 이하에서는 슬롯 목표를 2개로 제한합니다. `excluded_pools`와 요청한 등급을 지키며 엔진 부스트는 해당 엔진이 배정 후보일 때만 풀의 슬롯을 늘립니다. 작업 수를 생략하면 양수 가점이 적용되는 비상 엔진만 자동으로 후보에 포함됩니다. 슬롯만 늘리면 기존 우선순위를 유지합니다.
+4. 실시간 대시보드에서 2시간, 4시간, 8시간 중 하나를 선택하고 풀의 집중 투입 또는 엔진 이름을 한 번 누릅니다. 게이지 아래에서 만료 시간을 확인하고 개별 또는 전체 해제할 수 있습니다. 오프라인 스냅샷은 읽기 전용입니다.
+5. 루프백 전용 `POST /api/boost`에는 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문이 필요합니다. 예시는 `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`입니다. 해제에는 `clear` 또는 `clearAll`을 사용합니다. Orca가 꺼져 있어도 동작합니다.
+
 ## 등급과 사용량 풀
 
 ```sh
@@ -264,7 +283,7 @@ active_load_penalty = 12
 openai = 3
 ```
 
-대기 중인 풀은 배정하지 않습니다. 최신 잔여율이 기본 보호선인 15% 이하면 배정하지 않고, 조회가 오래됐거나 잔여량을 모르면 최대 한 자리만 허용합니다. 주간 한도 보호가 적용될 때도 최대 한 자리입니다.
+대기 중인 풀은 배정하지 않습니다. 슬롯 부스트가 없을 때는 최신 잔여율이 기본 보호선인 15% 이하면 배정하지 않고, 조회가 오래됐거나 잔여량을 모르면 최대 한 자리만 허용합니다. 주간 한도 보호가 적용될 때도 최대 한 자리입니다.
 
 ### 소진 페이스 읽기
 

@@ -97,6 +97,8 @@ pub(crate) struct DashboardSnapshot {
     workdir: PathBuf,
     summary: DashboardSummary,
     watchdog: WatchdogSummary,
+    #[serde(default)]
+    boosts: Vec<crate::boost::RuntimeBoost>,
     pools: Vec<PoolStatus>,
     engines: Vec<EngineRow>,
     active_runs: Vec<ActiveRunRecord>,
@@ -154,16 +156,19 @@ pub(crate) fn collect_snapshot(
         pool: mythos.into(),
         ..Default::default()
     });
+    let generated_at = now();
+    let boosts = crate::boost::BoostStore::load(state_dir, generated_at)?;
+    let engine_pools: Vec<(&str, &str)> = engines.iter().map(EngineRow::engine_pool).collect();
     let (mut s, active_runs) = crate::allocate::overlay_live_occupancy_with_orca(
         state_dir,
-        workdir,
         &mut pools,
         &cfg,
         &options.orca,
+        &boosts,
+        &engine_pools,
     )?;
     s.recent.truncate(limit);
     let milestones = milestones::discover(workdir, &cfg)?;
-    let generated_at = now();
     let mut orca = options.orca;
     let store = crate::watchdog::WatchdogStore::load(state_dir)?;
     let policy = &cfg.watchdog;
@@ -215,6 +220,7 @@ pub(crate) fn collect_snapshot(
             duration_sec: s.duration_sec,
             active_workers: active_runs.len(),
         },
+        boosts: boosts.boosts,
         pools: pools.into_values().collect(),
         engines,
         active_runs,

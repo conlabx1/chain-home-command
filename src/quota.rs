@@ -3,6 +3,7 @@ mod probes;
 pub use crate::runner::process::ClaudeRateLimitEvent;
 use crate::{
     config::{state_dir_path, EngineConfig, TIERS},
+    contracts::{boost_overrides_priority, is_boost_hard_floored},
     ledger::{atomic_json, now, read_events, with_lock},
     runner,
     status::print_json,
@@ -365,6 +366,10 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -685,6 +690,10 @@ pub fn inspect_pools_with_orca(
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TierCandidate {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub boosted: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub boost_bonus: f64,
     pub engine: String,
     pub pool: String,
     pub remaining_percent: Option<f64>,
@@ -720,6 +729,8 @@ impl TierCandidate {
                 status.map_or(0.0, |s| s.pace.routing_adjustment)
             };
         Self {
+            boosted: false,
+            boost_bonus: 0.0,
             engine: name.into(),
             pool,
             remaining_percent: effective_remaining,
@@ -764,6 +775,26 @@ pub(crate) fn select_tier_candidates_with_penalty(
     pools: &BTreeMap<String, PoolStatus>,
     active_load_penalty: u8,
 ) -> io::Result<Vec<TierCandidate>> {
+    select_tier_candidates_with_boosts(
+        tier,
+        mode,
+        apply_patch,
+        candidates,
+        pools,
+        active_load_penalty,
+        &crate::boost::BoostStore::default(),
+    )
+}
+
+pub(crate) fn select_tier_candidates_with_boosts(
+    tier: &str,
+    mode: &str,
+    apply_patch: bool,
+    candidates: &[(&str, &EngineConfig)],
+    pools: &BTreeMap<String, PoolStatus>,
+    active_load_penalty: u8,
+    boosts: &crate::boost::BoostStore,
+) -> io::Result<Vec<TierCandidate>> {
     validate_tier(tier)?;
     let mut ranked = Vec::new();
     let mut blocked = BTreeMap::new();
@@ -771,7 +802,7 @@ pub(crate) fn select_tier_candidates_with_penalty(
         if e.tier != tier || !e.supports_mode(mode, apply_patch) {
             continue;
         }
-        let candidate = TierCandidate::from_engine(name, e, pools);
+        let mut candidate = TierCandidate::from_engine(name, e, pools);
         let status = pools.get(&candidate.pool);
         let remaining = candidate.remaining_percent;
         if candidate.in_cooldown || remaining == Some(0.0) {
@@ -780,11 +811,21 @@ pub(crate) fn select_tier_candidates_with_penalty(
             continue;
         }
         let threshold = f64::from(e.quota_threshold.unwrap_or(DEFAULT_QUOTA_THRESHOLD));
-        let degraded = remaining.is_some_and(|r| r <= 100.0 - threshold);
+        let eff = boosts.effective_for_engine(name, &candidate.pool);
+        let boost_active = eff.active && !is_boost_hard_floored(remaining);
+        let overrides_priority = boost_overrides_priority(boost_active, eff.score_bonus);
+        candidate.boosted = boost_active;
+        candidate.boost_bonus = if boost_active { eff.score_bonus } else { 0.0 };
+        let degraded = remaining.is_some_and(|r| r <= 100.0 - threshold) && !overrides_priority;
+        let effective_priority = if overrides_priority {
+            e.priority.min(0)
+        } else {
+            e.priority
+        };
         let saturated = status.and_then(|s| s.available_slots) == Some(0);
         let active_load = status.map_or(0, |s| s.active_workers.saturating_add(s.reserved_slots));
-        let score = candidate.base_score(status)
-            - f64::from(e.priority)
+        let score = candidate.base_score(status) + candidate.boost_bonus
+            - f64::from(effective_priority)
             - load_penalty(active_load, active_load_penalty);
         ranked.push(((degraded || saturated, degraded), score, candidate));
     }
@@ -866,6 +907,7 @@ pub fn run_quota_status_with_options(
     if json {
         return print_json(&pools);
     }
+    crate::boost::summary(&crate::boost::BoostStore::load(&state_dir_path(), now())?.boosts);
     for (name, s) in pools {
         let updated = if s.updated_at > 0 {
             format!("  조회 {}", s.updated_at)
