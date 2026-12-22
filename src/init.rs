@@ -197,9 +197,15 @@ fn command_path(path: &Path) -> String {
     }
 }
 
-fn claude_hooks(executable: &Path) -> [(&'static str, String); 1] {
+fn claude_hooks(executable: &Path) -> [(&'static str, String); 2] {
     let bin = command_path(executable);
-    [("PreToolUse", format!("{bin} hook PreToolUse --host claude"))]
+    [
+        ("PreToolUse", format!("{bin} hook PreToolUse --host claude")),
+        (
+            "SessionStart",
+            format!("{bin} hook SessionStart --host claude"),
+        ),
+    ]
 }
 
 fn install_pre_commit(target: &Path, executable: &Path, force: bool, dry: bool) -> io::Result<()> {
@@ -718,7 +724,7 @@ mod tests {
         assert!(!target.join("AGENTS.md").exists());
         fs::create_dir_all(home.join(".claude")).unwrap();
         let settings = home.join(".claude").join("settings.json");
-        fs::write(&settings,r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}]}}"#).unwrap();
+        fs::write(&settings,r#"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"orca-hook"}]}]}}"#).unwrap();
         let agents = target.join("AGENTS.md");
 
         fs::write(&agents, "before\n").unwrap();
@@ -759,8 +765,15 @@ mod tests {
             v["hooks"]["Stop"],
             json!([{"hooks":[{"type":"command","command":"other"}]}])
         );
-        assert_eq!(v["hooks"].as_object().unwrap().len(), 2);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 3);
         assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        let session_hooks = v["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(session_hooks.len(), 2);
+        assert_eq!(session_hooks[0]["hooks"][0]["command"], "orca-hook");
+        assert!(session_hooks[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook SessionStart --host claude"));
         let before = fs::read_to_string(&agents).unwrap() + "after\n";
         fs::write(&agents, &before).unwrap();
         full();

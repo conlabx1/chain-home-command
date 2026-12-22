@@ -853,3 +853,125 @@ fn recursive_delete_checks_relative_protected_path_against_command_cwd_outside_g
     assert_eq!(run_in_other("rm -rf .")["decision"], "deny");
     assert_eq!(run_in_other("rm -rf safe_sub"), Value::Null);
 }
+
+#[test]
+fn corrupt_modes_do_not_block_hook_decisions() -> io::Result<()> {
+    let mut f = Fixture::new();
+    std::fs::write(f.tmp.0.join("modes.json"), "{")?;
+    f.cfg.direct_edit_guard = false;
+    f.cfg.protected_paths.push(ProtectedPathConfig {
+        path: "vault".into(),
+        ..Default::default()
+    });
+    let edit = |path: &str| {
+        f.send(
+            HookEvent::PreToolUse,
+            json!({"session_id":"s","tool_name":"Edit","tool_input":{"file_path":path}}),
+        )
+    };
+    assert_eq!(
+        edit("vault")["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert_eq!(edit("file"), json!({}));
+    for event in [
+        HookEvent::SessionStart,
+        HookEvent::PreInvocation,
+        HookEvent::PostToolUse,
+        HookEvent::Stop,
+    ] {
+        f.send(event, json!({}));
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_leaf_skips_ultracode() -> io::Result<()> {
+    if let Some(path) = std::env::var_os("CHAIN_HOME_TEST_LEAF_DIR") {
+        let dir = Path::new(&path);
+        assert!(is_verified_leaf_worker(dir, Some(dir)));
+        let payload = json!({"cwd":dir,"session_id":"leaf"});
+        let result = handle_hook(
+            HookEvent::SessionStart,
+            Host::Auto,
+            &payload,
+            &ChainHomeConfig::default(),
+            dir,
+        )?;
+        assert!(!result.to_string().contains("UltraCode"));
+        return Ok(());
+    }
+    let tmp = TempDir::new();
+    std::fs::write(tmp.0.join("modes.json"), r#"{"claudeUltracode":true}"#)?;
+    let token = crate::ledger::issue_leaf_token_for(&tmp.0, "leaf", "write", Some(&tmp.0))?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "hooks::tests::verified_leaf_skips_ultracode"])
+        .env("CHAIN_HOME_TEST_LEAF_DIR", &tmp.0)
+        .env("CHAIN_HOME_RUN_ID", "leaf")
+        .env("CHAIN_HOME_LEAF_TOKEN", token)
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[test]
+fn claude_session_start_injects_ultracode_context_only_when_eligible() {
+    let f = Fixture::new();
+    let unmanaged = TempDir::new();
+    let send = |cwd: &Path, mut payload: Value| {
+        payload["cwd"] = json!(cwd);
+        payload["session_id"] = json!("s1");
+        handle_hook(
+            HookEvent::SessionStart,
+            Host::Claude,
+            &payload,
+            &f.cfg,
+            &f.tmp.0,
+        )
+        .unwrap()
+    };
+
+    // UltraCode OFF
+    assert_eq!(send(&unmanaged.0, json!({})), json!({}));
+    let off_managed = send(&f.tmp.0, json!({}))["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!off_managed.contains("UltraCode"));
+    assert!(off_managed.contains("chain-home run --tier"));
+
+    // UltraCode ON
+    std::fs::write(
+        f.tmp.0.join("modes.json"),
+        r#"{"claudeUltracode":true,"updatedAt":1}"#,
+    )
+    .unwrap();
+    let on_unmanaged = send(&unmanaged.0, json!({}))["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(on_unmanaged.contains("Chain Home UltraCode is ON (effortLevel=xhigh)"));
+    assert!(!on_unmanaged.contains("chain-home run --tier"));
+
+    let on_managed = send(&f.tmp.0, json!({}))["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(on_managed.contains("Chain Home UltraCode is ON (effortLevel=xhigh)"));
+    assert!(on_managed.contains("chain-home run --tier"));
+
+    // Ineligible: haiku model or plan permission mode
+    for ineligible in [
+        json!({"model": "claude-haiku-5-5"}),
+        json!({"permission_mode": "plan"}),
+        json!({"permissionMode": "PLAN"}),
+    ] {
+        assert_eq!(send(&unmanaged.0, ineligible.clone()), json!({}));
+        let ctx = send(&f.tmp.0, ineligible)["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!ctx.contains("UltraCode"));
+        assert!(ctx.contains("chain-home run --tier"));
+    }
+}

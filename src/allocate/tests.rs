@@ -13,6 +13,7 @@ struct Scenario {
     pools: Pools,
     engines: BTreeMap<String, EngineConfig>,
     cfg: ChainHomeConfig,
+    modes: SessionModes,
 }
 
 impl Scenario {
@@ -51,6 +52,7 @@ impl Scenario {
             pools,
             engines,
             cfg: ChainHomeConfig::default(),
+            modes: SessionModes::default(),
         })
     }
 
@@ -58,13 +60,17 @@ impl Scenario {
         let command =
             Command::try_parse_from(std::iter::once("allocate").chain(options.iter().copied()))
                 .map_err(io::Error::other)?;
+        let ctx = PlanContext {
+            cfg: &self.cfg,
+            workdir: &self.dir.0,
+            dir: &self.dir.0,
+            modes: &self.modes,
+        };
         plan_allocations(
             &command.args,
-            &self.cfg,
+            &ctx,
             self.pools.clone(),
             &self.engines,
-            &self.dir.0,
-            &self.dir.0,
             Counts::new(),
         )
     }
@@ -442,5 +448,51 @@ fn score_only_emergency_requires_remaining_above_floor_for_auto_inclusion() -> i
     }
     s.pools.get_mut("agy-3p").expect("pool").remaining_percent = Some(5.5);
     assert_eq!(s.plan(&args)?.allocated_count, 1);
+    Ok(())
+}
+
+#[test]
+fn session_modes_mark_only_claude_write_non_haiku_slots_ultracode() -> io::Result<()> {
+    let mut s = Scenario::new()?;
+    s.engines.get_mut("a").expect("a").model = Some("gpt-6.3-astra".into());
+    s.engines.get_mut("b").expect("b").model = Some("claude-opus-5-6".into());
+    s.engines.get_mut("c").expect("c").model = Some("claude-opus-5-6".into());
+
+    let off = s.plan(&["--tasks", "3", "--include-emergency"])?;
+    assert!(!off.session_modes.claude_ultracode);
+    assert!(off
+        .assignments
+        .iter()
+        .all(|a| !a.ultracode && a.recommended_effort.is_none()));
+
+    s.modes.claude_ultracode = true;
+    s.modes.gpt_astra_persistent = true;
+    let write = s.plan(&["--tasks", "3", "--include-emergency"])?;
+    assert!(write.session_modes.claude_ultracode);
+    assert!(write.session_modes.gpt_astra_persistent);
+    let claude = write
+        .assignments
+        .iter()
+        .find(|a| a.engine == "b")
+        .expect("claude");
+    assert!(claude.ultracode);
+    assert_eq!(claude.recommended_effort, Some("xhigh"));
+    for other in write.assignments.iter().filter(|a| a.engine != "b") {
+        assert!(!other.ultracode);
+        assert_eq!(other.recommended_effort, None);
+    }
+
+    let ro = s.plan(&["--mode", "readonly", "--tasks", "2"])?;
+    assert!(ro
+        .assignments
+        .iter()
+        .all(|a| !a.ultracode && a.recommended_effort.is_none()));
+
+    s.engines.get_mut("b").expect("b").model = Some("claude-haiku-5-5".into());
+    let haiku = s.plan(&["--tasks", "2"])?;
+    assert!(haiku
+        .assignments
+        .iter()
+        .all(|a| !a.ultracode && a.recommended_effort.is_none()));
     Ok(())
 }

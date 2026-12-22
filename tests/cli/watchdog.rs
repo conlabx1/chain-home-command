@@ -291,3 +291,47 @@ cat ../state/active-runs/*.json > ../end
     assert!(timestamp(&end) >= timestamp(&start) + 15);
     assert_eq!(start["startedAt"], end["startedAt"]);
 }
+
+#[test]
+fn active_claude_workflow_prevents_watchdog_false_stall() {
+    let f = setup();
+    let now_ts = now();
+    let wt_path = f.repo().to_string_lossy().into_owned();
+    let slug: String = wt_path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let wf_dir =
+        f.0.join("claude/projects")
+            .join(slug)
+            .join("sess-watch/subagents/workflows/wf_watch");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(
+        wf_dir.join("journal.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"launched","name":"Watch WF","timestamp": now_ts - 900}),
+            json!({"type":"started","agentId":"sub1","label":"Verify","phase":"Check","timestamp": now_ts - 10})
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("sessions"),
+        json!({"ok":true,"result":{"worktrees":[{"botName":"owner","path":wt_path,"agents":[
+            {"agentType":"claude","state":"working","address":"orca_session_id:wfwatch","updatedAt":now_ts - 1200}
+        ]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let s = check(&f, &[]);
+    assert_eq!(s["stalled"], false);
+    assert_eq!(s["stage"], "none");
+    assert_eq!(s["workflow"]["workflowId"], "wf_watch");
+    assert_eq!(s["workflow"]["status"], "running");
+}

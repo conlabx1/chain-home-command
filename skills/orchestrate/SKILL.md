@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.9.3
+# Chain Home Command 2.9.4
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -42,7 +42,7 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 ## 전역 CLI 설정과 워커 모드
 
 1. `chain-home modes`로 현재 상태와 자동 감지된 Persistent 지원 모델 목록을 조회하고 `--claude-ultracode on|off`, `--gpt-astra-persistent on|off`(별칭 `--gpt-persistent`), `--clear-all`, `--json`으로 전환한다. 상태는 `~/.config/chain-home/modes.json`에 영구 저장한다. 전환 시 전역 CLI 설정 파일인 `~/.claude/settings.json`과 `~/.codex/config.toml`을 백업하고 자동 동기화한다. `chain-home modes --sync`는 기존 `state/modes.json`을 이관하고 저장된 모드를 다시 적용한다. 손상된 파일은 덮어쓰지 않는다.
-2. Claude UltraCode를 켜면 `readonly` 또는 `haiku`인 Claude 워커에는 `"ultracode":false`를 지정한다. 나머지 `write` Claude 워커에는 `--settings '{"ultracode":true}'`를 삽입하거나 인라인 JSON 설정에 병합한다. 사용자 지정 엔진의 마지막 `--settings` 값이 인라인 JSON 대신 파일 경로이면 `readonly` 및 `haiku` 워커는 `[ORCH-MODE-SKIP]` 로그에 `mode=ultracode-off`를 표시하고 `"ultracode":false`를 추가하지 않는다.
+2. Claude UltraCode를 켜면 `~/.claude/settings.json`에 `"ultracode":true`와 `"effortLevel":"xhigh"`를 함께 동기화하고 끄면 이전 값을 복원한다. `readonly` 또는 `haiku`인 Claude 워커에는 `"ultracode":false`를 지정하고 `--effort`는 유지한다. 나머지 `write` Claude 워커에는 `--settings '{"ultracode":true}'`를 삽입하거나 병합하고 `--effort xhigh`를 적용한다. `allocate --json`도 `sessionModes`, `ultracode`, `recommendedEffort` 힌트를 출력하며, `SessionStart` 훅이 해당 Claude 세션에 UltraCode 안내 문맥을 주입한다. 사용자 지정 엔진의 마지막 `--settings` 값이 인라인 JSON 대신 파일 경로이면 `readonly` 및 `haiku` 워커는 `[ORCH-MODE-SKIP]` 로그에 `mode=ultracode-off`를 표시하고 `"ultracode":false`를 추가하지 않는다.
 3. GPT Persistent를 켜면 `~/.codex/models_cache.json`(`CHAIN_HOME_CODEX_HOME`)에서 `"persistent"` 지원 모델을 감지한다. 캐시나 해당 항목이 없으면 `gpt-6.3-astra` 규칙을 따른다. 지원 모델의 `write` 워커에서만 기존 effort 인자를 `-c model_reasoning_effort="persistent"`로 교체하거나 추가한다. `readonly` 워커나 미지원 모델은 Chain Home 엔진에 지정된 `-c model_reasoning_effort=...` 값을 유지한다. 별도 지정 없이 실행하는 Codex는 `~/.codex/config.toml`에 동기화된 전역 값 `model_reasoning_effort = "persistent"`를 상속한다.
 4. 실시간 대시보드에서 Claude UltraCode와 GPT Persistent를 한 번 눌러 전환한다. 루프백 `POST /api/modes`에는 `X-Chain-Home-Action: modes` 헤더 하나와 JSON 본문을 보낸다. Orca를 꺼도 사용할 수 있다. 적용 결과는 `[ORCH-MODE]`와 실행 중인 워커 배지에서 확인한다.
 
@@ -61,7 +61,7 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 1. `chain-home watch --json`으로 조회하고 `chain-home watch --wake --dry-run`으로 전송 계획을 확인한다. `--no-orca`는 CLI 워커만 조회한다.
 2. `chain-home watch --wake --daemon`은 사용자 `[watchdog]`의 `stall_timeout_sec`과 `wake_cooldown_sec`에 따라 `nudge -> interrupt -> escalate` 순서로 처리한다. 진행이 확인되면 기상 횟수를 초기화한다. 즉시 요청할 때는 `chain-home watch --target dispatch:example --force-wake`의 주소를 교체한다.
 3. CLI 워커 무출력 제한은 엔진별 `idle_timeout_sec`으로 지정하고 0으로 끈다. 읽기 전용 또는 Git 변경이 없는 쓰기 작업은 `worker_max_stall_retries` 안에서 다른 풀로 전환하거나 같은 엔진을 재시도한다. `[ORCH-STALL-HALT]`가 나오면 변경 내용과 종료 코드를 확인한다.
-4. `chain-home ui --watch` 또는 `auto_wake_in_ui = true`로 자동 기상을 켠다. 실시간 대시보드에서 공회전과 기상 배지를 확인하고 `강제기상`으로 수동 요청한다. `POST /api/wake`는 루프백 전용이며 `X-Chain-Home-Action: wake`가 필요하다.
+4. `chain-home ui --watch` 또는 `auto_wake_in_ui = true`로 자동 기상을 켠다. 실시간 대시보드와 `watch --json`은 활성 Claude `subagents/workflows/` 상태(단계 진행률, 서브에이전트 상태, 최근 도구, 변경 파일 수)를 읽어 공회전 오탐을 방지한다. 실시간 대시보드에서 공회전과 기상 배지를 확인하고 `강제기상`으로 수동 요청한다. `POST /api/wake`는 루프백 전용이며 `X-Chain-Home-Action: wake`가 필요하다.
 
 ## 사용량 조회
 
@@ -83,7 +83,7 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 2. 변경 후 `chain-home static-audit .`과 프로젝트의 검증 명령을 실행한다. `chain-home init --pre-commit`으로 스테이징 검사도 연결할 수 있다. 기존 사용자 훅은 보존한다.
 3. `chain-home status`에서 이력을 확인하고 실제 실행한 워커의 `ORCH-...` ID만 결과 문장에 넣는다. 병합 적격성은 `chain-home check-automerge . --base main`으로 확인한다.
 
-기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 `PreToolUse`만 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 `PostToolUse`와 `Stop`을 별도로 연결한다.
+기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 Claude 호스트에 `PreToolUse`와 `SessionStart`를, Antigravity에는 `PreToolUse`를 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 `PostToolUse`와 `Stop`을 별도로 연결한다.
 
 ## 검증과 공유
 

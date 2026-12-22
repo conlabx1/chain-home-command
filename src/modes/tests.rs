@@ -65,6 +65,8 @@ fn load_and_set_fail_closed_without_overwriting_corrupt_file() -> io::Result<()>
     for bad in [
         "{not json",
         r#"{"claudePreviousUltracode":"on"}"#,
+        r#"{"claudePreviousEffort":"hi gh"}"#,
+        r#"{"claudePreviousEffort":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm"}"#,
         r#"{"codexPreviousEffort":"hi gh"}"#,
         r#"{"codexPreviousEffort":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm"}"#,
         r#"{"claudeUltracode":true,"extra":1}"#,
@@ -147,6 +149,15 @@ fn engine_and_model_classifiers_enforce_exact_boundaries() {
 }
 
 #[test]
+fn missing_effort_value_preserves_settings() {
+    let mut args = ["-p", "--effort", "--settings", "{}"]
+        .map(String::from)
+        .to_vec();
+    normalize_claude_effort(&mut args);
+    assert_eq!(args, ["-p", "--settings", "{}", "--effort", "xhigh"]);
+}
+
+#[test]
 fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
     let claude = cli_engine("claude");
     let enabled = SessionModes {
@@ -172,6 +183,8 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
             "-p",
             "--settings",
             r#"{"ultracode":true}"#,
+            "--effort",
+            "xhigh",
             "--",
             "--settings",
             "prompt"
@@ -180,8 +193,14 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
 
     let mut sep = vec![
         "-p".into(),
+        "--effort".into(),
+        "high".into(),
+        "--effort=medium".into(),
         "--settings".into(),
         r#"{"verbose":true,"ultracode":false}"#.into(),
+        "--".into(),
+        "--effort".into(),
+        "keep-positional".into(),
     ];
     assert_eq!(
         apply_to_argv(&mut sep, &claude, "write", "claude-opus-5-6", &enabled),
@@ -192,6 +211,10 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
     assert_eq!(
         serde_json::from_str::<Value>(&sep[2]).unwrap(),
         json!({"verbose":true,"ultracode":true})
+    );
+    assert_eq!(
+        &sep[3..],
+        ["--effort", "xhigh", "--", "--effort", "keep-positional"]
     );
 
     let mut inline = vec!["-p".into(), r#"--settings={"theme":"dark"}"#.into()];
@@ -204,6 +227,7 @@ fn claude_ultracode_inserts_merges_skips_non_inline_and_respects_delimiter() {
         serde_json::from_str::<Value>(merged).unwrap(),
         json!({"theme":"dark","ultracode":true})
     );
+    assert_eq!(&inline[2..], ["--effort", "xhigh"]);
 }
 
 #[test]
@@ -242,20 +266,32 @@ fn claude_non_inline_and_suppressed_settings() {
         assert_eq!(argv, non_inline);
     }
 
-    let mut ro = vec!["-p".into()];
+    let mut ro = vec!["-p".into(), "--effort".into(), "high".into()];
     assert!(apply_to_argv(&mut ro, &claude, "readonly", "claude-opus-5-6", &enabled).is_empty());
-    assert_eq!(ro, ["-p", "--settings", r#"{"ultracode":false}"#]);
+    assert_eq!(
+        ro,
+        [
+            "-p",
+            "--effort",
+            "high",
+            "--settings",
+            r#"{"ultracode":false}"#
+        ]
+    );
 
-    let mut haiku = vec!["-p".into()];
+    let mut haiku = vec!["-p".into(), "--effort=low".into()];
     assert!(apply_to_argv(&mut haiku, &claude, "write", "claude-haiku-5-5", &enabled).is_empty());
-    assert_eq!(haiku, ["-p", "--settings", r#"{"ultracode":false}"#]);
+    assert_eq!(
+        haiku,
+        ["-p", "--effort=low", "--settings", r#"{"ultracode":false}"#]
+    );
     for (mode, model) in [("readonly", "opus"), ("write", "haiku")] {
         let mut args = vec![r#"--settings={"theme":"light","ultracode":true}"#.into()];
         assert!(apply_to_argv(&mut args, &claude, mode, model, &enabled).is_empty());
         assert_eq!(args, [r#"--settings={"theme":"light","ultracode":false}"#]);
-        let mut off = Vec::new();
+        let mut off = vec!["--effort".into(), "high".into()];
         assert!(apply_to_argv(&mut off, &claude, mode, model, &SessionModes::default()).is_empty());
-        assert!(off.is_empty());
+        assert_eq!(off, ["--effort", "high"]);
     }
 }
 

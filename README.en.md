@@ -1,4 +1,4 @@
-# Chain Home Command 2.9.3
+# Chain Home Command 2.9.4
 
 Once installed, connected, and started with the local Web UI (`chain-home ui --open --watch`), protection, routing, stall monitoring, and pre-commit checks run mostly in the background. Day-to-day use comes down to a few buttons in the Web UI, so you do not need to memorize CLI flags.
 
@@ -11,12 +11,12 @@ Once installed, connected, and started with the local Web UI (`chain-home ui --o
 - Protected-path and destructive-command guard: the `PreToolUse` hook blocks writes and worker launches in protected paths, direct worker CLI calls inside managed repositories, and common destructive shell commands (`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths).
 - Quota- and pace-aware worker routing: `run --tier` and `allocate` choose engines across the four pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) using remaining quota, burn rate, active workers, and reservations, falling back within the same tier when a pool hits its limit.
 - Downgrade and excessive-deletion detection: checks Claude main-session `stream-json` frames and Codex local rollout logs for silent downgrades and excessive deletions, rerouting safely when the working tree is unchanged.
-- Stall monitoring and staged auto-wake: detects stalled CLI workers and Orca sessions, nudges, interrupts, and escalates in order, and logs results to the local ledger.
+- Stall monitoring and live workflow tracking: detects stalled CLI workers and Orca sessions, nudges, interrupts, and escalates in order, and reads active Claude `subagents/workflows/` state (phase progress, subagent status, latest tool, changed files) in Web UI and `watch --json` to prevent false stall alerts while background subagents run.
 - Zero-token pre-commit audit: when `--pre-commit` is installed, every `git commit` runs `chain-home static-audit --cached .` without calling a model.
 
 ### Buttons you click in the Web UI
 
-- Session mode toggles: turn `Claude UltraCode` and `GPT Persistent` ON or OFF in one click. Settings persist in `~/.config/chain-home/modes.json` and sync to global CLI configs (`~/.claude/settings.json`, `~/.codex/config.toml`).
+- Session mode toggles: turn `Claude UltraCode` and `GPT Persistent` ON or OFF in one click. Settings persist in `~/.config/chain-home/modes.json` and sync to global CLI configs (`ultracode` and `effortLevel: "xhigh"` in `~/.claude/settings.json`, plus `~/.codex/config.toml`), restoring previous values when OFF. When UltraCode is ON, `run` passes `--effort xhigh`, `allocate --json` exposes `ultracode` and `recommendedEffort` hints, and the Claude `SessionStart` hook injects dynamic context.
 - Runtime boost: pick 2, 4, or 8 hours and click a pool's boost button or an engine name to temporarily raise routing score and target slots, or clear it. Real quota values in `quota.json` stay untouched.
 - Force wake: click `강제기상` on a stalled session badge to send an immediate wake request (adding an interrupt signal after the first wake).
 - Refresh: trigger one extra manual poll after the current cycle on the dashboard that auto-refreshes every three seconds.
@@ -29,8 +29,8 @@ Install Git, then install the single `chain-home` executable with one of the opt
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 2.9.3 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 2.9.3`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 2.9.4 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 2.9.4`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and put the binary on `PATH`. |
 
@@ -95,7 +95,7 @@ chain-home init
 chain-home static-audit .
 ```
 
-B. Connect Claude Code hooks (merges `PreToolUse` while preserving existing Claude settings):
+B. Connect Claude Code hooks (merges `PreToolUse` and `SessionStart` while preserving existing Claude settings):
 
 ```sh
 chain-home init --mode full --host claude --dry-run

@@ -219,3 +219,43 @@ excluded_pools=["anthropic"]
             .any(|row| row["pool"] == pool && row["excluded"] == true));
     }
 }
+
+#[test]
+fn allocate_json_reports_ultracode_and_effort_hints() {
+    let f = fixture();
+    let off = allocate(&f, &["--tasks", "2"]);
+    assert_eq!(
+        off["sessionModes"],
+        json!({"claudeUltracode": false, "gptAstraPersistent": false})
+    );
+    for slot in off["assignments"].as_array().unwrap() {
+        assert_eq!(slot["ultracode"], false);
+        assert!(slot.get("recommendedEffort").is_none());
+    }
+
+    stdout(&f.run(&["modes", "--claude-ultracode", "on"]), 0);
+    let on = allocate(&f, &["--tasks", "2"]);
+    assert_eq!(on["sessionModes"]["claudeUltracode"], true);
+    let slots = on["assignments"].as_array().unwrap();
+    let codex = slots.iter().find(|s| s["orcaAgent"] == "codex").unwrap();
+    let claude = slots.iter().find(|s| s["orcaAgent"] == "claude").unwrap();
+    assert_eq!(codex["ultracode"], false);
+    assert!(codex.get("recommendedEffort").is_none());
+    assert_eq!(claude["ultracode"], true);
+    assert_eq!(claude["recommendedEffort"], "xhigh");
+
+    let text = stdout(
+        &f.command()
+            .args(["allocate", "--tier", "deep", "--tasks", "2"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(text.contains("[ultracode/xhigh]"), "{text}");
+
+    let ro = allocate(&f, &["--mode", "readonly", "--tasks", "2"]);
+    for slot in ro["assignments"].as_array().unwrap() {
+        assert_eq!(slot["ultracode"], false);
+        assert!(slot.get("recommendedEffort").is_none());
+    }
+}

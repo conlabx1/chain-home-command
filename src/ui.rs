@@ -3,6 +3,7 @@ pub(crate) mod orca;
 mod server;
 #[cfg(test)]
 mod tests;
+pub(crate) mod workflows;
 
 use crate::{
     checklist,
@@ -128,6 +129,7 @@ struct WatchdogSummary {
 #[derive(Default)]
 pub(crate) struct SnapshotOptions {
     pub(crate) modes_dir: Option<PathBuf>,
+    pub(crate) claude_home: Option<PathBuf>,
     pub(crate) codex_home: Option<PathBuf>,
     pub(crate) disable_orca: bool,
     live: bool,
@@ -222,6 +224,9 @@ pub(crate) fn collect_snapshot(
     } else {
         0
     };
+    if let Some(claude_home) = options.claude_home.as_deref() {
+        options.orca.annotate_workflows(claude_home, generated_at);
+    }
     options
         .orca
         .annotate_watchdog(&store, stall_limit, generated_at);
@@ -276,6 +281,7 @@ impl UiArgs {
             self.limit,
             SnapshotOptions {
                 modes_dir: Some(paths.config_dir.clone()),
+                claude_home: Some(paths.claude_home.clone()),
                 codex_home: Some(paths.codex_home.clone()),
                 disable_orca: self.no_orca,
                 watch: self.watch,

@@ -1,11 +1,15 @@
 use crate::{
     boost::BoostStore,
-    config::{load_config, state_dir_path, AllocationConfig, ChainHomeConfig, EngineConfig},
+    config::{
+        config_dir_path, load_config, state_dir_path, AllocationConfig, ChainHomeConfig,
+        EngineConfig,
+    },
     contracts::{
         available_worker_slots, boost_overrides_priority, compute_boosted_pool_slot_cap,
         compute_pool_slot_cap, is_boost_hard_floored, remaining_pct_u8, MAX_BOOST_SLOTS,
     },
     ledger::{self, ActiveRunRecord, LedgerEvent, WorkerRunSummary},
+    modes::{self, SessionModes},
     paths::{find_git_root, resolve_path},
     quota::{self, PoolStatus, TierCandidate},
     runner, status,
@@ -61,6 +65,22 @@ pub struct AllocateArgs {
     json: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AllocationSessionModes {
+    claude_ultracode: bool,
+    gpt_astra_persistent: bool,
+}
+
+impl From<&SessionModes> for AllocationSessionModes {
+    fn from(modes: &SessionModes) -> Self {
+        Self {
+            claude_ultracode: modes.claude_ultracode,
+            gpt_astra_persistent: modes.gpt_astra_persistent,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AllocationPlan {
@@ -73,6 +93,7 @@ struct AllocationPlan {
     total_reserved_slots: usize,
     total_available_slots: usize,
     max_total_concurrent: usize,
+    session_modes: AllocationSessionModes,
     reservation_id: Option<String>,
     assignments: Vec<AllocationSlot>,
     pools: Vec<PoolCapacityRow>,
@@ -89,6 +110,9 @@ struct AllocationSlot {
     remaining_percent: Option<f64>,
     pace: String,
     emergency: bool,
+    ultracode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recommended_effort: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -425,16 +449,29 @@ impl Candidate<'_> {
         self.engine.priority >= 100
     }
 
-    fn assignment(&self, slot: usize) -> AllocationSlot {
+    fn assignment(
+        &self,
+        slot: usize,
+        mode: &str,
+        session_modes: AllocationSessionModes,
+    ) -> AllocationSlot {
+        let orca_agent = orca_agent_for_engine(&self.tier.engine, self.engine);
+        let model = self.engine.model.clone().unwrap_or_default();
+        let ultracode = orca_agent == "claude"
+            && mode == "write"
+            && session_modes.claude_ultracode
+            && !modes::is_haiku_model(&model);
         AllocationSlot {
             slot,
             engine: self.tier.engine.clone(),
-            orca_agent: orca_agent_for_engine(&self.tier.engine, self.engine),
-            model: self.engine.model.clone().unwrap_or_default(),
+            orca_agent,
+            model,
             pool: self.tier.pool.clone(),
             remaining_percent: self.tier.remaining_percent,
             pace: self.tier.pace_status.clone(),
             emergency: self.emergency(),
+            ultracode,
+            recommended_effort: ultracode.then_some("xhigh"),
         }
     }
 }
@@ -480,6 +517,7 @@ fn distribute(
     target: usize,
     penalty: u8,
     boosts: &BoostStore,
+    session_modes: AllocationSessionModes,
 ) -> Vec<AllocationSlot> {
     let mut assignments = Vec::new();
     for slot in 1..=target {
@@ -517,27 +555,40 @@ fn distribute(
         if let Some(row) = rows.get_mut(&chosen.tier.pool) {
             row.assigned_here += 1;
         }
-        assignments.push(chosen.assignment(slot));
+        assignments.push(chosen.assignment(slot, &args.mode, session_modes));
     }
     assignments
 }
 
+struct SlotContext<'a> {
+    cfg: &'a AllocationConfig,
+    excluded: &'a BTreeSet<String>,
+    boosts: &'a BoostStore,
+    extra: &'a Counts,
+    session_modes: AllocationSessionModes,
+}
+
+struct PlanContext<'a> {
+    cfg: &'a ChainHomeConfig,
+    workdir: &'a Path,
+    dir: &'a Path,
+    modes: &'a SessionModes,
+}
+
 fn plan_allocations(
     args: &AllocateArgs,
-    cfg: &ChainHomeConfig,
+    ctx: &PlanContext<'_>,
     mut pools: Pools,
     engines: &BTreeMap<String, EngineConfig>,
-    workdir: &Path,
-    dir: &Path,
     counts: Counts,
 ) -> io::Result<AllocationPlan> {
     quota::validate_tier(&args.tier)?;
     if !matches!(args.mode.as_str(), "readonly" | "write") {
         return Err(invalid("invalid worker mode"));
     }
-    let excluded = runner::excluded_pools(cfg, workdir, &args.exclude_pool);
-    let cfg = &cfg.allocation;
-    let boosts = BoostStore::load(dir, ledger::now())?;
+    let excluded = runner::excluded_pools(ctx.cfg, ctx.workdir, &args.exclude_pool);
+    let cfg = &ctx.cfg.allocation;
+    let boosts = BoostStore::load(ctx.dir, ledger::now())?;
     let mut candidates = Vec::new();
     for (name, engine) in engines {
         if engine.tier != args.tier || !engine.supports_mode(&args.mode, args.apply_patch) {
@@ -556,21 +607,22 @@ fn plan_allocations(
         }
         if pools.contains_key(&tier.pool)
             && !excluded.contains(&tier.pool)
-            && runner::Engines::ready(engine, workdir)
+            && runner::Engines::ready(engine, ctx.workdir)
         {
             let base = tier.base_score(pools.get(&tier.pool));
             candidates.push(Candidate { tier, engine, base });
         }
     }
+    let session_modes = AllocationSessionModes::from(ctx.modes);
     // Probes and readiness checks may invoke other programs. Only lock the local transaction.
     let calculate = || {
-        let mut store = Reservations::load(dir, ledger::now())?;
+        let mut store = Reservations::load(ctx.dir, ledger::now())?;
         let active_engines: Vec<_> = candidates
             .iter()
             .map(|c| (c.tier.engine.as_str(), c.tier.pool.as_str()))
             .collect();
         let extra = populate(
-            &live_workers(dir)?,
+            &live_workers(ctx.dir)?,
             &mut pools,
             cfg,
             counts,
@@ -578,14 +630,21 @@ fn plan_allocations(
             &boosts,
             &active_engines,
         );
-        let mut plan = allocate_slots(args, cfg, &pools, &candidates, &excluded, &boosts, &extra);
+        let slot_ctx = SlotContext {
+            cfg,
+            excluded: &excluded,
+            boosts: &boosts,
+            extra: &extra,
+            session_modes,
+        };
+        let mut plan = allocate_slots(args, &pools, &candidates, &slot_ctx);
         if args.reserve {
-            store.reserve(dir, &mut plan, cfg.reservation_ttl_sec, ledger::now())?;
+            store.reserve(ctx.dir, &mut plan, cfg.reservation_ttl_sec, ledger::now())?;
         }
         Ok(plan)
     };
     if args.reserve {
-        locked(dir, calculate)
+        locked(ctx.dir, calculate)
     } else {
         calculate()
     }
@@ -593,32 +652,30 @@ fn plan_allocations(
 
 fn allocate_slots(
     args: &AllocateArgs,
-    cfg: &AllocationConfig,
     pools: &Pools,
     candidates: &[Candidate<'_>],
-    excluded: &BTreeSet<String>,
-    boosts: &BoostStore,
-    extra: &Counts,
+    ctx: &SlotContext<'_>,
 ) -> AllocationPlan {
     let mut extra_boost_slots = 0usize;
     let mut rows = BTreeMap::new();
     let (mut active, mut reserved, mut available) = (0usize, 0usize, 0usize);
     for (name, p) in pools {
         let eligible = candidates.iter().any(|c| c.tier.pool == *name);
-        let row = pool_row(p, excluded.contains(name), eligible);
+        let row = pool_row(p, ctx.excluded.contains(name), eligible);
         active = active.saturating_add(row.active_workers);
         reserved = reserved.saturating_add(row.reserved_slots);
         if eligible && !row.excluded {
             extra_boost_slots =
-                extra_boost_slots.saturating_add(extra.get(name).copied().unwrap_or_default());
+                extra_boost_slots.saturating_add(ctx.extra.get(name).copied().unwrap_or_default());
             available = available.saturating_add(row.available_slots);
         }
         rows.insert(name.clone(), row);
     }
-    let effective_total_cap = cfg
+    let effective_total_cap = ctx
+        .cfg
         .max_total_concurrent
         .saturating_add(extra_boost_slots)
-        .min(MAX_BOOST_SLOTS.max(cfg.max_total_concurrent));
+        .min(MAX_BOOST_SLOTS.max(ctx.cfg.max_total_concurrent));
     let global_remaining = available_worker_slots(effective_total_cap, active, reserved);
     let total_available_slots = available.min(global_remaining);
     let target = args.tasks.unwrap_or(total_available_slots);
@@ -627,8 +684,9 @@ fn allocate_slots(
         candidates,
         &mut rows,
         target.min(total_available_slots),
-        cfg.active_load_penalty,
-        boosts,
+        ctx.cfg.active_load_penalty,
+        ctx.boosts,
+        ctx.session_modes,
     );
     AllocationPlan {
         tier: args.tier.clone(),
@@ -640,6 +698,7 @@ fn allocate_slots(
         total_reserved_slots: reserved,
         total_available_slots,
         max_total_concurrent: effective_total_cap,
+        session_modes: ctx.session_modes,
         reservation_id: None,
         assignments,
         pools: rows.into_values().collect(),
@@ -676,9 +735,14 @@ fn print_plan(plan: &AllocationPlan) {
     );
     for a in &plan.assignments {
         let emergency = if a.emergency { " (비상)" } else { "" };
+        let hint = if a.ultracode {
+            " [ultracode/xhigh]"
+        } else {
+            ""
+        };
         println!(
-            "{}. {} / {}{}  {}",
-            a.slot, a.engine, a.pool, emergency, a.model
+            "{}. {} / {}{}  {}{}",
+            a.slot, a.engine, a.pool, emergency, a.model, hint
         );
     }
     if let Some(id) = &plan.reservation_id {
@@ -705,7 +769,14 @@ pub fn run(args: AllocateArgs) -> io::Result<()> {
     let pools =
         quota::inspect_pools_with_orca(&dir, &workdir, &engines, args.refresh, !args.no_orca)?;
     let counts = working_counts(&workdir, args.no_orca);
-    let plan = plan_allocations(&args, &cfg, pools, &engines, &workdir, &dir, counts)?;
+    let session_modes = SessionModes::load_persistent(&config_dir_path(), &dir)?;
+    let ctx = PlanContext {
+        cfg: &cfg,
+        workdir: &workdir,
+        dir: &dir,
+        modes: &session_modes,
+    };
+    let plan = plan_allocations(&args, &ctx, pools, &engines, counts)?;
     if args.json {
         return status::print_json(&plan);
     }

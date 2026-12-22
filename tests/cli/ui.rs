@@ -136,7 +136,7 @@ const document = {documentElement:element(), getElementById:id => ids.get(id),
                   createElement:element, querySelectorAll:() => []};
 const matchMedia = () => ({addEventListener() {}});
 const script = html.split('<script>')[1].split('</script>')[0];
-const {data, quotas, runCard} = new Function('document', 'matchMedia', script + '\nreturn {data, quotas, runCard}')(document, matchMedia);
+const {data, quotas, runCard, agentCard} = new Function('document', 'matchMedia', script + '\nreturn {data, quotas, runCard, agentCard}')(document, matchMedia);
 assert.equal(ids.get('refresh').disabled, true);
 assert.equal(ids.get('pause').disabled, true);
 const headings = ids.get('pools').children.map(card => card.children[0].children[0].textContent);
@@ -147,6 +147,16 @@ assert(runs.children[0].children[1].children.some(e => e.textContent === 'test �
 const runTags = runs.children[0].children[0].children[0].children;
 assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 'ultracode'));
 assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 'persistent'));
+const agentsHost = element();
+agentCard(agentsHost, {project:'demo', branch:'main'}, {
+  agentType:'claude', state:'working', title:'Flow',
+  workflow:{workflowId:'wf_1', name:'Audit', status:'running', currentPhase:'Test', startedAgents:2, completedAgents:1,
+    phases:[{title:'Build', status:'completed'}, {title:'Test', status:'running'}],
+    agents:[{agentId:'a1', label:'Runner', phase:'Test', status:'running', lastTool:'Bash', changedFilesCount:2, updatedAt:data.generatedAt - 30}]}
+});
+const wfTags = agentsHost.children[0].children[0].children;
+assert(wfTags.some(e => e.className === 'badge blue signal' && e.textContent === 'Workflow · Test (1/2)'));
+assert(agentsHost.children[0].children.some(e => e.className === 'wf-box'));
 assert.equal(ids.get('toggleUltracode').disabled, true);
 assert.equal(ids.get('togglePersistent').disabled, true);
 assert.equal(ids.get('togglePersistent').textContent, 'GPT Persistent · OFF');
@@ -439,6 +449,57 @@ if "%2"=="item" echo {items}"#
     assert_eq!(item["question"], "Ready?");
     let off = json_output(orca_command(&f, &binary).arg("--no-orca").output().unwrap());
     assert_eq!(off["orca"]["available"], false);
+}
+
+#[test]
+fn ui_json_includes_claude_workflow_progress_and_avoids_false_stall() {
+    let f = Sandbox::new();
+    let now_ts = chain_home_command::ledger::now();
+    let wt_path = f.repo().to_string_lossy().into_owned();
+    let slug: String = wt_path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let wf_dir =
+        f.0.join("claude/projects")
+            .join(slug)
+            .join("sess-cli/subagents/workflows/wf_cli");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(
+        wf_dir.join("journal.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"launched","name":"CLI Flow","timestamp": now_ts - 900}),
+            json!({"type":"started","agentId":"w1","label":"Analyze","phase":"Review","timestamp": now_ts - 15})
+        ),
+    )
+    .unwrap();
+    let trees = json!({"result":{"worktrees":[{
+        "workspaceKind":"git","repo":"demo-repo","path":wt_path,
+        "agents":[{"agentType":"claude","state":"working","address":"orca_session_id:wf1","updatedAt":now_ts - 1200}]
+    }]}});
+    let unix = format!(
+        r#"case "$*" in
+  "worktree ps --since 24h --limit 40 --json") echo '{trees}' ;;
+  *) exit 1 ;;
+esac"#
+    );
+    let windows = format!(r#"if "%1"=="worktree" echo {trees}"#);
+    let binary = mock(&f, "orca-wf", &unix, &windows);
+    let data = json_output(orca_command(&f, &binary).output().unwrap());
+    let agent = &data["orca"]["worktrees"][0]["agents"][0];
+    assert_eq!(agent["stalled"], false);
+    assert_eq!(agent["workflow"]["workflowId"], "wf_cli");
+    assert_eq!(agent["workflow"]["name"], "CLI Flow");
+    assert_eq!(agent["workflow"]["status"], "running");
+    assert_eq!(agent["workflow"]["runningAgents"], 1);
+    assert_eq!(data["watchdog"]["stalledSessions"], 0);
 }
 
 #[cfg(unix)]

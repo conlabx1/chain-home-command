@@ -70,6 +70,8 @@ pub struct SessionModes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_previous_ultracode: Option<ClaudePreviousUltracode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_previous_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_previous_effort: Option<String>,
 }
 
@@ -90,6 +92,13 @@ impl SessionModes {
             serde_json::from_slice(&fs::read(dir.join("modes.json"))?).map_err(invalid_data)?;
         if modes.updated_at < 0 {
             return Err(invalid_data("negative updatedAt in modes.json"));
+        }
+        if modes
+            .claude_previous_effort
+            .as_deref()
+            .is_some_and(|s| !valid_effort(s))
+        {
+            return Err(invalid_data("invalid claudePreviousEffort in modes.json"));
         }
         if modes
             .codex_previous_effort
@@ -376,6 +385,35 @@ fn is_reasoning_effort_override(pair: &str) -> bool {
         .is_some_and(|(key, _)| key.trim() == "model_reasoning_effort")
 }
 
+fn normalize_claude_effort(argv: &mut Vec<String>) {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let mut cleaned = Vec::with_capacity(argv.len() + 2);
+    let mut i = 0;
+    while i < end {
+        if argv[i] == "--effort" {
+            i += if i + 1 < end && !argv[i + 1].starts_with('-') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if argv[i].starts_with("--effort=") {
+            i += 1;
+            continue;
+        }
+        cleaned.push(argv[i].clone());
+        i += 1;
+    }
+    cleaned.extend_from_slice(&argv[end..]);
+    *argv = cleaned;
+    let insert_at = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    argv.splice(
+        insert_at..insert_at,
+        ["--effort".to_owned(), "xhigh".to_owned()],
+    );
+}
+
 fn apply_claude_ultracode(argv: &mut Vec<String>, engine: &EngineConfig, enabled: bool) -> bool {
     let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
     let applied = match find_last_settings_slot(&argv[..end]) {
@@ -399,6 +437,9 @@ fn apply_claude_ultracode(argv: &mut Vec<String>, engine: &EngineConfig, enabled
             .is_some(),
         Some(SettingsSlot::MissingValue) => false,
     };
+    if applied && enabled {
+        normalize_claude_effort(argv);
+    }
     if !applied {
         eprintln!(
             "[ORCH-MODE-SKIP] engine_cmd={} mode={} reason=non-inline-settings",

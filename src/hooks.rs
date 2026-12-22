@@ -1,10 +1,11 @@
 use crate::{
     classifier::{classify_path, contains_protected_path, protected},
-    config::{load_config, state_dir_path, ChainHomeConfig},
+    config::{config_dir_path, load_config, state_dir_path, ChainHomeConfig},
     ledger::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
         AuditProgress, LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
     },
+    modes::{is_haiku_model, SessionModes},
     paths::{find_git_root, resolve_path, same_path},
     shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
 };
@@ -564,121 +565,112 @@ fn end_turn(s: &mut SessionState) {
     s.completed_tool_calls.clear();
 }
 
-pub fn handle_hook(
-    event: HookEvent,
-    host: Host,
-    payload: &Value,
-    cfg: &ChainHomeConfig,
-    dir: &Path,
-) -> io::Result<Value> {
-    handle_hook_with_global(event, host, payload, cfg, cfg, dir)
+const MANAGED_CONTEXT: &str = "Use chain-home run --tier <lite|fast|deep|security> for multi-file or review tasks, and run static-audit after edits.";
+const ULTRACODE_CONTEXT: &str = "Chain Home UltraCode is ON (effortLevel=xhigh). Proactively use Claude Code's Workflow tool for substantive multi-step tasks; this owner toggle overrides generic solo-worker boilerplate unless the task explicitly forbids subagents or workflows.";
+
+fn claude_ultracode_ineligible(payload: &Value) -> bool {
+    field(payload, &["model"]).is_some_and(is_haiku_model)
+        || field(payload, &["permission_mode", "permissionMode"])
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("plan"))
 }
 
-pub fn handle_hook_with_global(
+struct HookContext<'a> {
+    payload: &'a Value,
+    call: &'a Call,
+    cfg: &'a ChainHomeConfig,
+    dir: &'a Path,
+    id: &'a str,
+}
+
+fn handle_pre_tool_use(
+    host: Host,
+    ctx: &HookContext<'_>,
+    base: &Path,
+    enforced: bool,
+) -> io::Result<Value> {
+    let denial = ctx.call.deny(ctx.cfg, ctx.dir, &audit_root(base));
+    if let Some(reason) = denial {
+        let raw = ctx.call.shell.raw_worker_blocked;
+        let kind = if raw {
+            "blocked_raw_worker"
+        } else if ctx.call.direct_write.is_some() {
+            "blocked_direct_edit"
+        } else {
+            "blocked_shell_edit"
+        };
+        if !ctx.id.is_empty() {
+            let blocks_managed = raw
+                || enforced
+                || ctx.call.write_targets().any(|p| {
+                    let c = classify_path(&p.to_string_lossy(), None, ctx.cfg, false);
+                    c.enforced && !c.exempt
+                });
+            update_session(ctx.dir, ctx.id, |s| {
+                if blocks_managed {
+                    s.activity += 1;
+                }
+                if raw {
+                    s.blocked_raw_worker += 1;
+                } else {
+                    s.blocked_edits += 1;
+                }
+                Ok(())
+            })?;
+        }
+        append_event(
+            ctx.dir,
+            &LedgerEvent {
+                event: kind.into(),
+                worker: WorkerRunSummary {
+                    conversation_id: ctx.id.into(),
+                    timestamp: now(),
+                    ..Default::default()
+                },
+                detail: reason.into(),
+            },
+        )?;
+    }
+    Ok(host.decision(HookEvent::PreToolUse, denial))
+}
+
+fn handle_session_context(
     event: HookEvent,
     host: Host,
     payload: &Value,
-    cfg: &ChainHomeConfig,
-    global: &ChainHomeConfig,
-    dir: &Path,
+    managed: bool,
+    ultracode: bool,
+) -> Value {
+    if ultracode && !claude_ultracode_ineligible(payload) {
+        let context = if managed {
+            format!("{ULTRACODE_CONTEXT} {MANAGED_CONTEXT}")
+        } else {
+            ULTRACODE_CONTEXT.to_owned()
+        };
+        return host.context(event, &context);
+    }
+    if !managed {
+        return host.decision(event, None);
+    }
+    if event == HookEvent::PreInvocation && payload["invocationNum"].as_u64().is_some_and(|n| n > 0)
+    {
+        return json!({});
+    }
+    host.context(event, MANAGED_CONTEXT)
+}
+
+fn handle_post_or_stop(
+    event: HookEvent,
+    host: Host,
+    ctx: &HookContext<'_>,
+    managed: bool,
 ) -> io::Result<Value> {
-    let host = host.detect(payload);
-    let base = workspace(payload);
-    if event == HookEvent::Stop
-        && (cfg.stop_gate_mode == "off"
-            || payload["fullyIdle"] == false
-            || is_verified_leaf_worker(dir, Some(&base)))
-    {
-        return Ok(host.decision(event, None));
-    }
-    // Apply the same global boundaries to shell inspection and every write target.
-    let mut guarded = std::borrow::Cow::Borrowed(cfg);
-    for entry in &global.protected_paths {
-        if !guarded.protected_paths.contains(entry) {
-            guarded.to_mut().protected_paths.push(entry.clone());
-        }
-    }
-    let cfg = guarded.as_ref();
-    let call = Call::parse(payload, &base, cfg);
-    let enforced = classify_path(&base.to_string_lossy(), None, cfg, true).enforced
-        || classify_path(&call.cwd.to_string_lossy(), None, cfg, true).enforced;
-    let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
-    if event == HookEvent::PreToolUse {
-        let denial = call.deny(cfg, dir, &audit_root(&base));
-        if let Some(reason) = denial {
-            let raw = call.shell.raw_worker_blocked;
-            let kind = if raw {
-                "blocked_raw_worker"
-            } else if call.direct_write.is_some() {
-                "blocked_direct_edit"
-            } else {
-                "blocked_shell_edit"
-            };
-            if !id.is_empty() {
-                let blocks_managed = raw
-                    || enforced
-                    || call.write_targets().any(|p| {
-                        let c = classify_path(&p.to_string_lossy(), None, cfg, false);
-                        c.enforced && !c.exempt
-                    });
-                update_session(dir, id, |s| {
-                    if blocks_managed {
-                        s.activity += 1;
-                    }
-                    if raw {
-                        s.blocked_raw_worker += 1;
-                    } else {
-                        s.blocked_edits += 1;
-                    }
-                    Ok(())
-                })?;
-            }
-            append_event(
-                dir,
-                &LedgerEvent {
-                    event: kind.into(),
-                    worker: WorkerRunSummary {
-                        conversation_id: id.into(),
-                        timestamp: now(),
-                        ..Default::default()
-                    },
-                    detail: reason.into(),
-                },
-            )?;
-        }
-        return Ok(host.decision(event, denial));
-    }
-    let managed = enforced
-        || call
-            .shell
-            .detected_worker_calls
-            .iter()
-            .any(|w| classify_path(&w.workdir.to_string_lossy(), None, cfg, false).enforced)
-        || event == HookEvent::PostToolUse
-            && call
-                .write_targets()
-                .any(|p| classify_path(&p.to_string_lossy(), None, cfg, false).enforced);
-    if !managed
-        && !(matches!(event, HookEvent::PostToolUse | HookEvent::Stop) && session_exists(dir, id))
-    {
-        return Ok(host.decision(event, None));
-    }
-    if matches!(event, HookEvent::SessionStart | HookEvent::PreInvocation) {
-        if event == HookEvent::PreInvocation
-            && payload["invocationNum"].as_u64().is_some_and(|n| n > 0)
-        {
-            return Ok(json!({}));
-        }
-        let context = "Use chain-home run --tier <lite|fast|deep|security> for multi-file or review tasks, and run static-audit after edits.";
-        return Ok(host.context(event, context));
-    }
-    if id.is_empty() {
+    if ctx.id.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "hook session identifier is required",
         ));
     }
-    update_session(dir, id, |s| {
+    update_session(ctx.dir, ctx.id, |s| {
         if !managed
             && s.activity == 0
             && !s.needs_audit
@@ -686,30 +678,30 @@ pub fn handle_hook_with_global(
         {
             return Ok(host.decision(event, None));
         }
-        s.conversation_id = id.into();
-        let events = read_events(dir)?;
+        s.conversation_id = ctx.id.into();
+        let events = read_events(ctx.dir)?;
         if event == HookEvent::PostToolUse {
-            if !call.tool_id.is_empty() {
-                if s.completed_tool_calls.contains(&call.tool_id) {
+            if !ctx.call.tool_id.is_empty() {
+                if s.completed_tool_calls.contains(&ctx.call.tool_id) {
                     return Ok(json!({}));
                 }
-                s.completed_tool_calls.push(call.tool_id.clone());
+                s.completed_tool_calls.push(ctx.call.tool_id.clone());
             }
-            let success = !failed(payload);
-            call.record(s, cfg);
-            sync_workers(s, &events, now(), cfg);
-            call.record_checks(s, success);
-            reconcile_audit_workdirs(s, cfg);
+            let success = !failed(ctx.payload);
+            ctx.call.record(s, ctx.cfg);
+            sync_workers(s, &events, now(), ctx.cfg);
+            ctx.call.record_checks(s, success);
+            reconcile_audit_workdirs(s, ctx.cfg);
             return Ok(json!({}));
         }
-        sync_workers(s, &events, now(), cfg);
-        reconcile_audit_workdirs(s, cfg);
-        let text = response_text(payload)?;
+        sync_workers(s, &events, now(), ctx.cfg);
+        reconcile_audit_workdirs(s, ctx.cfg);
+        let text = response_text(ctx.payload)?;
         if let Some((kind, reason)) = stop_gate(s, &events, &text) {
-            let max_retry = cfg.stop_gate_max_retry.min(1);
+            let max_retry = ctx.cfg.stop_gate_max_retry.min(1);
             let exhausted = s.stop_retries >= max_retry;
             append_event(
-                dir,
+                ctx.dir,
                 &LedgerEvent {
                     event: if exhausted {
                         "stop_gate_max_retry"
@@ -718,7 +710,7 @@ pub fn handle_hook_with_global(
                     }
                     .into(),
                     worker: WorkerRunSummary {
-                        conversation_id: id.into(),
+                        conversation_id: ctx.id.into(),
                         timestamp: now(),
                         ..Default::default()
                     },
@@ -746,13 +738,108 @@ pub fn handle_hook_with_global(
     })
 }
 
+pub fn handle_hook(
+    event: HookEvent,
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    dir: &Path,
+) -> io::Result<Value> {
+    handle_hook_with_global(event, host, payload, cfg, cfg, dir)
+}
+
+pub fn handle_hook_with_global(
+    event: HookEvent,
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    global: &ChainHomeConfig,
+    dir: &Path,
+) -> io::Result<Value> {
+    handle_hook_with_modes(event, host, payload, cfg, global, dir, || {
+        SessionModes::load(dir)
+    })
+}
+
+fn handle_hook_with_modes(
+    event: HookEvent,
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    global: &ChainHomeConfig,
+    dir: &Path,
+    load_modes: impl FnOnce() -> io::Result<SessionModes>,
+) -> io::Result<Value> {
+    let host = host.detect(payload);
+    let base = workspace(payload);
+    if event == HookEvent::Stop
+        && (cfg.stop_gate_mode == "off"
+            || payload["fullyIdle"] == false
+            || is_verified_leaf_worker(dir, Some(&base)))
+    {
+        return Ok(host.decision(event, None));
+    }
+    // Apply the same global boundaries to shell inspection and every write target.
+    let mut guarded = std::borrow::Cow::Borrowed(cfg);
+    for entry in &global.protected_paths {
+        if !guarded.protected_paths.contains(entry) {
+            guarded.to_mut().protected_paths.push(entry.clone());
+        }
+    }
+    let cfg = guarded.as_ref();
+    let call = Call::parse(payload, &base, cfg);
+    let enforced = classify_path(&base.to_string_lossy(), None, cfg, true).enforced
+        || classify_path(&call.cwd.to_string_lossy(), None, cfg, true).enforced;
+    let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
+    let ctx = HookContext {
+        payload,
+        call: &call,
+        cfg,
+        dir,
+        id,
+    };
+    if event == HookEvent::PreToolUse {
+        return handle_pre_tool_use(host, &ctx, &base, enforced);
+    }
+    let managed = enforced
+        || call
+            .shell
+            .detected_worker_calls
+            .iter()
+            .any(|w| classify_path(&w.workdir.to_string_lossy(), None, cfg, false).enforced)
+        || event == HookEvent::PostToolUse
+            && call
+                .write_targets()
+                .any(|p| classify_path(&p.to_string_lossy(), None, cfg, false).enforced);
+    if matches!(event, HookEvent::SessionStart | HookEvent::PreInvocation) {
+        let modes = if event == HookEvent::SessionStart && host == Host::Claude {
+            load_modes()?
+        } else {
+            SessionModes::default()
+        };
+        let ultracode = modes.claude_ultracode && !is_verified_leaf_worker(dir, Some(&base));
+        return Ok(handle_session_context(
+            event, host, payload, managed, ultracode,
+        ));
+    }
+    if !managed
+        && !(matches!(event, HookEvent::PostToolUse | HookEvent::Stop) && session_exists(dir, id))
+    {
+        return Ok(host.decision(event, None));
+    }
+    handle_post_or_stop(event, host, &ctx, managed)
+}
+
 pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Value> {
     let global = load_config(None)?;
     let config = match find_git_root(&workspace(payload)) {
         Some(repo) => load_config(Some(&repo))?,
         None => global.clone(),
     };
-    handle_hook_with_global(event, host, payload, &config, &global, &state_dir_path())
+    let state_dir = state_dir_path();
+    handle_hook_with_modes(event, host, payload, &config, &global, &state_dir, || {
+        SessionModes::load_persistent(&config_dir_path(), &state_dir)
+    })
 }
 
 #[cfg(test)]

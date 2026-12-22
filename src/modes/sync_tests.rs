@@ -73,15 +73,18 @@ fn claude_restores_absent_and_false_preserving_unrelated_keys() -> io::Result<()
         fs::write(&claude, original.to_string())?;
         let on = toggle(&paths, true)?;
         assert_eq!(on.claude_previous_ultracode, Some(prior));
+        assert_eq!(on.claude_previous_effort.as_deref(), Some(""));
         assert_eq!(
             read_json(&tmp.0.join("modes.json"))?["claudePreviousUltracode"],
             wire
         );
         let mut enabled = original.clone();
         enabled["ultracode"] = true.into();
+        enabled["effortLevel"] = "xhigh".into();
         assert_eq!(read_json(&claude)?, enabled);
         let off = toggle(&paths, false)?;
         assert_eq!(off.claude_previous_ultracode, None);
+        assert_eq!(off.claude_previous_effort, None);
         assert_eq!(read_json(&claude)?, original);
     }
     Ok(())
@@ -186,7 +189,15 @@ fn invalid_cli_inputs_cannot_partially_apply_or_create_backups() -> io::Result<(
         assert!(!tmp.0.join("backups").exists());
         Ok(())
     };
-    for raw in ["{", "[]", "null", r#"{"ultracode":"true"}"#] {
+    for raw in [
+        "{",
+        "[]",
+        "null",
+        r#"{"ultracode":"true"}"#,
+        r#"{"effortLevel":3}"#,
+        r#"{"effortLevel":""}"#,
+        r#"{"effortLevel":"hi gh"}"#,
+    ] {
         check(raw, "model = 'valid'")?;
     }
     for raw in [
@@ -362,7 +373,7 @@ fn reconcile_only_reverts_owned_settings_that_still_match() -> io::Result<()> {
     let tmp = TempDir::new();
     let (paths, claude, codex) = setup(&tmp)?;
     let file = tmp.0.join("modes.json");
-    let original = r#"{"ultracode":true}"#;
+    let original = r#"{"ultracode":true,"effortLevel":"xhigh"}"#;
     let effort = "model_reasoning_effort = 'PERSISTENT'\n";
     fs::write(&claude, original)?;
     fs::write(&codex, effort)?;
@@ -371,8 +382,12 @@ fn reconcile_only_reverts_owned_settings_that_still_match() -> io::Result<()> {
     assert!(!tmp.0.join("backups").exists());
     let on = toggle(&paths, true)?;
     assert_eq!(
-        (on.claude_previous_ultracode, on.codex_previous_effort),
-        (None, None)
+        (
+            on.claude_previous_ultracode,
+            on.claude_previous_effort,
+            on.codex_previous_effort
+        ),
+        (None, None, None)
     );
     assert_eq!(fs::read_to_string(&claude)?, original);
     assert_eq!(fs::read_to_string(&codex)?, effort);
@@ -383,10 +398,13 @@ fn reconcile_only_reverts_owned_settings_that_still_match() -> io::Result<()> {
         None
     );
     assert_eq!(fs::read_to_string(&claude)?, original);
-    let stored = r#"{"claudePreviousUltracode":"false","codexPreviousEffort":"X-high_1"}"#;
+    let stored = r#"{"claudePreviousUltracode":"false","claudePreviousEffort":"high","codexPreviousEffort":"X-high_1"}"#;
     fs::write(&file, stored)?;
     assert_eq!(reconcile_modes_sync(&paths)?, SessionModes::default());
-    assert_eq!(read_json(&claude)?, json!({"ultracode":false}));
+    assert_eq!(
+        read_json(&claude)?,
+        json!({"ultracode":false,"effortLevel":"high"})
+    );
     assert_eq!(
         fs::read_to_string(&codex)?,
         "model_reasoning_effort = \"X-high_1\"\n"
@@ -426,11 +444,46 @@ fn sync_preserves_links_and_unix_permissions() -> io::Result<()> {
     }
     toggle(&paths, true)?;
     assert_eq!(read_json(&json)?["ultracode"], true);
+    assert_eq!(read_json(&json)?["effortLevel"], "xhigh");
     assert!(fs::read_to_string(&toml)?.contains("persistent"));
     toggle(&paths, false)?;
     for path in [claude, codex] {
         assert!(path.is_symlink());
         assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o640);
     }
+    Ok(())
+}
+
+#[test]
+fn claude_upgrade_sync_saves_previous_effort_and_restores_on_off() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let (paths, claude, _) = setup(&tmp)?;
+    let original = json!({"theme":"dark","ultracode":true,"effortLevel":"high"});
+    fs::write(&claude, original.to_string())?;
+    fs::write(
+        tmp.0.join("modes.json"),
+        r#"{"claudeUltracode":true,"claudePreviousUltracode":"absent","updatedAt":77}"#,
+    )?;
+    let synced = reconcile_modes_sync(&paths)?;
+    assert_eq!(
+        synced.claude_previous_ultracode,
+        Some(ClaudePreviousUltracode::Absent)
+    );
+    assert_eq!(synced.claude_previous_effort.as_deref(), Some("high"));
+    assert_eq!(
+        read_json(&claude)?,
+        json!({"theme":"dark","ultracode":true,"effortLevel":"xhigh"})
+    );
+    assert!(tmp
+        .0
+        .join("backups/claude-settings.json.last-before-sync")
+        .is_file());
+    let off = set_modes_and_sync(&paths, Some(false), None, false, 88)?;
+    assert_eq!(off.claude_previous_ultracode, None);
+    assert_eq!(off.claude_previous_effort, None);
+    assert_eq!(
+        read_json(&claude)?,
+        json!({"theme":"dark","effortLevel":"high"})
+    );
     Ok(())
 }

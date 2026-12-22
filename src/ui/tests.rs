@@ -701,3 +701,249 @@ fn modes_http_works_without_orca_validates_payload_and_fails_closed_on_corrupt_f
     assert_eq!(fs::read_to_string(&path)?, corrupt);
     Ok(())
 }
+
+fn workflow_fixture(home: &Path) -> io::Result<PathBuf> {
+    let session = home
+        .join("projects")
+        .join(workflows::claude_project_slug("/test"))
+        .join("session");
+    let wf = session.join("subagents/workflows/test");
+    fs::create_dir_all(&wf)?;
+    fs::create_dir_all(session.join("workflows/scripts"))?;
+    fs::write(
+        wf.join("journal.jsonl"),
+        r#"{"type":"started","agentId":"a"}"#,
+    )?;
+    Ok(session)
+}
+
+#[test]
+fn workflow_unclosed_korean_phases_are_safe_even_at_script_limit() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let script = workflow_fixture(&tmp.0)?.join("workflows/scripts/test.js");
+    let long = format!(
+        "const meta = {{ name: '한글', phases: [한 /*{}*/ , {{title:'Beyond limit'}}] }}",
+        "한".repeat(24000)
+    );
+    for (source, name) in [("phases: [한", ""), (long.as_str(), "한글")] {
+        fs::write(&script, source)?;
+        let wf =
+            workflows::discover_workflow(&tmp.0, "/test", crate::ledger::now(), false).unwrap();
+        assert_eq!(wf.name, name);
+        assert!(wf.phases.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_description_preserves_phases_word() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let script = workflow_fixture(&tmp.0)?.join("workflows/scripts/test.js");
+    fs::write(
+        script,
+        r#"const meta = { description: "Run all phases", phases: [{title:'Plan', name:'inner'}], name:'outer' }"#,
+    )?;
+    let wf = workflows::discover_workflow(&tmp.0, "/test", crate::ledger::now(), false).unwrap();
+    assert_eq!(wf.description, "Run all phases");
+    assert_eq!(wf.name, "outer");
+    assert_eq!(wf.phases[0].title, "Plan");
+    Ok(())
+}
+
+#[test]
+fn workflow_stop_requires_exact_event_in_any_field() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let log = workflow_fixture(&tmp.0)?.join("subagents/workflows/test/agent-a.jsonl");
+    for (event, status) in [
+        (
+            json!({"type":"system","subtype":"SubagentStop"}),
+            "completed",
+        ),
+        (
+            json!({"type":"system","subtype":"SubagentStopFailed"}),
+            "running",
+        ),
+        (
+            json!({"attachment":{"type":"system","subtype":"SubagentStop"}}),
+            "completed",
+        ),
+        (
+            json!({"attachment":{"hookEvent":"SubagentStopFailed"}}),
+            "running",
+        ),
+    ] {
+        fs::write(&log, event.to_string())?;
+        let wf =
+            workflows::discover_workflow(&tmp.0, "/test", crate::ledger::now(), false).unwrap();
+        assert_eq!(wf.agents[0].status, status, "{event}");
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_recent_completion_outranks_orphan() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let dirs = workflow_fixture(&tmp.0)?.join("subagents/workflows");
+    let now = crate::ledger::now() + 3 * 86400;
+    let orphan = workflows::discover_workflow(&tmp.0, "/test", now, false).unwrap();
+    assert_eq!(orphan.running_agents, 1);
+    assert!(now - orphan.last_activity_at > workflows::RECENCY_SEC);
+    fs::create_dir(dirs.join("fresh"))?;
+    fs::write(
+        dirs.join("fresh/journal.jsonl"),
+        json!({"type":"result","agentId":"b","timestamp":now}).to_string(),
+    )?;
+    let wf = workflows::discover_workflow(&tmp.0, "/test", now, false).unwrap();
+    assert_eq!(wf.workflow_id, "fresh");
+    assert_eq!(wf.status, "completed");
+    Ok(())
+}
+
+#[test]
+fn workflow_new_live_child_drops_previous_completion() {
+    let local = workflows::WorkflowProgress {
+        workflow_id: "old".into(),
+        status: "completed".into(),
+        phases: vec![workflows::WorkflowPhase::default()],
+        started_agents: 1,
+        completed_agents: 1,
+        last_activity_at: 100,
+        ..Default::default()
+    };
+    let child = workflows::WorkflowChildSignal {
+        description: "New".into(),
+        state: "working".into(),
+        observed_at: 101,
+        ..Default::default()
+    };
+    let wf = workflows::merge_with_child(Some(local), &child, 102);
+    assert_eq!(wf, workflows::merge_with_child(None, &child, 102));
+    assert_eq!(wf.name, "New");
+    assert_eq!(wf.status, "running");
+}
+
+fn write_sample_workflow(tmp: &TempDir, worktree: &str, now_ts: i64) -> io::Result<PathBuf> {
+    let claude_home = tmp.0.join("claude");
+    let slug = workflows::claude_project_slug(worktree);
+    assert_eq!(slug, "-Users-foo--orca-bots-bot");
+    let session = claude_home.join("projects").join(&slug).join("sess-1");
+    let wf_dir = session.join("subagents/workflows/wf_123");
+    let scripts_dir = session.join("workflows/scripts");
+    fs::create_dir_all(&wf_dir)?;
+    fs::create_dir_all(&scripts_dir)?;
+    fs::write(
+        scripts_dir.join("demo-wf_123.js"),
+        "export const meta = { name: 'Release Audit', description: \"Verify changes\", phases: [{ title: 'Plan' }, { title: \"Implement\" }, { title: 'Test' }] };\n",
+    )?;
+    let mut journal = vec![
+        json!({"type":"launched","timestamp": now_ts - 900}).to_string(),
+        json!({"type":"started","agentId":"a01","label":"Plan work","phase":"Plan","timestamp": now_ts - 800}).to_string(),
+        json!({"type":"result","agentId":"a01","timestamp": now_ts - 700,"result":{"changedFiles":["a.rs","b.rs"],"toolsUsed":["Read","Edit"]}}).to_string(),
+        json!({"type":"started","agentId":"a02","label":"Build core","phase":"Implement","timestamp": now_ts - 650}).to_string(),
+    ];
+    for i in 3..=19 {
+        let id = format!("a{i:02}");
+        journal.push(
+            json!({"type":"started","agentId":id,"label":format!("Task {i}"),"phase":"Plan","timestamp": now_ts - 750}).to_string(),
+        );
+        journal.push(
+            json!({"type":"result","agentId":id,"timestamp": now_ts - 700,"result":{"changedFiles":[]}}).to_string(),
+        );
+    }
+    journal.push("{malformed line".into());
+    fs::write(wf_dir.join("journal.jsonl"), journal.join("\n"))?;
+    fs::write(
+        wf_dir.join("agent-a02.meta.json"),
+        json!({"model":"claude-opus-5-6","description":"Meta desc","workflowPhase":"Implement"})
+            .to_string(),
+    )?;
+    let padding = "x".repeat(70 * 1024);
+    let large_log = format!(
+        "{}\n{}\n",
+        json!({"type":"assistant","timestamp": now_ts - 600,"message":{"content":[{"type":"tool_use","name":"OldTool"},{"type":"text","text":padding}]}}),
+        json!({"type":"assistant","timestamp": now_ts - 5,"message":{"content":[{"type":"tool_use","name":"CargoTest"}]}}),
+    );
+    fs::write(wf_dir.join("agent-a02.jsonl"), large_log)?;
+    #[cfg(unix)]
+    {
+        let external = tmp.0.join("external-wf");
+        fs::create_dir_all(&external)?;
+        fs::write(
+            external.join("journal.jsonl"),
+            json!({"type":"launched","name":"EvilLink","timestamp": now_ts}).to_string(),
+        )?;
+        std::os::unix::fs::symlink(
+            &external,
+            session.join("subagents/workflows/wf_symlink_skip"),
+        )?;
+    }
+    Ok(claude_home)
+}
+
+#[test]
+fn workflow_discovery_parses_journal_tail_script_caps_agents_and_prevents_false_stall(
+) -> io::Result<()> {
+    let tmp = TempDir::new();
+    let worktree = "/Users/foo/.orca/bots/bot";
+    let now_ts = crate::ledger::now();
+    let claude_home = write_sample_workflow(&tmp, worktree, now_ts)?;
+    let mut snapshot = orca::parse_worktrees(&json!({"worktrees":[
+        {
+            "workspaceKind":"git","path":worktree,"repo":"bot-repo","agents":[
+                {"agentType":"claude","state":"idle","address":"orca_session_id:idle1","updatedAt":now_ts - 10},
+                {"agentType":"claude","state":"working","address":"orca_session_id:live1","updatedAt":now_ts - 1200}
+            ]
+        },
+        {
+            "workspaceKind":"git","path":"/no/local/files","repo":"child-only","agents":[
+                {"agentType":"claude","state":"working","address":"orca_session_id:child1","updatedAt":now_ts - 1200,
+                 "workingMode":"workflow",
+                 "children":[{"kind":"workflow","description":"Remote WF","state":"working","operation":{"toolName":"Bash"},"observedAt":now_ts - 10}]}
+            ]
+        }
+    ]}));
+    snapshot.annotate_workflows(&claude_home, now_ts);
+    snapshot.annotate_watchdog(&crate::watchdog::WatchdogStore::default(), 600, now_ts);
+    let data = serde_json::to_value(&snapshot)?;
+    let trees = data["worktrees"].as_array().expect("worktrees");
+    let local_tree = trees
+        .iter()
+        .find(|t| t["project"] == "bot-repo")
+        .expect("bot-repo");
+    assert!(local_tree["agents"][0].get("workflow").is_none());
+    let live_agent = &local_tree["agents"][1];
+    assert_eq!(live_agent["stalled"], false);
+    let wf = &live_agent["workflow"];
+    assert_eq!(wf["workflowId"], "wf_123");
+    assert_eq!(wf["name"], "Release Audit");
+    assert_eq!(wf["description"], "Verify changes");
+    assert_eq!(wf["status"], "running");
+    assert_eq!(wf["currentPhase"], "Implement");
+    assert_eq!(wf["startedAgents"], 19);
+    assert_eq!(wf["completedAgents"], 18);
+    assert_eq!(wf["runningAgents"], 1);
+    assert_eq!(wf["agents"].as_array().expect("agents").len(), 16);
+    assert_eq!(wf["agents"][0]["agentId"], "a02");
+    assert_eq!(wf["agents"][0]["lastTool"], "CargoTest");
+    assert_eq!(wf["agents"][0]["model"], "claude-opus-5-6");
+    assert_eq!(
+        wf["phases"][0],
+        json!({"title":"Plan","status":"completed"})
+    );
+    assert_eq!(
+        wf["phases"][1],
+        json!({"title":"Implement","status":"running"})
+    );
+    assert_eq!(wf["phases"][2], json!({"title":"Test","status":"pending"}));
+    let child_tree = trees
+        .iter()
+        .find(|t| t["project"] == "child-only")
+        .expect("child-only");
+    let child_agent = &child_tree["agents"][0];
+    assert_eq!(child_agent["workingMode"], "workflow");
+    assert_eq!(child_agent["stalled"], false);
+    assert_eq!(child_agent["workflow"]["name"], "Remote WF");
+    assert_eq!(child_agent["workflow"]["status"], "running");
+    assert_eq!(child_agent["workflow"]["currentPhase"], "Bash");
+    Ok(())
+}

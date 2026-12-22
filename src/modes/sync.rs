@@ -142,63 +142,151 @@ pub(super) fn apply(dir: &Path, edits: [Option<Edit>; 2]) -> io::Result<AppliedE
     Ok(applied)
 }
 
-pub(super) fn prepare_claude_sync(
-    paths: &ModePaths,
-    modes: &mut SessionModes,
-    reconcile: bool,
-) -> io::Result<Option<Edit>> {
-    let on = modes.claude_ultracode;
-    let previous = &mut modes.claude_previous_ultracode;
-    let Some(config) = Config::load(&paths.claude_home, "settings.json", "claude-settings.json")?
-    else {
-        return Ok(None);
-    };
-    let restore = if on { None } else { previous.take() };
-    let Some(raw) = &config.original else {
-        if !on {
-            return Ok(None);
-        }
-        *previous = Some(ClaudePreviousUltracode::Absent);
-        return config.edit("{\"ultracode\": true}\n".into());
-    };
-    let mut root: Value = serde_json::from_str(raw).map_err(invalid_data)?;
-    let map = root
-        .as_object_mut()
-        .ok_or_else(|| invalid_data("expected settings.json object"))?;
-    let current = map
+const CLAUDE_EFFORT: &str = "effortLevel";
+
+fn parse_claude_fields(
+    map: &serde_json::Map<String, Value>,
+) -> io::Result<(Option<bool>, Option<String>)> {
+    let ultracode = map
         .get("ultracode")
         .map(|v| {
             v.as_bool()
                 .ok_or_else(|| invalid_data("expected boolean ultracode"))
         })
         .transpose()?;
-    if on {
-        if current == Some(true) {
-            return Ok(None);
-        }
-        previous.get_or_insert(if current.is_some() {
-            ClaudePreviousUltracode::False
-        } else {
-            ClaudePreviousUltracode::Absent
-        });
-        map.insert("ultracode".into(), Value::Bool(true));
+    let effort = map
+        .get(CLAUDE_EFFORT)
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty() && valid_effort(s))
+                .ok_or_else(|| invalid_data("invalid effortLevel in settings.json"))
+                .map(str::to_owned)
+        })
+        .transpose()?;
+    Ok((ultracode, effort))
+}
+
+fn verify_claude_settings(
+    original: &serde_json::Map<String, Value>,
+    root: &Value,
+    updated: &str,
+) -> io::Result<()> {
+    let verified: Value = serde_json::from_str(updated).map_err(invalid_data)?;
+    let verified_map = verified
+        .as_object()
+        .ok_or_else(|| invalid_data("settings.json verification failed"))?;
+    let expected_map = root
+        .as_object()
+        .ok_or_else(|| invalid_data("settings.json verification failed"))?;
+    if verified != *root
+        || verified_map.get("ultracode") != expected_map.get("ultracode")
+        || verified_map.get(CLAUDE_EFFORT) != expected_map.get(CLAUDE_EFFORT)
+    {
+        return Err(invalid_data("settings.json verification failed"));
+    }
+    let mut orig_other = original.clone();
+    let mut ver_other = verified_map.clone();
+    for key in ["ultracode", CLAUDE_EFFORT] {
+        orig_other.remove(key);
+        ver_other.remove(key);
+    }
+    if orig_other != ver_other {
+        return Err(invalid_data("settings.json verification failed"));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_claude_sync(
+    paths: &ModePaths,
+    modes: &mut SessionModes,
+    reconcile: bool,
+) -> io::Result<Option<Edit>> {
+    let on = modes.claude_ultracode;
+    let Some(config) = Config::load(&paths.claude_home, "settings.json", "claude-settings.json")?
+    else {
+        return Ok(None);
+    };
+    let restore_ultracode = if on {
+        None
     } else {
-        if current != Some(true)
-            || (reconcile && matches!(restore, None | Some(ClaudePreviousUltracode::True)))
-        {
+        modes.claude_previous_ultracode.take()
+    };
+    let restore_effort = if on {
+        None
+    } else {
+        modes.claude_previous_effort.take()
+    };
+    let Some(raw) = &config.original else {
+        if !on {
             return Ok(None);
         }
-        if restore == Some(ClaudePreviousUltracode::False) {
-            map.insert("ultracode".into(), Value::Bool(false));
-        } else {
-            map.remove("ultracode");
+        modes.claude_previous_ultracode = Some(ClaudePreviousUltracode::Absent);
+        modes.claude_previous_effort = Some(String::new());
+        return config.edit("{\"ultracode\": true, \"effortLevel\": \"xhigh\"}\n".into());
+    };
+    let mut root: Value = serde_json::from_str(raw).map_err(invalid_data)?;
+    let map = root
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("expected settings.json object"))?;
+    let original_map = map.clone();
+    let (current_ultracode, current_effort) = parse_claude_fields(map)?;
+    if on {
+        if current_ultracode == Some(true) && current_effort.as_deref() == Some("xhigh") {
+            return Ok(None);
+        }
+        if current_ultracode != Some(true) {
+            modes
+                .claude_previous_ultracode
+                .get_or_insert(if current_ultracode.is_some() {
+                    ClaudePreviousUltracode::False
+                } else {
+                    ClaudePreviousUltracode::Absent
+                });
+            map.insert("ultracode".into(), Value::Bool(true));
+        }
+        if current_effort.as_deref() != Some("xhigh") {
+            modes
+                .claude_previous_effort
+                .get_or_insert_with(|| current_effort.clone().unwrap_or_default());
+            map.insert(CLAUDE_EFFORT.into(), Value::String("xhigh".into()));
+        }
+    } else {
+        let mut changed = false;
+        let revert_ultra = current_ultracode == Some(true)
+            && !(reconcile
+                && matches!(
+                    restore_ultracode,
+                    None | Some(ClaudePreviousUltracode::True)
+                ));
+        if revert_ultra {
+            if restore_ultracode == Some(ClaudePreviousUltracode::False) {
+                map.insert("ultracode".into(), Value::Bool(false));
+            } else {
+                map.remove("ultracode");
+            }
+            changed = true;
+        }
+        let revert_effort = current_effort.as_deref() == Some("xhigh")
+            && !(reconcile && restore_effort.is_none())
+            && restore_effort.as_deref() != Some("xhigh");
+        if revert_effort {
+            match restore_effort.as_deref() {
+                Some(prev) if !prev.is_empty() => {
+                    map.insert(CLAUDE_EFFORT.into(), Value::String(prev.into()));
+                }
+                _ => {
+                    map.remove(CLAUDE_EFFORT);
+                }
+            }
+            changed = true;
+        }
+        if !changed {
+            return Ok(None);
         }
     }
     let mut updated = serde_json::to_string_pretty(&root).map_err(invalid_data)?;
     updated.push('\n');
-    if serde_json::from_str::<Value>(&updated).map_err(invalid_data)? != root {
-        return Err(invalid_data("settings.json verification failed"));
-    }
+    verify_claude_settings(&original_map, &root, &updated)?;
     config.edit(updated)
 }
 

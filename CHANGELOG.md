@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.9.4] - 2026-12-22
+
+### 변경 사항
+
+1. Claude UltraCode 동기화를 확장해 ON 시 `~/.claude/settings.json`에 `"ultracode": true`와 `"effortLevel": "xhigh"`를 함께 기록하고, 이전 `effortLevel`을 `modes.json`의 `claudePreviousEffort`에 저장해 OFF 시 복원합니다. 기존 v2.9.3 상태에서 `chain-home modes --sync`를 실행하면 기존 `effortLevel`을 백업 및 저장한 뒤 `"xhigh"`로 갱신합니다. 잘못된 `effortLevel` 값은 파일을 수정하지 않고 오류로 중단합니다.
+2. `chain-home run`이 UltraCode 적용 대상 Claude 쓰기 워커(`haiku` 제외)에 `--settings`와 함께 `--effort xhigh`를 정규화해 주입합니다. `readonly`, `haiku`, UltraCode OFF에서는 `--effort`를 변경하지 않습니다.
+3. `chain-home allocate --json`에 `sessionModes`와 슬롯별 `ultracode`, `recommendedEffort` (`"xhigh"`) 힌트를 추가하고, 텍스트 출력에 `[ultracode/xhigh]` 표시를 추가했습니다.
+4. `chain-home init --mode full --host claude`가 기존 사용자 훅을 보존하면서 `SessionStart` 훅을 함께 등록합니다. `hook SessionStart --host claude`는 UltraCode가 켜진 일반 Claude 세션(`haiku`와 `plan` 모드 제외)에 동적 UltraCode 문맥을 주입합니다.
+5. `src/ui/workflows.rs`를 추가해 활성 Claude `subagents/workflows/` 저널, 메타데이터, 64 KiB 테일 로그, 스크립트 단계 정의와 Orca `children` (`kind == "workflow"`) 신호를 읽기 전용으로 안전하게 수집합니다. Web UI 에이전트 카드에 워크플로 배지, 단계 진행 상태, 서브에이전트 목록을 표시하고, `ui --json`과 `watch --json`의 진행 시각에 워크플로 최근 활동 시각을 반영해 공회전 오탐을 방지합니다.
+
+### English
+
+1. Extended Claude UltraCode sync to write both `"ultracode": true` and `"effortLevel": "xhigh"` to `~/.claude/settings.json`, recording the prior effort in `claudePreviousEffort` inside `modes.json` and restoring it when turned OFF. Running `chain-home modes --sync` on v2.9.3 state saves the existing `effortLevel`, backs up `settings.json`, and upgrades it to `"xhigh"`. Invalid `effortLevel` values fail closed without modifying files.
+2. Normalized `--effort xhigh` before `--` in `chain-home run` for eligible Claude `write` non-haiku workers when UltraCode is ON, leaving `--effort` untouched for `readonly`, `haiku`, or UltraCode OFF.
+3. Added `sessionModes`, per-slot `ultracode`, and `recommendedEffort` (`"xhigh"`) hints to `chain-home allocate --json`, plus `[ultracode/xhigh]` in text output.
+4. Extended `chain-home init --mode full --host claude` to register `SessionStart` alongside `PreToolUse` while preserving existing user hooks. `hook SessionStart --host claude` dynamically injects UltraCode workflow guidance when UltraCode is ON and the session is eligible (excluding `haiku` models and `plan` permission mode).
+5. Added read-only bounded Claude workflow tracking in `src/ui/workflows.rs` covering `subagents/workflows/` journals, agent metadata, 64 KiB transcript tails, static script phase parsing, and Orca `children` (`kind == "workflow"`) fallback. Rendered workflow badges, phase pills, and subagent rows in `assets/dashboard.html` using safe DOM APIs, and factored workflow activity into watchdog progress in Web UI and `watch --json` to prevent false stall alerts.
+
 ## [2.9.3] - 2026-12-22
 
 ### 변경 사항

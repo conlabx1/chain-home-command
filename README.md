@@ -1,4 +1,4 @@
-# Chain Home Command 2.9.3
+# Chain Home Command 2.9.4
 
 한 번 설치하고 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 보호, 라우팅, 공회전 감시, 커밋 전 검사는 대부분 백그라운드에서 자동으로 돌아갑니다. 일상적으로 사용자가 직접 손대는 부분은 Web UI 버튼 몇 개뿐이며, 복잡한 CLI 옵션을 외울 필요는 없습니다.
 
@@ -11,12 +11,12 @@
 - 보호 경로와 위험 명령 가드: `PreToolUse` 훅이 보호 경로 쓰기와 워커 실행, 관리 대상 저장소에서의 직접 워커 CLI 호출, 주요 파괴적 셸 명령(`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, 상위 디렉터리 재귀 삭제 등)을 차단합니다.
 - 한도와 페이스 기반 워커 배정: `run --tier`와 `allocate`가 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)의 잔여량, 소진 페이스, 실행 중인 워커와 예약을 반영해 모델을 고르고, 한도 도달 시 같은 등급의 대체 엔진으로 전환합니다.
 - 강등과 과도한 삭제 감지: Claude 메인 세션 `stream-json`과 Codex 로컬 rollout 기록에서 모델 강등 및 과도한 삭제를 감지하고, 변경이 없으면 안전한 대체 풀로 다시 배정합니다.
-- 공회전 감시와 단계적 자동 기상: 멈춘 CLI 워커와 Orca 세션을 감지해 `nudge`, `interrupt`, `escalate` 순서로 기상을 요청하고, 완료와 실패 이력을 로컬 장부에 기록합니다.
+- 공회전 감시와 실시간 워크플로 추적: 멈춘 CLI 워커와 Orca 세션을 감지해 `nudge`, `interrupt`, `escalate` 순서로 기상을 요청하고, 활성 Claude `subagents/workflows/` 진행 상태(단계, 서브에이전트, 최근 도구, 변경 파일 수)를 Web UI와 `watch --json`에 반영해 백그라운드 서브에이전트 활동 중 공회전 오탐을 막습니다.
 - 커밋 전 0토큰 정적 감사: `--pre-commit`을 연결하면 `git commit`마다 `chain-home static-audit --cached .`가 모델 호출 없이 스테이징 변경분을 검사합니다.
 
 ### 사용자가 Web UI에서 직접 누르는 버튼
 
-- 세션 모드 토글: `Claude UltraCode`와 `GPT Persistent`를 원클릭으로 ON/OFF합니다. 설정은 `~/.config/chain-home/modes.json`에 저장되고 전역 CLI 설정(`~/.claude/settings.json`, `~/.codex/config.toml`)에 동기화됩니다.
+- 세션 모드 토글: `Claude UltraCode`와 `GPT Persistent`를 원클릭으로 ON/OFF합니다. 설정은 `~/.config/chain-home/modes.json`에 저장되고 전역 CLI 설정(`~/.claude/settings.json`의 `ultracode` 및 `effortLevel: "xhigh"`, `~/.codex/config.toml`)에 동기화되며, 끄면 이전 값을 복원합니다. UltraCode가 켜져 있으면 `run`에 `--effort xhigh`, `allocate --json`에 `ultracode` 및 `recommendedEffort` 힌트를 반영하고, Claude `SessionStart` 훅이 동적 안내 문맥을 주입합니다.
 - 임시 부스트: 2시간, 4시간, 8시간 중 하나를 고른 뒤 풀의 `집중 투입` 버튼이나 엔진 이름을 눌러 라우팅 가점과 슬롯 목표를 임시로 올리거나 해제합니다. 실제 한도(`quota.json`)는 바뀌지 않습니다.
 - 강제 기상: 공회전 배지가 붙은 세션의 `강제기상` 버튼을 눌러 즉시 기상을 요청합니다. 첫 요청 이후에는 중단 신호를 함께 보냅니다.
 - 새로고침: 3초마다 자동 갱신되는 대시보드에서 현재 조회가 끝난 뒤 한 번 더 수동으로 다시 조회합니다.
@@ -29,8 +29,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정 예시는 `bash install.sh --version 2.9.3 --prefix "$HOME/bin"`입니다. |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정 예시는 `.\install.ps1 -Version 2.9.3`입니다. |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정 예시는 `bash install.sh --version 2.9.4 --prefix "$HOME/bin"`입니다. |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정 예시는 `.\install.ps1 -Version 2.9.4`입니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -95,7 +95,7 @@ chain-home init
 chain-home static-audit .
 ```
 
-B. Claude Code에 가드 훅 연결 (기존 사용자 설정을 보존하며 `PreToolUse` 병합):
+B. Claude Code에 가드 훅 연결 (기존 사용자 설정을 보존하며 `PreToolUse`와 `SessionStart` 병합):
 
 ```sh
 chain-home init --mode full --host claude --dry-run

@@ -76,7 +76,7 @@ fn run_injects_session_modes_only_for_eligible_write_invocations() {
 command={claude_bin:?}
 tier="deep"
 provider_pool="anthropic"
-args=["-p"]
+args=["-p","--effort","high"]
 args_readonly=["--permission-mode","plan"]
 args_write=["--permission-mode","acceptEdits"]
 
@@ -111,21 +111,67 @@ fn worker(f: &Sandbox, engine: &str, mode: &str, model: &str) -> Output {
     ])
 }
 
-fn check_worker_modes(f: &Sandbox, claude_argv: &Path, codex_argv: &Path) {
-    let run_worker = |engine: &str, mode: &str, model: &str| {
-        let out = worker(f, engine, mode, model);
-        stdout(&out, 0);
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
+fn run_worker_stderr(f: &Sandbox, engine: &str, mode: &str, model: &str) -> String {
+    let out = worker(f, engine, mode, model);
+    stdout(&out, 0);
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
 
+fn check_claude_worker_modes(f: &Sandbox, claude_argv: &Path) {
+    let err = run_worker_stderr(f, "claude", "write", "claude-opus-5-6");
+    assert!(
+        err.contains(
+            "[ORCH-MODE] engine=claude model=claude-opus-5-6 mode=write applied=ultracode"
+        ),
+        "{err}"
+    );
+    let args = read_captured_argv(claude_argv);
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--settings", r#"{"ultracode":true}"#]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--effort", "xhigh"]),
+        "{args:?}"
+    );
+    assert!(
+        !args.windows(2).any(|w| w == ["--effort", "high"]),
+        "{args:?}"
+    );
+
+    for (mode, model) in [
+        ("readonly", "claude-opus-5-6"),
+        ("write", "claude-haiku-5-5"),
+    ] {
+        let err = run_worker_stderr(f, "claude", mode, model);
+        assert!(!err.contains("[ORCH-MODE]"), "{err}");
+        let args = read_captured_argv(claude_argv);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--settings", r#"{"ultracode":false}"#]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--effort", "high"]),
+            "{args:?}"
+        );
+        assert!(
+            !args.windows(2).any(|w| w == ["--effort", "xhigh"]),
+            "{args:?}"
+        );
+    }
+}
+
+fn check_worker_modes(f: &Sandbox, claude_argv: &Path, codex_argv: &Path) {
     // Modes OFF -> neither claude nor codex gets injected
-    let err = run_worker("claude", "write", "claude-opus-5-6");
+    let err = run_worker_stderr(f, "claude", "write", "claude-opus-5-6");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
     assert!(!read_captured_argv(claude_argv)
         .iter()
         .any(|a| a == "--settings"));
 
-    let err = run_worker("codex", "write", "gpt-6.3-astra");
+    let err = run_worker_stderr(f, "codex", "write", "gpt-6.3-astra");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
     let args = read_captured_argv(codex_argv);
     assert!(args.iter().any(|a| a == "model_reasoning_effort=high"));
@@ -143,37 +189,10 @@ fn check_worker_modes(f: &Sandbox, claude_argv: &Path, codex_argv: &Path) {
         0,
     );
 
-    // Claude write + non-haiku -> injected
-    let err = run_worker("claude", "write", "claude-opus-5-6");
-    assert!(
-        err.contains(
-            "[ORCH-MODE] engine=claude model=claude-opus-5-6 mode=write applied=ultracode"
-        ),
-        "{err}"
-    );
-    let args = read_captured_argv(claude_argv);
-    assert!(
-        args.windows(2)
-            .any(|w| w == ["--settings", r#"{"ultracode":true}"#]),
-        "{args:?}"
-    );
-
-    for (mode, model) in [
-        ("readonly", "claude-opus-5-6"),
-        ("write", "claude-haiku-5-5"),
-    ] {
-        let err = run_worker("claude", mode, model);
-        assert!(!err.contains("[ORCH-MODE]"), "{err}");
-        let args = read_captured_argv(claude_argv);
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--settings", r#"{"ultracode":false}"#]),
-            "{args:?}"
-        );
-    }
+    check_claude_worker_modes(f, claude_argv);
 
     // Codex write + gpt-6.3-astra -> deduped & injected, unrelated -c preserved
-    let err = run_worker("codex", "write", "gpt-6.3-astra");
+    let err = run_worker_stderr(f, "codex", "write", "gpt-6.3-astra");
     assert!(
         err.contains("[ORCH-MODE] engine=codex model=gpt-6.3-astra mode=write applied=persistent"),
         "{err}"
@@ -195,14 +214,14 @@ fn check_worker_modes(f: &Sandbox, claude_argv: &Path, codex_argv: &Path) {
     );
 
     // Codex readonly + gpt-6.3-astra -> skipped
-    let err = run_worker("codex", "readonly", "gpt-6.3-astra");
+    let err = run_worker_stderr(f, "codex", "readonly", "gpt-6.3-astra");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
     assert!(!read_captured_argv(codex_argv)
         .iter()
         .any(|a| a.contains("persistent")));
 
     // Codex write + gpt-6.2-sol -> skipped
-    let err = run_worker("codex", "write", "gpt-6.2-sol");
+    let err = run_worker_stderr(f, "codex", "write", "gpt-6.2-sol");
     assert!(!err.contains("[ORCH-MODE]"), "{err}");
     assert!(!read_captured_argv(codex_argv)
         .iter()
@@ -346,12 +365,13 @@ fn sync_migrates_legacy_and_updates_both_cli_configs() -> std::io::Result<()> {
     assert!(old.exists() && !new.exists());
     let synced = json_output(f.run(&["modes", "--sync", "--json"]));
     assert_eq!(synced["claudePreviousUltracode"], "absent");
+    assert_eq!(synced["claudePreviousEffort"], "");
     assert_eq!(synced["codexPreviousEffort"], "");
     assert!(!old.exists());
     assert_eq!(serde_json::from_slice::<Value>(&fs::read(new)?)?, synced);
     assert_eq!(
         fs::read_to_string(f.0.join("claude/settings.json"))?,
-        "{\"ultracode\": true}\n"
+        "{\"ultracode\": true, \"effortLevel\": \"xhigh\"}\n"
     );
     assert_eq!(
         fs::read_to_string(f.0.join("codex/config.toml"))?,

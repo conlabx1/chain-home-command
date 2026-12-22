@@ -1,6 +1,7 @@
 use crate::{
     ledger::{epoch_seconds, parse_timestamp},
     runner,
+    ui::workflows::{self, WorkflowChildSignal, WorkflowProgress},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -64,6 +65,12 @@ struct Agent {
     started_at: i64,
     updated_at: i64,
     last_activity_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) working_mode: String,
+    #[serde(skip)]
+    workflow_child: Option<WorkflowChildSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workflow: Option<WorkflowProgress>,
 }
 
 #[derive(Clone, Serialize)]
@@ -132,6 +139,33 @@ fn address(row: &Value) -> String {
     String::new()
 }
 
+fn workflow_child(row: &Value) -> Option<WorkflowChildSignal> {
+    list(&row["children"])
+        .filter(|child| child["kind"] == "workflow")
+        .map(|child| {
+            let tool = text(&child["operation"], &["toolName"]);
+            WorkflowChildSignal {
+                description: text(child, &["description", "title", "name"]),
+                state: text(child, &["state", "status"]),
+                tool_name: if tool.is_empty() {
+                    text(child, &["toolName"])
+                } else {
+                    tool
+                },
+                observed_at: first_time(child, &["observedAt", "updatedAt", "lastActivityAt"]),
+            }
+        })
+        .max_by_key(|c| {
+            (
+                matches!(
+                    c.state.to_ascii_lowercase().as_str(),
+                    "" | "working" | "running"
+                ),
+                c.observed_at,
+            )
+        })
+}
+
 fn agent(row: &Value) -> Agent {
     let summary = text(row, &["lastAssistantMessage", "summary", "prompt"])
         .split_whitespace()
@@ -156,6 +190,9 @@ fn agent(row: &Value) -> Agent {
         started_at: first_time(row, &["stateStartedAt", "startedAt"]),
         updated_at: time(&row["updatedAt"]),
         last_activity_at: time(&row["lastActivityAt"]),
+        working_mode: text(row, &["workingMode"]),
+        workflow_child: workflow_child(row),
+        workflow: None,
     }
 }
 
@@ -393,6 +430,8 @@ pub(crate) struct OrcaSession {
     pub title: String,
     pub tool_name: String,
     pub project: String,
+    #[serde(skip)]
+    pub path: String,
     pub branch: String,
     pub bot: String,
     pub bot_home: bool,
@@ -401,13 +440,21 @@ pub(crate) struct OrcaSession {
     pub updated_at: i64,
     pub last_activity_at: i64,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub working_mode: String,
+    #[serde(skip)]
+    pub workflow_child: Option<WorkflowChildSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowProgress>,
 }
 
 impl OrcaSession {
     pub(crate) fn progress(&self) -> i64 {
+        let wf = self.workflow.as_ref().map_or(0, |w| w.last_activity_at);
         self.updated_at
             .max(self.last_activity_at)
             .max(self.started_at)
+            .max(wf)
     }
 }
 
@@ -425,6 +472,7 @@ pub(crate) fn parse_sessions(result: &Value) -> Vec<OrcaSession> {
                 title: a.title,
                 tool_name: a.tool_name,
                 project: tree.project.clone(),
+                path: tree.path.clone(),
                 branch: tree.branch.clone(),
                 bot: tree.bot.clone(),
                 bot_home: tree.bot_home,
@@ -433,6 +481,9 @@ pub(crate) fn parse_sessions(result: &Value) -> Vec<OrcaSession> {
                 updated_at: a.updated_at,
                 last_activity_at: a.last_activity_at,
                 summary: a.summary,
+                working_mode: a.working_mode,
+                workflow_child: a.workflow_child,
+                workflow: a.workflow,
             });
         }
     }
@@ -518,7 +569,83 @@ pub(crate) fn send_wake(
     Ok(())
 }
 
+pub(crate) fn annotate_session_workflows(
+    sessions: &mut [OrcaSession],
+    claude_home: &Path,
+    now_ts: i64,
+) {
+    let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, s) in sessions.iter().enumerate() {
+        if s.agent_type.eq_ignore_ascii_case("claude") {
+            by_path.entry(s.path.clone()).or_default().push(idx);
+        }
+    }
+    for (path, indices) in by_path {
+        let has_child = indices
+            .iter()
+            .any(|&i| sessions[i].workflow_child.is_some());
+        let local = workflows::discover_workflow(claude_home, &path, now_ts, has_child);
+        if has_child {
+            for idx in indices {
+                if let Some(child) = sessions[idx].workflow_child.as_ref() {
+                    sessions[idx].workflow =
+                        Some(workflows::merge_with_child(local.clone(), child, now_ts));
+                }
+            }
+        } else if let Some(wf) = local {
+            if let Some(&target) = indices
+                .iter()
+                .filter(|&&i| sessions[i].state == "working")
+                .max_by_key(|&&i| {
+                    let s = &sessions[i];
+                    s.updated_at.max(s.last_activity_at).max(s.started_at)
+                })
+            {
+                sessions[target].workflow = Some(wf);
+            }
+        }
+    }
+}
+
 impl OrcaSnapshot {
+    pub(crate) fn annotate_workflows(&mut self, claude_home: &Path, now_ts: i64) {
+        for tree in &mut self.worktrees {
+            let claude_indices: Vec<usize> = tree
+                .agents
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.agent_type.eq_ignore_ascii_case("claude"))
+                .map(|(i, _)| i)
+                .collect();
+            if claude_indices.is_empty() {
+                continue;
+            }
+            let has_child = claude_indices
+                .iter()
+                .any(|&i| tree.agents[i].workflow_child.is_some());
+            let local = workflows::discover_workflow(claude_home, &tree.path, now_ts, has_child);
+            if has_child {
+                for idx in claude_indices {
+                    if let Some(child) = tree.agents[idx].workflow_child.as_ref() {
+                        tree.agents[idx].workflow =
+                            Some(workflows::merge_with_child(local.clone(), child, now_ts));
+                    }
+                }
+            } else if let Some(wf) = local {
+                if let Some(&target) = claude_indices
+                    .iter()
+                    .filter(|&&i| tree.agents[i].state == "working")
+                    .max_by_key(|&&i| {
+                        let a = &tree.agents[i];
+                        a.updated_at.max(a.last_activity_at).max(a.started_at)
+                    })
+                {
+                    tree.agents[target].workflow = Some(wf);
+                }
+            }
+        }
+    }
+
     pub(super) fn annotate_watchdog(
         &mut self,
         store: &crate::watchdog::WatchdogStore,
@@ -531,7 +658,12 @@ impl OrcaSnapshot {
             .flat_map(|w| &mut w.agents)
             .filter(|a| a.state == "working")
         {
-            let progress = a.updated_at.max(a.last_activity_at).max(a.started_at);
+            let wf = a.workflow.as_ref().map_or(0, |w| w.last_activity_at);
+            let progress = a
+                .updated_at
+                .max(a.last_activity_at)
+                .max(a.started_at)
+                .max(wf);
             a.idle_sec = crate::watchdog::elapsed(now_ts, progress);
             a.stalled = stall_timeout_sec > 0 && a.idle_sec >= stall_timeout_sec;
             if let Some(state) = store

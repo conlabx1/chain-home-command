@@ -55,12 +55,19 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
     let cmd = value["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
+    let session_cmd = value["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
     assert!(cmd.contains("hook PreToolUse --host claude"));
-    assert_eq!(value["hooks"].as_object().unwrap().len(), 1);
+    assert!(session_cmd.ends_with(" hook SessionStart --host claude"));
+    assert_eq!(value["hooks"].as_object().unwrap().len(), 2);
     assert!(cmd.ends_with(" hook PreToolUse --host claude"));
     assert!(plan
         .lines()
         .any(|line| line.trim_start() == format!("PreToolUse: {cmd}")));
+    assert!(plan
+        .lines()
+        .any(|line| line.trim_start() == format!("SessionStart: {session_cmd}")));
     let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
     assert!(settings_bin.join(&binary).is_file());
     let gemini = home.join(".gemini").join("config");
