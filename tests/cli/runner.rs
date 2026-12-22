@@ -218,6 +218,43 @@ fn claude_model_downgrade_emits_warning_and_reroutes_when_unchanged() {
 }
 
 #[test]
+fn claude_subagent_frames_do_not_trigger_model_downgrade() {
+    let f = deep_sandbox(
+        r#"echo '{"type":"assistant","message":{"model":"claude-opus-6-0"}}'
+echo '{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"model":"claude-haiku-5-5"}}'
+echo '{"type":"result","result":"claude-answer","modelUsage":{"claude-opus-6-0":{},"claude-haiku-5-5":{}}}'"#,
+    );
+    let out = invoke(&f, "readonly", &["--tier", "deep"]);
+    assert!(stdout(&out, 0).contains("claude-answer"));
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(!errors.contains("[ORCH-MODEL-DOWNGRADE]"), "{errors}");
+    assert!(!errors.contains("[ORCH-DOWNGRADE-REROUTE]"), "{errors}");
+    let status = json_output(f.run(&["status", "--json"]));
+    assert_eq!(status["modelDowngrades"], 0);
+    let events = records(&f);
+    let done = events.last().unwrap();
+    assert_eq!(done["event"], "worker_run");
+    assert_eq!(done["engine"], "claude");
+    assert!(done.get("modelDowngraded").is_none());
+
+    let f = deep_sandbox(
+        r#"echo '{"type":"assistant","parent_tool_use_id":null,"isSidechain":false,"message":{"model":"claude-haiku-5-5"}}'
+echo '{"type":"result","result":"claude-answer"}'"#,
+    );
+    let out = invoke(&f, "readonly", &["--tier", "deep"]);
+    assert!(stdout(&out, 0).contains("codex-answer"));
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(errors.contains("[ORCH-MODEL-DOWNGRADE]"), "{errors}");
+    assert!(
+        errors.contains("[ORCH-DOWNGRADE-REROUTE] claude -> codex"),
+        "{errors}"
+    );
+    let status = json_output(f.run(&["status", "--json"]));
+    assert_eq!(status["modelDowngrades"], 1);
+    assert_eq!(records(&f).last().unwrap()["engine"], "codex");
+}
+
+#[test]
 fn custom_anthropic_wrapper_detects_downgrades_only_for_stream_json() {
     for (args, expected) in [
         (r#"["--output-format", "stream-json"]"#, true),

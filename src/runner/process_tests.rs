@@ -248,6 +248,71 @@ fn assistant_models_preserve_an_earlier_downgrade() {
 }
 
 #[test]
+fn claude_subagent_models_preserve_limits_and_text_without_downgrading() {
+    let stream = extract_claude_stream_json(
+        r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-sonnet-5-5"}}
+{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"helper"}]},"apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":400}}}
+{"type":"assistant","parentToolUseId":"toolu_2","message":{"model":"claude-haiku-5-5"}}
+{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-5-5"}}
+{"type":"assistant","is_sidechain":true,"message":{"model":"claude-haiku-5-5"}}
+{"type":"assistant","message":{"model":"claude-sonnet-5-5"}}
+{"type":"result","modelUsage":{"claude-sonnet-5-5":{},"claude-haiku-5-5":{}}}"#,
+    );
+    assert_eq!(stream.observed_models, ["claude-sonnet-5-5"]);
+    assert_eq!(
+        detect_model_mismatch("claude-sonnet-5-5", &stream.observed_models),
+        None
+    );
+    assert_eq!(stream.response.as_deref(), Some("helper"));
+    assert_eq!(stream.rate_limit_events.len(), 1);
+    assert_eq!(stream.rate_limit_events[0].status, "rejected");
+    assert_eq!(stream.rate_limit_events[0].resets_at, Some(400));
+}
+
+#[test]
+fn claude_empty_parent_or_false_sidechain_still_detects_main_downgrade() {
+    use serde_json::json;
+    for mut frame in [
+        json!({"parent_tool_use_id": null}),
+        json!({"parent_tool_use_id": ""}),
+        json!({"parent_tool_use_id": "  "}),
+        json!({"parentToolUseId": "  "}),
+        json!({"isSidechain": false}),
+        json!({"is_sidechain": false}),
+    ] {
+        frame["type"] = json!("assistant");
+        frame["message"] = json!({"model": "claude-haiku-5-5"});
+        let stream = extract_claude_stream_json(&frame.to_string());
+        assert_eq!(
+            detect_model_mismatch("claude-sonnet-5-5", &stream.observed_models).as_deref(),
+            Some("claude-haiku-5-5"),
+            "{frame}"
+        );
+    }
+}
+
+#[test]
+fn claude_non_string_parent_ids_count_as_subagents() {
+    use serde_json::json;
+    for id in [json!(false), json!(0), json!([]), json!({})] {
+        assert!(is_claude_subagent_frame(&json!({"parent_tool_use_id": id})));
+        assert!(is_claude_subagent_frame(&json!({
+            "parent_tool_use_id": null, "parentToolUseId": id
+        })));
+    }
+}
+
+#[test]
+fn claude_subagent_usage_cannot_replace_a_synthetic_main_model() {
+    let stream = extract_claude_stream_json(
+        r#"{"type":"assistant","message":{"model":"<synthetic>"}}
+{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"model":"claude-haiku-5-5"}}
+{"type":"result","modelUsage":{"claude-haiku-5-5":{}}}"#,
+    );
+    assert!(stream.observed_models.is_empty());
+}
+
+#[test]
 fn usage_requires_one_real_model_and_no_assistant_model() {
     let stream = extract_claude_stream_json(
         r#"{"type":"assistant","message":{"model":"<synthetic>"}}

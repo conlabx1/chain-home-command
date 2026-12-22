@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.9.2] - 2026-12-22
+
+### 변경 사항
+
+Claude 서브에이전트나 사이드체인이 Haiku를 사용해도 메인 세션의 모델 강등으로 잘못 판정하지 않도록 수정했습니다. 이들의 한도 거부 기록은 계속 반영합니다.
+
+### English
+
+Fixed false model downgrade warnings and reroutes when Claude subagents or sidechains use Haiku. Their rate-limit rejections still trigger cooldowns.
+
 ## [2.9.1] - 2026-12-22
 
 ### 변경 사항

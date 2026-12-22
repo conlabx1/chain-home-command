@@ -1,4 +1,4 @@
-# Chain Home Command 2.9.1
+# Chain Home Command 2.9.2
 
 작은 수정은 직접 처리하고 Git 변경분을 `chain-home static-audit .`으로 검사하세요. 모델 호출이나 API 키가 필요 없습니다. 파일 4개 이상을 변경하거나 교차 검토할 때는 `run --tier`로 워커를 선택할 수 있습니다.
 
@@ -12,8 +12,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.9.1 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
-| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.9.1`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
+| macOS, GNU/Linux | 이 저장소에서 `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전과 경로 지정 예시는 `bash install.sh --version 2.9.2 --prefix "$HOME/bin"`입니다. 기본 설치 경로는 `CHAIN_HOME_INSTALL_DIR`로 설정할 수 있습니다. |
+| Windows x64 | 저장소 루트에서 PowerShell로 `.\install.ps1`을 실행합니다. 버전을 지정하려면 `.\install.ps1 -Version 2.9.2`를 사용하세요. 설치기가 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | macOS와 GNU/Linux는 CPU에 맞는 x86_64 또는 arm64 tar.gz, Windows x64는 ZIP을 받습니다. 압축 파일의 SHA-256과 `SHA256SUMS.txt`의 해당 값을 비교한 뒤 실행 파일을 `PATH`에 둡니다. [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases) |
 
@@ -124,6 +124,10 @@ chain-home report --since-days 7 --pool anthropic --engine claude --format json 
 외부 공유 전 사건 시각과 엔진별 건수를 검토하세요. `chain-home report --coarse-time`은 사건과 한도 초기화 시각을 UTC 날짜로 줄입니다. 보고서 생성 시각은 유지합니다.
 
 한도 화면에는 `updatedAt`을 기준으로 최근 조회 시각이 표시됩니다. 자동 조회값이 30분을 넘거나 재시도 대기 중 5분을 넘으면 `stale`로 표시합니다. 라우팅은 이 값을 미상으로 처리하며 풀 대기 제한은 유지합니다.
+
+## Claude 모델 강등 감지
+
+Claude `stream-json`의 `assistant` 프레임 중 메인 세션의 모델만 요청 모델과 비교합니다. 서브에이전트와 사이드체인 프레임은 강등 판정에서 제외하지만, 해당 프레임의 한도 거부 기록은 재시도 대기 시간에 반영합니다. 이들 프레임이 있으면 `result.modelUsage`로 메인 모델을 추정하지 않습니다.
 
 ## Codex 모델 강등 감지
 

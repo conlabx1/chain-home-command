@@ -420,11 +420,24 @@ pub(crate) fn detect_model_mismatch(requested: &str, observed: &[String]) -> Opt
         .cloned()
 }
 
+fn is_claude_subagent_frame(frame: &Value) -> bool {
+    ["parent_tool_use_id", "parentToolUseId"]
+        .iter()
+        .any(|key| match frame.get(*key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(id)) => !id.trim().is_empty(),
+            Some(_) => true,
+        })
+        || frame["isSidechain"].as_bool() == Some(true)
+        || frame["is_sidechain"].as_bool() == Some(true)
+}
+
 fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
     let mut result = None;
     let mut blocks = Vec::new();
     let mut events = Vec::new();
     let mut observed_models = Vec::new();
+    let mut saw_subagent_frame = false;
     let mut usage_model = None;
     for frame in stdout
         .lines()
@@ -436,7 +449,10 @@ fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
             }
             Some("assistant") => {
                 events.extend(claude_error_limits(&frame));
-                if let Some(model) = frame["message"]["model"].as_str().and_then(real_model) {
+                if is_claude_subagent_frame(&frame) {
+                    saw_subagent_frame = true;
+                } else if let Some(model) = frame["message"]["model"].as_str().and_then(real_model)
+                {
                     if !observed_models.iter().any(|seen| seen == model) {
                         observed_models.push(model.to_owned());
                     }
@@ -463,7 +479,7 @@ fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
             _ => (),
         }
     }
-    if observed_models.is_empty() {
+    if observed_models.is_empty() && !saw_subagent_frame {
         observed_models.extend(usage_model);
     }
     ClaudeStreamOutput {
