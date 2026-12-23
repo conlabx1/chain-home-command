@@ -137,6 +137,7 @@ pub(crate) fn run_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::test_support::TempDir;
 
     #[test]
