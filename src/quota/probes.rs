@@ -1,6 +1,7 @@
 use super::{
     earliest, ClaudeRateLimitEvent, PoolCache, QuotaStore, AGY_CACHE_TTL_SEC,
     AGY_PROBE_TIMEOUT_SEC, DEFAULT_COOLDOWN_SEC, ORCA_CACHE_TTL_SEC, ORCA_PROBE_TIMEOUT_SEC,
+    ORCA_RECHECK_SEC,
 };
 use crate::{child_env::clean_with_credentials, runner};
 use serde_json::Value;
@@ -15,6 +16,13 @@ use std::{
 };
 
 const SESSION_TAIL_BYTES: u64 = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeOutcome {
+    Updated,
+    Unchanged,
+    Failed,
+}
 
 fn session_files(
     root: &Path,
@@ -113,6 +121,7 @@ fn codex_reading(line: &str, updated: i64, time: i64) -> Option<PoolCache> {
 }
 
 pub(super) fn probe_codex_sessions(codex_home: &Path, now_ts: i64) -> Option<PoolCache> {
+    let mut best: Option<PoolCache> = None;
     for (updated, path) in session_files(&codex_home.join("sessions"), 4, "rollout-", 0, 5) {
         let Ok((mut reader, truncated)) = session_tail(&path) else {
             continue;
@@ -130,10 +139,18 @@ pub(super) fn probe_codex_sessions(codex_home: &Path, now_ts: i64) -> Option<Poo
             reading = scan(&mut reader);
         }
         if let Some(cache) = reading {
-            return cache.remaining_percent.map(|_| cache);
+            // A strictly newer expired snapshot intentionally masks an older valid one
+            // so stale pre-rollover quota cannot be resurrected from an older session file.
+            let replace = best.as_ref().is_none_or(|prev| {
+                (cache.updated_at, cache.remaining_percent.is_some())
+                    > (prev.updated_at, prev.remaining_percent.is_some())
+            });
+            if replace {
+                best = Some(cache);
+            }
         }
     }
-    None
+    best.filter(|c| c.remaining_percent.is_some())
 }
 
 pub(super) fn probe_claude_sessions(claude_home: &Path, now_ts: i64) -> Vec<(String, PoolCache)> {
@@ -244,10 +261,37 @@ fn agy_pool(group: &Value, bucket: &Value) -> Option<&'static str> {
     }
 }
 
+fn should_keep_saved(saved: &PoolCache, source_updated_at: i64, now_ts: i64) -> bool {
+    let mut saved = saved.clone();
+    saved.expire(now_ts);
+    if saved.active_manual(now_ts) {
+        return true;
+    }
+    if saved.source == "limit-fallback" && saved.cooldown_until.is_some_and(|t| t > now_ts) {
+        return source_updated_at == 0 || saved.updated_at >= source_updated_at;
+    }
+    matches!(
+        saved.source.as_str(),
+        "claude-stream" | "codex-session" | "claude-session"
+    ) && source_updated_at > 0
+        && saved.updated_at >= source_updated_at
+        && (saved.remaining_percent.is_some() || saved.cooldown_until.is_some())
+}
+
+#[cfg(test)]
 pub(super) fn apply_usage(data: &Value, store: &mut QuotaStore, time: i64) -> bool {
+    apply_usage_outcome(data, store, time, false) == ProbeOutcome::Updated
+}
+
+pub(super) fn apply_usage_outcome(
+    data: &Value,
+    store: &mut QuotaStore,
+    time: i64,
+    force_refresh: bool,
+) -> ProbeOutcome {
     let mut readings = BTreeMap::<_, Usage>::new();
     let Some(groups) = data["command"]["data"]["groups"].as_array() else {
-        return false;
+        return ProbeOutcome::Failed;
     };
     for group in groups {
         let Some(buckets) = group["buckets"].as_array() else {
@@ -262,25 +306,51 @@ pub(super) fn apply_usage(data: &Value, store: &mut QuotaStore, time: i64) -> bo
             }
         }
     }
-    let mut changed = false;
+    let mut valid = 0usize;
+    let mut updated = 0usize;
+    let mut kept_any = false;
     for (pool, usage) in readings {
         let mut cache = usage.cache;
-        if cache.remaining_percent.is_none()
-            || store.pools.get(pool).is_some_and(|s| {
-                s.active_manual(time)
-                    || (s.source == "limit-fallback" && s.cooldown_until.is_some_and(|t| t > time))
-            })
-        {
+        if cache.remaining_percent.is_none() {
             continue;
+        }
+        valid += 1;
+        if let Some(mut saved) = store.pools.get(pool).cloned() {
+            saved.expire(time);
+            if saved.active_manual(time) {
+                kept_any = true;
+                continue;
+            }
+            if saved.source == "limit-fallback" && saved.cooldown_until.is_some_and(|t| t > time) {
+                let overwrite = cache.remaining_percent == Some(0.0)
+                    || time.saturating_sub(saved.updated_at) >= ORCA_RECHECK_SEC
+                    || force_refresh;
+                if !overwrite {
+                    kept_any = true;
+                    continue;
+                }
+            }
         }
         cache.source = "agy-usage".into();
         cache.updated_at = time;
         cache.resets_at = cache.resets_at.or(usage.earliest);
         cache.cool_if_empty();
         store.pools.insert(pool.into(), cache);
-        changed = true;
+        updated += 1;
     }
-    changed
+    if valid == 0 {
+        return ProbeOutcome::Failed;
+    }
+    if updated > 0 {
+        if kept_any {
+            store.probe_checked_at.insert("agy-usage".into(), time);
+        } else {
+            store.probe_checked_at.remove("agy-usage");
+        }
+        ProbeOutcome::Updated
+    } else {
+        ProbeOutcome::Unchanged
+    }
 }
 
 fn agy_json(dir: &Path) -> Option<Value> {
@@ -302,12 +372,12 @@ fn agy_json(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&stdout).ok()
 }
 
-pub(super) fn probe_with_backoff(
+pub(super) fn probe_with_backoff_outcome(
     store: &mut QuotaStore,
     key: &str,
     now_ts: i64,
     force_refresh: bool,
-    apply: impl FnOnce(&mut QuotaStore) -> bool,
+    apply: impl FnOnce(&mut QuotaStore) -> ProbeOutcome,
 ) -> bool {
     if !force_refresh
         && store
@@ -317,14 +387,82 @@ pub(super) fn probe_with_backoff(
     {
         return false;
     }
-    if apply(store) {
-        store.probe_backoff_until.remove(key);
-    } else {
-        store
-            .probe_backoff_until
-            .insert(key.into(), now_ts + super::PROBE_FAILURE_BACKOFF_SEC);
+    match apply(store) {
+        ProbeOutcome::Updated => {
+            store.probe_backoff_until.remove(key);
+        }
+        ProbeOutcome::Unchanged => {
+            store.probe_backoff_until.remove(key);
+            store.probe_checked_at.insert(key.into(), now_ts);
+        }
+        ProbeOutcome::Failed => {
+            store
+                .probe_backoff_until
+                .insert(key.into(), now_ts + super::PROBE_FAILURE_BACKOFF_SEC);
+        }
     }
     true
+}
+
+#[cfg(test)]
+pub(super) fn probe_with_backoff(
+    store: &mut QuotaStore,
+    key: &str,
+    now_ts: i64,
+    force_refresh: bool,
+    apply: impl FnOnce(&mut QuotaStore) -> bool,
+) -> bool {
+    probe_with_backoff_outcome(store, key, now_ts, force_refresh, |store| {
+        if apply(store) {
+            ProbeOutcome::Updated
+        } else {
+            ProbeOutcome::Failed
+        }
+    })
+}
+
+fn clamp_updated_at(raw: i64, now_ts: i64) -> i64 {
+    if raw > 0 {
+        raw.min(now_ts)
+    } else {
+        now_ts
+    }
+}
+
+fn effective_source_updated_at(raw: i64, now_ts: i64) -> i64 {
+    if raw > 0 {
+        raw.min(now_ts)
+    } else {
+        0
+    }
+}
+
+fn latest_expired_boundary(cache: &PoolCache, now_ts: i64) -> Option<i64> {
+    [cache.resets_at, cache.cooldown_until]
+        .into_iter()
+        .flatten()
+        .filter(|&t| t <= now_ts)
+        .max()
+}
+
+fn recheck_throttled(
+    store: &QuotaStore,
+    key: &str,
+    now_ts: i64,
+    latest_expired: Option<i64>,
+) -> bool {
+    store.probe_checked_at.get(key).is_some_and(|&checked| {
+        checked <= now_ts
+            && now_ts.saturating_sub(checked) < ORCA_RECHECK_SEC
+            && latest_expired.is_none_or(|expired_ts| checked >= expired_ts)
+    })
+}
+
+fn is_fresh_orca_source(cache: &PoolCache, source: &str, now_ts: i64) -> bool {
+    cache.source == source
+        && now_ts.saturating_sub(cache.updated_at) < ORCA_CACHE_TTL_SEC
+        && cache.resets_at.is_none_or(|t| t > now_ts)
+        && cache.cooldown_until.is_none_or(|t| t > now_ts)
 }
 
 pub(super) fn probe_agy_usage(
@@ -336,6 +474,15 @@ pub(super) fn probe_agy_usage(
     if env::var("CHAIN_HOME_DISABLE_AGY_PROBE").ok().as_deref() == Some("1") {
         return false;
     }
+    probe_agy_usage_with(store, now_ts, force_refresh, || agy_json(dir))
+}
+
+pub(super) fn probe_agy_usage_with(
+    store: &mut QuotaStore,
+    now_ts: i64,
+    force_refresh: bool,
+    query: impl FnOnce() -> Option<Value>,
+) -> bool {
     if !force_refresh
         && ["agy-gemini", "agy-3p"].iter().all(|pool| {
             store.pools.get(*pool).is_some_and(|s| {
@@ -348,9 +495,33 @@ pub(super) fn probe_agy_usage(
     {
         return false;
     }
-    probe_with_backoff(store, "agy-usage", now_ts, force_refresh, |store| {
-        agy_json(dir).is_some_and(|data| apply_usage(&data, store, now_ts))
+    let latest_expired = ["agy-gemini", "agy-3p"]
+        .into_iter()
+        .filter_map(|pool| store.pools.get(pool))
+        .filter_map(|s| latest_expired_boundary(s, now_ts))
+        .max();
+    if !force_refresh && recheck_throttled(store, "agy-usage", now_ts, latest_expired) {
+        return false;
+    }
+    probe_with_backoff_outcome(store, "agy-usage", now_ts, force_refresh, |store| {
+        query().map_or(ProbeOutcome::Failed, |data| {
+            apply_usage_outcome(&data, store, now_ts, force_refresh)
+        })
     })
+}
+
+fn orca_updated_at(provider: &Value) -> i64 {
+    provider["updatedAt"]
+        .as_i64()
+        .map(crate::ledger::epoch_seconds)
+        .or_else(|| {
+            provider["updatedAt"]
+                .as_str()
+                .and_then(crate::ledger::parse_timestamp)
+                .map(crate::ledger::epoch_seconds)
+        })
+        .filter(|&t| t > 0)
+        .unwrap_or(0)
 }
 
 fn add_orca_window(cache: &mut PoolCache, bucket: &Value, default_kind: &str, now_ts: i64) {
@@ -372,11 +543,7 @@ fn add_orca_window(cache: &mut PoolCache, bucket: &Value, default_kind: &str, no
         return;
     }
     let minutes = bucket["windowMinutes"].as_i64().filter(|&m| m > 0);
-    let kind = if default_kind == "5h" || minutes.is_some_and(|m| m < 1440) {
-        "5h"
-    } else {
-        "weekly"
-    };
+    let kind = minutes.map_or(default_kind, |m| if m < 1440 { "5h" } else { "weekly" });
     cache.window_with_reset(
         kind,
         (100.0 - used).clamp(0.0, 100.0),
@@ -386,44 +553,212 @@ fn add_orca_window(cache: &mut PoolCache, bucket: &Value, default_kind: &str, no
     cache.resets_at = earliest(cache.resets_at, reset);
 }
 
-pub(super) fn apply_orca_claude_usage(result: &Value, store: &mut QuotaStore, now_ts: i64) -> bool {
-    let claude = &result["rateLimits"]["claude"];
-    if claude["status"].as_str() != Some("ok") {
-        return false;
+fn apply_orca_pool(
+    store: &mut QuotaStore,
+    pool: &str,
+    cache: PoolCache,
+    raw_updated_at: i64,
+    now_ts: i64,
+    changed: &mut usize,
+    throttle: &mut bool,
+) {
+    let source_updated_at = effective_source_updated_at(raw_updated_at, now_ts);
+    if store
+        .pools
+        .get(pool)
+        .is_some_and(|saved| should_keep_saved(saved, source_updated_at, now_ts))
+    {
+        *throttle = true;
+        return;
     }
-    let orca_updated_at = claude["updatedAt"]
-        .as_i64()
-        .map(crate::ledger::epoch_seconds)
-        .unwrap_or(0);
-    let mut changed = false;
-    for (pool, session, weekly) in [
-        ("anthropic", "session", "weekly"),
-        ("anthropic-mythos", "fableSession", "fableWeekly"),
-    ] {
-        let mut cache = PoolCache::new("orca-claude", now_ts);
-        add_orca_window(&mut cache, &claude[session], "5h", now_ts);
-        add_orca_window(&mut cache, &claude[weekly], "weekly", now_ts);
+    let stale_measurement = now_ts.saturating_sub(cache.updated_at) >= ORCA_CACHE_TTL_SEC;
+    if stale_measurement {
+        *throttle = true;
+    }
+    if store.pools.get(pool) == Some(&cache) {
+        return;
+    }
+    store.pools.insert(pool.into(), cache);
+    *changed += 1;
+}
+
+fn apply_orca_antigravity(
+    ag: &Value,
+    store: &mut QuotaStore,
+    now_ts: i64,
+    valid_pools: &mut usize,
+    changed: &mut usize,
+) {
+    let raw_updated_at = orca_updated_at(ag);
+    let effective_updated_at = clamp_updated_at(raw_updated_at, now_ts);
+    let source_updated_at = effective_source_updated_at(raw_updated_at, now_ts);
+    let Some(buckets) = ag["buckets"].as_array() else {
+        return;
+    };
+    let mut readings = BTreeMap::<&'static str, PoolCache>::new();
+    for bucket in buckets {
+        if bucket["disabled"] == true {
+            continue;
+        }
+        let id = bucket["id"].as_str().unwrap_or_default();
+        let pool = if id.starts_with("gemini-") {
+            "agy-gemini"
+        } else if id.starts_with("3p-") {
+            "agy-3p"
+        } else {
+            continue;
+        };
+        let window_name = bucket["windowName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let default_kind = if id.to_ascii_lowercase().contains("5h")
+            || matches!(window_name.as_str(), "5h" | "five_hour" | "session")
+        {
+            "5h"
+        } else {
+            "weekly"
+        };
+        let cache = readings
+            .entry(pool)
+            .or_insert_with(|| PoolCache::new("orca-antigravity", effective_updated_at));
+        add_orca_window(cache, bucket, default_kind, now_ts);
+    }
+    for (pool, mut cache) in readings {
         if cache.remaining_percent.is_none() {
             continue;
         }
+        *valid_pools += 1;
         cache.cool_if_empty();
-        if let Some(mut saved) = store.pools.get(pool).cloned() {
-            saved.expire(now_ts);
-            if saved.active_manual(now_ts)
-                || (saved.source == "limit-fallback"
-                    && saved.cooldown_until.is_some_and(|t| t > now_ts))
-                || (saved.source == "claude-stream"
-                    && orca_updated_at > 0
-                    && saved.updated_at >= orca_updated_at
-                    && (saved.remaining_percent.is_some() || saved.cooldown_until.is_some()))
-            {
-                continue;
-            }
+        let has_fresh_agy = store.pools.get(pool).is_some_and(|saved| {
+            saved.source == "agy-usage"
+                && now_ts.saturating_sub(saved.updated_at) < AGY_CACHE_TTL_SEC
+                && saved.remaining_percent.is_some()
+                && saved.resets_at.is_none_or(|t| t > now_ts)
+                && saved.cooldown_until.is_none_or(|t| t > now_ts)
+        });
+        if has_fresh_agy
+            || store
+                .pools
+                .get(pool)
+                .is_some_and(|saved| should_keep_saved(saved, source_updated_at, now_ts))
+            || store.pools.get(pool) == Some(&cache)
+        {
+            continue;
         }
         store.pools.insert(pool.into(), cache);
-        changed = true;
+        *changed += 1;
     }
-    changed
+}
+
+fn has_unready_absent_primary(store: &QuotaStore, seen: [bool; 3], now_ts: i64) -> bool {
+    [
+        ("anthropic", "orca-claude"),
+        ("anthropic-mythos", "orca-claude"),
+        ("openai", "orca-codex"),
+    ]
+    .into_iter()
+    .enumerate()
+    .any(|(idx, (pool, src))| {
+        !seen[idx]
+            && store.pools.get(pool).is_some_and(|saved| {
+                !saved.active_manual(now_ts) && !is_fresh_orca_source(saved, src, now_ts)
+            })
+    })
+}
+
+pub(super) fn apply_orca_usage(
+    result: &Value,
+    store: &mut QuotaStore,
+    now_ts: i64,
+) -> ProbeOutcome {
+    let limits = &result["rateLimits"];
+    let mut valid_pools = 0usize;
+    let mut changed = 0usize;
+    let mut throttle = false;
+    let mut seen = [false; 3];
+
+    let claude = &limits["claude"];
+    if claude["status"].as_str() == Some("ok") {
+        let raw_updated_at = orca_updated_at(claude);
+        let effective_updated_at = clamp_updated_at(raw_updated_at, now_ts);
+        for (idx, (pool, session, weekly)) in [
+            ("anthropic", "session", "weekly"),
+            ("anthropic-mythos", "fableSession", "fableWeekly"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cache = PoolCache::new("orca-claude", effective_updated_at);
+            add_orca_window(&mut cache, &claude[session], "5h", now_ts);
+            add_orca_window(&mut cache, &claude[weekly], "weekly", now_ts);
+            if cache.remaining_percent.is_none() {
+                continue;
+            }
+            seen[idx] = true;
+            valid_pools += 1;
+            cache.cool_if_empty();
+            apply_orca_pool(
+                store,
+                pool,
+                cache,
+                raw_updated_at,
+                now_ts,
+                &mut changed,
+                &mut throttle,
+            );
+        }
+    }
+
+    let codex = &limits["codex"];
+    if codex["status"].as_str() == Some("ok") {
+        let raw_updated_at = orca_updated_at(codex);
+        let mut cache = PoolCache::new("orca-codex", clamp_updated_at(raw_updated_at, now_ts));
+        add_orca_window(&mut cache, &codex["session"], "5h", now_ts);
+        add_orca_window(&mut cache, &codex["weekly"], "weekly", now_ts);
+        if cache.remaining_percent.is_some() {
+            seen[2] = true;
+            valid_pools += 1;
+            cache.cool_if_empty();
+            apply_orca_pool(
+                store,
+                "openai",
+                cache,
+                raw_updated_at,
+                now_ts,
+                &mut changed,
+                &mut throttle,
+            );
+        }
+    }
+
+    let ag = &limits["antigravity"];
+    if ag["status"].as_str() == Some("ok") {
+        let ag_before = changed;
+        apply_orca_antigravity(ag, store, now_ts, &mut valid_pools, &mut changed);
+        if changed > ag_before && has_unready_absent_primary(store, seen, now_ts) {
+            throttle = true;
+        }
+    }
+
+    if valid_pools == 0 {
+        return ProbeOutcome::Failed;
+    }
+    if changed > 0 {
+        if throttle {
+            store.probe_checked_at.insert("orca-claude".into(), now_ts);
+        } else {
+            store.probe_checked_at.remove("orca-claude");
+        }
+        ProbeOutcome::Updated
+    } else {
+        ProbeOutcome::Unchanged
+    }
+}
+
+#[cfg(test)]
+pub(super) fn apply_orca_claude_usage(result: &Value, store: &mut QuotaStore, now_ts: i64) -> bool {
+    apply_orca_usage(result, store, now_ts) == ProbeOutcome::Updated
 }
 
 pub fn record_claude_stream_events(
@@ -535,12 +870,7 @@ pub(super) fn probe_orca_claude_usage_with(
     force_refresh: bool,
     query: impl FnOnce() -> Option<Value>,
 ) -> bool {
-    let fresh = |cache: &PoolCache| {
-        cache.source == "orca-claude"
-            && now_ts.saturating_sub(cache.updated_at) < ORCA_CACHE_TTL_SEC
-            && cache.resets_at.is_none_or(|t| t > now_ts)
-            && cache.cooldown_until.is_none_or(|t| t > now_ts)
-    };
+    let fresh = |cache: &PoolCache| is_fresh_orca_source(cache, "orca-claude", now_ts);
     let anth_updated = store
         .pools
         .get("anthropic")
@@ -560,10 +890,49 @@ pub(super) fn probe_orca_claude_usage_with(
                 || anth_fresh_for_partial
         }
     });
-    if !force_refresh && store.pools.get("anthropic").is_some_and(fresh) && mythos_ready {
+    let openai_ready = store.pools.get("openai").is_none_or(|s| {
+        if s.source == "orca-codex" {
+            is_fresh_orca_source(s, "orca-codex", now_ts)
+        } else if s.source == "limit-fallback" {
+            false
+        } else {
+            let mut active = s.clone();
+            active.expire(now_ts);
+            active.active_manual(now_ts)
+                || (now_ts.saturating_sub(s.updated_at) < ORCA_CACHE_TTL_SEC
+                    && s.resets_at.is_none_or(|t| t > now_ts)
+                    && s.cooldown_until.is_none_or(|t| t > now_ts))
+        }
+    });
+    if !force_refresh
+        && store.pools.get("anthropic").is_some_and(fresh)
+        && mythos_ready
+        && openai_ready
+    {
         return false;
     }
-    probe_with_backoff(store, "orca-claude", now_ts, force_refresh, |store| {
-        query().is_some_and(|result| apply_orca_claude_usage(&result, store, now_ts))
+    let latest_expired = [
+        ("anthropic", None),
+        ("anthropic-mythos", None),
+        ("openai", None),
+        ("agy-gemini", Some("orca-antigravity")),
+        ("agy-3p", Some("orca-antigravity")),
+    ]
+    .into_iter()
+    .filter_map(|(pool, expected_source)| {
+        store
+            .pools
+            .get(pool)
+            .filter(|s| expected_source.is_none_or(|src| s.source == src))
+    })
+    .filter_map(|s| latest_expired_boundary(s, now_ts))
+    .max();
+    if !force_refresh && recheck_throttled(store, "orca-claude", now_ts, latest_expired) {
+        return false;
+    }
+    probe_with_backoff_outcome(store, "orca-claude", now_ts, force_refresh, |store| {
+        query().map_or(ProbeOutcome::Failed, |result| {
+            apply_orca_usage(&result, store, now_ts)
+        })
     })
 }

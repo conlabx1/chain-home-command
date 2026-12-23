@@ -26,6 +26,7 @@ pub const PROBE_FAILURE_BACKOFF_SEC: i64 = 45;
 pub const AGY_CACHE_TTL_SEC: i64 = 300;
 pub const AGY_PROBE_TIMEOUT_SEC: u64 = 12;
 pub const ORCA_CACHE_TTL_SEC: i64 = 300;
+pub const ORCA_RECHECK_SEC: i64 = 60;
 pub const ORCA_PROBE_TIMEOUT_SEC: u64 = 8;
 const SESSION_PROBE_TTL_SEC: i64 = 30;
 const SESSION_CACHE_LIMIT: usize = 8;
@@ -44,6 +45,8 @@ pub struct QuotaStore {
     pub pools: BTreeMap<String, PoolCache>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub probe_backoff_until: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probe_checked_at: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -427,19 +430,23 @@ impl QuotaStore {
             .collect();
         for (pool, status) in &mut result {
             let probe_key = match pool.as_str() {
-                "agy-gemini" | "agy-3p" => Some("agy-usage"),
-                "anthropic" | "anthropic-mythos" => Some("orca-claude"),
+                "agy-gemini" | "agy-3p" if status.source != "orca-antigravity" => Some("agy-usage"),
+                "agy-gemini" | "agy-3p" | "anthropic" | "anthropic-mythos" => Some("orca-claude"),
+                "openai" if status.source == "orca-codex" => Some("orca-claude"),
                 _ => None,
             };
             status.probe_backoff_until = probe_key
                 .and_then(|k| backoffs.get(k).copied())
                 .filter(|&u| u > time);
-            let probed = matches!(status.source.as_str(), "agy-usage" | "orca-claude");
+            let probed = matches!(
+                status.source.as_str(),
+                "agy-usage" | "orca-claude" | "orca-codex" | "orca-antigravity"
+            );
             let age = time.saturating_sub(status.updated_at);
-            let ttl = if status.source == "orca-claude" {
-                ORCA_CACHE_TTL_SEC
-            } else {
+            let ttl = if status.source == "agy-usage" {
                 AGY_CACHE_TTL_SEC
+            } else {
+                ORCA_CACHE_TTL_SEC
             };
             status.stale = probed
                 && status.updated_at > 0
@@ -500,9 +507,41 @@ pub fn record_limit_hit(
         let time = now();
         let cache = store.pools.entry(pool.into()).or_default();
         cache.expire(time);
-        cache.cooldown_until = Some(resets_at.unwrap_or(time + DEFAULT_COOLDOWN_SEC));
+        cache.cooldown_until = Some(resets_at.unwrap_or(time.saturating_add(DEFAULT_COOLDOWN_SEC)));
         if cache.remaining_percent.is_none() || resets_at.is_some() {
             cache.remaining_percent = Some(0.0);
+        }
+        if let Some(reset) = resets_at {
+            let mut matched = false;
+            if cache.five_hour_resets_at == Some(reset) {
+                cache.five_hour_remaining = Some(0.0);
+                matched = true;
+            }
+            if cache.weekly_resets_at == Some(reset) {
+                cache.weekly_remaining = Some(0.0);
+                matched = true;
+            }
+            if !matched && reset > time {
+                let is_weekly = reset.saturating_sub(time) > FIVE_HOUR_WINDOW_SEC;
+                let near = |t: Option<i64>| t.map(|v| v.abs_diff(reset)).filter(|&d| d <= 120);
+                let (d5, dw) = (
+                    near(cache.five_hour_resets_at),
+                    near(cache.weekly_resets_at),
+                );
+                let target_weekly = match (d5, dw) {
+                    (Some(a), Some(b)) => b < a || (b == a && is_weekly),
+                    (Some(_), None) => false,
+                    (None, Some(_)) => true,
+                    (None, None) => is_weekly,
+                };
+                if target_weekly && (dw.is_some() || cache.weekly_remaining.is_some()) {
+                    cache.weekly_remaining = Some(0.0);
+                    cache.weekly_resets_at = Some(reset);
+                } else if !target_weekly && (d5.is_some() || cache.five_hour_remaining.is_some()) {
+                    cache.five_hour_remaining = Some(0.0);
+                    cache.five_hour_resets_at = Some(reset);
+                }
+            }
         }
         cache.resets_at = resets_at.or(cache.resets_at);
         cache.source = "limit-fallback".into();
@@ -556,6 +595,23 @@ fn session_readings(
     (codex, claude)
 }
 
+fn merge_probe_key(
+    current: &mut BTreeMap<String, i64>,
+    before: &BTreeMap<String, i64>,
+    next: &BTreeMap<String, i64>,
+    key: &str,
+) {
+    let old = before.get(key);
+    let new = next.get(key);
+    if old != new && current.get(key) == old {
+        if let Some(&ts) = new {
+            current.insert(key.into(), ts);
+        } else {
+            current.remove(key);
+        }
+    }
+}
+
 pub fn inspect_pools_with_orca(
     state_dir: &Path,
     dir: &Path,
@@ -568,21 +624,32 @@ pub fn inspect_pools_with_orca(
     let before = store.clone();
     let agy_changed = probe_agy_usage(dir, &mut store, time, refresh);
     let orca_changed = probe_orca_claude_usage(dir, &mut store, time, refresh, probe_orca);
-    if agy_changed || orca_changed {
+    let has_future_checked = store
+        .probe_checked_at
+        .values()
+        .any(|&checked| checked > time);
+    if agy_changed || orca_changed || has_future_checked {
         // Do not hold the lock while waiting for the CLI or replace concurrent user edits.
+        let checked_ttl = ORCA_CACHE_TTL_SEC.max(AGY_CACHE_TTL_SEC);
         store = QuotaStore::update(state_dir, |current| {
             for key in ["orca-claude", "agy-usage"] {
-                let old = before.probe_backoff_until.get(key);
-                let new = store.probe_backoff_until.get(key);
-                if old != new && current.probe_backoff_until.get(key) == old {
-                    if let Some(&until) = new {
-                        current.probe_backoff_until.insert(key.into(), until);
-                    } else {
-                        current.probe_backoff_until.remove(key);
-                    }
-                }
+                merge_probe_key(
+                    &mut current.probe_backoff_until,
+                    &before.probe_backoff_until,
+                    &store.probe_backoff_until,
+                    key,
+                );
+                merge_probe_key(
+                    &mut current.probe_checked_at,
+                    &before.probe_checked_at,
+                    &store.probe_checked_at,
+                    key,
+                );
             }
             current.probe_backoff_until.retain(|_, until| *until > time);
+            current.probe_checked_at.retain(|_, checked| {
+                *checked <= time && time.saturating_sub(*checked) < checked_ttl
+            });
             for (name, cache) in store.pools {
                 if before.pools.get(&name) != Some(&cache)
                     && current.pools.get(&name) == before.pools.get(&name)
@@ -891,20 +958,32 @@ pub fn run_quota_set(
 }
 
 pub fn run_quota_clear(pool: Option<&str>, all: bool) -> io::Result<()> {
+    clear_quota_in(&state_dir_path(), pool, all)
+}
+
+fn clear_quota_in(state_dir: &Path, pool: Option<&str>, all: bool) -> io::Result<()> {
     if pool.is_some() == all || pool.is_some_and(|s| s.trim().is_empty()) {
         return Err(invalid("specify a pool or --all"));
     }
-    QuotaStore::update(&state_dir_path(), |store| {
+    QuotaStore::update(state_dir, |store| {
         if let Some(pool) = pool {
-            store.pools.remove(pool);
-            match pool {
-                "agy-gemini" | "agy-3p" => store.probe_backoff_until.remove("agy-usage"),
-                "anthropic" | "anthropic-mythos" => store.probe_backoff_until.remove("orca-claude"),
-                _ => None,
+            let removed_source = store.pools.remove(pool).map(|p| p.source);
+            let clear_key = |s: &mut QuotaStore, key: &str| {
+                s.probe_backoff_until.remove(key);
+                s.probe_checked_at.remove(key);
             };
+            if matches!(pool, "agy-gemini" | "agy-3p") {
+                clear_key(store, "agy-usage");
+            }
+            if matches!(pool, "anthropic" | "anthropic-mythos" | "openai")
+                || removed_source.as_deref() == Some("orca-antigravity")
+            {
+                clear_key(store, "orca-claude");
+            }
         } else {
             store.pools.clear();
             store.probe_backoff_until.clear();
+            store.probe_checked_at.clear();
         }
     })?;
     Ok(())

@@ -1,4 +1,4 @@
-# Chain Home Command 2.9.4
+# Chain Home Command 2.9.5
 
 한 번 설치하고 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 보호, 라우팅, 공회전 감시, 커밋 전 검사는 대부분 백그라운드에서 자동으로 돌아갑니다. 일상적으로 사용자가 직접 손대는 부분은 Web UI 버튼 몇 개뿐이며, 복잡한 CLI 옵션을 외울 필요는 없습니다.
 
@@ -31,8 +31,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정 예시는 `bash install.sh --version 2.9.4 --prefix "$HOME/bin"`입니다. |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정 예시는 `.\install.ps1 -Version 2.9.4`입니다. |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정 예시는 `bash install.sh --version 2.9.5 --prefix "$HOME/bin"`입니다. |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정 예시는 `.\install.ps1 -Version 2.9.5`입니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 

@@ -836,6 +836,8 @@ mod commands;
 mod modes;
 #[path = "cli/quota.rs"]
 mod quota;
+#[path = "cli/quota_sync.rs"]
+mod quota_sync;
 #[cfg(unix)]
 #[path = "cli/runner.rs"]
 mod runner;

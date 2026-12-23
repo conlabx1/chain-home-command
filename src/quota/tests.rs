@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::json;
 
+mod orca_sync;
 mod sessions;
 
 #[test]
@@ -534,7 +535,8 @@ fn orca_preserves_active_overrides_and_recent_stream_per_pool() {
     for (source, age, until, keep) in [
         ("manual", 30, None, true),
         ("manual", 30, Some(time), false),
-        ("limit-fallback", 30, Some(time + 1), true),
+        ("limit-fallback", 30, Some(time + 1), false),
+        ("limit-fallback", 5, Some(time + 1), true),
         ("limit-fallback", 30, Some(time), false),
         ("claude-stream", 10, None, true),
         ("claude-stream", 9, Some(time + 1), true),
@@ -557,6 +559,23 @@ fn orca_preserves_active_overrides_and_recent_stream_per_pool() {
             assert_eq!(actual.remaining_percent, Some(40.0));
         }
     }
+    let missing_ts = json!({"rateLimits":{"claude":{
+        "status":"ok","session":{"usedPercent":50},"fableWeekly":{"usedPercent":60}
+    }}});
+    let mut fallback = PoolCache::new("limit-fallback", time - 30);
+    fallback.remaining_percent = Some(0.0);
+    fallback.cooldown_until = Some(time + 60);
+    fallback.resets_at = Some(time + 60);
+    let mut store = QuotaStore::default();
+    store
+        .pools
+        .insert("anthropic-mythos".into(), fallback.clone());
+    assert!(probes::apply_orca_claude_usage(
+        &missing_ts,
+        &mut store,
+        time
+    ));
+    assert_eq!(store.pools["anthropic-mythos"], fallback);
 }
 
 #[test]

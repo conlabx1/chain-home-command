@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.9.5] - 2026-12-23
+
+### 변경 사항
+
+1. Orca 사용량 동기화를 `claude`뿐 아니라 `codex`(`openai`, `orca-codex`)와 폴백용 `antigravity`(`agy-gemini`, `agy-3p`, `orca-antigravity`)까지 확장했습니다. 신선한 `agy-usage` 캐시는 덮어쓰지 않으며 계정 이메일, 조직명, 크레딧 메타데이터 등 개인정보 필드는 저장하지 않습니다.
+2. `record_limit_hit`이 초기화 시각(`resets_at`)에 해당하는 5시간 또는 주간 창 잔여율을 `0.0`으로 정렬하도록 보강했습니다. `limit-fallback` 대기 상태라도 공급자의 더 최신 측정값이 도착하면 즉시 반영해 주간 잔여율 불일치와 조기 리셋 크레딧 복구를 반영합니다.
+3. 정상 응답이지만 반영할 변경이 없는 경우를 실패와 분리(`ProbeOutcome::Unchanged`)해 실패 백오프 대신 `probeCheckedAt`에 기록하고 `ORCA_RECHECK_SEC`(60초) 동안 재조회를 조절합니다. `quota clear`는 해당 풀의 `probeCheckedAt`도 함께 정리합니다.
+4. `probe_codex_sessions`가 최근 `rollout-*.jsonl` 최대 5개 파일에서 `updated_at`이 가장 최신인 `rate_limits` 스냅샷을 선택하도록 수정해 만료된 최근 수정 파일 때문에 유효한 세션을 조기 포기하던 문제를 해결했습니다.
+
+### English
+
+1. Extended Orca quota sync beyond `claude` to cover `codex` (`openai`, `orca-codex`) and fallback `antigravity` (`agy-gemini`, `agy-3p`, `orca-antigravity`) without overwriting fresh `agy-usage` readings or persisting PII fields.
+2. Updated `record_limit_hit` to align the matching 5h or weekly window remaining percentage to `0.0` when `resets_at` is provided, and allowed strictly newer provider measurements to refresh active `limit-fallback` cooldowns so weekly mismatches and early reset credits reflect immediately.
+3. Separated valid unchanged probe responses (`ProbeOutcome::Unchanged`) from failures, recording `probeCheckedAt` for `ORCA_RECHECK_SEC` (60s) throttling instead of setting `probeBackoffUntil`, and cleared `probeCheckedAt` alongside backoff in `quota clear`.
+4. Updated `probe_codex_sessions` to select the newest `rate_limits` snapshot by `updated_at` across up to 5 recent `rollout-*.jsonl` files instead of returning `None` early when the newest-mtime file is expired.
+
 ## [2.9.4] - 2026-12-22
 
 ### 변경 사항
