@@ -85,6 +85,38 @@ pub struct RegisteredProject {
     pub worktree_names: Vec<String>,
     #[serde(default)]
     pub excluded_pools: Vec<String>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowConfig {
+    pub preflight_probe: bool,
+    pub preflight_timeout_sec: u64,
+    pub broken_engine_cooldown_sec: i64,
+    pub turn0_snapshot: bool,
+    pub turn0_max_lines: usize,
+    pub gate_timeout_sec: u64,
+    pub gate_log_max_chars: usize,
+    pub max_gate_retries: u32,
+    pub escalate_on_gate_fail: bool,
+}
+
+impl Default for WorkflowConfig {
+    fn default() -> Self {
+        Self {
+            preflight_probe: false,
+            preflight_timeout_sec: 5,
+            broken_engine_cooldown_sec: 300,
+            turn0_snapshot: false,
+            turn0_max_lines: 20,
+            gate_timeout_sec: 300,
+            gate_log_max_chars: 4000,
+            max_gate_retries: 1,
+            escalate_on_gate_fail: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +366,7 @@ impl Default for AllocationConfig {
 pub struct ChainHomeConfig {
     pub allocation: AllocationConfig,
     pub watchdog: WatchdogConfig,
+    pub workflow: WorkflowConfig,
     pub auto_detect: AutoDetectConfig,
     pub registered_projects: BTreeMap<String, RegisteredProject>,
     #[serde(default)]
@@ -356,6 +389,7 @@ impl Default for ChainHomeConfig {
         Self {
             allocation: AllocationConfig::default(),
             watchdog: WatchdogConfig::default(),
+            workflow: WorkflowConfig::default(),
             auto_detect: Default::default(),
             registered_projects: Default::default(),
             excluded_pools: vec![],
@@ -793,6 +827,30 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     }
     if cfg.allocation.reservation_ttl_sec == 0 {
         return Err(invalid("reservation_ttl_sec must be greater than 0"));
+    }
+    if cfg.workflow.preflight_timeout_sec == 0 {
+        return Err(invalid(
+            "workflow.preflight_timeout_sec must be greater than 0",
+        ));
+    }
+    if cfg.workflow.gate_timeout_sec == 0 {
+        return Err(invalid("workflow.gate_timeout_sec must be greater than 0"));
+    }
+    if cfg.workflow.max_gate_retries > 3 {
+        return Err(invalid("workflow.max_gate_retries must be at most 3"));
+    }
+    if cfg.workflow.broken_engine_cooldown_sec < 0 {
+        return Err(invalid(
+            "workflow.broken_engine_cooldown_sec must be non-negative",
+        ));
+    }
+    if !(5..=60).contains(&cfg.workflow.turn0_max_lines) {
+        return Err(invalid("workflow.turn0_max_lines must be between 5 and 60"));
+    }
+    if !(400..=20000).contains(&cfg.workflow.gate_log_max_chars) {
+        return Err(invalid(
+            "workflow.gate_log_max_chars must be between 400 and 20000",
+        ));
     }
     Ok(cfg)
 }

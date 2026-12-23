@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.10.0] - 2026-12-23
+
+### 변경 사항
+
+1. `src/runner.rs`, `src/ledger.rs`, `src/quota.rs` 대형 모듈을 책임 단위로 분할(`src/runner/registry.rs`, `src/runner/active.rs`, `src/runner/preflight.rs`, `src/runner/gate.rs`, `src/runner/handoff.rs`, `src/ledger/sessions.rs`, `src/quota/cli.rs`)해 모든 소스 파일을 1,000줄 이하로 정리했습니다.
+2. 신뢰 설정(`config.toml`, `local.toml`)에 `workflow` 섹션과 등록 프로젝트별 `verify_cmd`를 추가했습니다. 비신뢰 저장소 설정(`.chain-home.toml`)은 `workflow`와 `verify_cmd`를 역직렬화하거나 병합할 수 없도록 차단했습니다.
+3. `chain-home preflight` 명령과 바이너리 사전 점검(`--preflight`), 실행 실패 격리(`engine-health.json` 쿨다운), Turn-0 저장소 스냅샷(`--turn0`, `--no-turn0`, `SessionStart` 훅 주입)을 추가했습니다.
+4. 쓰기 워커 완료 뒤 결정적 검증을 수행하는 `--gate`, UTF-8 안전 1/3 앞부분 + 2/3 뒷부분 로그 축약, 증거 중심 인계 번들(`chain-home handoff`), 실패 시 1회 상위 등급 승격(`--escalate`, `lite -> fast`, `fast -> deep`, `security` 제외)을 구현했습니다.
+5. `WorkerRunSummary`와 익명 감사 리포트(`chain-home report`)에 게이트 통과·재시도·승격·실측 토큰 효율 지표를 추가하고, `diff-auditor`에 반박 중심 검증 지침과 실행 증거 요구 기준을 보강했습니다.
+
 ## [2.9.5] - 2026-12-23
 
 ### 변경 사항

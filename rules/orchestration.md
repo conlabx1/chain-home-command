@@ -26,3 +26,5 @@ chain-home run --tier <lite|fast|deep|security> --mode <readonly|write> --workdi
 신뢰하는 저장소에서 `chain-home verify .`로 TLA+, Kani, Lean 4를 검사한다. 도구 누락도 실패로 처리하려면 `--strict`를 쓴다. 정적 감사의 `proof_weakening`이 지적한 증명 생략과 불변식 비활성화를 확인한다.
 
 한도는 `updatedAt`으로 조회 시각을 확인한다. `stale`인 조회값은 대기 중인 풀을 제외하고 라우팅에서 미상으로 처리한다. 외부 공유 전 엔진별 건수를 검토하고 `chain-home report --coarse-time`으로 사건과 초기화 시각을 UTC 날짜로 줄인다.
+
+워커 실행 전 환경과 바이너리를 확인하려면 `chain-home preflight`를 사용한다. 쓰기 워커 뒤 결정적 검증이 필요하면 `--gate <CMD>`(또는 신뢰 설정의 `verify_cmd`)로 게이트를 걸고, 실패 시 저장된 증거 인계 번들은 `chain-home handoff`로 확인한다. 게이트 실패 시 상위 등급(`lite`에서 `fast`, `fast`에서 `deep`, `security` 제외)으로 1회 승격하려면 `--escalate`를 함께 지정한다.

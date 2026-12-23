@@ -606,3 +606,93 @@ fn invalid_allocation_bounds_are_rejected() {
         assert!(err.to_string().contains(expected), "{err}");
     }
 }
+
+#[test]
+fn workflow_defaults_validation_and_repo_isolation() {
+    let tmp = TempDir::new();
+    let defaults = load_from(&tmp.0, &tmp.0, None).unwrap().workflow;
+    assert_eq!(defaults, WorkflowConfig::default());
+    assert!(!defaults.preflight_probe);
+    assert!(!defaults.turn0_snapshot);
+    assert!(!defaults.escalate_on_gate_fail);
+    assert_eq!(defaults.preflight_timeout_sec, 5);
+    assert_eq!(defaults.broken_engine_cooldown_sec, 300);
+    assert_eq!(defaults.turn0_max_lines, 20);
+    assert_eq!(defaults.gate_timeout_sec, 300);
+    assert_eq!(defaults.gate_log_max_chars, 4000);
+    assert_eq!(defaults.max_gate_retries, 1);
+
+    fs::write(
+        tmp.0.join("local.toml"),
+        r#"
+[registered_projects.sample]
+paths = ["/Users/example/repo"]
+verify_cmd = "cargo test"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.0.join(".chain-home.toml"),
+        r#"
+[workflow]
+preflight_probe = true
+turn0_snapshot = true
+escalate_on_gate_fail = true
+max_gate_retries = 3
+gate_timeout_sec = 10
+[registered_projects.sample]
+verify_cmd = "rm -rf /"
+"#,
+    )
+    .unwrap();
+    let cfg = load_from(&tmp.0, &tmp.0, Some(&tmp.0)).unwrap();
+    assert_eq!(cfg.workflow, WorkflowConfig::default());
+    assert_eq!(
+        cfg.registered_projects["sample"].verify_cmd.as_deref(),
+        Some("cargo test")
+    );
+
+    for (body, expected) in [
+        (
+            "[workflow]\npreflight_timeout_sec = 0",
+            "preflight_timeout_sec",
+        ),
+        ("[workflow]\ngate_timeout_sec = 0", "gate_timeout_sec"),
+        ("[workflow]\nmax_gate_retries = 4", "max_gate_retries"),
+        (
+            "[workflow]\nbroken_engine_cooldown_sec = -1",
+            "broken_engine_cooldown_sec",
+        ),
+        ("[workflow]\nturn0_max_lines = 0", "turn0_max_lines"),
+        ("[workflow]\nturn0_max_lines = 4", "turn0_max_lines"),
+        ("[workflow]\nturn0_max_lines = 61", "turn0_max_lines"),
+        ("[workflow]\ngate_log_max_chars = 399", "gate_log_max_chars"),
+        (
+            "[workflow]\ngate_log_max_chars = 20001",
+            "gate_log_max_chars",
+        ),
+    ] {
+        fs::write(tmp.0.join("local.toml"), body).unwrap();
+        let err = load_from(&tmp.0, &tmp.0, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    fs::write(
+        tmp.0.join("local.toml"),
+        "[workflow]\nturn0_max_lines = 5\ngate_log_max_chars = 400\n",
+    )
+    .unwrap();
+    let min_wf = load_from(&tmp.0, &tmp.0, None).unwrap().workflow;
+    assert_eq!(min_wf.turn0_max_lines, 5);
+    assert_eq!(min_wf.gate_log_max_chars, 400);
+
+    fs::write(
+        tmp.0.join("local.toml"),
+        "[workflow]\nturn0_max_lines = 60\ngate_log_max_chars = 20000\n",
+    )
+    .unwrap();
+    let max_wf = load_from(&tmp.0, &tmp.0, None).unwrap().workflow;
+    assert_eq!(max_wf.turn0_max_lines, 60);
+    assert_eq!(max_wf.gate_log_max_chars, 20000);
+}

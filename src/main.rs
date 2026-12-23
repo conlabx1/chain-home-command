@@ -54,6 +54,10 @@ struct Cli {
 enum Commands {
     #[command(about = "Codex·Claude·Gemini·HTTP API 워커 실행 및 변경 판정·장부 기록")]
     Run(RunArgs),
+    #[command(about = "작업 디렉터리와 엔진 바이너리 상태를 사전 점검하고 Turn-0 스냅샷 출력")]
+    Preflight(runner::PreflightArgs),
+    #[command(about = "저장된 증거 중심 인계 번들(최근 또는 지정 실행 ID) 조회")]
+    Handoff(runner::HandoffArgs),
     #[command(about = "잔여 한도와 가동 중인 워커를 반영해 작업 배분 및 예약")]
     Allocate(allocate::AllocateArgs),
     #[command(
@@ -440,6 +444,8 @@ fn run() -> io::Result<i32> {
         .ok_or_else(|| io::Error::other("choose a subcommand or --self-test"))?
     {
         Commands::Run(args) => return runner::run(args),
+        Commands::Preflight(args) => return runner::run_preflight(args),
+        Commands::Handoff(args) => runner::run_handoff(args)?,
         Commands::Watch(args) => watchdog::run(args)?,
         Commands::Ui(args) => ui::run_ui(args)?,
         Commands::Engines { json } => runner::engines(json)?,

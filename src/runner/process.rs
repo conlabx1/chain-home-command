@@ -155,6 +155,7 @@ pub(super) struct Output {
     pub stderr: String,
     pub rate_limit_events: Vec<ClaudeRateLimitEvent>,
     pub observed_models: Vec<String>,
+    pub total_tokens: Option<u64>,
 }
 
 fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
@@ -391,6 +392,7 @@ struct ClaudeStreamOutput {
     response: Option<String>,
     rate_limit_events: Vec<ClaudeRateLimitEvent>,
     observed_models: Vec<String>,
+    total_tokens: Option<u64>,
 }
 
 pub(super) fn real_model(model: &str) -> Option<&str> {
@@ -446,6 +448,28 @@ fn is_claude_subagent_frame(frame: &Value) -> bool {
         || frame["is_sidechain"].as_bool() == Some(true)
 }
 
+fn extract_usage_tokens(frame: &Value) -> Option<u64> {
+    let usage = frame.get("usage").unwrap_or(frame);
+    let get = |k: &str| {
+        usage
+            .get(k)
+            .or_else(|| frame.get(k))
+            .and_then(Value::as_u64)
+    };
+    if let Some(total) = get("total_tokens") {
+        return Some(total);
+    }
+    [
+        get("input_tokens"),
+        get("output_tokens"),
+        get("cache_creation_input_tokens"),
+        get("cache_read_input_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(u64::saturating_add)
+}
+
 fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
     let mut result = None;
     let mut blocks = Vec::new();
@@ -453,6 +477,7 @@ fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
     let mut observed_models = Vec::new();
     let mut saw_subagent_frame = false;
     let mut usage_model = None;
+    let mut total_tokens = None;
     for frame in stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -482,6 +507,9 @@ fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
             }
             Some("result") => {
                 result = frame["result"].as_str().map(str::to_owned);
+                if let Some(tokens) = extract_usage_tokens(&frame) {
+                    total_tokens = Some(total_tokens.unwrap_or(0u64).saturating_add(tokens));
+                }
                 if observed_models.is_empty() && usage_model.is_none() {
                     usage_model = frame["modelUsage"].as_object().and_then(|usage| {
                         let mut models = usage.keys().filter_map(|key| real_model(key));
@@ -500,6 +528,7 @@ fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
         response: result.or_else(|| (!blocks.is_empty()).then(|| blocks.join("\n"))),
         rate_limit_events: events,
         observed_models,
+        total_tokens,
     }
 }
 
@@ -563,15 +592,7 @@ fn extract_cli_telemetry(
     }
 }
 
-fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
-    secrets.sort_by_key(|key| std::cmp::Reverse(key.len()));
-    move |mut s| {
-        for key in secrets.iter().filter(|k| !k.is_empty()) {
-            s = s.replace(key, "[REDACTED]");
-        }
-        s
-    }
-}
+pub(super) use super::redact::{env_secrets, redactor};
 
 fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[String]) {
     run.set_session_modes(applied.to_vec());
@@ -678,6 +699,7 @@ impl Invocation<'_> {
         Ok(Output {
             rate_limit_events: stream.rate_limit_events,
             observed_models: stream.observed_models.into_iter().map(&redact).collect(),
+            total_tokens: stream.total_tokens,
             code: collected.code,
             stalled: collected.stalled,
             idle_sec: collected.idle_sec,
@@ -702,6 +724,7 @@ pub(super) struct CollectOutcome {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub stalled: bool,
+    pub timed_out: bool,
     pub idle_sec: u64,
 }
 
@@ -749,27 +772,51 @@ fn stop_worker(
     child.wait()
 }
 
+const MAX_PIPE_BYTES: usize = 16 * 1024 * 1024;
+const PIPE_TRUNCATED_NOTICE: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+
+fn read_pipe_capped(
+    mut pipe: impl Read,
+    max_bytes: usize,
+    started: Instant,
+    last_activity_ms: &AtomicU64,
+) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0; 8192];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                if truncated {
+                    data.extend_from_slice(PIPE_TRUNCATED_NOTICE);
+                }
+                return Ok(data);
+            }
+            Ok(n) => {
+                last_activity_ms.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let remaining = max_bytes.saturating_sub(data.len());
+                if remaining > 0 {
+                    let take = remaining.min(n);
+                    data.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn spawn_pipe_reader(
-    mut pipe: impl Read + Send + 'static,
+    pipe: impl Read + Send + 'static,
     started: Instant,
     last_activity_ms: Arc<AtomicU64>,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-    thread::spawn(move || {
-        let mut data = Vec::new();
-        let mut buf = [0; 8192];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => return Ok(data),
-                Ok(n) => {
-                    last_activity_ms
-                        .fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    data.extend_from_slice(&buf[..n]);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    })
+    thread::spawn(move || read_pipe_capped(pipe, MAX_PIPE_BYTES, started, &last_activity_ms))
 }
 
 fn join_pipe<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
@@ -853,6 +900,7 @@ pub(super) fn collect_output_with_idle(
         }
         thread::sleep(Duration::from_millis(20));
     };
+    outcome.timed_out = timed_out && !outcome.stalled;
     // A detached descendant can keep a pipe open even after the process group exits.
     if !drain(false) {
         return Ok(CollectOutcome {

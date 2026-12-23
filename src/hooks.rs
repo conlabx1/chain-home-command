@@ -639,10 +639,15 @@ fn handle_session_context(
     payload: &Value,
     managed: bool,
     ultracode: bool,
+    turn0: Option<&str>,
 ) -> Value {
+    let with_turn0 = |base: String| match turn0 {
+        Some(snap) if !snap.is_empty() => format!("{base}\n\n{snap}"),
+        _ => base,
+    };
     if ultracode && !claude_ultracode_ineligible(payload) {
         let context = if managed {
-            format!("{ULTRACODE_CONTEXT} {MANAGED_CONTEXT}")
+            with_turn0(format!("{ULTRACODE_CONTEXT} {MANAGED_CONTEXT}"))
         } else {
             ULTRACODE_CONTEXT.to_owned()
         };
@@ -655,7 +660,7 @@ fn handle_session_context(
     {
         return json!({});
     }
-    host.context(event, MANAGED_CONTEXT)
+    host.context(event, &with_turn0(MANAGED_CONTEXT.to_owned()))
 }
 
 fn handle_post_or_stop(
@@ -818,8 +823,24 @@ fn handle_hook_with_modes(
             SessionModes::default()
         };
         let ultracode = modes.claude_ultracode && !is_verified_leaf_worker(dir, Some(&base));
+        let skip_pre_invocation_turn0 = event == HookEvent::PreInvocation
+            && payload["invocationNum"].as_u64().is_some_and(|n| n > 0);
+        let turn0 =
+            (managed && cfg.workflow.turn0_snapshot && !skip_pre_invocation_turn0).then(|| {
+                crate::runner::build_turn0_snapshot(
+                    &base,
+                    find_git_root(&base).as_deref(),
+                    &cfg.protected_paths,
+                    cfg.workflow.turn0_max_lines,
+                )
+            });
         return Ok(handle_session_context(
-            event, host, payload, managed, ultracode,
+            event,
+            host,
+            payload,
+            managed,
+            ultracode,
+            turn0.as_deref(),
         ));
     }
     if !managed

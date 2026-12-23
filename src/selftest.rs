@@ -120,8 +120,38 @@ fn suite(tmp: &Path) -> io::Result<()> {
     check_install(&repo, tmp)?;
     check_quota(&dir)?;
     check_allocate(&repo, tmp)?;
+    check_workflow(&repo, &dir)?;
     check_report(&repo, &dir)?;
     check_ui_and_checklist(repo, dir)
+}
+
+fn check_workflow(repo: &Path, dir: &Path) -> io::Result<()> {
+    use crate::runner::{
+        build_turn0_snapshot, load_handoff, save_handoff, truncate_head_tail, HandoffBundle,
+        HandoffReason,
+    };
+    let sample = "헤드로그\n".repeat(40) + &"테일로그\n".repeat(40);
+    let truncated = truncate_head_tail(&sample, 160);
+    let trunc_ok = truncated.chars().count() <= 160 && truncated.contains("... [truncated ");
+    let snap = build_turn0_snapshot(repo, Some(repo), &[], 12);
+    let snap_ok = snap.lines().count() <= 12 && snap.contains("[CHAIN-HOME TURN-0 SNAPSHOT]");
+    let bundle = HandoffBundle {
+        run_id: "ORCH-selftest-handoff".into(),
+        timestamp: now(),
+        reason: HandoffReason::GateFailed,
+        engine: "codex".into(),
+        mode: "write".into(),
+        branch: "main".into(),
+        changed_files: vec!["flags.sh".into()],
+        diff_stat: " flags.sh | 1 +\n".into(),
+        gate_cmd: Some("true".into()),
+        gate_exit_code: Some(1),
+        gate_output: truncated,
+        note: "self-test handoff".into(),
+    };
+    save_handoff(dir, &bundle)?;
+    let loaded = load_handoff(dir, Some(&bundle.run_id))?;
+    verify("workflow harness", trunc_ok && snap_ok && loaded == bundle)
 }
 
 fn check_verification(tmp: &Path) -> io::Result<()> {

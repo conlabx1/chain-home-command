@@ -1,0 +1,122 @@
+use crate::child_env::PROVIDER_KEYS;
+use regex::Regex;
+use std::{env, sync::LazyLock};
+
+const MAX_ENV_SECRETS: usize = 256;
+const MIN_SECRET_LEN: usize = 8;
+
+const SECRET_SUFFIXES: [&str; 7] = [
+    "_API_KEY",
+    "_ACCESS_KEY",
+    "_SECRET",
+    "_TOKEN",
+    "_PASSWORD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+];
+
+fn is_secret_env_key(key: &str) -> bool {
+    if PROVIDER_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    upper == "DATABASE_URL"
+        || upper.ends_with("_DATABASE_URL")
+        || SECRET_SUFFIXES.iter().any(|suf| upper.ends_with(suf))
+}
+
+pub(super) fn collect_env_secrets(vars: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+    let mut secrets: Vec<String> = vars
+        .into_iter()
+        .filter(|(key, val)| val.len() >= MIN_SECRET_LEN && is_secret_env_key(key))
+        .map(|(_, val)| val)
+        .collect();
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets.truncate(MAX_ENV_SECRETS);
+    secrets
+}
+
+pub(super) fn env_secrets() -> Vec<String> {
+    collect_env_secrets(env::vars())
+}
+
+static TOKEN_PATTERNS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"sk[-]ant-[A-Za-z0-9_-]{12,}",
+        r"|sk-[A-Za-z0-9_-]{20,}",
+        r"|gh[p]_[A-Za-z0-9]{20,}",
+        r"|github_pat_[A-Za-z0-9_]{20,}",
+        r"|AK[I]A[0-9A-Z]{16}",
+        r"|xox[baprs]-[A-Za-z0-9-]{10,}",
+        r"|AIza[0-9A-Za-z_-]{20,}"
+    ))
+    .ok()
+});
+
+pub(super) fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    move |mut s| {
+        for key in secrets.iter().filter(|k| !k.is_empty()) {
+            s = s.replace(key, "[REDACTED]");
+        }
+        if let Some(re) = TOKEN_PATTERNS.as_ref() {
+            s = re.replace_all(&s, "[REDACTED]").into_owned();
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_env_secrets_exceeds_old_cap_and_matches_all_suffixes() {
+        let mut vars = Vec::new();
+        for i in 0..45 {
+            vars.push((
+                format!("SVC_{i:02}_API_KEY"),
+                format!("secret-val-{i:04}-xyz"),
+            ));
+        }
+        vars.extend([
+            ("AWS_ACCESS_KEY".into(), "access-value-1234".into()),
+            ("DB_PASSWORD".into(), "hunter2-password".into()),
+            ("APP_CREDENTIAL".into(), "cred-single-1234".into()),
+            ("GCP_CREDENTIALS".into(), "creds-plural-1234".into()),
+            ("DATABASE_URL".into(), "postgres://user:pass@host/db".into()),
+            ("SHORT_TOKEN".into(), "1234567".into()),
+            ("UNRELATED_VAR".into(), "not-a-secret-value".into()),
+        ]);
+        let collected = collect_env_secrets(vars);
+        assert_eq!(collected.len(), 50);
+        assert!(collected.contains(&"postgres://user:pass@host/db".to_owned()));
+        assert!(collected.contains(&"access-value-1234".to_owned()));
+        assert!(collected.contains(&"hunter2-password".to_owned()));
+        assert!(collected.contains(&"cred-single-1234".to_owned()));
+        assert!(collected.contains(&"creds-plural-1234".to_owned()));
+        assert!(!collected.contains(&"1234567".to_owned()));
+        assert!(!collected.contains(&"not-a-secret-value".to_owned()));
+        assert_eq!(collected[0], "postgres://user:pass@host/db");
+    }
+
+    #[test]
+    fn redactor_masks_known_token_prefixes_without_env() {
+        let redact = redactor(Vec::new());
+        let samples = [
+            concat!("sk-", "ant-api03-abcdefgh123456"),
+            "sk-proj-1234567890abcdefghij",
+            concat!("ghp", "_1234567890abcdefghij"),
+            "github_pat_1234567890_abcdefghij",
+            concat!("AK", "IAIOSFODNN7EXAMPLE"),
+            "xoxb-1234567890-abcdef",
+            "AIzaSyD1234567890abcdefghij",
+        ];
+        for token in samples {
+            let out = redact(format!("leaked {token} end"));
+            assert_eq!(out, "leaked [REDACTED] end", "failed for {token}");
+        }
+    }
+}

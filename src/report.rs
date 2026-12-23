@@ -55,6 +55,14 @@ struct ObservabilityReport {
     deletion_incidents: Vec<DeletionIncident>,
     pools: Vec<PoolReportRow>,
 }
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ReportTotals {
@@ -63,6 +71,18 @@ struct ReportTotals {
     deletion_guards: usize,
     unexpected_readonly_changes: usize,
     pools_in_cooldown: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate_runs: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate_passed: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate_retries: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    escalations: usize,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avg_tokens_per_pass: Option<f64>,
 }
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +93,22 @@ struct EngineReportRow {
     deletion_guards: usize,
     unexpected_readonly_changes: usize,
     avg_duration_sec: f64,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate_runs: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate_passed: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    gate_retries: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    escalations: usize,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    total_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avg_tokens_per_pass: Option<f64>,
+    #[serde(skip)]
+    measured_gate_passed: usize,
+    #[serde(skip)]
+    measured_pass_tokens: u64,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +200,21 @@ impl ObservabilityReport {
                 || (w.change_verdict == "PROTECTED_PATH_VIOLATION" && mode == "readonly")
             {
                 row.unexpected_readonly_changes += 1;
+            }
+            if let Some(passed) = w.gate_passed {
+                row.gate_runs += 1;
+                row.gate_passed += usize::from(passed);
+                if passed {
+                    if let Some(tokens) = w.total_tokens {
+                        row.measured_gate_passed += 1;
+                        row.measured_pass_tokens = row.measured_pass_tokens.saturating_add(tokens);
+                    }
+                }
+            }
+            row.gate_retries += w.gate_retries as usize;
+            row.escalations += usize::from(w.escalated);
+            if let Some(tokens) = w.total_tokens {
+                row.total_tokens = row.total_tokens.saturating_add(tokens);
             }
         }
         if downgrade || (!rerouted && w.model_downgraded) {
@@ -271,11 +322,29 @@ fn collect(
     }
     report.by_engine = rows.into_values().collect();
     report.by_engine.sort_by(|a, b| a.engine.cmp(&b.engine));
-    for r in &report.by_engine {
+    let mut total_measured_gate_passed = 0usize;
+    let mut total_measured_pass_tokens = 0u64;
+    for r in &mut report.by_engine {
+        if r.measured_gate_passed > 0 {
+            r.avg_tokens_per_pass =
+                Some(r.measured_pass_tokens as f64 / r.measured_gate_passed as f64);
+        }
+        total_measured_gate_passed += r.measured_gate_passed;
+        total_measured_pass_tokens =
+            total_measured_pass_tokens.saturating_add(r.measured_pass_tokens);
         report.totals.completed_runs += r.completed_runs;
         report.totals.model_downgrades += r.model_downgrades;
         report.totals.deletion_guards += r.deletion_guards;
         report.totals.unexpected_readonly_changes += r.unexpected_readonly_changes;
+        report.totals.gate_runs += r.gate_runs;
+        report.totals.gate_passed += r.gate_passed;
+        report.totals.gate_retries += r.gate_retries;
+        report.totals.escalations += r.escalations;
+        report.totals.total_tokens = report.totals.total_tokens.saturating_add(r.total_tokens);
+    }
+    if total_measured_gate_passed > 0 {
+        report.totals.avg_tokens_per_pass =
+            Some(total_measured_pass_tokens as f64 / total_measured_gate_passed as f64);
     }
     Ok(report)
 }
@@ -287,6 +356,15 @@ impl ObservabilityReport {
         let mut out = format!("Chain Home 익명 감사 리포트 {} ({days})\n완료 {}회  모델 강등 {}건  과도한 삭제 차단 {}건  읽기 전용 변경 {}건  대기 중인 풀 {}개\n",
             self.generated_at, t.completed_runs, t.model_downgrades, t.deletion_guards,
             t.unexpected_readonly_changes, t.pools_in_cooldown);
+        if t.gate_runs > 0 || t.escalations > 0 || t.total_tokens > 0 {
+            let avg = t
+                .avg_tokens_per_pass
+                .map_or("-".into(), |v| format!("{v:.0}"));
+            out.push_str(&format!(
+                "게이트 통과 {}/{}회  게이트 재시도 {}회  등급 승격 {}회  기록 토큰 {} (통과당 평균 {avg})\n",
+                t.gate_passed, t.gate_runs, t.gate_retries, t.escalations, t.total_tokens
+            ));
+        }
         for r in &self.by_engine {
             out.push_str(&format!("{}  완료 {}회  모델 강등 {}건  과도한 삭제 차단 {}건  읽기 전용 변경 {}건  평균 실행 시간 {:.1}초\n",
                 r.engine, r.completed_runs, r.model_downgrades, r.deletion_guards,
@@ -324,6 +402,20 @@ impl ObservabilityReport {
             t.unexpected_readonly_changes,
             t.pools_in_cooldown
         );
+        if t.gate_runs > 0 || t.escalations > 0 || t.total_tokens > 0 {
+            let avg = t
+                .avg_tokens_per_pass
+                .map_or("-".into(), |v| format!("{v:.1}"));
+            out.push_str("\n## Workflow Efficiency\n\n| Gate passed | Gate runs | Gate retries | Escalations | Total tokens | Avg tokens per pass |\n|---|---|---|---|---|---|\n");
+            row!(
+                t.gate_passed,
+                t.gate_runs,
+                t.gate_retries,
+                t.escalations,
+                t.total_tokens,
+                avg
+            );
+        }
         out.push_str("\n## By Engine\n\n| Engine | Completed | Downgrades | Deletion guards | Readonly changes | Avg seconds |\n|---|---|---|---|---|---|\n");
         for r in &self.by_engine {
             row!(
@@ -647,5 +739,83 @@ mod tests {
             assert_eq!(r.downgrade_incidents[i].timestamp_utc, expected);
             assert_eq!(r.deletion_incidents[i].timestamp_utc, expected);
         }
+    }
+
+    #[test]
+    fn efficiency_metrics_aggregate_without_pii() {
+        let tmp = TempDir::new();
+        let mut e1 = event("worker_run", "CHANGES_DETECTED", ledger::now());
+        e1.worker.engine = "codex".into();
+        e1.worker.workdir = "/Users/example/private-repo".into();
+        e1.worker.gate_passed = Some(true);
+        e1.worker.gate_retries = 1;
+        e1.worker.escalated = true;
+        e1.worker.total_tokens = Some(1500);
+        ledger::append_event(&tmp.0, &e1).unwrap();
+
+        let mut e2 = event("worker_run", "CHANGES_DETECTED", ledger::now());
+        e2.worker.engine = "codex".into();
+        e2.worker.gate_passed = Some(false);
+        e2.worker.gate_retries = 2;
+        e2.worker.total_tokens = Some(500);
+        ledger::append_event(&tmp.0, &e2).unwrap();
+
+        let r = collect(&tmp.0, &args(), &Default::default(), ledger::now()).unwrap();
+        assert_eq!(r.totals.gate_runs, 2);
+        assert_eq!(r.totals.gate_passed, 1);
+        assert_eq!(r.totals.gate_retries, 3);
+        assert_eq!(r.totals.escalations, 1);
+        assert_eq!(r.totals.total_tokens, 2000);
+        assert_eq!(r.totals.avg_tokens_per_pass, Some(1500.0));
+        assert_eq!(r.by_engine[0].gate_runs, 2);
+        assert_eq!(r.by_engine[0].avg_tokens_per_pass, Some(1500.0));
+
+        for format in [
+            ReportFormat::Json,
+            ReportFormat::Markdown,
+            ReportFormat::Text,
+        ] {
+            let rendered = render(
+                &tmp.0,
+                &ReportArgs { format, ..args() },
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(!rendered.contains("private-repo"));
+            assert!(!rendered.contains("/Users/example"));
+            assert!(rendered.contains("2000"));
+        }
+    }
+
+    #[test]
+    fn avg_tokens_per_pass_uses_only_measured_passing_runs() {
+        let tmp = TempDir::new();
+        let mut codex_pass_unmeasured = event("worker_run", "CHANGES_DETECTED", ledger::now());
+        codex_pass_unmeasured.worker.engine = "codex".into();
+        codex_pass_unmeasured.worker.gate_passed = Some(true);
+        codex_pass_unmeasured.worker.total_tokens = None;
+        ledger::append_event(&tmp.0, &codex_pass_unmeasured).unwrap();
+
+        let mut claude_fail_measured = event("worker_run", "CHANGES_DETECTED", ledger::now());
+        claude_fail_measured.worker.engine = "claude".into();
+        claude_fail_measured.worker.gate_passed = Some(false);
+        claude_fail_measured.worker.total_tokens = Some(10_000);
+        ledger::append_event(&tmp.0, &claude_fail_measured).unwrap();
+
+        let r1 = collect(&tmp.0, &args(), &Default::default(), ledger::now()).unwrap();
+        assert_eq!(r1.totals.gate_passed, 1);
+        assert_eq!(r1.totals.total_tokens, 10_000);
+        assert_eq!(r1.totals.avg_tokens_per_pass, None);
+
+        let mut claude_pass_measured = event("worker_run", "CHANGES_DETECTED", ledger::now());
+        claude_pass_measured.worker.engine = "claude".into();
+        claude_pass_measured.worker.gate_passed = Some(true);
+        claude_pass_measured.worker.total_tokens = Some(3_000);
+        ledger::append_event(&tmp.0, &claude_pass_measured).unwrap();
+
+        let r2 = collect(&tmp.0, &args(), &Default::default(), ledger::now()).unwrap();
+        assert_eq!(r2.totals.gate_passed, 2);
+        assert_eq!(r2.totals.total_tokens, 13_000);
+        assert_eq!(r2.totals.avg_tokens_per_pass, Some(3_000.0));
     }
 }

@@ -1,4 +1,4 @@
-use super::{tree::Tree, Engines};
+use super::{preflight::EngineHealthStore, tree::Tree, Engines};
 use crate::{
     classifier::protected,
     config::{
@@ -59,7 +59,7 @@ pub(super) fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result
 }
 
 pub(super) enum AttemptOutcome {
-    Completed(i32),
+    Completed(i32, Option<Tree>),
     DeletionBlocked,
 }
 
@@ -153,6 +153,7 @@ pub(super) struct AttemptPolicy<'a> {
     pub excluded: &'a BTreeSet<String>,
     pub root: Option<&'a Path>,
     pub before: Option<&'a Tree>,
+    pub after: Option<Tree>,
 }
 
 impl AttemptPolicy<'_> {
@@ -165,7 +166,7 @@ impl AttemptPolicy<'_> {
     }
 
     pub(super) fn stall_recovery<'a>(
-        &self,
+        &mut self,
         mode: &str,
         pool: &str,
         tier_queue: &'a [TierCandidate],
@@ -192,10 +193,16 @@ impl AttemptPolicy<'_> {
                     .any(|p| p.trim().eq_ignore_ascii_case(pool.trim())))
     }
 
-    pub(super) fn safe_to_retry(&self, mode: &str) -> io::Result<bool> {
+    pub(super) fn safe_to_retry(&mut self, mode: &str) -> io::Result<bool> {
         match (mode, self.root, self.before) {
             ("readonly", _, _) => Ok(true),
-            ("write", Some(root), Some(before)) => Ok(Tree::read(root)?.hash == before.hash),
+            ("write", Some(root), Some(before)) => {
+                let after = match self.after.take() {
+                    Some(tree) => self.after.insert(tree),
+                    None => self.after.insert(Tree::read(root)?),
+                };
+                Ok(after.hash == before.hash)
+            }
             _ => Ok(false),
         }
     }
@@ -229,7 +236,11 @@ impl AttemptPolicy<'_> {
         engine: &EngineConfig,
         tier_queue: &'a [TierCandidate],
         seen: &BTreeSet<String>,
+        health: Option<(&EngineHealthStore, i64)>,
     ) -> io::Result<Option<&'a str>> {
+        let is_unhealthy = |name: &str| {
+            health.is_some_and(|(store, now_ts)| store.is_unhealthy(name, now_ts).is_some())
+        };
         let routed = !tier_queue.is_empty();
         if !engine.fallback_engine.is_empty() {
             let (target, e) = registry.resolve(&engine.fallback_engine)?;
@@ -241,6 +252,8 @@ impl AttemptPolicy<'_> {
                 eprintln!(
                     "[ORCH-FALLBACK-SKIP] {canonical} -> {target} (excluded pool: {target_pool})"
                 );
+            } else if is_unhealthy(target) {
+                eprintln!("[ORCH-FALLBACK-SKIP] {canonical} -> {target} (temporarily unhealthy)");
             } else if seen.contains(target) {
                 if !routed {
                     return Err(io::Error::other("worker fallback cycle"));
@@ -256,12 +269,12 @@ impl AttemptPolicy<'_> {
         }
         Ok(tier_queue
             .iter()
-            .find(|c| !seen.contains(&c.engine))
+            .find(|c| !seen.contains(&c.engine) && !is_unhealthy(&c.engine))
             .map(|c| c.engine.as_str()))
     }
 
     pub(super) fn inspect_deletion(
-        &self,
+        &mut self,
         mode: &str,
         pool: &str,
     ) -> io::Result<Option<DeletionGuardTrip>> {
@@ -274,8 +287,12 @@ impl AttemptPolicy<'_> {
         if !before.has_head {
             return Ok(None);
         }
-        let after = Tree::read(root)?;
+        let after = match self.after.take() {
+            Some(tree) => tree,
+            None => Tree::read(root)?,
+        };
         if after.hash == before.hash {
+            self.after = Some(after);
             return Ok(None);
         }
         let report = after.deletion_report(root, before)?;
@@ -283,6 +300,7 @@ impl AttemptPolicy<'_> {
         let lines_exceeded = report.deleted_lines > self.deletion_guard.max_deleted_lines
             && report.deleted_lines > report.added_lines.saturating_mul(3);
         if !files_exceeded && !lines_exceeded {
+            self.after = Some(after);
             return Ok(None);
         }
 
@@ -398,6 +416,7 @@ mod tests {
                 dir: &self.dir.0,
                 root: Some(&self.dir.0),
                 before: Some(before),
+                after: None,
             }
         }
 

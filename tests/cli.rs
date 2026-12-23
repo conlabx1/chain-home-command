@@ -846,3 +846,6 @@ mod ui;
 #[cfg(unix)]
 #[path = "cli/watchdog.rs"]
 mod watchdog;
+#[cfg(unix)]
+#[path = "cli/workflow.rs"]
+mod workflow;

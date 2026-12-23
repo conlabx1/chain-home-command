@@ -1,0 +1,208 @@
+use super::*;
+use crate::test_support::TempDir;
+
+#[test]
+fn detect_launch_failure_matches_stderr_only_and_respects_guards() {
+    let broken = process::Output {
+        code: 1,
+        stderr: "Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall codex.\n"
+            .into(),
+        ..Default::default()
+    };
+    let reason = detect_launch_failure(&broken, Duration::from_secs(1), true).unwrap();
+    assert!(reason.contains("Missing optional dependency"));
+    assert!(reason.chars().count() <= MAX_REASON_CHARS);
+
+    let stdout_only = process::Output {
+        code: 1,
+        stdout: "Error: Cannot find module 'test-fixture'\n".into(),
+        stderr: "test failed\n".into(),
+        ..Default::default()
+    };
+    assert!(detect_launch_failure(&stdout_only, Duration::from_secs(1), true).is_none());
+
+    let app_enoent = process::Output {
+        code: 1,
+        stderr: "Error: ENOENT: no such file or directory, open 'fixture.txt'\n".into(),
+        ..Default::default()
+    };
+    assert!(detect_launch_failure(&app_enoent, Duration::from_secs(1), true).is_none());
+
+    let spawn_enoent = process::Output {
+        code: 1,
+        stderr: "Error: spawn /Users/example/bin/codex ENOENT\n".into(),
+        ..Default::default()
+    };
+    let spawn_reason = detect_launch_failure(&spawn_enoent, Duration::from_secs(1), true).unwrap();
+    assert!(spawn_reason.contains("<path>"), "{spawn_reason}");
+    assert!(!spawn_reason.contains("/Users/example"), "{spawn_reason}");
+
+    let rate_limited = process::Output {
+        code: 1,
+        stderr: "429 Too Many Requests\nnode:internal SyntaxError: bad json\n".into(),
+        ..Default::default()
+    };
+    assert!(detect_launch_failure(&rate_limited, Duration::from_secs(1), true).is_none());
+
+    let auth_err = process::Output {
+        code: 1,
+        stderr: "Unauthorized: please login again\ncommand not found\n".into(),
+        ..Default::default()
+    };
+    assert!(detect_launch_failure(&auth_err, Duration::from_secs(1), true).is_none());
+
+    assert!(detect_launch_failure(&broken, Duration::from_secs(15), true).is_none());
+    assert!(detect_launch_failure(&broken, Duration::from_secs(1), false).is_none());
+    let ok = process::Output {
+        code: 0,
+        stderr: broken.stderr.clone(),
+        ..Default::default()
+    };
+    assert!(detect_launch_failure(&ok, Duration::from_secs(1), true).is_none());
+}
+
+#[test]
+fn sanitize_reason_strips_unix_and_windows_paths_and_secrets() {
+    let unix = sanitize_reason(concat!(
+        "dyld: Library not loaded: '/opt/homebrew/lib/foo.dylib' token sk-",
+        "ant-api03-abcdefgh123456"
+    ));
+    assert!(!unix.contains("/opt/homebrew"), "{unix}");
+    assert!(unix.contains("<path>"), "{unix}");
+    assert!(!unix.contains(concat!("sk-", "ant-")), "{unix}");
+    assert!(unix.contains("[REDACTED]"), "{unix}");
+
+    let win = sanitize_reason(r"failed launching C:\Users\example\bin\codex.exe");
+    assert!(!win.contains(r"C:\Users\example"), "{win}");
+    assert!(win.contains("<path>"), "{win}");
+
+    let pkg = sanitize_reason("Missing optional dependency @openai/codex-darwin-arm64");
+    assert!(pkg.contains("@openai/codex-darwin-arm64"), "{pkg}");
+
+    assert_eq!(
+        display_command_name("/Users/example/private/bin/codex"),
+        "codex"
+    );
+    assert_eq!(
+        display_command_name(r"C:\Users\example\bin\codex.exe"),
+        "codex.exe"
+    );
+}
+
+#[test]
+fn health_store_prunes_expired_unhealthy_and_stale_stamps() {
+    let dir = TempDir::new();
+    EngineHealthStore::record_unhealthy(&dir.0, "codex", 300, "ENOENT missing", 1000).unwrap();
+    EngineHealthStore::record_verified(
+        &dir.0,
+        "claude",
+        BinaryStamp {
+            path_hash: "abc".into(),
+            mtime_sec: 10,
+            size: 20,
+            checked_at: 1000,
+        },
+        1000,
+    )
+    .unwrap();
+    let active = EngineHealthStore::load(&dir.0, 1100).unwrap();
+    assert!(active.is_unhealthy("codex", 1100).is_some());
+    assert!(active.verified_binaries.contains_key("claude"));
+
+    let expired = EngineHealthStore::load(&dir.0, 1700).unwrap();
+    assert!(expired.unhealthy.is_empty());
+    assert!(expired.verified_binaries.is_empty());
+}
+
+#[test]
+fn turn0_snapshot_caps_lines_excludes_secrets_and_detects_hints() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    fs::write(tmp.0.join("Cargo.toml"), "[package]\n").unwrap();
+    fs::write(tmp.0.join("check"), "#!/bin/sh\n").unwrap();
+    for secret in [
+        ".env",
+        ".env.local",
+        "auth.json",
+        "private.key",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        ".npmrc",
+        ".netrc",
+        "cert.p12",
+        "vault.pfx",
+        "keys.kdbx",
+        "passwords.txt",
+    ] {
+        fs::write(tmp.0.join(secret), "secret\n").unwrap();
+    }
+    fs::create_dir_all(tmp.0.join(".aws")).unwrap();
+    fs::write(tmp.0.join(".aws/credentials"), "secret\n").unwrap();
+    fs::create_dir_all(tmp.0.join(".ssh")).unwrap();
+    fs::write(tmp.0.join(".ssh/config"), "host\n").unwrap();
+    fs::create_dir_all(tmp.0.join("secret_dir")).unwrap();
+    fs::write(tmp.0.join("secret_dir/data.txt"), "hi\n").unwrap();
+    fs::create_dir_all(tmp.0.join("src")).unwrap();
+    for i in 0..25 {
+        fs::write(tmp.0.join(format!("src/file_{i:02}.rs")), "// ok\n").unwrap();
+    }
+    let protected = [ProtectedPathConfig {
+        path: "secret_dir".into(),
+        allow_exceptions: vec![],
+    }];
+    let snap = build_turn0_snapshot(&tmp.0, Some(&tmp.0), &protected, 12);
+    assert!(snap.lines().count() <= 12, "{snap}");
+    assert!(snap.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
+    assert!(snap.contains("./check"));
+    assert!(snap.contains("cargo test"));
+    for forbidden in [
+        ".env",
+        "auth.json",
+        "private.key",
+        "id_rsa",
+        "id_ed25519",
+        "credentials.json",
+        ".npmrc",
+        ".netrc",
+        "cert.p12",
+        "vault.pfx",
+        "keys.kdbx",
+        ".aws",
+        ".ssh",
+        "passwords.txt",
+        "secret_dir",
+        "/Users/",
+    ] {
+        assert!(!snap.contains(forbidden), "leaked {forbidden} in:\n{snap}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn turn0_snapshot_sanitizes_control_chars_and_blocks_secret_symlinks() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    let external = TempDir::new();
+    let secret_target = external.0.join("passwords.txt");
+    fs::write(&secret_target, "pw\n").unwrap();
+    symlink(&secret_target, tmp.0.join("innocent_link.txt")).unwrap();
+    let prot_target = external.0.join("vault.txt");
+    fs::write(&prot_target, "vault\n").unwrap();
+    symlink(&prot_target, tmp.0.join("protected_link.txt")).unwrap();
+    fs::write(tmp.0.join("line1\nINJECTED\t\x1b[31mred\x1b[0m.txt"), "x\n").unwrap();
+
+    let protected = [ProtectedPathConfig {
+        path: prot_target.to_string_lossy().into_owned(),
+        allow_exceptions: vec![],
+    }];
+    let snap = build_turn0_snapshot(&tmp.0, Some(&tmp.0), &protected, 15);
+    assert!(snap.lines().count() <= 15, "{snap}");
+    assert!(!snap.contains("innocent_link.txt"), "{snap}");
+    assert!(!snap.contains("protected_link.txt"), "{snap}");
+    assert!(!snap.contains("\x1b["), "{snap}");
+    assert!(!snap.lines().any(|l| l.trim() == "INJECTED"), "{snap}");
+}

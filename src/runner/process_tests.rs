@@ -371,8 +371,54 @@ fn timed_shell(script: &str) -> CollectOutcome {
 fn silent_child_is_stopped() {
     let out = timed_shell("printf start; sleep 10");
     assert!(out.stalled);
+    assert!(!out.timed_out);
     assert_eq!(out.code, 124);
     assert_eq!(out.stdout, b"start");
+}
+
+#[cfg(unix)]
+#[test]
+fn wall_timeout_sets_timed_out_without_stalled() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "while true; do printf x; sleep 0.05; done"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    process_group(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let out = collect_output_with_idle(
+        &mut child,
+        None,
+        Some(Duration::from_millis(250)),
+        Some(Duration::from_secs(5)),
+        None,
+    )
+    .unwrap();
+    assert!(out.timed_out);
+    assert!(!out.stalled);
+    assert_eq!(out.code, 124);
+}
+
+#[test]
+fn claude_stream_usage_sums_cache_tokens_and_multiple_results() {
+    let frames = concat!(
+        r#"{"type":"result","result":"part1","usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":20,"cache_read_input_tokens":30}}"#,
+        "\n",
+        r#"{"type":"result","result":"part2","usage":{"input_tokens":40,"output_tokens":10,"cache_read_input_tokens":5}}"#,
+        "\n"
+    );
+    let stream = extract_claude_stream_json(frames);
+    assert_eq!(stream.response.as_deref(), Some("part2"));
+    assert_eq!(stream.total_tokens, Some(255));
+}
+
+#[test]
+fn read_pipe_capped_limits_buffer_and_marks_truncation() {
+    let payload = vec![b'a'; 128];
+    let activity = AtomicU64::new(0);
+    let out = read_pipe_capped(payload.as_slice(), 32, Instant::now(), &activity).unwrap();
+    assert!(out.starts_with(&[b'a'; 32]));
+    assert!(out.ends_with(PIPE_TRUNCATED_NOTICE));
+    assert_eq!(out.len(), 32 + PIPE_TRUNCATED_NOTICE.len());
 }
 
 #[cfg(unix)]
