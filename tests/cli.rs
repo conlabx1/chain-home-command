@@ -317,8 +317,9 @@ fn filenames_flags_json_and_exit_statuses() {
         serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 1)).unwrap();
     assert_eq!(value["findings"][0]["rule"], "new_md");
     assert!(stdout(&f.run(&["check-automerge"]), 1).contains("MANUAL_REVIEW_REQUIRED"));
-    assert!(stdout(&f.run(&["check-automerge", "--allow-new-md"]), 0)
-        .contains("ELIGIBLE (1 files, 1 lines)"));
+    assert!(stdout(&f.run(&["check-automerge", "--allow-new-md"]), 0).contains(
+        "[AUTOMERGE-CHECK] ELIGIBLE (no escalation triggers matched; not a safety proof) (1 files, 1 lines)"
+    ));
     assert!(stdout(&f.run(&["static-audit", "--cached"]), 0).contains("PASS"));
     assert!(Command::new("git")
         .current_dir(f.repo())
@@ -843,6 +844,9 @@ mod quota_sync;
 mod runner;
 #[path = "cli/ui.rs"]
 mod ui;
+#[cfg(unix)]
+#[path = "cli/v211_guards.rs"]
+mod v211_guards;
 #[cfg(unix)]
 #[path = "cli/watchdog.rs"]
 mod watchdog;

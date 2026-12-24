@@ -21,7 +21,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[cfg(test)]
@@ -53,6 +53,13 @@ pub struct AllocateArgs {
     include_emergency: bool,
     #[arg(long, help = "배정된 자리를 일시 예약")]
     reserve: bool,
+    #[arg(
+        long = "path",
+        visible_alias = "owned-path",
+        value_name = "PATH",
+        help = "예약에 바인딩할 소유 디렉터리·경로 (상하위 중복 배정 차단)"
+    )]
+    path: Vec<String>,
     #[arg(long, value_name = "RESERVATION_ID", conflicts_with_all = ["reserve", "clear_reservations"], help = "지정한 예약 해제")]
     release: Option<String>,
     #[arg(long, conflicts_with = "reserve", help = "모든 예약 해제")]
@@ -95,6 +102,8 @@ struct AllocationPlan {
     max_total_concurrent: usize,
     session_modes: AllocationSessionModes,
     reservation_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    owned_paths: Vec<String>,
     assignments: Vec<AllocationSlot>,
     pools: Vec<PoolCapacityRow>,
 }
@@ -143,6 +152,44 @@ struct Reservation {
     id: String,
     expires_at: i64,
     pools: Counts,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    repo_root_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
+}
+
+struct PathOwnership {
+    repo_root_hash: String,
+    root: PathBuf,
+    normalized: Vec<runner::scope::NormalizedRepoPath>,
+    labels: Vec<String>,
+}
+
+fn prepare_path_ownership(
+    workdir: &Path,
+    raw_paths: &[String],
+) -> io::Result<Option<PathOwnership>> {
+    if raw_paths.is_empty() {
+        return Ok(None);
+    }
+    let root =
+        find_git_root(workdir).unwrap_or_else(|| resolve_path(&workdir.to_string_lossy(), None));
+    let mut normalized = Vec::with_capacity(raw_paths.len());
+    let mut labels = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let norm = runner::scope::normalize_repo_path(&root, raw)?;
+        let label = norm.storage_label().to_owned();
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+        normalized.push(norm);
+    }
+    Ok(Some(PathOwnership {
+        repo_root_hash: runner::attestation::repo_hash(&root),
+        root,
+        normalized,
+        labels,
+    }))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -164,13 +211,43 @@ impl Reservations {
         ledger::atomic_json(&dir.join("allocations.json"), self)
     }
 
+    fn check_path_conflicts(&self, ownership: &PathOwnership) -> io::Result<()> {
+        for existing in &self.reservations {
+            if existing.repo_root_hash != ownership.repo_root_hash || existing.paths.is_empty() {
+                continue;
+            }
+            for raw_other in &existing.paths {
+                let other = runner::scope::normalize_repo_path(&ownership.root, raw_other)
+                    .map_err(|_| invalid("invalid path in active repository reservation"))?;
+                for req in &ownership.normalized {
+                    if runner::scope::paths_overlap(req, &other) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "path ownership conflict with reservation {}: '{}' overlaps '{}'",
+                                existing.id,
+                                req.storage_label(),
+                                other.storage_label()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn reserve(
         &mut self,
         dir: &Path,
         plan: &mut AllocationPlan,
         ttl: u64,
         now: i64,
+        ownership: Option<&PathOwnership>,
     ) -> io::Result<()> {
+        if let Some(own) = ownership {
+            self.check_path_conflicts(own)?;
+        }
         if plan.assignments.is_empty() {
             return Ok(());
         }
@@ -189,10 +266,16 @@ impl Reservations {
             .map(|p| (p.pool.clone(), p.assigned_here))
             .collect();
         let id = format!("{:032x}", rand::random::<u128>());
+        let (repo_root_hash, paths) = match ownership {
+            Some(own) => (own.repo_root_hash.clone(), own.labels.clone()),
+            None => (String::new(), Vec::new()),
+        };
         self.reservations.push(Reservation {
             id: id.clone(),
             expires_at,
             pools,
+            repo_root_hash,
+            paths: paths.clone(),
         });
         self.save(dir)?;
         let event = LedgerEvent {
@@ -215,6 +298,7 @@ impl Reservations {
             return Err(error);
         }
         plan.reservation_id = Some(id);
+        plan.owned_paths = paths;
         Ok(())
     }
 }
@@ -586,6 +670,10 @@ fn plan_allocations(
     if !matches!(args.mode.as_str(), "readonly" | "write") {
         return Err(invalid("invalid worker mode"));
     }
+    let ownership = prepare_path_ownership(ctx.workdir, &args.path)?;
+    let write_ownership = (args.reserve && args.mode == "write")
+        .then_some(ownership.as_ref())
+        .flatten();
     let excluded = runner::excluded_pools(ctx.cfg, ctx.workdir, &args.exclude_pool);
     let cfg = &ctx.cfg.allocation;
     let boosts = BoostStore::load(ctx.dir, ledger::now())?;
@@ -639,7 +727,13 @@ fn plan_allocations(
         };
         let mut plan = allocate_slots(args, &pools, &candidates, &slot_ctx);
         if args.reserve {
-            store.reserve(ctx.dir, &mut plan, cfg.reservation_ttl_sec, ledger::now())?;
+            store.reserve(
+                ctx.dir,
+                &mut plan,
+                cfg.reservation_ttl_sec,
+                ledger::now(),
+                write_ownership,
+            )?;
         }
         Ok(plan)
     };
@@ -700,6 +794,7 @@ fn allocate_slots(
         max_total_concurrent: effective_total_cap,
         session_modes: ctx.session_modes,
         reservation_id: None,
+        owned_paths: Vec::new(),
         assignments,
         pools: rows.into_values().collect(),
     }

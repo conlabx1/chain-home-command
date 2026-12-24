@@ -6,6 +6,7 @@ fn new_file(path: &str, lines: &[String]) -> Change {
         path: path.into(),
         old_path: None,
         new_file: true,
+        deleted_file: false,
         scan: true,
         skip_reason: None,
         content: lines.to_vec(),

@@ -22,7 +22,16 @@ fn paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn numstat(root: &Path, base: &str) -> io::Result<BTreeMap<PathBuf, (usize, usize)>> {
     let data = git(
         root,
-        &["diff", "--numstat", "-z", "--no-renames", base, "--"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            base,
+            "--",
+        ],
     )?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid git numstat record");
     let count = |bytes: &[u8]| {
@@ -302,8 +311,55 @@ impl Tree {
             .collect())
     }
 
+    pub fn renamed_pairs(&self, root: &Path, before: &Tree) -> io::Result<Vec<(String, String)>> {
+        let mut collected = BTreeSet::new();
+        for cached in [false, true] {
+            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+            if cached {
+                args.push("--cached");
+            }
+            args.extend(["--name-status", "-z", "-M", &before.base, "--"]);
+            let data = git(root, &args)?;
+            let mut tokens = paths(&data);
+            while let Some(status) = tokens.next() {
+                if status.starts_with(b"R") {
+                    let (Some(old), Some(new)) = (tokens.next(), tokens.next()) else {
+                        break;
+                    };
+                    let old_path = os_path(old)?;
+                    let new_path = os_path(new)?;
+                    if self.base != before.base
+                        || self.dirty.get(&old_path) != before.dirty.get(&old_path)
+                        || self.dirty.get(&new_path) != before.dirty.get(&new_path)
+                    {
+                        collected.insert((
+                            old_path.to_string_lossy().into_owned(),
+                            new_path.to_string_lossy().into_owned(),
+                        ));
+                    }
+                } else if status.starts_with(b"C") {
+                    let _ = tokens.next();
+                    let _ = tokens.next();
+                } else {
+                    let _ = tokens.next();
+                }
+            }
+        }
+        Ok(collected.into_iter().collect())
+    }
+
     pub fn stat(root: &Path, base: &str) -> io::Result<String> {
-        let data = git(root, &["diff", "--no-ext-diff", "--stat", base, "--"])?;
+        let data = git(
+            root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat",
+                base,
+                "--",
+            ],
+        )?;
         Ok(String::from_utf8_lossy(&data).into_owned())
     }
 }

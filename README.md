@@ -1,4 +1,4 @@
-# Chain Home Command 2.10.0
+# Chain Home Command 2.11.0
 
 한 번 설치하고 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 보호, 라우팅, 공회전 감시, 커밋 전 검사는 대부분 백그라운드에서 자동으로 돌아갑니다. 일상적으로 사용자가 직접 손대는 부분은 Web UI 버튼 몇 개뿐이며, 복잡한 CLI 옵션을 외울 필요는 없습니다.
 
@@ -15,6 +15,9 @@
 - 강등과 과도한 삭제 감지: Claude 메인 세션 `stream-json`과 Codex 로컬 rollout 기록에서 모델 강등 및 과도한 삭제를 감지하고, 변경이 없으면 안전한 대체 풀로 다시 배정합니다.
 - 공회전 감시와 실시간 워크플로 추적: 멈춘 CLI 워커와 Orca 세션을 감지해 `nudge`, `interrupt`, `escalate` 순서로 기상을 요청하고, 활성 Claude `subagents/workflows/` 진행 상태(단계, 서브에이전트, 최근 도구, 변경 파일 수)를 Web UI와 `watch --json`에 반영해 백그라운드 서브에이전트 활동 중 공회전 오탐을 막습니다.
 - 커밋 전 0토큰 정적 감사: `--pre-commit`을 연결하면 `git commit`마다 `chain-home static-audit --cached .`가 모델 호출 없이 스테이징 변경분을 검사합니다.
+- 신뢰 검증 증명(`v2.11.0`): 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate`는 참고(`ADVISORY`)로 구분합니다. 임시 인덱스 기반 Git 트리·제외 규칙 해시와 `test_files_changed`를 묶으며, `--clean-verify` 격리 체크아웃 검증을 지원합니다.
+- 경로 소유권 가드(`v2.11.0`): `allocate --reserve --path <dir>`로 상하위 중복 배정을 사전 차단하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 보존한 채 `SCOPE_VIOLATION`으로 거부합니다.
+- 보수적 승격과 비신뢰 인계 격리(`v2.11.0`): `check-automerge`가 보호 경로와 대량 삭제를 수동 검토로 단방향 승격하고(미감지는 안전 증명이 아님), `run --untrusted`는 격리 확인(`--isolated` 또는 `CHAIN_HOME_ISOLATED=1`) 없는 쓰기·게이트를 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 
 ### 사용자가 Web UI에서 직접 누르는 버튼
 
@@ -31,8 +34,8 @@ Git을 준비하고 아래 방법 중 하나로 `chain-home` 실행 파일 하�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정 예시는 `bash install.sh --version 2.10.0 --prefix "$HOME/bin"`입니다. |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정 예시는 `.\install.ps1 -Version 2.10.0`입니다. |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정 예시는 `bash install.sh --version 2.11.0 --prefix "$HOME/bin"`입니다. |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정 예시는 `.\install.ps1 -Version 2.11.0`입니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 

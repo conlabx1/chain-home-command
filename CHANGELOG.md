@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.11.0] - 2026-12-24
+
+### 변경 사항
+
+1. 신뢰 검증 증명(`src/runner/attestation.rs`): 신뢰 설정 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate` 명령은 참고 기록(`ADVISORY`)으로 구분했습니다. 임시 인덱스 기반 Git 트리 해시, 제외 규칙(`.gitignore`, `.git/info/exclude`, `-c core.excludesFile=`) 해시, `test_files_changed` 플래그(`static_audit::is_test_file` 공유)를 함께 묶으며 실행 중 변경(`dirty_during_verify`), 제외 파일 심볼릭링크·256 KiB 초과, `verify_cmd` 변경 시 증명을 무효화합니다. `--clean-verify`로 임시 격리 체크아웃 검증도 지원합니다.
+2. 디렉터리 구성요소 기반 경로 소유권 가드(`src/runner/scope.rs`, `src/runner/history.rs`): `allocate --reserve --path <dir>`에서 정규화된 경로(Unicode NFC 소문자, `..`, 단계별 심볼릭링크 확장 및 리터럴 `~` 보존)의 상하위 중복과 정규화 불가 기존 예약을 사전 거부합니다. `run --allowed-path <dir>`는 Git 저장소 외부에서 즉시 실패하며, 보호 경로와 범위 위반(신규 파일 및 이름 변경의 양쪽 경로 포함)을 게이트·증명 실행 전에 차단하고 작업트리를 유지한 채 `--no-ext-diff --no-textconv`·비밀 마스킹·4 MiB 스트림 제한 패치를 `scope-patches/`(최대 50개 보관)에 저장한 뒤 `SCOPE_VIOLATION`으로 거부합니다.
+3. 보수적 고위험 승격과 비신뢰 인계 차단(`src/automerge.rs`, `src/runner/handoff.rs`, `src/runner.rs`): `check-automerge`에 보호 경로(`&config.protected_paths` 격리 평가)와 대량 삭제 단방향 수동 검토 승격, `escalated_to_manual_review`·`deleted_files`·`deleted_lines`·`safety_note` 필드를 추가했습니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기·게이트 실행을 거부하고, Turn-0 스냅샷과 원문 출력을 억제하며, 인계 번들의 제어문자(ANSI CSI/OSC/DCS/APC/PM/SOS, bidi, 영너비, Unicode Tag)를 제거하고 파일·브랜치명을 불투명 해시 라벨(`file-<12hex>`, `untrusted`)과 검증된 64자 `sha256` 해시만 남기도록 강화했습니다.
+4. 3라운드 교차 검토를 거친 6원칙 전역 강령(`rules/orchestration.md`, 개인정보·실명 제거)과 `skills/orchestrate/SKILL.md`, 한국어·영문 문서를 `2.11.0`으로 정비했습니다.
+
+### English
+
+1. Trusted verification attestation (`src/runner/attestation.rs`): marks only trusted `verify_cmd` runs as `OFFICIAL` attestations and records ad-hoc `--gate` commands as `ADVISORY`. Binds a temporary-index Git tree hash, exclude-rules hash (`.gitignore`, `.git/info/exclude`, with `-c core.excludesFile=`), and `test_files_changed` (sharing `static_audit::is_test_file`), failing closed on mid-verify mutations, symlinked or >256 KiB exclude files, and `verify_cmd` changes. Adds `--clean-verify` for isolated temporary-checkout verification.
+2. Directory-component path ownership guard (`src/runner/scope.rs`, `src/runner/history.rs`): adds `allocate --reserve --path <dir>` rejecting overlapping reservations (with Unicode NFC lowercase folding, bounded iterative symlink walking including dangling/intermediate links, literal `~` handling, and fail-closed checks on unnormalizable active reservations). Adds `run --allowed-path <dir>` failing closed outside Git repositories, enforcing protected-path and scope checks (including new files and both sides of renames) before gates or attestation persistence, and saving redacted `--no-ext-diff --no-textconv` patches capped at 4 MiB under `scope-patches/` (retaining 50) with `SCOPE_VIOLATION` and zero auto-revert.
+3. Conservative escalation and untrusted handoff hardening (`src/automerge.rs`, `src/runner/handoff.rs`, `src/runner.rs`): extends `check-automerge` with hermetic protected-path and mass-deletion one-way escalation plus additive `escalated_to_manual_review`, `deleted_files`, `deleted_lines`, and `safety_note` fields. Adds `run --untrusted` failing closed on write/gate execution unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set, suppressing Turn-0 and raw run outputs, stripping ANSI/control/bidi/zero-width/Unicode Tag sequences, replacing untrusted paths and branches with opaque hashed labels (`file-<12hex>`, `untrusted`), strictly validating 64-hex `sha256` entries, and blocking symlink ancestors and drive/root-relative paths during file hashing.
+4. Consolidated the 6-principle global rules (`rules/orchestration.md`, PII-free) and updated `skills/orchestrate/SKILL.md` and bilingual READMEs for `2.11.0`.
+
 ## [2.10.1] - 2026-12-24
 
 ### 변경 사항

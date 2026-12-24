@@ -67,6 +67,7 @@ pub(crate) struct Change {
     pub path: String,
     pub old_path: Option<String>,
     pub new_file: bool,
+    pub deleted_file: bool,
     pub scan: bool,
     pub skip_reason: Option<SkipReason>,
     pub content: Vec<String>,
@@ -281,6 +282,7 @@ fn collect_untracked_changes(root: &Path) -> io::Result<Vec<Change>> {
                     path: path.to_string_lossy().into_owned(),
                     old_path: None,
                     new_file: true,
+                    deleted_file: false,
                     scan: true,
                     skip_reason: None,
                     added: (1..=lines.len()).collect(),
@@ -292,6 +294,7 @@ fn collect_untracked_changes(root: &Path) -> io::Result<Vec<Change>> {
                 path: path.to_string_lossy().into_owned(),
                 old_path: None,
                 new_file: true,
+                deleted_file: false,
                 scan: false,
                 skip_reason: Some(reason),
                 added: BTreeSet::new(),
@@ -402,6 +405,7 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
             path: path.to_string_lossy().into_owned(),
             old_path: old.as_ref().map(|p| p.to_string_lossy().into_owned()),
             new_file: status == "A",
+            deleted_file: status == "D",
             scan: false,
             skip_reason: None,
             content: vec![],
@@ -422,19 +426,27 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
     Ok(result)
 }
 
-fn test_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let normalized = lower.replace('\\', "/");
+pub(crate) fn is_test_file(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
     let p = Path::new(&normalized);
-    let name = p.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    let name = stem.to_ascii_lowercase();
     p.ancestors().any(|d| {
         d.file_name().is_some_and(|n| {
             ["tests", "test", "spec", "specs", "__tests__"]
                 .iter()
-                .any(|s| n == *s)
+                .any(|s| n.eq_ignore_ascii_case(OsStr::new(s)))
         })
-    }) || ["test", "tests", "spec"].iter().any(|s| name.ends_with(s))
-        || name.starts_with("test_")
+    }) || ["test", "tests", "spec"].iter().any(|suffix| {
+        name.strip_suffix(suffix).is_some_and(|prefix| {
+            prefix.is_empty()
+                || prefix.ends_with(['_', '.', '-'])
+                || stem
+                    .as_bytes()
+                    .get(prefix.len())
+                    .is_some_and(u8::is_ascii_uppercase)
+        })
+    }) || name.starts_with("test_")
         || name.starts_with("spec_")
 }
 
@@ -681,7 +693,7 @@ fn audit_one_change(
     let md = lower.ends_with(".md");
     let markdown = md || lower.ends_with(".markdown") || lower.ends_with(".mdx");
     let prose = markdown || matches!(ext, "txt" | "rst" | "adoc");
-    let test = test_file(&change.path);
+    let test = is_test_file(&change.path);
     let mut add = |rule: &str, line: Option<usize>, message: &str| {
         findings.push(Finding {
             rule: rule.into(),
@@ -808,118 +820,4 @@ pub fn evaluate_static_audit(
 mod rule_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{config::CustomAuditRule, test_support::TempDir};
-
-    #[test]
-    fn test_rules_recognize_multiple_languages_and_respect_toggles() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let weak = [
-            "XCTSkip()".to_owned(),
-            format!("#[{}]", "ignore"),
-            "suite.skip()".into(),
-            "test.skip".into(),
-            "it.skip".into(),
-            "describe.skip".into(),
-            "@Disabled".into(),
-            "pytest.mark.skip".into(),
-            "XCTAssertTrue(true)".into(),
-            "#expect(true)".into(),
-            format!("{}({})", "assert!", "true"),
-            "assert True".into(),
-            "expect(true).toBe(true)".into(),
-        ];
-        fs::write(tmp.0.join("unit.spec.txt"), weak.join("\n")).unwrap();
-        fs::write(
-            tmp.0.join("timer.js"),
-            ["setTimeout(", "  () => { work(); },", "  0", ")"].join("\n"),
-        )
-        .unwrap();
-        let mut cfg = StaticAuditConfig::default();
-        let changes = changes(&tmp.0, &DiffOptions::default()).unwrap();
-        let result = audit_changes(&changes, &cfg).unwrap();
-        assert_eq!(
-            result
-                .findings
-                .iter()
-                .filter(|f| f.rule == "test_weakening")
-                .count(),
-            weak.len()
-        );
-        assert_eq!(
-            result
-                .findings
-                .iter()
-                .filter(|f| f.rule == "workaround_comment")
-                .count(),
-            1
-        );
-        cfg.test_weakening = false;
-        cfg.workaround_comment = false;
-        assert!(audit_changes(&changes, &cfg).unwrap().passed);
-    }
-
-    #[test]
-    fn all_rules_and_binary_size_limits_on_unborn_repository() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        fs::write(
-            tmp.0.join("logic.spec.js"),
-            ["it.", "skip('case')\n// quick", " fix\n"].concat(),
-        )
-        .unwrap();
-        fs::write(
-            tmp.0.join("main.js"),
-            [
-                "setTimeout(task, ",
-                "0)\n",
-                "generated with ",
-                "claude\n",
-                "unique_marker",
-            ]
-            .concat(),
-        )
-        .unwrap();
-        fs::write(tmp.0.join("large.md"), vec![b'a'; FILE_LIMIT as usize + 1]).unwrap();
-        fs::write(tmp.0.join("binary.md"), b"a\0b").unwrap();
-        let mut cfg = StaticAuditConfig::default();
-        cfg.custom_rules.push(CustomAuditRule {
-            id: "custom".into(),
-            pattern: "unique_marker".into(),
-            message: "marker".into(),
-            path_pattern: Some(r"\.js$".into()),
-        });
-        let result = evaluate_static_audit(&tmp.0, &Default::default(), &cfg).unwrap();
-        assert_eq!(
-            result
-                .findings
-                .iter()
-                .map(|f| f.rule.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "test_weakening",
-                "workaround_comment",
-                "workaround_comment",
-                "branding_injection",
-                "custom"
-            ]
-        );
-        assert_eq!(result.scanned_files, 2);
-        assert!(!result.coverage_complete);
-        assert_eq!(
-            result.skip_reasons,
-            BTreeMap::from([(SkipReason::TooLarge, 1), (SkipReason::Binary, 1)])
-        );
-        assert!(evaluate_static_audit(
-            &tmp.0,
-            &DiffOptions {
-                base_ref: Some("missing".into()),
-                cached: false
-            },
-            &cfg
-        )
-        .is_err());
-    }
-}
+mod tests;

@@ -628,3 +628,225 @@ command = "{}"
     assert_eq!(rl_out.status.code(), Some(1));
     assert!(!f.0.join("state/engine-health.json").exists());
 }
+
+#[test]
+fn untrusted_deletion_guard_reports_counts_without_filenames() {
+    let f = Sandbox::new();
+    for i in 1..=3 {
+        fs::write(f.repo().join(format!("DELETE_CANARY_{i}.txt")), "base\n").unwrap();
+    }
+    stdout(&f.isolated("git").args(["add", "-A"]).output().unwrap(), 0);
+    stdout(
+        &f.isolated("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let worker = mock(
+        &f,
+        "deletion",
+        "cat >/dev/null\ngit rm -q DELETE_CANARY_*.txt",
+        "",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            "[engines.stub]\nkind='cli'\nprovider_pool='anthropic'\ncommand='{}'\n",
+            worker.display()
+        ),
+    )
+    .unwrap();
+    let result = f.run(&[
+        "run",
+        "--engine",
+        "stub",
+        "--mode",
+        "write",
+        "--workdir",
+        ".",
+        "--prompt",
+        "edit",
+        "--untrusted",
+        "--isolated",
+    ]);
+    let out = stdout(&result, 2);
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(out.contains("EXCESSIVE_DELETION"));
+    assert!(err.contains("[ORCH-DELETION-GUARD]") && err.contains("deleted_files=3"));
+    assert!(!out.contains("DELETE_CANARY") && !err.contains("DELETE_CANARY"));
+}
+
+#[test]
+fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output() {
+    let f = Sandbox::new();
+    let hits = f.0.join("worker.hits");
+    let captured_prompt = f.0.join("captured-prompt.txt");
+    let worker = mock(
+        &f,
+        "untrusted-cli",
+        &format!(
+            "echo hit >> '{}'\ncat > '{}'\nprintf 'draft\\n' >> work.txt\nprintf 'ok\\n'",
+            hits.display(),
+            captured_prompt.display()
+        ),
+        "",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
+            worker.display()
+        ),
+    )
+    .unwrap();
+
+    // Fail-closed: untrusted write without --isolated or CHAIN_HOME_ISOLATED=1 must not spawn worker.
+    let blocked_write = f
+        .command()
+        .env_remove("CHAIN_HOME_ISOLATED")
+        .args([
+            "run",
+            "--engine",
+            "untrusted-eng",
+            "--mode",
+            "write",
+            "--workdir",
+            ".",
+            "--prompt",
+            "edit",
+            "--untrusted",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blocked_write.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&blocked_write.stderr)
+        .contains("untrusted write or gate execution requires confirmed isolation"));
+    assert!(!hits.exists());
+
+    // Fail-closed: untrusted readonly with --gate without isolation must not spawn worker.
+    let blocked_gate = f
+        .command()
+        .env_remove("CHAIN_HOME_ISOLATED")
+        .args([
+            "run",
+            "--engine",
+            "untrusted-eng",
+            "--mode",
+            "readonly",
+            "--workdir",
+            ".",
+            "--prompt",
+            "review",
+            "--untrusted",
+            "--gate",
+            "exit 1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blocked_gate.status.code(), Some(2));
+    assert!(!hits.exists());
+
+    // Untrusted readonly without gate works without isolation and forces Turn-0 off.
+    let readonly_ok = f
+        .command()
+        .env_remove("CHAIN_HOME_ISOLATED")
+        .args([
+            "run",
+            "--engine",
+            "untrusted-eng",
+            "--mode",
+            "readonly",
+            "--workdir",
+            ".",
+            "--prompt",
+            "safe review",
+            "--untrusted",
+            "--turn0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(readonly_ok.status.code(), Some(0));
+    let prompt_ro = fs::read_to_string(&captured_prompt).unwrap();
+    assert!(!prompt_ro.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
+    assert!(prompt_ro.contains("safe review"));
+
+    // Untrusted write succeeds with --isolated flag as well.
+    let isolated_flag_ok = f
+        .command()
+        .env_remove("CHAIN_HOME_ISOLATED")
+        .args([
+            "run",
+            "--engine",
+            "untrusted-eng",
+            "--mode",
+            "write",
+            "--workdir",
+            ".",
+            "--prompt",
+            "isolated write",
+            "--untrusted",
+            "--isolated",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(isolated_flag_ok.status.code(), Some(0));
+
+    // Untrusted write+gate succeeds with CHAIN_HOME_ISOLATED=1 and suppresses raw gate canary.
+    let isolated_out = f
+        .command()
+        .env("CHAIN_HOME_ISOLATED", "1")
+        .args([
+            "run",
+            "--engine",
+            "untrusted-eng",
+            "--mode",
+            "write",
+            "--workdir",
+            ".",
+            "--prompt",
+            "fix bug",
+            "--untrusted",
+            "--turn0",
+            "--gate",
+            "printf 'GATE_CANARY_INJECTION\\n' >&2; exit 2",
+            "--gate-retries",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(isolated_out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&isolated_out.stderr);
+    assert!(err.contains("[ORCH-GATE-OUTPUT-SUPPRESSED]"), "{err}");
+    assert!(!err.contains("GATE_CANARY_INJECTION"), "{err}");
+
+    let retry_prompt = fs::read_to_string(&captured_prompt).unwrap();
+    assert!(retry_prompt.contains("untrusted_target: true"));
+    assert!(retry_prompt.contains("gate_exit_code: 2"));
+    assert!(!retry_prompt.contains("GATE_CANARY_INJECTION"));
+    assert!(!retry_prompt.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
+
+    let handoff = json_output(f.run(&["handoff", "--json"]));
+    assert_eq!(handoff["untrustedTarget"], true);
+    assert_eq!(handoff["diffStat"], "");
+    assert_eq!(handoff["gateOutput"], "");
+    assert!(handoff.get("gateCmd").is_none());
+    let label = format!(
+        "file-{}",
+        &format!("{:x}", Sha256::digest(b"work.txt"))[..12]
+    );
+    assert_eq!(handoff["branch"], "untrusted");
+    assert_eq!(handoff["changedFiles"], json!([label]));
+    assert_eq!(handoff["changedFileHashes"][0]["path"], label);
+    assert!(retry_prompt.contains(&label));
+    assert!(!retry_prompt.contains("work.txt"));
+    assert!(!handoff.to_string().contains("work.txt"));
+}

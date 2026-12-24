@@ -269,6 +269,8 @@ fn reservation_limit_does_not_evict_live_slots() -> io::Result<()> {
                 id: format!("{i:032x}"),
                 expires_at: now + 300,
                 pools: Counts::from([("elsewhere".into(), 1)]),
+                repo_root_hash: String::new(),
+                paths: Vec::new(),
             })
             .collect(),
     };
@@ -494,5 +496,66 @@ fn session_modes_mark_only_claude_write_non_haiku_slots_ultracode() -> io::Resul
         .assignments
         .iter()
         .all(|a| !a.ultracode && a.recommended_effort.is_none()));
+    Ok(())
+}
+
+#[test]
+fn invalid_active_reservation_blocks_only_the_same_repository() -> io::Result<()> {
+    let s = Scenario::new()?;
+    let dir = &s.dir.0;
+    s.plan(&["--tasks", "1", "--reserve", "--path", "src/a"])?;
+    let mut store = Reservations::load(dir, ledger::now())?;
+    store.reservations[0].paths = vec!["../escape".into()];
+    store.save(dir)?;
+    let request = ["--tasks", "1", "--reserve", "--path", "src/a/sub"];
+    let err = s
+        .plan(&request)
+        .err()
+        .expect("invalid reservation must block");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("invalid path in active"));
+    assert_eq!(
+        Reservations::load(dir, ledger::now())?.reservations.len(),
+        1
+    );
+
+    store.reservations[0].repo_root_hash = "another-repo".into();
+    store.save(dir)?;
+    assert_eq!(s.plan(&request)?.owned_paths, ["src/a/sub"]);
+    Ok(())
+}
+
+#[test]
+fn path_ownership_blocks_overlapping_reservations_and_releases_cleanly() -> io::Result<()> {
+    let s = Scenario::new()?;
+    let dir = &s.dir.0;
+    let first = s.plan(&["--tasks", "1", "--reserve", "--path", "src/a"])?;
+    let id = first.reservation_id.as_deref().unwrap();
+    assert_eq!(first.owned_paths, ["src/a"]);
+
+    for conflicting in ["src/a/sub", "src", "src/A", "src/a/../a", "."] {
+        let err = s
+            .plan(&["--tasks", "1", "--reserve", "--path", conflicting])
+            .err()
+            .expect("conflict");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("path ownership conflict"),
+            "{conflicting}: {err}"
+        );
+    }
+
+    let escape = s
+        .plan(&["--tasks", "1", "--reserve", "--path", "../escape"])
+        .err()
+        .expect("escape rejected");
+    assert_eq!(escape.kind(), io::ErrorKind::InvalidInput);
+
+    let sibling = s.plan(&["--tasks", "1", "--reserve", "--path", "src/ab"])?;
+    assert_eq!(sibling.owned_paths, ["src/ab"]);
+
+    release(dir, Some(id))?;
+    let reclaimed = s.plan(&["--tasks", "1", "--reserve", "--path", "src/a/sub"])?;
+    assert_eq!(reclaimed.owned_paths, ["src/a/sub"]);
     Ok(())
 }

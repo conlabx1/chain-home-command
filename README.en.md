@@ -1,4 +1,4 @@
-# Chain Home Command 2.10.0
+# Chain Home Command 2.11.0
 
 Once installed, connected, and started with the local Web UI (`chain-home ui --open --watch`), protection, routing, stall monitoring, and pre-commit checks run mostly in the background. Day-to-day use comes down to a few buttons in the Web UI, so you do not need to memorize CLI flags.
 
@@ -15,6 +15,9 @@ Once installed, connected, and started with the local Web UI (`chain-home ui --o
 - Downgrade and excessive-deletion detection: checks Claude main-session `stream-json` frames and Codex local rollout logs for silent downgrades and excessive deletions, rerouting safely when the working tree is unchanged.
 - Stall monitoring and live workflow tracking: detects stalled CLI workers and Orca sessions, nudges, interrupts, and escalates in order, and reads active Claude `subagents/workflows/` state (phase progress, subagent status, latest tool, changed files) in Web UI and `watch --json` to prevent false stall alerts while background subagents run.
 - Zero-token pre-commit audit: when `--pre-commit` is installed, every `git commit` runs `chain-home static-audit --cached .` without calling a model.
+- Trusted verification attestation (`v2.11.0`): only trusted `verify_cmd` runs produce `OFFICIAL` attestations, while ad-hoc `--gate` commands stay `ADVISORY`. Attestations bind a temporary-index Git tree hash, exclude-rules hash, and `test_files_changed`, with optional `--clean-verify` isolated checkout execution.
+- Path ownership guard (`v2.11.0`): `allocate --reserve --path <dir>` blocks overlapping directory reservations with Unicode/case/symlink normalization, and `run --allowed-path <dir>` blocks out-of-scope edits before running gates, preserving the patch under `scope-patches/` with `SCOPE_VIOLATION` and zero auto-revert.
+- Conservative escalation and untrusted handoff isolation (`v2.11.0`): `check-automerge` escalates protected paths and mass deletions one-way to manual review (non-escalation is explicitly not a safety proof), and `run --untrusted` fails closed on write/gate runs unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set while stripping raw text and anonymizing paths to opaque hashed labels in handoffs.
 
 ### Buttons you click in the Web UI
 
@@ -31,8 +34,8 @@ Install Git, then install the single `chain-home` executable with one of the opt
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 2.10.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 2.10.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 2.11.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 2.11.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and put the binary on `PATH`. |
 

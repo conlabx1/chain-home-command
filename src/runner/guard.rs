@@ -29,7 +29,7 @@ pub(super) fn resolve_excluded_pools(
         .collect()
 }
 
-pub(super) fn is_protected_path(
+pub(crate) fn is_protected_path(
     path: &Path,
     dir: &Path,
     root: Option<&Path>,
@@ -38,6 +38,31 @@ pub(super) fn is_protected_path(
     protected(path, None, protected_paths)
         || protected(path, Some(dir), protected_paths)
         || root.is_some_and(|root| root != dir && protected(path, Some(root), protected_paths))
+}
+
+pub(super) fn is_protected_change(
+    relative: &Path,
+    dir: &Path,
+    root: &Path,
+    protected_paths: &[ProtectedPathConfig],
+) -> bool {
+    if protected_paths.is_empty() {
+        return false;
+    }
+    let path = root.join(relative);
+    let blocked = |p: &Path| is_protected_path(p, dir, Some(root), protected_paths);
+    if blocked(&path) {
+        return true;
+    }
+    // A dangling link may still name a protected destination in this repository.
+    let target = match relative
+        .to_str()
+        .map(|raw| super::scope::normalize_repo_path(root, raw))
+    {
+        Some(Ok(normalized)) => root.join(normalized.display),
+        _ => path,
+    };
+    blocked(&resolve_path(&target.to_string_lossy(), None))
 }
 
 pub(super) fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result<fs::File> {
@@ -75,7 +100,7 @@ pub(super) struct DeletionGuardTrip {
 }
 
 impl DeletionGuardTrip {
-    pub(super) fn warn(&self, canonical: &str, pool: &str) {
+    pub(super) fn warn(&self, canonical: &str, pool: &str, untrusted: bool) {
         debug_assert!(
             !self.deleted_files.is_empty()
                 || self.deleted_lines > self.added_lines.saturating_mul(3)
@@ -85,6 +110,14 @@ impl DeletionGuardTrip {
         } else {
             format!(" unrestored={}", self.unrestored_files.len())
         };
+        let summary = format!(
+            "[ORCH-DELETION-GUARD] engine={canonical} pool={pool} deleted_files={} deleted_lines={} restored={}{unrestored}",
+            self.deleted_files.len(), self.deleted_lines, self.restored_files.len()
+        );
+        if untrusted {
+            eprintln!("{summary}");
+            return;
+        }
         let files = self
             .deleted_files
             .iter()
@@ -97,10 +130,7 @@ impl DeletionGuardTrip {
             Some(err) => format!(" restore_error={}", err.replace(['\r', '\n'], " ")),
             None => String::new(),
         };
-        eprintln!(
-            "[ORCH-DELETION-GUARD] engine={canonical} pool={pool} deleted_files={} deleted_lines={} restored={}{unrestored} files={files}{restore_error}",
-            self.deleted_files.len(), self.deleted_lines, self.restored_files.len()
-        );
+        eprintln!("{summary} files={files}{restore_error}");
     }
 }
 
@@ -147,6 +177,7 @@ pub(super) struct AttemptPolicy<'a> {
     pub default_idle_timeout: Option<Duration>,
     pub patch: bool,
     pub allow_deletions: bool,
+    pub untrusted: bool,
     pub deletion_guard: &'a DeletionGuardConfig,
     pub dir: &'a Path,
     pub protected_paths: &'a [ProtectedPathConfig],
@@ -304,12 +335,8 @@ impl AttemptPolicy<'_> {
             return Ok(None);
         }
 
-        let protected = |relative: &Path| {
-            let path = root.join(relative);
-            let blocked =
-                |p: &Path| is_protected_path(p, self.dir, Some(root), self.protected_paths);
-            blocked(&path) || blocked(&resolve_path(&path.to_string_lossy(), None))
-        };
+        let protected =
+            |relative: &Path| is_protected_change(relative, self.dir, root, self.protected_paths);
         let touched_protected = after
             .changed_files(root, before)?
             .iter()
@@ -410,6 +437,7 @@ mod tests {
                 default_idle_timeout: Some(Duration::from_secs(600)),
                 patch: false,
                 allow_deletions: false,
+                untrusted: false,
                 protected_paths: &[],
                 excluded: &self.excluded,
                 deletion_guard: &self.guard,
@@ -615,6 +643,25 @@ mod tests {
         assert!(trip.deleted_files.is_empty());
         assert!(trip.clean_rollback);
         assert_eq!(fs::read_to_string(file).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_link_to_a_protected_path_is_blocked() {
+        use std::os::unix::fs::symlink;
+        let repo = TempDir::new();
+        fs::create_dir_all(repo.0.join("src")).unwrap();
+        symlink("../vault/missing", repo.0.join("src/link")).unwrap();
+        let protected = [ProtectedPathConfig {
+            path: "vault".into(),
+            ..Default::default()
+        }];
+        assert!(is_protected_change(
+            Path::new("src/link"),
+            &repo.0,
+            &repo.0,
+            &protected
+        ));
     }
 
     #[test]

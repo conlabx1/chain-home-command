@@ -1,5 +1,6 @@
 use super::{
     active::{selected_model, Run},
+    attestation::{self, GateSource, VerificationAttestation, VerifyExecutionMode},
     gate,
     guard::{AttemptOutcome, AttemptPolicy},
     handoff::{self, HandoffBundle, HandoffReason},
@@ -27,6 +28,8 @@ pub(super) struct WorkflowLoopConfig<'a> {
     pub base_prompt: &'a str,
     pub initial_tier: Option<&'a str>,
     pub gate_cmd: Option<&'a str>,
+    pub gate_source: Option<GateSource>,
+    pub clean_verify: bool,
     pub max_gate_retries: u32,
     pub escalate_enabled: bool,
     pub preflight_enabled: bool,
@@ -147,7 +150,7 @@ fn build_handoff_bundle(
     gate_cmd: Option<&str>,
     gate_res: Option<&gate::GateResult>,
     note: &str,
-) -> HandoffBundle {
+) -> io::Result<HandoffBundle> {
     let (run_id, mode, branch) = {
         let st = run.lock();
         (
@@ -159,37 +162,33 @@ fn build_handoff_bundle(
     let (changed_files, diff_stat) = match (policy.root, policy.before) {
         (Some(root), Some(before)) => {
             let owned_after;
-            let after = match policy.after.as_ref() {
-                Some(tree) => Some(tree),
-                None => match Tree::read(root) {
-                    Ok(tree) => {
-                        owned_after = tree;
-                        Some(&owned_after)
-                    }
-                    Err(e) => {
-                        eprintln!("chain-home: could not inspect tree for handoff: {e}");
-                        None
-                    }
-                },
+            let after = match &policy.after {
+                Some(tree) => tree,
+                None => {
+                    owned_after = Tree::read(root)?;
+                    &owned_after
+                }
             };
-            match after {
-                Some(tree) => (
-                    tree.changed_files(root, before).unwrap_or_default(),
-                    Tree::stat(root, &before.base).unwrap_or_default(),
-                ),
-                None => (Vec::new(), String::new()),
-            }
+            let diff_stat = if policy.untrusted {
+                String::new()
+            } else {
+                Tree::stat(root, &before.base)?
+            };
+            (after.changed_files(root, before)?, diff_stat)
         }
         _ => (Vec::new(), String::new()),
     };
-    HandoffBundle {
+    let changed_file_hashes = handoff::compute_changed_file_hashes(policy.root, &changed_files);
+    Ok(HandoffBundle {
         run_id,
         timestamp: now(),
         reason,
         engine: engine.to_owned(),
         mode,
+        untrusted_target: policy.untrusted,
         branch,
         changed_files,
+        changed_file_hashes,
         diff_stat,
         gate_cmd: gate_cmd.map(str::to_owned),
         gate_exit_code: gate_res.map(|g| g.exit_code),
@@ -197,7 +196,7 @@ fn build_handoff_bundle(
             .map(|g| g.output_summary.clone())
             .unwrap_or_default(),
         note: note.to_owned(),
-    }
+    })
 }
 
 fn save_handoff_logged(state_dir: &Path, bundle: &HandoffBundle) {
@@ -225,6 +224,91 @@ enum GateStep {
     Exhausted,
 }
 
+fn run_gate_with_attestation(
+    cfg: &WorkflowLoopConfig<'_>,
+    state_dir: &Path,
+    run: &Run,
+    policy: &AttemptPolicy<'_>,
+    gate_cmd: &str,
+    timeout: Duration,
+    max_chars: usize,
+) -> io::Result<(gate::GateResult, bool)> {
+    let Some(root) = policy.root else {
+        return Ok((
+            gate::run_gate(&cfg.ctx.dir, gate_cmd, timeout, max_chars)?,
+            false,
+        ));
+    };
+    let source = cfg.gate_source.unwrap_or(GateSource::CliAdvisory);
+    let execution_mode = if cfg.clean_verify {
+        VerifyExecutionMode::CleanCheckout
+    } else {
+        VerifyExecutionMode::InPlace
+    };
+    let (before_fp, result) = if cfg.clean_verify {
+        let (checkout, fp) = attestation::prepare_clean_checkout(root)?;
+        let run_dir = cfg
+            .ctx
+            .dir
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| checkout.path().join(rel))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| checkout.path().to_path_buf());
+        let res = gate::run_gate(&run_dir, gate_cmd, timeout, max_chars)?;
+        (fp, res)
+    } else {
+        let fp = attestation::capture_tree_fingerprint(root)?;
+        let res = gate::run_gate(&cfg.ctx.dir, gate_cmd, timeout, max_chars)?;
+        (fp, res)
+    };
+    let after_fp = attestation::capture_tree_fingerprint(root)?;
+    let dirty_during_verify = before_fp != after_fp;
+    let valid = !dirty_during_verify && !result.timed_out && result.exit_code == 0;
+    let official = source == GateSource::TrustedVerifyCmd && valid;
+    let before = policy
+        .before
+        .ok_or_else(|| io::Error::other("missing pre-run tree"))?;
+    let changed_files = Tree::read(root)?.changed_files(root, before)?;
+    let test_files_changed = attestation::any_test_files_changed(&changed_files);
+    let att = VerificationAttestation {
+        run_id: run.id(),
+        timestamp: now(),
+        repo_hash: attestation::repo_hash(root),
+        source,
+        official,
+        valid,
+        dirty_during_verify,
+        execution_mode,
+        tree_hash: after_fp.tree_hash,
+        exclude_hash: after_fp.exclude_hash,
+        cmd_hash: attestation::compute_cmd_hash(source, gate_cmd, cfg.ctx.verify_cmd.as_deref()),
+        exit_code: result.exit_code,
+        timed_out: result.timed_out,
+        test_files_changed,
+    };
+    attestation::save_attestation(state_dir, &att)?;
+    let status = if !att.valid {
+        "INVALID"
+    } else if att.official {
+        "OFFICIAL"
+    } else {
+        "ADVISORY"
+    };
+    let tree_short: String = att.tree_hash.chars().take(12).collect();
+    eprintln!(
+        "[ORCH-ATTESTATION] status={status} tree={tree_short} test_files_changed={} mode={}",
+        att.test_files_changed,
+        att.execution_mode.as_str()
+    );
+    {
+        let mut active = run.lock();
+        active.worker.attestation_official = Some(att.official);
+        active.worker.test_files_changed = att.test_files_changed;
+    }
+    Ok((result, dirty_during_verify))
+}
+
 fn evaluate_gate(
     cfg: &WorkflowLoopConfig<'_>,
     state_dir: &Path,
@@ -236,21 +320,32 @@ fn evaluate_gate(
 ) -> io::Result<GateStep> {
     let timeout = Duration::from_secs(cfg.ctx.cfg.workflow.gate_timeout_sec);
     let max_chars = cfg.ctx.cfg.workflow.gate_log_max_chars.clamp(400, 20000);
-    let result = gate::run_gate(&cfg.ctx.dir, gate_cmd, timeout, max_chars)?;
+    let (result, dirty_during_verify) =
+        run_gate_with_attestation(cfg, state_dir, run, policy, gate_cmd, timeout, max_chars)?;
+    let gate_passed = result.passed && !dirty_during_verify;
     eprintln!(
         "[ORCH-GATE] status={} exit_code={} duration={:.2}s",
-        if result.passed { "PASS" } else { "FAIL" },
+        if gate_passed { "PASS" } else { "FAIL" },
         result.exit_code,
         result.duration_sec
     );
-    if result.passed {
+    if gate_passed {
         run.lock().worker.gate_passed = Some(true);
         return Ok(GateStep::Passed);
     }
     if !result.output_summary.is_empty() {
-        eprintln!("{}", result.output_summary);
+        if cfg.ctx.untrusted {
+            eprintln!(
+                "[ORCH-GATE-OUTPUT-SUPPRESSED] untrusted_target=true exit_code={} timed_out={}",
+                result.exit_code, result.timed_out
+            );
+        } else {
+            eprintln!("{}", result.output_summary);
+        }
     }
-    let note = if result.timed_out {
+    let note = if dirty_during_verify {
+        "working tree mutated during gate verification"
+    } else if result.timed_out {
         "deterministic gate timed out"
     } else {
         "deterministic gate failed"
@@ -263,7 +358,7 @@ fn evaluate_gate(
         Some(gate_cmd),
         Some(&result),
         note,
-    );
+    )?;
     save_handoff_logged(state_dir, &bundle);
     if retries_used < cfg.max_gate_retries {
         return Ok(GateStep::Retry(Box::new(bundle)));
@@ -361,7 +456,7 @@ fn handle_stall(
     let (idle_sec, mode) = (output.idle_sec, env.request.mode);
     eprintln!("[ORCH-WORKER-STALL] engine={canonical} idle_sec={idle_sec} mode={mode}");
     if let Some(trip) = policy.inspect_deletion(mode, pool)? {
-        trip.warn(canonical, pool);
+        trip.warn(canonical, pool, policy.untrusted);
         eprintln!("[ORCH-STALL-HALT] engine={canonical} idle_sec={idle_sec} mode={mode}");
         env.run.lock().worker.stalled = true;
         let bundle = build_handoff_bundle(
@@ -372,7 +467,7 @@ fn handle_stall(
             None,
             None,
             "stalled with excessive deletion",
-        );
+        )?;
         save_handoff_logged(&env.state_dir, &bundle);
         output.print();
         return Ok(StepAction::Done(AttemptOutcome::DeletionBlocked));
@@ -386,7 +481,7 @@ fn handle_stall(
         None,
         None,
         &note,
-    );
+    )?;
     save_handoff_logged(&env.state_dir, &bundle);
     let Some(recovery) = policy.stall_recovery(
         mode,
@@ -436,7 +531,7 @@ fn handle_launch_failure(
         None,
         None,
         reason,
-    );
+    )?;
     save_handoff_logged(&env.state_dir, &bundle);
     if !st.active_queue.is_empty() {
         if let Some(next) =
@@ -462,6 +557,16 @@ fn handle_completed_attempt(
     policy: &mut AttemptPolicy<'_>,
 ) -> io::Result<StepAction> {
     if env.request.mode == "write" && output.code == 0 {
+        if let (Some(root), Some(before)) = (policy.root, policy.before) {
+            let after_tree = Tree::read(root)?;
+            if super::review_changes(env.wf.ctx, root, &after_tree, before)?.blocked() {
+                return Ok(StepAction::Done(AttemptOutcome::Completed(
+                    2,
+                    Some(after_tree),
+                )));
+            }
+            policy.after = env.wf.gate_cmd.is_none().then_some(after_tree);
+        }
         if let Some(gate_cmd) = env.wf.gate_cmd {
             return match evaluate_gate(
                 env.wf,
@@ -513,7 +618,7 @@ fn handle_completed_attempt(
             None,
             None,
             &format!("worker exited with code {}", output.code),
-        );
+        )?;
         save_handoff_logged(&env.state_dir, &bundle);
     }
     Ok(StepAction::Done(AttemptOutcome::Completed(
@@ -533,7 +638,7 @@ fn handle_deletion_and_downgrade(
     let (canonical, model, pool) = (target.canonical, target.model, target.pool);
     let routed = !st.active_queue.is_empty();
     if let Some(trip) = policy.inspect_deletion(env.request.mode, pool)? {
-        trip.warn(canonical, pool);
+        trip.warn(canonical, pool, policy.untrusted);
         let bundle = build_handoff_bundle(
             env.run,
             policy,
@@ -542,7 +647,7 @@ fn handle_deletion_and_downgrade(
             None,
             None,
             "excessive deletion guard triggered",
-        );
+        )?;
         save_handoff_logged(&env.state_dir, &bundle);
         if routed && trip.clean_rollback {
             if let Some(next) = policy.alternate_pool_target(pool, &st.active_queue, &st.seen) {
@@ -575,7 +680,7 @@ fn handle_deletion_and_downgrade(
                     None,
                     None,
                     &format!("model downgraded from {model} to {actual}"),
-                );
+                )?;
                 save_handoff_logged(&env.state_dir, &bundle);
                 env.run.lock().record_downgrade()?;
                 eprintln!(
@@ -606,7 +711,7 @@ fn handle_guards_and_finish(
         .lock()
         .observe_models(model, &output.observed_models);
     let limited = record_limits(output, &env.state_dir, pool, engine, routed)?;
-    if !limited {
+    if !limited && output.code != 0 {
         let unchanged = tree_unchanged(policy, env.request.mode)?;
         if let Some(reason) = preflight::detect_launch_failure(output, elapsed, unchanged) {
             return handle_launch_failure(env, st, canonical, &reason, output, policy);

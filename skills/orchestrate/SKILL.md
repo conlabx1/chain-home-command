@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.10.0
+# Chain Home Command 2.11.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -90,3 +90,9 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 1. 신뢰하는 저장소에서 `chain-home verify .`로 TLA+, Kani, Lean 4 결과와 생략 건수를 확인한다. `--strict`는 도구 누락도 실패로 처리한다. 정적 감사의 `proof_weakening`은 증명 생략과 불변식 비활성화를 탐지한다.
 2. 한도 조회 시각은 `updatedAt`을 본다. `stale`인 잔여량은 라우팅 점수에서 제외하며 대기 제한은 유지한다.
 3. 외부 공유 전 사건 시각과 엔진별 건수를 검토한다. `chain-home report --coarse-time`은 사건과 초기화 시각을 UTC 날짜로 표시한다.
+
+## 신뢰 검증·경로 소유권·비신뢰 격리 (v2.11.0)
+
+1. 신뢰 검증 증명: 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고, CLI `--gate` 임의 명령은 참고 기록(`ADVISORY`)으로 구분한다. `[ORCH-ATTESTATION]`에서 트리 해시와 `test_files_changed`를 확인한다. `--clean-verify`를 붙이면 임시 격리 체크아웃에서 검증한다. 실행 중 또는 이후 추적·미추적 파일, 제외 규칙(`.gitignore`, `.git/info/exclude`), `verify_cmd`가 바뀌면 증명은 무효화된다.
+2. 디렉터리 소유권 가드: `chain-home allocate --reserve --path <dir>`로 예약별 소유 경로를 지정해 정규화된 구성요소의 상하위 중복 배정을 차단한다. `chain-home run --allowed-path <dir>`는 Git 저장소에서만 허용하며, 보호 경로·허용 경로 위반은 게이트와 증명 저장 전에 차단하고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 거부한다(작업트리 자동 복구 없음).
+3. 보수적 승격과 비신뢰 인계 차단: `chain-home check-automerge`는 보호 경로와 대량 삭제를 수동 검토로 단방향 승격하며, 미감지를 안전 증명으로 표기하지 않는다. `chain-home run --untrusted`는 쓰기·게이트 실행 시 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1`이 없으면 즉시 거부하고, Turn-0 스냅샷과 원문 출력을 억제하며 `handoff`에는 정제된 불투명 해시 라벨(`file-<12hex>`)과 검증된 메타데이터만 남긴다.

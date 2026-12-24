@@ -1,14 +1,17 @@
 mod active;
 mod attempts;
+pub mod attestation;
 mod codex;
 mod gate;
 mod guard;
 mod handoff;
+mod history;
 mod listing;
 mod preflight;
 pub(crate) mod process;
 mod redact;
 mod registry;
+pub mod scope;
 mod tree;
 
 use crate::{
@@ -28,9 +31,11 @@ use attempts::{attempts, WorkflowLoopConfig};
 use chrono::Utc;
 use clap::Args;
 pub use gate::truncate_head_tail;
-use guard::{is_protected_path, resolve_excluded_pools, AttemptOutcome, AttemptPolicy};
+pub(crate) use guard::is_protected_path;
+use guard::{resolve_excluded_pools, AttemptOutcome, AttemptPolicy};
 pub use handoff::{
-    build_retry_prompt, load_handoff, run_handoff, save_handoff, HandoffArgs, HandoffBundle,
+    build_retry_prompt, compute_changed_file_hashes, load_handoff, run_handoff,
+    sanitize_untrusted_field, save_handoff, FileHashEntry, HandoffArgs, HandoffBundle,
     HandoffReason,
 };
 pub use listing::engines;
@@ -117,6 +122,24 @@ pub struct RunArgs {
     #[arg(long, help = "설정의 Turn-0 스냅샷 주입을 이번 실행에서 비활성화")]
     no_turn0: bool,
     #[arg(
+        long,
+        help = "비신뢰 대상 저장소 모드(인계 원문 제거, 격리 미확인 시 쓰기·게이트 차단)"
+    )]
+    untrusted: bool,
+    #[arg(
+        long,
+        help = "격리된 VM·컨테이너 환경임을 명시 확인(--untrusted 쓰기·게이트 허용)"
+    )]
+    isolated: bool,
+    #[arg(long, help = "게이트 검증을 임시 격리 체크아웃에서 실행")]
+    clean_verify: bool,
+    #[arg(
+        long = "allowed-path",
+        value_name = "PATH",
+        help = "쓰기 워커가 변경할 수 있는 허용 경로 (위반 시 패치 보존 후 SCOPE_VIOLATION 거부)"
+    )]
+    allowed_path: Vec<String>,
+    #[arg(
         num_args = 4,
         value_names = ["ENGINE", "MODE", "WORKDIR", "PROMPT_FILE"],
         conflicts_with_all = ["engine", "tier", "mode", "workdir", "prompt", "prompt_file"],
@@ -135,7 +158,9 @@ pub(super) struct RunContext {
     pub(super) excluded: BTreeSet<String>,
     protected_paths: Vec<ProtectedPathConfig>,
     prompt_file: Option<PathBuf>,
-    verify_cmd: Option<String>,
+    pub(super) verify_cmd: Option<String>,
+    pub(super) untrusted: bool,
+    allowed_paths: Vec<scope::NormalizedRepoPath>,
 }
 
 fn matched_project<'a>(cfg: &'a ChainHomeConfig, dir: &Path) -> Option<&'a RegisteredProject> {
@@ -153,6 +178,25 @@ pub(crate) fn excluded_pools(
     cli: &[String],
 ) -> BTreeSet<String> {
     resolve_excluded_pools(cfg, matched_project(cfg, dir), cli)
+}
+
+fn check_untrusted_isolation(
+    args: &RunArgs,
+    mode: &str,
+    verify_cmd: Option<&str>,
+) -> io::Result<()> {
+    let requires_isolation =
+        args.untrusted && (mode == "write" || args.gate.is_some() || verify_cmd.is_some());
+    if !requires_isolation {
+        return Ok(());
+    }
+    let isolated = args.isolated || env::var("CHAIN_HOME_ISOLATED").ok().as_deref() == Some("1");
+    if !isolated {
+        return Err(io::Error::other(
+            "untrusted write or gate execution requires confirmed isolation (--isolated or CHAIN_HOME_ISOLATED=1)",
+        ));
+    }
+    Ok(())
 }
 
 fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
@@ -201,6 +245,12 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
         return Err(io::Error::other("worker directory unavailable"));
     }
     let root = find_git_root(&dir);
+    if !args.allowed_path.is_empty() && root.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--allowed-path requires a git repository",
+        ));
+    }
     let _repo_lock = root
         .as_deref()
         .map(|root| guard::lock_repo(&state_dir_path(), root, mode == "readonly"))
@@ -208,6 +258,7 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
     let cfg = load_config(root.as_deref())?;
     let project = matched_project(&cfg, &dir);
     let verify_cmd = project.and_then(|p| p.verify_cmd.clone());
+    check_untrusted_isolation(args, &mode, verify_cmd.as_deref())?;
     let excluded = resolve_excluded_pools(&cfg, project, &args.exclude_pool);
     let protected_paths = combined_protected_paths(&cfg)?;
     let blocked = |path: &Path| is_protected_path(path, &dir, root.as_deref(), &protected_paths);
@@ -222,6 +273,12 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
     if prompt_file.as_deref().is_some_and(blocked) {
         return Err(io::Error::other("prompt file is protected"));
     }
+    let scope_root = root.as_deref().unwrap_or(&dir);
+    let allowed_paths = args
+        .allowed_path
+        .iter()
+        .map(|raw| scope::normalize_repo_path(scope_root, raw))
+        .collect::<io::Result<Vec<_>>>()?;
     Ok(RunContext {
         name,
         mode,
@@ -233,6 +290,8 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
         protected_paths,
         prompt_file,
         verify_cmd,
+        untrusted: args.untrusted,
+        allowed_paths,
     })
 }
 
@@ -365,7 +424,8 @@ fn resolve_prompt<'a>(
         (None, Some(s)) => s.to_owned(),
         _ => return Err(io::Error::other("specify --prompt or --prompt-file")),
     };
-    let use_turn0 = args.turn0 || (!args.no_turn0 && ctx.cfg.workflow.turn0_snapshot);
+    let use_turn0 =
+        !ctx.untrusted && (args.turn0 || (!args.no_turn0 && ctx.cfg.workflow.turn0_snapshot));
     if use_turn0 {
         let snap = build_turn0_snapshot(
             &ctx.dir,
@@ -379,7 +439,10 @@ fn resolve_prompt<'a>(
     }
 }
 
-fn resolve_gate_cmd<'a>(ctx: &'a RunContext, cli_gate: Option<&'a str>) -> Option<&'a str> {
+fn resolve_gate_cmd<'a>(
+    ctx: &'a RunContext,
+    cli_gate: Option<&'a str>,
+) -> Option<(&'a str, attestation::GateSource)> {
     if ctx.mode == "readonly" {
         if cli_gate.is_some_and(|cmd| !cmd.trim().is_empty()) {
             eprintln!(
@@ -388,9 +451,13 @@ fn resolve_gate_cmd<'a>(ctx: &'a RunContext, cli_gate: Option<&'a str>) -> Optio
         }
         return None;
     }
-    cli_gate
-        .or(ctx.verify_cmd.as_deref())
+    if let Some(cmd) = cli_gate.filter(|cmd| !cmd.trim().is_empty()) {
+        return Some((cmd, attestation::GateSource::CliAdvisory));
+    }
+    ctx.verify_cmd
+        .as_deref()
         .filter(|cmd| !cmd.trim().is_empty())
+        .map(|cmd| (cmd, attestation::GateSource::TrustedVerifyCmd))
 }
 
 pub fn run(args: RunArgs) -> io::Result<i32> {
@@ -446,12 +513,17 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         model,
         session_modes: &session_modes,
     };
-    let gate_cmd = resolve_gate_cmd(&ctx, args.gate.as_deref());
+    let (gate_cmd, gate_source) = match resolve_gate_cmd(&ctx, args.gate.as_deref()) {
+        Some((cmd, src)) => (Some(cmd), Some(src)),
+        None => (None, None),
+    };
     let wf = WorkflowLoopConfig {
         ctx: &ctx,
         base_prompt: &prompt,
         initial_tier: args.tier.as_deref(),
         gate_cmd,
+        gate_source,
+        clean_verify: args.clean_verify,
         max_gate_retries: args
             .gate_retries
             .unwrap_or(ctx.cfg.workflow.max_gate_retries)
@@ -471,6 +543,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
                 .then(|| Duration::from_secs(ctx.cfg.watchdog.stall_timeout_sec)),
             patch: args.apply_patch,
             allow_deletions: args.allow_deletions,
+            untrusted: ctx.untrusted,
             deletion_guard: &ctx.cfg.deletion_guard,
             dir: &ctx.dir,
             protected_paths: &ctx.protected_paths,
@@ -482,6 +555,129 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         &wf,
     );
     finalize_run(&ctx, &run, before.as_ref(), outcome)
+}
+
+struct ReviewedChanges {
+    files: Vec<String>,
+    protected: Vec<String>,
+    out_of_scope: Vec<String>,
+}
+
+impl ReviewedChanges {
+    fn blocked(&self) -> bool {
+        !self.protected.is_empty() || !self.out_of_scope.is_empty()
+    }
+}
+
+fn review_changes(
+    ctx: &RunContext,
+    dir: &Path,
+    tree: &Tree,
+    prior: &Tree,
+) -> io::Result<ReviewedChanges> {
+    let files = tree.changed_files(dir, prior)?;
+    let protected = files
+        .iter()
+        .filter(|path| {
+            guard::is_protected_change(Path::new(path), &ctx.dir, dir, &ctx.protected_paths)
+        })
+        .cloned()
+        .collect();
+    let out_of_scope = if ctx.allowed_paths.is_empty() {
+        Vec::new()
+    } else {
+        let renamed = tree.renamed_pairs(dir, prior)?;
+        scope::collect_scope_violations(dir, &files, &renamed, &ctx.allowed_paths)?
+    };
+    Ok(ReviewedChanges {
+        files,
+        protected,
+        out_of_scope,
+    })
+}
+
+fn report_violations(label: &str, paths: &[String], untrusted: bool) {
+    if untrusted {
+        eprintln!("[{label}] count={}", paths.len());
+    } else {
+        for path in paths {
+            eprintln!("[{label}] {}", sanitize_untrusted_field(path, false));
+        }
+    }
+}
+
+fn check_scope_violations(
+    ctx: &RunContext,
+    dir: &Path,
+    prior: &Tree,
+    changes: &ReviewedChanges,
+    run_id: &str,
+) -> io::Result<bool> {
+    if changes.out_of_scope.is_empty() {
+        return Ok(false);
+    }
+    report_violations("SCOPE-VIOLATION", &changes.out_of_scope, ctx.untrusted);
+    scope::save_scope_patch(
+        &state_dir_path(),
+        dir,
+        &prior.base,
+        run_id,
+        &changes.out_of_scope,
+        &changes.files,
+    )?;
+    eprintln!("[SCOPE-PATCH-SAVED] {run_id}");
+    Ok(true)
+}
+
+fn report_changes(
+    ctx: &RunContext,
+    dir: &Path,
+    tree: &Tree,
+    prior: &Tree,
+    files: &[String],
+) -> io::Result<()> {
+    if ctx.untrusted {
+        println!("changed_files={}", files.len());
+    } else {
+        let stat = Tree::stat(dir, &prior.base)?;
+        if stat.is_empty() {
+            for path in files {
+                println!("{path}");
+            }
+        } else {
+            print!("{stat}");
+        }
+    }
+    if tree.hash == prior.hash {
+        return Ok(());
+    }
+    let options = DiffOptions {
+        base_ref: Some(prior.base.clone()),
+        cached: false,
+    };
+    match evaluate_static_audit(dir, &options, &ctx.cfg.static_audit) {
+        Ok(audit) => {
+            let status = if audit.passed { "PASS" } else { "FAIL" };
+            if ctx.untrusted {
+                println!(
+                    "[STATIC-DIFF-AUDIT] {status} findings={}",
+                    audit.findings.len()
+                );
+            } else {
+                println!("[STATIC-DIFF-AUDIT] {status}");
+                for finding in audit.findings {
+                    println!("{} [{}] {}", finding.path, finding.rule, finding.message);
+                }
+            }
+        }
+        Err(e) => {
+            println!("[STATIC-DIFF-AUDIT] FAIL");
+            if !ctx.untrusted {
+                eprintln!("chain-home: {e}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn finalize_run(
@@ -510,50 +706,24 @@ fn finalize_run(
         run.lock().worker.deletion_guarded = true;
     }
     if let (Some(dir), Some(tree), Some(prior)) = (ctx.root.as_ref(), after, before) {
-        let blocked =
-            |path: &Path| is_protected_path(path, &ctx.dir, Some(dir), &ctx.protected_paths);
-        let files = tree.changed_files(dir, prior)?;
-        for rel in &files {
-            let path = dir.join(rel);
-            if blocked(&path) || blocked(&resolve_path(&path.to_string_lossy(), None)) {
-                eprintln!("[PROTECTED-PATH-VIOLATION] {rel}");
-                verdict = "PROTECTED_PATH_VIOLATION";
-                result = Ok(2);
-            }
+        let changes = review_changes(ctx, dir, &tree, prior)?;
+        if !changes.protected.is_empty() {
+            report_violations(
+                "PROTECTED-PATH-VIOLATION",
+                &changes.protected,
+                ctx.untrusted,
+            );
+            verdict = "PROTECTED_PATH_VIOLATION";
+            result = Ok(2);
+        } else if !deletion_blocked && check_scope_violations(ctx, dir, prior, &changes, &run.id())?
+        {
+            verdict = "SCOPE_VIOLATION";
+            result = Ok(2);
         }
         println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
-        let stat = Tree::stat(dir, &prior.base)?;
-        if stat.is_empty() {
-            for path in &files {
-                println!("{path}");
-            }
-        } else {
-            print!("{stat}");
-        }
-        if tree.hash != prior.hash {
-            let options = DiffOptions {
-                base_ref: Some(prior.base.clone()),
-                cached: false,
-            };
-            let audit = evaluate_static_audit(dir, &options, &ctx.cfg.static_audit);
-            match audit {
-                Ok(audit) => {
-                    println!(
-                        "[STATIC-DIFF-AUDIT] {}",
-                        if audit.passed { "PASS" } else { "FAIL" }
-                    );
-                    for finding in audit.findings {
-                        println!("{} [{}] {}", finding.path, finding.rule, finding.message);
-                    }
-                }
-                Err(e) => {
-                    println!("[STATIC-DIFF-AUDIT] FAIL");
-                    eprintln!("chain-home: {e}");
-                }
-            }
-        }
+        report_changes(ctx, dir, &tree, prior, &changes.files)?;
         let mut state = run.lock();
-        state.worker.changed_files = files;
+        state.worker.changed_files = changes.files;
         state.worker.branch = tree.branch;
     } else {
         println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");

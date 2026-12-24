@@ -1,16 +1,25 @@
 use crate::{
-    config::ChainHomeConfig,
-    static_audit::{audit_changes, changes, AuditResult, DiffOptions},
+    config::{AutoMergeConfig, ChainHomeConfig, ProtectedPathConfig},
+    paths::{find_git_root, resolve_path},
+    runner::is_protected_path,
+    static_audit::{audit_changes, changes, AuditResult, Change, DiffOptions},
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::Serialize;
-use std::{io, path::Path};
+use std::{collections::BTreeSet, io, path::Path};
+
+const SAFETY_NOTE_MANUAL_REVIEW: &str = "manual review required";
+const SAFETY_NOTE_NO_TRIGGERS: &str = "no escalation triggers matched; not a safety proof";
 
 #[derive(Debug, Serialize)]
 pub struct AutoMergeResult {
     pub eligible: bool,
+    pub escalated_to_manual_review: bool,
     pub files: usize,
     pub lines: usize,
+    pub deleted_files: usize,
+    pub deleted_lines: usize,
+    pub safety_note: &'static str,
     pub reasons: Vec<String>,
     pub audit: AuditResult,
 }
@@ -39,46 +48,8 @@ fn verification_template(path: &str) -> bool {
     }
 }
 
-pub fn evaluate_automerge(
-    dir: &Path,
-    options: &DiffOptions,
-    config: &ChainHomeConfig,
-) -> io::Result<AutoMergeResult> {
-    let changes = changes(dir, options)?;
-    let audit = audit_changes(&changes, &config.static_audit)?;
-    let rules = &config.automerge;
-    let files = changes
-        .iter()
-        .map(|c| &c.path)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    let lines: usize = changes.iter().map(|c| c.added.len() + c.removed).sum();
-    let mut reasons = vec![];
-    if !audit.passed {
-        reasons.push("static audit failed".into());
-    }
-    if files > rules.max_files {
-        reasons.push(format!("{files} files exceed limit {}", rules.max_files));
-    }
-    if lines > rules.max_lines {
-        reasons.push(format!("{lines} lines exceed limit {}", rules.max_lines));
-    }
-    if changes
-        .iter()
-        .filter(|c| c.new_file && verification_template(&c.path))
-        .count()
-        >= 4
-    {
-        reasons.push("verification bootstrap requires manual review".into());
-    }
-    let paths: Vec<_> = rules
-        .high_risk_paths
-        .iter()
-        .chain(&rules.extra_high_risk_paths)
-        .filter(|p| !p.is_empty())
-        .map(|p| p.to_lowercase())
-        .collect();
-    let symbols = rules
+fn compile_high_risk_symbols(rules: &AutoMergeConfig) -> io::Result<Vec<Regex>> {
+    rules
         .high_risk_symbols
         .iter()
         .chain(&rules.extra_high_risk_symbols)
@@ -88,8 +59,20 @@ pub fn evaluate_automerge(
                 .build()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         })
-        .collect::<io::Result<Vec<_>>>()?;
-    for change in &changes {
+        .collect()
+}
+
+fn check_change_risks(
+    changes: &[Change],
+    resolved_dir: &Path,
+    root: Option<&Path>,
+    protected_paths: &[ProtectedPathConfig],
+    risk_paths: &[String],
+    symbols: &[Regex],
+    reasons: &mut Vec<String>,
+) {
+    let base = root.unwrap_or(resolved_dir);
+    for change in changes {
         if !change.scan {
             reasons.push(format!(
                 "unscanned file (binary or exceeds size limit): {}",
@@ -100,8 +83,15 @@ pub fn evaluate_automerge(
             .into_iter()
             .flatten()
         {
+            let joined = base.join(path);
+            let resolved = resolve_path(&joined.to_string_lossy(), None);
+            if is_protected_path(&joined, resolved_dir, root, protected_paths)
+                || is_protected_path(&resolved, resolved_dir, root, protected_paths)
+            {
+                reasons.push(format!("protected path: {path}"));
+            }
             let lower = path.replace('\\', "/").to_lowercase();
-            if paths.iter().any(|p| lower.contains(p)) {
+            if risk_paths.iter().any(|p| lower.contains(p)) {
                 reasons.push(format!("high-risk path: {path}"));
             }
         }
@@ -115,17 +105,89 @@ pub fn evaluate_automerge(
             }
         }
     }
-    Ok(AutoMergeResult {
-        eligible: crate::contracts::automerge_eligible(
-            files,
-            lines,
-            rules.max_files,
-            rules.max_lines,
-            audit.passed,
-            !reasons.is_empty(),
-        ),
+}
+
+pub fn evaluate_automerge(
+    dir: &Path,
+    options: &DiffOptions,
+    config: &ChainHomeConfig,
+) -> io::Result<AutoMergeResult> {
+    let changes = changes(dir, options)?;
+    let audit = audit_changes(&changes, &config.static_audit)?;
+    let rules = &config.automerge;
+    let files = changes
+        .iter()
+        .map(|c| &c.path)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let lines: usize = changes.iter().map(|c| c.added.len() + c.removed).sum();
+    let deleted_files = changes.iter().filter(|c| c.deleted_file).count();
+    let deleted_lines: usize = changes.iter().map(|c| c.removed).sum();
+    let mut reasons = vec![];
+    if !audit.passed {
+        reasons.push("static audit failed".into());
+    }
+    if files > rules.max_files {
+        reasons.push(format!("{files} files exceed limit {}", rules.max_files));
+    }
+    if lines > rules.max_lines {
+        reasons.push(format!("{lines} lines exceed limit {}", rules.max_lines));
+    }
+    if config.deletion_guard.enabled
+        && (deleted_files > config.deletion_guard.max_deleted_files
+            || deleted_lines > config.deletion_guard.max_deleted_lines)
+    {
+        reasons.push(format!(
+            "mass deletion requires manual review ({deleted_files} deleted files, {deleted_lines} deleted lines)"
+        ));
+    }
+    if changes
+        .iter()
+        .filter(|c| c.new_file && verification_template(&c.path))
+        .count()
+        >= 4
+    {
+        reasons.push("verification bootstrap requires manual review".into());
+    }
+    let risk_paths: Vec<_> = rules
+        .high_risk_paths
+        .iter()
+        .chain(&rules.extra_high_risk_paths)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_lowercase())
+        .collect();
+    let symbols = compile_high_risk_symbols(rules)?;
+    let resolved_dir = resolve_path(&dir.to_string_lossy(), None);
+    let root = find_git_root(&resolved_dir);
+    check_change_risks(
+        &changes,
+        &resolved_dir,
+        root.as_deref(),
+        &config.protected_paths,
+        &risk_paths,
+        &symbols,
+        &mut reasons,
+    );
+    let eligible = crate::contracts::automerge_eligible(
         files,
         lines,
+        rules.max_files,
+        rules.max_lines,
+        audit.passed,
+        !reasons.is_empty(),
+    );
+    Ok(AutoMergeResult {
+        eligible,
+        escalated_to_manual_review: !eligible,
+        files,
+        lines,
+        deleted_files,
+        deleted_lines,
+        safety_note: if eligible {
+            SAFETY_NOTE_NO_TRIGGERS
+        } else {
+            SAFETY_NOTE_MANUAL_REVIEW
+        },
         reasons,
         audit,
     })
@@ -271,6 +333,103 @@ mod tests {
         fs::write(tmp.0.join("notes.md"), "note").unwrap();
         let report = evaluate_automerge(&tmp.0, &Default::default(), &Default::default()).unwrap();
         assert!(!report.eligible && !report.audit.passed);
+        assert!(report.escalated_to_manual_review);
+        assert_eq!(report.safety_note, "manual review required");
         assert_eq!(report.reasons.len(), 3);
+    }
+
+    #[test]
+    fn protected_paths_and_allow_exceptions_control_escalation() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::create_dir_all(tmp.0.join("vault/public")).unwrap();
+        fs::write(tmp.0.join("vault/public/info.txt"), "allowed\n").unwrap();
+        let mut cfg = ChainHomeConfig::default();
+        cfg.protected_paths.push(ProtectedPathConfig {
+            path: "vault".into(),
+            allow_exceptions: vec!["public".into()],
+        });
+        let allowed = evaluate_automerge(&tmp.0, &Default::default(), &cfg).unwrap();
+        assert!(allowed.eligible);
+        assert!(!allowed.escalated_to_manual_review);
+        assert_eq!(
+            allowed.safety_note,
+            "no escalation triggers matched; not a safety proof"
+        );
+
+        fs::write(tmp.0.join("vault/private.txt"), "restricted\n").unwrap();
+        let blocked = evaluate_automerge(&tmp.0, &Default::default(), &cfg).unwrap();
+        assert!(!blocked.eligible);
+        assert!(blocked.escalated_to_manual_review);
+        assert_eq!(blocked.safety_note, "manual review required");
+        assert!(blocked
+            .reasons
+            .iter()
+            .any(|r| r == "protected path: vault/private.txt"));
+    }
+
+    #[test]
+    fn mass_deletion_escalates_on_file_and_line_thresholds_unless_disabled() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(tmp.0.join(name), "line\n").unwrap();
+        }
+        fs::write(tmp.0.join("big.txt"), "row\n".repeat(12)).unwrap();
+        tmp.git(&["add", "."]);
+        tmp.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+
+        // File-count threshold breach (3 deleted files > max_deleted_files=2).
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::remove_file(tmp.0.join(name)).unwrap();
+        }
+        let mut cfg = ChainHomeConfig::default();
+        cfg.automerge.max_files = 10;
+        cfg.automerge.max_lines = 500;
+        let by_files = evaluate_automerge(&tmp.0, &Default::default(), &cfg).unwrap();
+        assert!(!by_files.eligible);
+        assert!(by_files.escalated_to_manual_review);
+        assert_eq!(by_files.deleted_files, 3);
+        assert_eq!(by_files.deleted_lines, 3);
+        assert_eq!(by_files.safety_note, "manual review required");
+        assert_eq!(
+            by_files.reasons,
+            ["mass deletion requires manual review (3 deleted files, 3 deleted lines)"]
+        );
+
+        // Disabled deletion guard allows the same deletion within automerge limits.
+        let mut disabled = cfg.clone();
+        disabled.deletion_guard.enabled = false;
+        let ok = evaluate_automerge(&tmp.0, &Default::default(), &disabled).unwrap();
+        assert!(ok.eligible);
+        assert!(!ok.escalated_to_manual_review);
+        assert_eq!(ok.deleted_files, 3);
+        assert_eq!(ok.deleted_lines, 3);
+        assert_eq!(
+            ok.safety_note,
+            "no escalation triggers matched; not a safety proof"
+        );
+
+        // Line-count threshold breach without exceeding deleted-file limit.
+        tmp.git(&["checkout", "--", "a.txt", "b.txt", "c.txt"]);
+        fs::write(tmp.0.join("big.txt"), "row\n").unwrap();
+        cfg.deletion_guard.max_deleted_lines = 10;
+        let by_lines = evaluate_automerge(&tmp.0, &Default::default(), &cfg).unwrap();
+        assert!(!by_lines.eligible);
+        assert!(by_lines.escalated_to_manual_review);
+        assert_eq!(by_lines.deleted_files, 0);
+        assert_eq!(by_lines.deleted_lines, 11);
+        assert_eq!(
+            by_lines.reasons,
+            ["mass deletion requires manual review (0 deleted files, 11 deleted lines)"]
+        );
     }
 }

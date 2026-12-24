@@ -1,4 +1,4 @@
-use super::process;
+use super::{history, process};
 use crate::{
     config::state_dir_path,
     ledger::{atomic_json, with_lock},
@@ -6,16 +6,25 @@ use crate::{
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
-    path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    collections::BTreeSet,
+    fs,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
 };
 
-const MAX_HANDOFF_FILES: usize = 50;
 const MAX_CHANGED_FILES: usize = 20;
 const MAX_DIFF_STAT_CHARS: usize = 2000;
 const MAX_NOTE_CHARS: usize = 300;
+const MAX_HASH_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHashEntry {
+    pub path: String,
+    pub sha256: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,9 +59,13 @@ pub struct HandoffBundle {
     pub engine: String,
     pub mode: String,
     #[serde(default)]
+    pub untrusted_target: bool,
+    #[serde(default)]
     pub branch: String,
     #[serde(default)]
     pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_file_hashes: Vec<FileHashEntry>,
     #[serde(default)]
     pub diff_stat: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,70 +78,231 @@ pub struct HandoffBundle {
     pub note: String,
 }
 
-fn validate_run_id(id: &str) -> io::Result<()> {
-    if id.is_empty()
-        || id.len() > 200
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        || id == "."
-        || id == ".."
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid handoff run identifier",
-        ));
+fn csi_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+        i += 1;
     }
-    Ok(())
+    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn control_string_end(bytes: &[u8], start: usize, osc: bool) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if osc && bytes[i] == 0x07 {
+            return i + 1;
+        }
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn strip_ansi_sequences(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0;
+    let mut last = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == 0x1b {
+            out.push_str(&raw[last..pos]);
+            pos = match bytes.get(pos + 1) {
+                Some(b'[') => csi_end(bytes, pos + 2),
+                Some(b']') => control_string_end(bytes, pos + 2, true),
+                Some(b'P' | b'_' | b'^' | b'X') => control_string_end(bytes, pos + 2, false),
+                Some(0x20..=0x7e) => pos + 2,
+                _ => pos + 1,
+            };
+            last = pos;
+            continue;
+        }
+        pos += 1;
+    }
+    out.push_str(&raw[last..]);
+    out
+}
+
+fn is_hidden_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}'
+        | '\u{061C}' | '\u{2060}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+pub fn sanitize_untrusted_field(raw: &str, allow_newlines: bool) -> String {
+    let stripped = strip_ansi_sequences(raw);
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if is_hidden_format(ch) {
+            continue;
+        }
+        match ch {
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                if allow_newlines {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\r' => {
+                if !allow_newlines {
+                    out.push(' ');
+                }
+            }
+            '\t' => {
+                if allow_newlines {
+                    out.push('\t');
+                }
+            }
+            c if c.is_control() => (),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn hash_regular_file(root: &Path, raw: &str) -> Option<String> {
+    if raw.starts_with(['/', '\\'])
+        || matches!(raw.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+    {
+        return None;
+    }
+    let mut path = root.to_owned();
+    for part in Path::new(raw).components() {
+        match part {
+            Component::CurDir => continue,
+            Component::Normal(name) if Path::new(name).file_name() == Some(name) => path.push(name),
+            _ => return None,
+        }
+        if fs::symlink_metadata(&path).ok()?.is_symlink() {
+            return None;
+        }
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    if !canonical.starts_with(root) || !fs::symlink_metadata(&canonical).ok()?.is_file() {
+        return None;
+    }
+    let mut reader = fs::File::open(canonical).ok()?.take(MAX_HASH_BYTES);
+    let mut hasher = Sha256::new();
+    io::copy(&mut reader, &mut hasher).ok()?;
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+pub fn compute_changed_file_hashes(
+    root: Option<&Path>,
+    changed_files: &[String],
+) -> Vec<FileHashEntry> {
+    let Some(root) = root.and_then(|root| fs::canonicalize(root).ok()) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for raw in changed_files.iter().take(MAX_CHANGED_FILES) {
+        if let Some(sha256) = hash_regular_file(&root, raw) {
+            entries.push(FileHashEntry {
+                // Match the raw changed_files key until both are sanitized together.
+                path: raw.clone(),
+                sha256,
+            });
+        }
+    }
+    entries
+}
+
+fn is_safe_untrusted_path(path: &str) -> bool {
+    !path.starts_with('/')
+        && path.strip_prefix("file-").is_some_and(|hex| {
+            hex.len() == 12
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+fn is_valid_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn file_label(path: &str) -> String {
+    let hex = format!("{:x}", Sha256::digest(path.as_bytes()));
+    format!("file-{}", &hex[..12])
+}
+
+fn anonymize_paths(bundle: &mut HandoffBundle, metadata_note: &str) {
+    // Reopening an already sanitized bundle must keep its identifiers stable.
+    let labeled = bundle.branch == "untrusted" && bundle.note == metadata_note;
+    let mut seen = BTreeSet::new();
+    let label_once = |path: &mut String, seen: &mut BTreeSet<String>| {
+        if !labeled || !is_safe_untrusted_path(path) {
+            *path = file_label(path);
+        }
+        seen.insert(path.clone())
+    };
+    bundle
+        .changed_files
+        .retain_mut(|path| label_once(path, &mut seen));
+    seen.clear();
+    bundle
+        .changed_file_hashes
+        .retain_mut(|entry| label_once(&mut entry.path, &mut seen));
 }
 
 fn handoff_path(state_dir: &Path, run_id: &str) -> io::Result<PathBuf> {
-    validate_run_id(run_id)?;
+    history::validate_run_id(run_id, "invalid handoff run identifier")?;
     Ok(state_dir.join("handoffs").join(format!("{run_id}.json")))
 }
 
 fn sanitize_bundle(bundle: &HandoffBundle) -> HandoffBundle {
     let redact = process::redactor(process::env_secrets());
+    let clean_inline = |value: String| sanitize_untrusted_field(&redact(value), false);
+    let clean_multiline = |value: String| sanitize_untrusted_field(&redact(value), true);
     let mut clean = bundle.clone();
+    clean.run_id = clean_inline(clean.run_id);
+    clean.engine = clean_inline(clean.engine);
+    clean.mode = clean_inline(clean.mode);
     clean.changed_files.truncate(MAX_CHANGED_FILES);
-    clean.changed_files = clean.changed_files.into_iter().map(&redact).collect();
-    clean.diff_stat = redact(clean.diff_stat)
+    clean.changed_file_hashes.truncate(MAX_CHANGED_FILES);
+    clean
+        .changed_file_hashes
+        .retain(|e| is_valid_sha256(&e.sha256));
+    if clean.untrusted_target {
+        let note = format!(
+            "untrusted handoff metadata only (reason={})",
+            clean.reason.as_str()
+        );
+        anonymize_paths(&mut clean, &note);
+        clean.branch = "untrusted".into();
+        clean.diff_stat.clear();
+        clean.gate_output.clear();
+        clean.gate_cmd = None;
+        clean.note = note;
+        return clean;
+    }
+    clean.branch = clean_inline(clean.branch);
+    clean.changed_files = clean.changed_files.into_iter().map(&clean_inline).collect();
+    for entry in &mut clean.changed_file_hashes {
+        entry.path = clean_inline(std::mem::take(&mut entry.path));
+    }
+    clean.diff_stat = clean_multiline(clean.diff_stat)
         .chars()
         .take(MAX_DIFF_STAT_CHARS)
         .collect();
-    clean.gate_cmd = clean.gate_cmd.map(&redact);
-    clean.note = redact(clean.note).chars().take(MAX_NOTE_CHARS).collect();
-    clean.gate_output = redact(clean.gate_output);
+    clean.gate_cmd = clean.gate_cmd.map(&clean_inline);
+    clean.note = clean_inline(clean.note)
+        .chars()
+        .take(MAX_NOTE_CHARS)
+        .collect();
+    clean.gate_output = clean_multiline(clean.gate_output);
     clean
-}
-
-fn mtime_nanos(path: &Path) -> u128 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
-fn collect_handoff_entries(dir: &Path) -> io::Result<Vec<(u128, String, PathBuf)>> {
-    let read = match fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut items = Vec::new();
-    for entry in read {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") || !entry.file_type()?.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        items.push((mtime_nanos(&path), name, path));
-    }
-    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    Ok(items)
 }
 
 pub fn save_handoff(state_dir: &Path, bundle: &HandoffBundle) -> io::Result<()> {
@@ -137,19 +311,7 @@ pub fn save_handoff(state_dir: &Path, bundle: &HandoffBundle) -> io::Result<()> 
     fs::create_dir_all(state_dir)?;
     with_lock(&state_dir.join("handoffs.lock"), || {
         atomic_json(&path, &clean)?;
-        let handoffs_dir = state_dir.join("handoffs");
-        let entries = collect_handoff_entries(&handoffs_dir)?;
-        if entries.len() > MAX_HANDOFF_FILES {
-            let excess = entries.len() - MAX_HANDOFF_FILES;
-            for (_, _, old_path) in entries.into_iter().take(excess) {
-                if let Err(e) = fs::remove_file(&old_path) {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        eprintln!("chain-home: could not prune old handoff: {e}");
-                    }
-                }
-            }
-        }
-        Ok(())
+        history::prune(&state_dir.join("handoffs"), "json")
     })
 }
 
@@ -157,14 +319,15 @@ pub fn load_handoff(state_dir: &Path, run_id: Option<&str>) -> io::Result<Handof
     if let Some(id) = run_id {
         let path = handoff_path(state_dir, id)?;
         let data = fs::read(path)?;
-        return serde_json::from_slice(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        let bundle = serde_json::from_slice(&data)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        return Ok(sanitize_bundle(&bundle));
     }
-    let entries = collect_handoff_entries(&state_dir.join("handoffs"))?;
-    for (_, _, path) in entries.into_iter().rev() {
+    let entries = history::oldest_first(&state_dir.join("handoffs"), "json")?;
+    for path in entries.into_iter().rev() {
         if let Ok(data) = fs::read(&path) {
             if let Ok(bundle) = serde_json::from_slice::<HandoffBundle>(&data) {
-                return Ok(bundle);
+                return Ok(sanitize_bundle(&bundle));
             }
         }
     }
@@ -175,29 +338,47 @@ pub fn load_handoff(state_dir: &Path, run_id: Option<&str>) -> io::Result<Handof
 }
 
 pub fn build_retry_prompt(original_prompt: &str, bundle: &HandoffBundle) -> String {
+    let clean = sanitize_bundle(bundle);
     let mut block = Vec::new();
     block.push("[CHAIN-HOME EVIDENCE HANDOFF]".to_owned());
-    block.push(format!("reason: {}", bundle.reason.as_str()));
-    if !bundle.changed_files.is_empty() {
-        block.push(format!(
-            "changed_files: {}",
-            bundle.changed_files.join(", ")
-        ));
+    block.push(format!("reason: {}", clean.reason.as_str()));
+    if clean.untrusted_target {
+        block.push("untrusted_target: true".to_owned());
+        if !clean.changed_files.is_empty() {
+            block.push(format!("changed_files: {}", clean.changed_files.join(", ")));
+        }
+        if !clean.changed_file_hashes.is_empty() {
+            let hashes = clean
+                .changed_file_hashes
+                .iter()
+                .map(|entry| format!("{}: {}", entry.path, entry.sha256))
+                .collect::<Vec<_>>()
+                .join("\n");
+            block.push(format!("changed_file_hashes:\n{hashes}"));
+        }
+        if let Some(code) = clean.gate_exit_code {
+            block.push(format!("gate_exit_code: {code}"));
+        }
+        block.push(format!("note: {}", clean.note));
+        return format!("{original_prompt}\n\n{}", block.join("\n"));
     }
-    if !bundle.diff_stat.trim().is_empty() {
-        block.push(format!("diff_stat:\n{}", bundle.diff_stat.trim_end()));
+    if !clean.changed_files.is_empty() {
+        block.push(format!("changed_files: {}", clean.changed_files.join(", ")));
     }
-    if let Some(cmd) = bundle.gate_cmd.as_deref() {
+    if !clean.diff_stat.trim().is_empty() {
+        block.push(format!("diff_stat:\n{}", clean.diff_stat.trim_end()));
+    }
+    if let Some(cmd) = clean.gate_cmd.as_deref() {
         block.push(format!("gate_cmd: {cmd}"));
     }
-    if let Some(code) = bundle.gate_exit_code {
+    if let Some(code) = clean.gate_exit_code {
         block.push(format!("gate_exit_code: {code}"));
     }
-    if !bundle.gate_output.trim().is_empty() {
-        block.push(format!("gate_output:\n{}", bundle.gate_output.trim_end()));
+    if !clean.gate_output.trim().is_empty() {
+        block.push(format!("gate_output:\n{}", clean.gate_output.trim_end()));
     }
-    if !bundle.note.trim().is_empty() {
-        block.push(format!("note: {}", bundle.note.trim()));
+    if !clean.note.trim().is_empty() {
+        block.push(format!("note: {}", clean.note.trim()));
     }
     format!("{original_prompt}\n\n{}", block.join("\n"))
 }
@@ -227,12 +408,22 @@ pub fn run_handoff(args: HandoffArgs) -> io::Result<()> {
             &bundle.branch
         }
     );
+    if bundle.untrusted_target {
+        println!("비신뢰 대상 모드: true");
+    }
     if !bundle.changed_files.is_empty() {
         println!("변경 파일: {}", bundle.changed_files.join(", "));
+    }
+    if !bundle.changed_file_hashes.is_empty() {
+        for entry in &bundle.changed_file_hashes {
+            println!("파일 해시: {} {}", entry.path, entry.sha256);
+        }
     }
     if let Some(cmd) = &bundle.gate_cmd {
         let code = bundle.gate_exit_code.map_or("-".into(), |c| c.to_string());
         println!("게이트: {cmd} (exit={code})");
+    } else if let Some(code) = bundle.gate_exit_code {
+        println!("게이트 종료 코드: {code}");
     }
     if !bundle.note.is_empty() {
         println!("메모: {}", bundle.note);
@@ -244,127 +435,4 @@ pub fn run_handoff(args: HandoffArgs) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::TempDir;
-
-    fn sample(id: &str, ts: i64) -> HandoffBundle {
-        HandoffBundle {
-            run_id: id.into(),
-            timestamp: ts,
-            reason: HandoffReason::GateFailed,
-            engine: "codex".into(),
-            mode: "write".into(),
-            branch: "main".into(),
-            changed_files: vec!["src/lib.rs".into()],
-            diff_stat: " src/lib.rs | 2 +-\n".into(),
-            gate_cmd: Some("cargo test".into()),
-            gate_exit_code: Some(101),
-            gate_output: "assertion failed".into(),
-            note: "gate failed on attempt 1".into(),
-        }
-    }
-
-    #[test]
-    fn save_load_roundtrip_and_path_traversal_rejection() {
-        let tmp = TempDir::new();
-        let b1 = sample("ORCH-20261223-0001", 100);
-        let b2 = sample("ORCH-20261223-0002", 200);
-        save_handoff(&tmp.0, &b1).unwrap();
-        save_handoff(&tmp.0, &b2).unwrap();
-        assert_eq!(
-            load_handoff(&tmp.0, Some("ORCH-20261223-0001")).unwrap(),
-            b1
-        );
-        assert_eq!(load_handoff(&tmp.0, None).unwrap(), b2);
-
-        let too_long = "x".repeat(201);
-        for bad in [
-            "../escape",
-            "a/b",
-            r"a\b",
-            "id\0null",
-            "",
-            "..",
-            ".",
-            too_long.as_str(),
-        ] {
-            let mut b = sample("ok", 1);
-            b.run_id = bad.into();
-            assert_eq!(
-                save_handoff(&tmp.0, &b).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
-            assert_eq!(
-                load_handoff(&tmp.0, Some(bad)).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-    }
-
-    #[test]
-    fn sanitize_bundle_redacts_gate_cmd_diff_stat_and_changed_files() {
-        let tmp = TempDir::new();
-        let mut b = sample("ORCH-REDACT-1", 100);
-        b.gate_cmd = Some(
-            concat!(
-                "curl -H 'Authorization: Bearer sk-",
-                "ant-api03-abcdefgh123456'"
-            )
-            .into(),
-        );
-        b.diff_stat = concat!(" token=ghp", "_1234567890abcdefghij | 2 +-\n").into();
-        b.changed_files = vec![concat!("src/AK", "IAIOSFODNN7EXAMPLE.rs").into()];
-        b.note = "failed with AIzaSyD1234567890abcdefghij".into();
-        b.gate_output = "leaked xoxb-1234567890-abcdef".into();
-        save_handoff(&tmp.0, &b).unwrap();
-        let loaded = load_handoff(&tmp.0, Some("ORCH-REDACT-1")).unwrap();
-        assert!(!loaded
-            .gate_cmd
-            .as_deref()
-            .unwrap()
-            .contains(concat!("sk-", "ant-")));
-        assert!(!loaded.diff_stat.contains(concat!("ghp", "_")));
-        assert!(!loaded.changed_files[0].contains(concat!("AK", "IA")));
-        assert!(!loaded.note.contains("AIza"));
-        assert!(!loaded.gate_output.contains("xoxb-"));
-    }
-
-    #[test]
-    fn pruning_by_mtime_keeps_newly_written_bundle_despite_clock_skew() {
-        let tmp = TempDir::new();
-        for i in 1..=51 {
-            let ts = if i == 51 { 1 } else { 10_000 + i as i64 };
-            save_handoff(&tmp.0, &sample(&format!("ORCH-{i:04}"), ts)).unwrap();
-        }
-        assert!(load_handoff(&tmp.0, Some("ORCH-0051")).is_ok());
-    }
-
-    #[test]
-    fn pruning_keeps_newest_fifty_handoffs() {
-        let tmp = TempDir::new();
-        for i in 1..=55 {
-            save_handoff(&tmp.0, &sample(&format!("ORCH-{i:04}"), i as i64)).unwrap();
-        }
-        let count = fs::read_dir(tmp.0.join("handoffs")).unwrap().count();
-        assert_eq!(count, MAX_HANDOFF_FILES);
-        assert!(load_handoff(&tmp.0, Some("ORCH-0001")).is_err());
-        assert!(load_handoff(&tmp.0, Some("ORCH-0005")).is_err());
-        assert!(load_handoff(&tmp.0, Some("ORCH-0006")).is_ok());
-        assert_eq!(load_handoff(&tmp.0, None).unwrap().run_id, "ORCH-0055");
-    }
-
-    #[test]
-    fn retry_prompt_includes_only_evidence_and_no_transcript() {
-        let bundle = sample("ORCH-1", 100);
-        let prompt = build_retry_prompt("Fix the bug in parser", &bundle);
-        assert!(prompt.starts_with("Fix the bug in parser"));
-        assert!(prompt.contains("[CHAIN-HOME EVIDENCE HANDOFF]"));
-        assert!(prompt.contains("reason: gate_failed"));
-        assert!(prompt.contains("changed_files: src/lib.rs"));
-        assert!(prompt.contains("gate_cmd: cargo test"));
-        assert!(prompt.contains("gate_exit_code: 101"));
-        assert!(prompt.contains("assertion failed"));
-        assert!(!prompt.contains("transcript"));
-    }
-}
+mod tests;

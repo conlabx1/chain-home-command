@@ -369,16 +369,17 @@ impl AuditArgs {
             if self.json {
                 status::print_json(&r)?;
             } else {
-                println!(
-                    "[AUTOMERGE-CHECK] {} ({} files, {} lines)",
-                    if r.eligible {
-                        "ELIGIBLE"
-                    } else {
-                        "MANUAL_REVIEW_REQUIRED"
-                    },
-                    r.files,
-                    r.lines
-                );
+                if r.eligible {
+                    println!(
+                        "[AUTOMERGE-CHECK] ELIGIBLE (no escalation triggers matched; not a safety proof) ({} files, {} lines)",
+                        r.files, r.lines
+                    );
+                } else {
+                    println!(
+                        "[AUTOMERGE-CHECK] MANUAL_REVIEW_REQUIRED ({} files, {} lines)",
+                        r.files, r.lines
+                    );
+                }
                 for reason in r.reasons {
                     println!("{reason}");
                 }

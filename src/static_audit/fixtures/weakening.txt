@@ -1,0 +1,13 @@
+XCTSkip()
+#[ignore]
+suite.skip()
+test.skip
+it.skip
+describe.skip
+@Disabled
+pytest.mark.skip
+XCTAssertTrue(true)
+#expect(true)
+assert!(true)
+assert True
+expect(true).toBe(true)

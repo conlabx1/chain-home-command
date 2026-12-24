@@ -206,6 +206,10 @@ pub struct WorkerRunSummary {
     #[serde(default, skip_serializing_if = "is_false")]
     pub escalated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_official: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub test_files_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
     pub workdir: String,
     #[serde(alias = "verdict", alias = "workerChangeVerdict")]

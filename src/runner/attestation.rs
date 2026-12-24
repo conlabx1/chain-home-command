@@ -1,0 +1,333 @@
+use crate::{
+    ledger::{atomic_json, with_lock},
+    paths::resolve_path,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Read},
+    ops::Deref,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const MAX_EXCLUDE_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateSource {
+    TrustedVerifyCmd,
+    CliAdvisory,
+}
+
+impl GateSource {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::TrustedVerifyCmd => "trusted_verify_cmd",
+            Self::CliAdvisory => "cli_advisory",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyExecutionMode {
+    InPlace,
+    CleanCheckout,
+}
+
+impl VerifyExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InPlace => "in_place",
+            Self::CleanCheckout => "clean_checkout",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeFingerprint {
+    pub tree_hash: String,
+    pub exclude_hash: String,
+    pub head: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationAttestation {
+    pub run_id: String,
+    pub timestamp: i64,
+    pub repo_hash: String,
+    pub source: GateSource,
+    pub official: bool,
+    pub valid: bool,
+    pub dirty_during_verify: bool,
+    pub execution_mode: VerifyExecutionMode,
+    pub tree_hash: String,
+    pub exclude_hash: String,
+    pub cmd_hash: String,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub test_files_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttestationFreshness {
+    FreshOfficial,
+    FreshAdvisory,
+    Stale,
+    Missing,
+}
+
+struct TempIndexGuard(PathBuf);
+
+impl TempIndexGuard {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("chain-home-idx-{:032x}", rand::random::<u128>()));
+        Self(path)
+    }
+}
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct TempCheckoutDir {
+    path: PathBuf,
+}
+
+impl TempCheckoutDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Deref for TempCheckoutDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempCheckoutDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn git_with_index(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["-c", "core.excludesFile="])
+        .args(args);
+    if let Some(idx) = index {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(io::Error::other(format!(
+            "git {} failed: {stderr}",
+            args.join(" ")
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn hash_bounded_file(hasher: &mut Sha256, label: &[u8], path: &Path) -> io::Result<()> {
+    hasher.update(label);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            hasher.update(b":absent\0");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_EXCLUDE_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ignore rules must be regular files of at most 256 KiB",
+        ));
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)?
+        .take(meta.len() + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 != meta.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ignore file changed while hashing",
+        ));
+    }
+    hasher.update(b":present:");
+    hasher.update(meta.len().to_be_bytes());
+    hasher.update(&buf);
+    Ok(())
+}
+
+fn compute_exclude_hash(root: &Path) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    hash_bounded_file(&mut hasher, b"gitignore", &root.join(".gitignore"))?;
+    let exclude_raw = git_with_index(root, None, &["rev-parse", "--git-path", "info/exclude"])?;
+    let exclude_rel = PathBuf::from(exclude_raw.trim());
+    let exclude_path = if exclude_rel.is_relative() {
+        root.join(exclude_rel)
+    } else {
+        exclude_rel
+    };
+    hash_bounded_file(&mut hasher, b"info_exclude", &exclude_path)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn build_temp_index(root: &Path) -> io::Result<(TempIndexGuard, TreeFingerprint)> {
+    let exclude_hash = compute_exclude_hash(root)?;
+    let guard = TempIndexGuard::new();
+    let head = match git_with_index(root, Some(&guard.0), &["rev-parse", "--verify", "HEAD"]) {
+        Ok(out) => {
+            git_with_index(root, Some(&guard.0), &["read-tree", "HEAD"])?;
+            out.trim().to_owned()
+        }
+        Err(_) => String::new(),
+    };
+    git_with_index(root, Some(&guard.0), &["add", "-A"])?;
+    let tree_hash = git_with_index(root, Some(&guard.0), &["write-tree"])?
+        .trim()
+        .to_owned();
+    Ok((
+        guard,
+        TreeFingerprint {
+            tree_hash,
+            exclude_hash,
+            head,
+        },
+    ))
+}
+
+pub fn capture_tree_fingerprint(root: &Path) -> io::Result<TreeFingerprint> {
+    build_temp_index(root).map(|(_guard, fp)| fp)
+}
+
+pub fn prepare_clean_checkout(root: &Path) -> io::Result<(TempCheckoutDir, TreeFingerprint)> {
+    let (index_guard, fp) = build_temp_index(root)?;
+    let dir =
+        std::env::temp_dir().join(format!("chain-home-verify-{:032x}", rand::random::<u128>()));
+    fs::create_dir_all(&dir)?;
+    let checkout = TempCheckoutDir { path: dir };
+    if index_guard.0.exists() {
+        let mut prefix = checkout.path.to_string_lossy().replace('\\', "/");
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let prefix_arg = format!("--prefix={prefix}");
+        git_with_index(
+            root,
+            Some(&index_guard.0),
+            &["checkout-index", "--all", "--force", &prefix_arg],
+        )?;
+    }
+    Ok((checkout, fp))
+}
+
+pub fn is_test_path(path: &str) -> bool {
+    crate::static_audit::is_test_file(path)
+}
+
+pub fn any_test_files_changed(files: &[String]) -> bool {
+    files.iter().any(|p| is_test_path(p))
+}
+
+pub fn repo_hash(root: &Path) -> String {
+    let canonical = resolve_path(&root.to_string_lossy(), None);
+    format!(
+        "{:x}",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    )
+}
+
+pub fn compute_cmd_hash(source: GateSource, cmd: &str, trusted_verify_cmd: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source.tag().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(cmd.as_bytes());
+    hasher.update(b"\0");
+    if let Some(trusted) = trusted_verify_cmd {
+        hasher.update(b"trusted:");
+        hasher.update(trusted.as_bytes());
+    } else {
+        hasher.update(b"none");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn validate_repo_hash(hash: &str) -> io::Result<()> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid attestation repo hash",
+        ));
+    }
+    Ok(())
+}
+
+pub fn save_attestation(state_dir: &Path, att: &VerificationAttestation) -> io::Result<()> {
+    validate_repo_hash(&att.repo_hash)?;
+    fs::create_dir_all(state_dir)?;
+    let path = state_dir
+        .join("attestations")
+        .join(format!("{}.json", att.repo_hash));
+    with_lock(&state_dir.join("attestations.lock"), || {
+        atomic_json(&path, att)
+    })
+}
+
+pub fn check_attestation_freshness(
+    state_dir: &Path,
+    root: &Path,
+    trusted_verify_cmd: Option<&str>,
+) -> io::Result<AttestationFreshness> {
+    let hash = repo_hash(root);
+    let path = state_dir.join("attestations").join(format!("{hash}.json"));
+    let data = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AttestationFreshness::Missing),
+        Err(e) => return Err(e),
+    };
+    let att: VerificationAttestation =
+        serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if !att.valid || att.dirty_during_verify || att.timed_out || att.exit_code != 0 {
+        return Ok(AttestationFreshness::Stale);
+    }
+    let live = capture_tree_fingerprint(root)?;
+    if att.tree_hash != live.tree_hash || att.exclude_hash != live.exclude_hash {
+        return Ok(AttestationFreshness::Stale);
+    }
+    match att.source {
+        GateSource::TrustedVerifyCmd => {
+            let Some(trusted_cmd) = trusted_verify_cmd.filter(|c| !c.trim().is_empty()) else {
+                return Ok(AttestationFreshness::Stale);
+            };
+            let expected =
+                compute_cmd_hash(GateSource::TrustedVerifyCmd, trusted_cmd, Some(trusted_cmd));
+            if att.official && att.cmd_hash == expected {
+                Ok(AttestationFreshness::FreshOfficial)
+            } else {
+                Ok(AttestationFreshness::Stale)
+            }
+        }
+        GateSource::CliAdvisory => Ok(AttestationFreshness::FreshAdvisory),
+    }
+}
+
+#[cfg(test)]
+mod tests;
