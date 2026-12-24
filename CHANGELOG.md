@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.10.1] - 2026-12-24
+
+### 변경 사항
+
+1. 대시보드(`assets/dashboard.html`) 상단 섹션 제목을 `4대 풀 잔여 한도`(`Quota Headroom`)에서 `남은 사용량`(`Remaining Usage`)으로 간소화하고, 표시 기준 접근성 라벨과 게이지 막대 툴팁 문구도 `남은 사용량` 기준으로 맞췄습니다.
+
+### English
+
+1. Simplified the dashboard (`assets/dashboard.html`) top section heading from `4대 풀 잔여 한도` (`Quota Headroom`) to `남은 사용량` (`Remaining Usage`), and aligned the quota window selector `aria-label` and gauge marker tooltip wording accordingly.
+
 ## [2.10.0] - 2026-12-23
 
 ### 변경 사항

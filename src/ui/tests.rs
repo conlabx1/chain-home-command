@@ -23,9 +23,13 @@ fn dashboard_includes_quota_window_switch_controls() {
         r#"data-window="5h""#,
         r#"data-window="weekly""#,
         "chain-home-quota-window",
+        "<h2>남은 사용량</h2>",
+        "<small>Remaining Usage</small>",
+        "남은 사용량입니다.",
     ] {
         assert!(html.contains(control), "missing {control}");
     }
+    assert!(!html.contains("4대 풀 잔여 한도"));
 }
 
 #[test]
