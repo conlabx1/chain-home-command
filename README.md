@@ -270,7 +270,7 @@ chain-home quota clear --all
 
 임시 부스트:
 
-`chain-home quota boost`로 활성 목록을 확인합니다. 풀이나 엔진을 지정하면 기본 4시간 동안 라우팅 점수를 80점 높이고 풀의 목표 슬롯 수를 8개로 설정합니다. 설정과 해제는 상태 폴더의 `boosts.json`에만 저장합니다. `quota.json`의 실제 잔여율과 소진 페이스는 그대로 유지됩니다.
+`chain-home quota boost`로 활성 목록을 확인합니다. 풀이나 엔진을 지정하면 기본 4시간 동안 라우팅 점수를 80점 높이고 풀의 목표 슬롯 수를 8개로 설정합니다. 부스트 변경은 상태 폴더의 `boosts.json`에만 저장합니다. `quota.json`의 실제 잔여율과 소진 페이스는 그대로 유지됩니다.
 
 ```sh
 chain-home quota boost
@@ -285,7 +285,8 @@ chain-home quota boost --clear-all
 2. 풀과 엔진의 가점은 합계 200점까지, 슬롯은 둘 중 큰 값을 적용합니다. 슬롯 목표는 최대 16개입니다. 전체 상한은 배정 가능한 풀에서 늘어난 슬롯 수만큼 최대 16개까지 높아집니다. 기존 상한이 더 높으면 유지합니다.
 3. 대기 중이거나 최신 잔여율이 5% 이하인 풀에는 부스트가 적용되지 않습니다. 5% 초과 15% 이하에서는 슬롯 목표를 2개로 제한합니다. `excluded_pools`와 요청한 등급을 지키며 엔진 부스트는 해당 엔진이 배정 후보일 때만 풀의 슬롯을 늘립니다. 작업 수를 생략하면 양수 가점이 적용되는 비상 엔진만 자동으로 후보에 포함됩니다. 슬롯만 늘리면 기존 우선순위를 유지합니다.
 4. 실시간 대시보드에서 2시간, 4시간, 8시간 중 하나를 선택하고 풀의 집중 투입 또는 엔진 이름을 한 번 누릅니다. 게이지 아래에서 만료 시간을 확인하고 개별 또는 전체 해제할 수 있습니다. 오프라인 스냅샷은 읽기 전용입니다.
-5. 루프백 전용 `POST /api/boost`에는 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문이 필요합니다. 예시는 `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`입니다. 해제에는 `clear` 또는 `clearAll`을 사용합니다. Orca가 꺼져 있어도 동작합니다.
+5. `chain-home quota boost <target> --extend --until 2h`는 해당 풀이나 엔진의 기존 만료 시각에 2시간을 더합니다(미활성·직전 만료 대상은 기본 설정으로 새로 생성). `chain-home quota boost --extend`는 활성 부스트 전체를 4시간씩 연장합니다. 대시보드에서는 `+2시간`, `+4시간`, `+8시간`으로 개별 부스트를, `전체 +N시간`으로 전체를 한 번에 연장합니다.
+6. 루프백 전용 `POST /api/boost`에는 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문이 필요합니다. 예시는 `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`입니다. 연장에는 `extend` 또는 `extendAll`, 해제에는 `clear` 또는 `clearAll`을 사용합니다. Orca가 꺼져 있어도 동작합니다.
 
 전역 CLI 설정과 워커 모드:
 

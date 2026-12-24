@@ -461,7 +461,12 @@ fn dashboard_boost_controls_are_below_gauge_and_snapshot_has_array() -> io::Resu
     let snapshot = DashboardSnapshot::default();
     assert_eq!(serde_json::to_value(&snapshot)?["boosts"], json!([]));
     let html = render_snapshot_html(&snapshot)?;
-    for id in ["boostDuration", "boostClearAll", "engineStrip"] {
+    for id in [
+        "boostDuration",
+        "boostExtendAll",
+        "boostClearAll",
+        "engineStrip",
+    ] {
         assert!(html.contains(&format!(r#"id="{id}""#)));
     }
     assert!(!html.contains("innerHTML"));
@@ -540,14 +545,24 @@ fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()>
         r#"{"action":"clearAll","extra":0}"#,
         r#"{"action":"set","target":"openai","durationSec":1}"#,
         r#"{"action":"set","target":"openai","scoreBonus":201}"#,
+        r#"{"action":"extend"}"#,
+        r#"{"action":"extend","target":"openai","scoreBonus":10}"#,
+        r#"{"action":"extend","target":"openai","maxSlots":4}"#,
+        r#"{"action":"extend","target":"openai","note":"other"}"#,
+        r#"{"action":"extendAll","target":"openai"}"#,
+        r#"{"action":"extendAll","scoreBonus":10}"#,
+        r#"{"action":"extendAll","maxSlots":4}"#,
+        r#"{"action":"extendAll","note":"other"}"#,
+        r#"{"action":"extendAll","durationSec":59}"#,
         r#"{"action":"clearAll"}x"#,
     ] {
         request(bad, 400)?;
     }
-    let set = r#"{"action":"set","scope":"pool","target":"openai","scoreBonus":80,"maxSlots":8,"durationSec":7200}"#;
-    let saved = request(set, 200)?;
+    let set = r#"{"action":"set","scope":"pool","target":"openai","scoreBonus":42,"maxSlots":5,"durationSec":7200}"#;
+    let mut saved = request(set, 200)?;
     assert_eq!(saved[0]["target"], "openai");
-    assert_eq!(saved[0]["maxSlots"], 8);
+    assert_eq!(saved[0]["scoreBonus"], 42.0);
+    assert_eq!(saved[0]["maxSlots"], 5);
     assert_eq!(
         saved[0]["expiresAt"].as_i64().expect("expiry")
             - saved[0]["createdAt"].as_i64().expect("start"),
@@ -555,6 +570,19 @@ fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()>
     );
     let snapshot = collect_snapshot(&tmp.0, &tmp.0, 0, snapshot_options(&tmp.0))?;
     assert_eq!(serde_json::to_value(snapshot)?["boosts"], saved);
+    let end = saved[0]["expiresAt"].as_i64().expect("expiry");
+    let extend = r#"{"action":"extend","scope":"pool","target":"openai","durationSec":3600}"#;
+    saved[0]["expiresAt"] = json!(end + 3600);
+    assert_eq!(request(extend, 200)?, saved);
+    request(
+        r#"{"action":"extend","scope":"pool","target":"openai","until":"30d"}"#,
+        400,
+    )?;
+    saved[0]["expiresAt"] = json!(end + 5400);
+    assert_eq!(
+        request(r#"{"action":"extendAll","until":"30m"}"#, 200)?,
+        saved
+    );
     assert_eq!(
         request(r#"{"action":"clear","target":"openai"}"#, 200)?,
         json!([])

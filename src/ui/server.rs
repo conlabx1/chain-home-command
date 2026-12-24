@@ -92,6 +92,8 @@ pub(super) struct WakeRequest {
 #[serde(rename_all = "camelCase")]
 enum BoostAction {
     Set,
+    Extend,
+    ExtendAll,
     Clear,
     ClearAll,
 }
@@ -117,6 +119,8 @@ impl BoostRequest {
                 .as_deref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing boost target"))
         };
+        let has_settings =
+            self.score_bonus.is_some() || self.max_slots.is_some() || self.note.is_some();
         match self.action {
             BoostAction::Set => boost::set_boost(
                 dir,
@@ -129,6 +133,37 @@ impl BoostRequest {
                 self.note.as_deref(),
                 now,
             ),
+            BoostAction::Extend => {
+                if has_settings {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "extend does not accept scoreBonus, maxSlots, or note",
+                    ));
+                }
+                boost::extend_boost(
+                    dir,
+                    self.scope,
+                    target()?,
+                    self.until.as_deref(),
+                    self.duration_sec,
+                    now,
+                )
+            }
+            BoostAction::ExtendAll => {
+                if self.target.is_some() || has_settings {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "extendAll does not accept target, scoreBonus, maxSlots, or note",
+                    ));
+                }
+                boost::extend_all_boosts(
+                    dir,
+                    self.scope,
+                    self.until.as_deref(),
+                    self.duration_sec,
+                    now,
+                )
+            }
             BoostAction::Clear => boost::clear_boost(dir, self.scope, target()?, now),
             BoostAction::ClearAll => boost::clear_all_boosts(dir, now),
         }

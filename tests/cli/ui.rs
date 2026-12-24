@@ -203,6 +203,8 @@ assert(!shown.includes('google') && shown.includes('local-llm'));
 
 async function checkLiveRefresh() {
   assert.equal(ids.get('boostControls').hidden, true);
+  const extendAll = ids.get('boostExtendAll'), clearAll = ids.get('boostClearAll');
+  assert.equal(extendAll.hidden, true);
   ids.delete('chain-home-snapshot');
   data.mode = 'live';
   data.engines = [
@@ -260,11 +262,21 @@ async function checkLiveRefresh() {
   assert.equal(refresh.textContent, '새로고침');
   assert.equal(requests.length, 0);
   const pool = () => ids.get('pools').children.find(c => c.children[0].children[0].textContent === 'agy-gemini');
-  const engineButtons = () => ids.get('engines').children.flatMap(row => row.children)
-    .filter(e => e.className.startsWith('engine-btn'));
+  const poolActions = () => pool().children[0].children[1];
+  const engineItems = () => ids.get('engines').children.flatMap(row => row.children)
+    .filter(e => e.className === 'engine-btn' || e.className === 'engine-item');
+  const footerButton = cls => pool().children.find(el => el.className === 'load')
+    .children.flatMap(el => el.children).find(el => el.className === cls);
   const post = async (button, expected, next) => {
+    assert.equal(button.disabled, false);
     const done = button.onclick();
     button.onclick();
+    assert.equal(extendAll.disabled, true);
+    assert.equal(clearAll.disabled, true);
+    if (expected.action === 'extendAll') {
+      assert(poolActions().children.every(b => b.disabled));
+      assert.equal(engineItems()[0].disabled, true);
+    }
     assert.equal(requests.length, 1);
     const {url,opts,resolve} = requests.shift();
     assert.equal(url, '/api/boost');
@@ -277,28 +289,54 @@ async function checkLiveRefresh() {
     await new Promise(resolve => setImmediate(resolve));
     await finish(regular);
     await done;
+    assert.equal(extendAll.disabled, false);
+    assert.equal(clearAll.disabled, false);
   };
   assert.equal(ids.get('boostControls').hidden, false);
-  assert.equal(ids.get('boostClearAll').hidden, true);
-  assert.equal(engineButtons().length, 1);
+  assert.equal(extendAll.hidden, true);
+  assert.equal(clearAll.hidden, true);
+  assert.equal(engineItems().length, 1);
   const preset = {action:'set', scoreBonus:80, maxSlots:8, durationSec:14400};
   const p = {scope:'pool',target:'agy-gemini'};
   const e = {scope:'engine',target:'test'};
-  const fields = {pool:p.target, scoreBonus:80, maxSlots:8, expiresAt:data.generatedAt+7200};
-  await post(pool().children[0].children[1], {...preset,...p}, [{...fields,...p}]);
+  const active = (target, seconds) => [{...target, pool:p.target, scoreBonus:80, maxSlots:8, expiresAt:data.generatedAt+seconds}];
+  await post(poolActions(), {...preset,...p}, active(p,14400));
   assert(pool().className.includes('boosted'));
-  assert.equal(pool().children[0].children[1].textContent, '해제');
-  assert.equal(ids.get('boostClearAll').hidden, false);
-  await post(pool().children[0].children[1], {action:'clear',...p}, []);
+  assert.equal(poolActions().className, 'pool-actions');
+  assert.deepEqual(poolActions().children.map(b => [b.className,b.textContent]),
+    [['boost-btn extend-btn','+4시간'], ['boost-btn clear-btn','해제']]);
+  assert.equal(extendAll.hidden, false);
+  assert.equal(extendAll.textContent, '전체 +4시간');
+  assert.equal(clearAll.hidden, false);
+  await post(poolActions().children[0], {action:'extend',...p,durationSec:14400}, active(p,28800));
   durationButton.onclick();
-  await post(engineButtons()[0], {...preset,...e,durationSec:7200}, [{...fields,...e}]);
-  assert.equal(engineButtons()[0].className, 'engine-btn boosted');
-  const footer = pool().children.find(el => el.className === 'load');
-  const clear = footer.children.flatMap(el => el.children).find(el => el.className === 'mini-clear');
-  await post(clear, {action:'clear',...e}, []);
-  await post(engineButtons()[0], {...preset,...e,durationSec:7200}, [{...fields,...e}]);
-  await post(ids.get('boostClearAll'), {action:'clearAll'}, []);
-  assert.equal(ids.get('boostClearAll').hidden, true);
+  assert.equal(extendAll.textContent, '전체 +2시간');
+  assert.equal(extendAll.title, '활성 부스트 전체 2시간 연장');
+  assert.equal(poolActions().children[0].textContent, '+2시간');
+  assert.equal(poolActions().children[0].title, 'agy-gemini 부스트 2시간 연장');
+  await post(extendAll, {action:'extendAll',durationSec:7200}, active(p,36000));
+  await post(poolActions().children[1], {action:'clear',...p}, []);
+  assert.equal(extendAll.hidden, true);
+  assert.equal(clearAll.hidden, true);
+  await post(engineItems()[0], {...preset,...e,durationSec:7200}, active(e,7200));
+  const group = engineItems()[0];
+  assert.equal(group.className, 'engine-item');
+  assert.equal(group.children[0].className, 'engine-btn boosted');
+  assert.equal(group.children[1].className, 'engine-extend');
+  assert.equal(group.children[1].textContent, '+2시간');
+  const extendEngine = {action:'extend',...e,durationSec:7200};
+  await post(group.children[1], extendEngine, active(e,14400));
+  assert.equal(footerButton('mini-extend').textContent, '+2시간');
+  await post(footerButton('mini-extend'), extendEngine, active(e,21600));
+  await post(footerButton('mini-clear'), {action:'clear',...e}, []);
+  assert.equal(extendAll.hidden, true);
+  assert.equal(clearAll.hidden, true);
+  await post(engineItems()[0], {...preset,...e,durationSec:7200}, active(e,7200));
+  assert.equal(extendAll.hidden, false);
+  assert.equal(clearAll.hidden, false);
+  await post(clearAll, {action:'clearAll'}, []);
+  assert.equal(extendAll.hidden, true);
+  assert.equal(clearAll.hidden, true);
   assert.equal(ids.get('toggleUltracode').disabled, false);
   assert.equal(ids.get('togglePersistent').disabled, false);
   const togglePost = async (id, expected, next) => {

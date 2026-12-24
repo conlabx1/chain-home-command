@@ -171,41 +171,65 @@ fn preset(score: Option<f64>, slots: Option<usize>) -> io::Result<(f64, Option<u
     Ok((score, slots))
 }
 
-fn expiration(now: i64, until: Option<&str>, duration: Option<i64>) -> io::Result<i64> {
+fn parse_relative_duration(s: &str) -> io::Result<i64> {
     let bad = || invalid("invalid boost expiration");
-    let seconds = match (until.map(str::trim), duration) {
+    let mut chars = s.chars();
+    let unit = match chars.next_back() {
+        Some('m' | 'M') => 60,
+        Some('h' | 'H') => 3600,
+        Some('d' | 'D') => 86400,
+        _ => return Err(bad()),
+    };
+    let digits = chars.as_str();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    digits
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|d| (MIN_BOOST_DURATION_SEC..=MAX_BOOST_DURATION_SEC).contains(d))
+        .ok_or_else(bad)
+}
+
+fn expiration(now: i64, until: Option<&str>, duration: Option<i64>) -> io::Result<i64> {
+    extended_expiration(now, now, until, duration)
+}
+
+fn extended_expiration(
+    now: i64,
+    current_expires_at: i64,
+    until: Option<&str>,
+    duration: Option<i64>,
+) -> io::Result<i64> {
+    let bad = || invalid("invalid boost expiration");
+    let base = current_expires_at.max(now);
+    let range = MIN_BOOST_DURATION_SEC..=MAX_BOOST_DURATION_SEC;
+    let delta = match (until.map(str::trim), duration) {
         (Some(_), Some(_)) => return Err(invalid("specify only one boost expiration")),
-        (None, d) => d.unwrap_or(DEFAULT_BOOST_DURATION_SEC),
+        (None, d) => {
+            let seconds = d.unwrap_or(DEFAULT_BOOST_DURATION_SEC);
+            if !range.contains(&seconds) {
+                return Err(bad());
+            }
+            seconds
+        }
         (Some(s), None) => {
             if let Some(ts) = ledger::parse_timestamp(s) {
                 return ts
                     .checked_sub(now)
-                    .filter(|d| (MIN_BOOST_DURATION_SEC..=MAX_BOOST_DURATION_SEC).contains(d))
+                    .filter(|d| ts > base && range.contains(d))
                     .map(|_| ts)
                     .ok_or_else(bad);
             }
-            let mut chars = s.chars();
-            let unit = match chars.next_back() {
-                Some('m' | 'M') => 60,
-                Some('h' | 'H') => 3600,
-                Some('d' | 'D') => 86400,
-                _ => return Err(bad()),
-            };
-            let digits = chars.as_str();
-            if !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(bad());
-            }
-            digits
-                .parse::<i64>()
-                .ok()
-                .and_then(|n| n.checked_mul(unit))
-                .ok_or_else(bad)?
+            parse_relative_duration(s)?
         }
     };
-    if !(MIN_BOOST_DURATION_SEC..=MAX_BOOST_DURATION_SEC).contains(&seconds) {
-        return Err(bad());
-    }
-    now.checked_add(seconds).ok_or_else(bad)
+    let next = base.checked_add(delta).ok_or_else(bad)?;
+    next.checked_sub(now)
+        .filter(|d| range.contains(d))
+        .map(|_| next)
+        .ok_or_else(bad)
 }
 
 fn checked_note(note: &str) -> io::Result<&str> {
@@ -219,6 +243,13 @@ fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> i
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+fn valid_lifetime(created_at: i64, expires_at: i64) -> bool {
+    created_at > 0
+        && expires_at
+            .checked_sub(created_at)
+            .is_some_and(|d| (MIN_BOOST_DURATION_SEC..=MAX_BOOST_DURATION_SEC).contains(&d))
+}
+
 fn validate_record(b: &RuntimeBoost) -> io::Result<()> {
     let validate_target = |s: &str| {
         if valid_target(s).map_err(invalid_data)? != s {
@@ -229,16 +260,31 @@ fn validate_record(b: &RuntimeBoost) -> io::Result<()> {
     validate_target(&b.target)?;
     b.pool.as_deref().map_or(Ok(()), validate_target)?;
     preset(Some(b.score_bonus), b.max_slots).map_err(invalid_data)?;
-    if b.created_at <= 0
-        || !b
-            .expires_at
-            .checked_sub(b.created_at)
-            .is_some_and(|d| (MIN_BOOST_DURATION_SEC..=MAX_BOOST_DURATION_SEC).contains(&d))
-    {
+    if !valid_lifetime(b.created_at, b.expires_at) {
         return Err(invalid_data("invalid stored boost duration"));
     }
     checked_note(&b.note).map_err(invalid_data)?;
     Ok(())
+}
+
+fn extend_record(
+    old: &RuntimeBoost,
+    pool: Option<String>,
+    now: i64,
+    until: Option<&str>,
+    duration_sec: Option<i64>,
+) -> io::Result<RuntimeBoost> {
+    let expires_at = extended_expiration(now, old.expires_at, until, duration_sec)?;
+    let mut next = old.clone();
+    next.expires_at = expires_at;
+    if pool.is_some() {
+        next.pool = pool;
+    }
+    if !valid_lifetime(old.created_at, expires_at) {
+        next.created_at = now;
+    }
+    validate_record(&next)?;
+    Ok(next)
 }
 
 impl BoostStore {
@@ -356,6 +402,64 @@ pub fn set_boost(
     update(state_dir, now, |s| s.upsert(boost))
 }
 
+pub fn extend_boost(
+    state_dir: &Path,
+    scope: Option<BoostScope>,
+    target: &str,
+    until: Option<&str>,
+    duration_sec: Option<i64>,
+    now: i64,
+) -> io::Result<Vec<RuntimeBoost>> {
+    let resolved = resolve(&runner::engine_entries()?, scope, target)?;
+    update(state_dir, now, |s| {
+        if let Some(existing) = s
+            .boosts
+            .iter_mut()
+            .find(|b| b.scope == resolved.scope && b.target == resolved.target)
+        {
+            *existing = extend_record(existing, Some(resolved.pool), now, until, duration_sec)?;
+            return Ok(());
+        }
+
+        // The boost may have expired since the dashboard last refreshed.
+        let (score_bonus, max_slots) = preset(None, None)?;
+        let boost = RuntimeBoost {
+            scope: resolved.scope,
+            target: resolved.target,
+            pool: Some(resolved.pool),
+            score_bonus,
+            max_slots,
+            created_at: now,
+            expires_at: expiration(now, until, duration_sec)?,
+            note: String::new(),
+        };
+        validate_record(&boost)?;
+        s.upsert(boost)
+    })
+}
+
+pub fn extend_all_boosts(
+    state_dir: &Path,
+    scope: Option<BoostScope>,
+    until: Option<&str>,
+    duration_sec: Option<i64>,
+    now: i64,
+) -> io::Result<Vec<RuntimeBoost>> {
+    let _ = expiration(now, until, duration_sec)?;
+    update(state_dir, now, |s| {
+        let mut updated = Vec::with_capacity(s.boosts.len());
+        for b in &s.boosts {
+            updated.push(if scope.is_none_or(|wanted| wanted == b.scope) {
+                extend_record(b, None, now, until, duration_sec)?
+            } else {
+                b.clone()
+            });
+        }
+        s.boosts = updated;
+        Ok(())
+    })
+}
+
 pub fn clear_boost(
     state_dir: &Path,
     scope: Option<BoostScope>,
@@ -417,25 +521,46 @@ pub struct BoostArgs {
     pub target: Option<String>,
     #[arg(long, value_enum)]
     pub scope: Option<BoostScope>,
-    #[arg(long, value_name = "SCORE", requires = "target")]
+    #[arg(
+        long,
+        value_name = "SCORE",
+        requires = "target",
+        conflicts_with = "extend"
+    )]
     pub score: Option<f64>,
-    #[arg(long, value_name = "N", requires = "target")]
+    #[arg(long, value_name = "N", requires = "target", conflicts_with = "extend")]
     pub max_slots: Option<usize>,
-    #[arg(long, value_name = "DURATION_OR_TIME", requires = "target")]
+    #[arg(long, value_name = "DURATION_OR_TIME")]
     pub until: Option<String>,
-    #[arg(long, value_name = "TEXT", requires = "target")]
+    #[arg(
+        long,
+        value_name = "TEXT",
+        requires = "target",
+        conflicts_with = "extend"
+    )]
     pub note: Option<String>,
+    #[arg(long, conflicts_with_all = ["clear", "clear_all", "score", "max_slots", "note"])]
+    pub extend: bool,
     #[arg(long, value_name = "POOL_OR_ENGINE",
-        conflicts_with_all = ["target", "clear_all", "score", "max_slots", "until", "note"])]
+        conflicts_with_all = ["target", "clear_all", "score", "max_slots", "until", "note", "extend"])]
     pub clear: Option<String>,
-    #[arg(long, conflicts_with_all = ["target", "clear", "score", "max_slots", "until", "note"])]
+    #[arg(long, conflicts_with_all = ["target", "clear", "score", "max_slots", "until", "note", "extend"])]
     pub clear_all: bool,
 }
 
 pub fn run_quota_boost(args: BoostArgs, json: bool) -> io::Result<()> {
+    if args.until.is_some() && args.target.is_none() && !args.extend {
+        return Err(invalid("--until requires a target or --extend"));
+    }
     let dir = state_dir_path();
     let now = ledger::now();
-    let boosts = if args.clear_all {
+    let boosts = if args.extend {
+        if let Some(target) = args.target {
+            extend_boost(&dir, args.scope, &target, args.until.as_deref(), None, now)?
+        } else {
+            extend_all_boosts(&dir, args.scope, args.until.as_deref(), None, now)?
+        }
+    } else if args.clear_all {
         clear_all_boosts(&dir, now)?
     } else if let Some(target) = args.clear {
         clear_boost(&dir, args.scope, &target, now)?

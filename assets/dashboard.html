@@ -64,10 +64,15 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 .pool h3 { font:600 13px var(--mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .boost-btn,.engine-btn { min-height:28px; padding:3px 8px; font-size:12px; color:var(--accent) }
 .boost-btn { flex:none; height:28px }
+.pool-actions { display:inline-flex; align-items:center; gap:4px; flex:none }
+.clear-btn { color:var(--muted) }
+.engine-item { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px; max-width:100% }
 .engine-btn { border-radius:16px; color:var(--ink) }
-.engine-btn.boosted,.boost-btn[aria-pressed=true] { color:var(--accent); border-color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,var(--surface)) }
+.engine-btn.boosted,.extend-btn { color:var(--accent); border-color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,var(--surface)) }
+.engine-extend { min-height:28px; padding:3px 7px; font-size:11px; border-radius:16px; color:var(--accent); border-color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,var(--surface)) }
 .load .badge { flex-wrap:wrap }
-.mini-clear { min-height:22px; padding:1px 6px; font-size:11px; color:var(--accent) }
+.mini-extend { min-height:22px; padding:1px 6px; font-size:11px; color:var(--accent) }
+.mini-clear { min-height:22px; padding:1px 6px; font-size:11px; color:var(--muted) }
 .pool-head { display:flex; align-items:center; justify-content:space-between; gap:6px; min-height:28px; flex-wrap:nowrap; white-space:nowrap }
 .pool-badges { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-height:25px; white-space:nowrap }
 .pool-badges .badge { padding-inline:6px }
@@ -137,6 +142,8 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
   main.wrap { padding-top:16px }
   #pools { grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px }
   .pool { padding:11px; gap:8px }
+  .pool-head { flex-wrap:wrap }
+  .pool-actions { gap:3px }
   .pool-badges { min-height:24px; gap:3px }
   .pool-badges .badge { padding-inline:4px }
   .pool > .row { gap:4px }
@@ -194,6 +201,7 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
             <button type="button" data-duration="14400" aria-pressed="true">4시간</button>
             <button type="button" data-duration="28800" aria-pressed="false">8시간</button>
           </div>
+          <button type="button" id="boostExtendAll" hidden>전체 +4시간</button>
           <button type="button" id="boostClearAll" hidden>부스트 전체 해제</button>
         </div>
         <small id="updated"></small>
@@ -261,9 +269,14 @@ engineStrip.ontoggle = () => writeStore('chain-home-engines-open', String(engine
 const boostDurationKey = 'chain-home-boost-duration';
 const savedDuration = Number(readStore(boostDurationKey));
 let boostDuration = [7200,14400,28800].includes(savedDuration) ? savedDuration : 14400;
+const durationLabel = () => (boostDuration / 3600) + '시간';
 const durationButtons = document.querySelectorAll('#boostDuration button');
+const boostExtendAll = byId('boostExtendAll');
+boostExtendAll.onclick = () => postBoost({action:'extendAll', durationSec:boostDuration});
 function syncDuration() {
   for (const b of durationButtons) b.setAttribute('aria-pressed', String(Number(b.dataset.duration) === boostDuration));
+  boostExtendAll.textContent = '전체 +' + durationLabel();
+  boostExtendAll.title = '활성 부스트 전체 ' + durationLabel() + ' 연장';
 }
 syncDuration();
 for (const b of durationButtons) {
@@ -271,6 +284,7 @@ for (const b of durationButtons) {
     boostDuration = Number(b.dataset.duration);
     writeStore(boostDurationKey, String(boostDuration));
     syncDuration();
+    if (data) { quotas(); tick(); }
   });
 }
 const boosting = new Set();
@@ -327,7 +341,7 @@ if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMod
 const boostClearAll = byId('boostClearAll');
 boostClearAll.onclick = () => postBoost({action:'clearAll'});
 async function postBoost(request) {
-  const key = request.action === 'clearAll' ? 'all' : request.scope + ':' + request.target;
+  const key = (request.action === 'clearAll' || request.action === 'extendAll') ? 'all' : request.scope + ':' + request.target;
   if (!liveBoosts() || boosting.has('all') || boosting.has(key) || (key === 'all' && boosting.size)) return;
   boosting.add(key);
   quotas();
@@ -359,6 +373,13 @@ function boostButton(parent, cls, label, scope, target, active, blocked = false)
     ? {action:'clear', scope, target}
     : {action:'set', scope, target, scoreBonus:80, maxSlots:8, durationSec:boostDuration}));
 }
+function extendButton(parent, cls, label, scope, target) {
+  const button = add(parent, 'button', cls, label);
+  button.type = 'button';
+  button.disabled = boosting.has('all') || boosting.has(scope + ':' + target);
+  button.title = target + ' 부스트 ' + durationLabel() + ' 연장';
+  button.addEventListener('click', () => postBoost({action:'extend', scope, target, durationSec:boostDuration}));
+}
 function boostBadge(parent, boost) {
   const engine = boost.scope === 'engine';
   let text = engine ? boost.target : '부스트';
@@ -367,7 +388,10 @@ function boostBadge(parent, boost) {
   const item = add(parent, 'span', 'badge blue', text);
   item.title = '만료 ' + timestamp(boost.expiresAt);
   add(item, 'span', 'expiry').dataset.reset = boost.expiresAt;
-  if (engine && liveBoosts()) boostButton(item, 'mini-clear', '해제', 'engine', boost.target, true);
+  if (engine && liveBoosts()) {
+    extendButton(item, 'mini-extend', '+' + durationLabel(), 'engine', boost.target);
+    boostButton(item, 'mini-clear', '해제', 'engine', boost.target, true);
+  }
 }
 const quotaWindowKey = 'chain-home-quota-window';
 const storedWindow = readStore(quotaWindowKey);
@@ -491,8 +515,13 @@ function drawPool(parent, pool) {
   if (poolBoost || engineBoosts.length) card.className += ' boosted';
   const head = add(card, 'div', 'pool-head');
   add(head, 'h3', '', poolLabel(pool.pool)).title = poolLabel(pool.pool);
-  if (liveBoosts()) boostButton(head, 'boost-btn', poolBoost ? '해제' : '집중 투입',
-    'pool', pool.pool, Boolean(poolBoost), !poolBoost && pool.inCooldown);
+  if (liveBoosts()) {
+    if (poolBoost) {
+      const actions = add(head, 'div', 'pool-actions');
+      extendButton(actions, 'boost-btn extend-btn', '+' + durationLabel(), 'pool', pool.pool);
+      boostButton(actions, 'boost-btn clear-btn', '해제', 'pool', pool.pool, true);
+    } else boostButton(head, 'boost-btn', '집중 투입', 'pool', pool.pool, false, pool.inCooldown);
+  }
   const badges = add(card, 'div', 'pool-badges');
   if (pool.stale) badge(badges, '오래된 조회', 'warn');
   if (pool.inCooldown) badge(badges, '대기 중', 'bad');
@@ -568,6 +597,8 @@ function drawPool(parent, pool) {
 }
 function quotas() {
   byId('boostControls').hidden = !liveBoosts();
+  boostExtendAll.hidden = !liveBoosts() || !(data.boosts || []).length;
+  boostExtendAll.disabled = boosting.size > 0;
   boostClearAll.hidden = !liveBoosts() || !(data.boosts || []).length;
   boostClearAll.disabled = boosting.size > 0;
   const pools = clear('pools');
@@ -601,7 +632,11 @@ function quotas() {
       const label = [engine.name, engine.model, state].filter(Boolean).join(' · ');
       if (liveBoosts() && tier !== '' && engine.available && !engine.in_cooldown) {
         const active = (data.boosts || []).some(b => b.scope === 'engine' && b.target === engine.name);
-        boostButton(row, active ? 'engine-btn boosted' : 'engine-btn', label, 'engine', engine.name, active);
+        if (active) {
+          const item = add(row, 'span', 'engine-item');
+          boostButton(item, 'engine-btn boosted', label, 'engine', engine.name, true);
+          extendButton(item, 'engine-extend', '+' + durationLabel(), 'engine', engine.name);
+        } else boostButton(row, 'engine-btn', label, 'engine', engine.name, false);
       } else {
         badge(row, label, engine.in_cooldown ? 'warn' : engine.available ? 'good' : '');
       }

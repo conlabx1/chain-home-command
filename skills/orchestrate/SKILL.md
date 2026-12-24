@@ -37,7 +37,8 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 1. `chain-home quota boost`로 목록을 조회한다. `chain-home quota boost openai --scope pool --until 2h`로 풀을 지정하거나 `chain-home quota boost claude --scope engine`으로 엔진을 지정한다. 기본값은 4시간, 가점 80점, 목표 8슬롯이다. `--score`와 `--max-slots` 중 하나만 지정할 수도 있다.
 2. `boosts.json`에만 저장하며 `quota.json`의 실제 잔여율과 소진 페이스를 바꾸지 않는다. 대기 중이거나 최신 잔여율이 5% 이하이면 부스트를 적용하지 않는다. `excluded_pools`와 요청 등급을 유지한다. 엔진이 해당 등급의 후보일 때만 엔진 부스트로 슬롯을 늘린다. `[ORCH-ROUTE]`의 `boost=+80`과 `allocate` 결과를 확인한다.
 3. 실시간 대시보드에서 2시간, 4시간, 8시간 중 하나를 고르고 풀의 집중 투입이나 엔진 이름을 한 번 누른다. 게이지 아래에서 만료 시간을 확인한다. 개별 해제와 전체 해제는 화면 또는 `chain-home quota boost --clear openai`, `chain-home quota boost --clear-all`로 처리한다.
-4. 루프백 `POST /api/boost`에 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문을 보낸다. `action`은 `set`, `clear`, `clearAll` 중 하나다. Orca를 꺼도 사용할 수 있다.
+4. `chain-home quota boost <target> --extend --until 2h`로 풀이나 엔진의 기존 만료 시각에 2시간을 더한다(미활성·직전 만료 대상은 기본 설정으로 새로 생성). `chain-home quota boost --extend`로 활성 부스트 전체를 4시간씩 연장한다. 대시보드에서는 `+2시간`, `+4시간`, `+8시간`으로 개별 부스트를, `전체 +N시간`으로 전체를 한 번에 연장한다.
+5. 루프백 `POST /api/boost`에 `X-Chain-Home-Action: boost` 헤더 하나와 JSON 본문을 보낸다. `action`은 `set`, `extend`, `extendAll`, `clear`, `clearAll` 중 하나다. Orca를 꺼도 사용할 수 있다.
 
 ## 전역 CLI 설정과 워커 모드
 

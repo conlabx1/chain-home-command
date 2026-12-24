@@ -77,6 +77,54 @@ fn boost_cli_aliases_expiration_presets_and_clears() -> std::io::Result<()> {
 }
 
 #[test]
+fn boost_cli_extends_an_alias_and_all_without_replacing_settings() -> std::io::Result<()> {
+    let f = fixture()?;
+    let mut expected = boosts(&f, &["claude-fast", "--score", "37", "--note", "custom"]);
+    assert_eq!(expected[0]["scoreBonus"], 37.0);
+    assert_eq!(expected[0]["note"], "custom");
+    expected[0]["expiresAt"] = json!(expected[0]["expiresAt"].as_i64().unwrap() + 3600);
+    assert_eq!(
+        boosts(&f, &["claude-fast", "--extend", "--until", "1h"]),
+        expected
+    );
+
+    let mut both = boosts(&f, &["openai", "--scope", "pool"]);
+    assert_eq!(both[1], expected[0]);
+    for boost in both.as_array_mut().unwrap() {
+        boost["expiresAt"] = json!(boost["expiresAt"].as_i64().unwrap() + 1800);
+    }
+    assert_eq!(boosts(&f, &["--extend", "--until", "30m"]), both);
+    both[1]["expiresAt"] = json!(both[1]["expiresAt"].as_i64().unwrap() + 14400);
+    assert_eq!(boosts(&f, &["--extend", "--scope", "engine"]), both);
+
+    let missing = f.run(&["quota", "boost", "--until", "1h"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("--until requires a target or --extend")
+    );
+    for args in [
+        vec!["--extend", "--score", "10"],
+        vec!["claude-fast", "--extend", "--score", "10"],
+        vec!["openai", "--extend", "--max-slots", "7"],
+        vec!["openai", "--extend", "--note", "other"],
+        vec!["--extend", "--clear", "openai"],
+        vec!["--extend", "--clear-all"],
+    ] {
+        assert!(
+            !f.command()
+                .args(["quota", "boost"])
+                .args(&args)
+                .output()?
+                .status
+                .success(),
+            "{args:?}"
+        );
+    }
+    assert_eq!(boosts(&f, &[]), both);
+    Ok(())
+}
+
+#[test]
 fn boost_routes_to_mock_expands_slots_and_never_rewrites_quota() -> std::io::Result<()> {
     let f = fixture()?;
     for (pool, pct) in [("openai", "83"), ("anthropic", "24")] {

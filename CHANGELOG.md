@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.11.1] - 2026-12-24
+
+### 변경 사항
+
+1. 부스트 원클릭 연장 기능(`src/boost.rs`, `src/ui/server.rs`, `assets/dashboard.html`): 활성 풀·엔진 부스트를 해제하고 재투입할 필요 없이 기존 가점·슬롯·메모를 유지한 채 현재 만료 시각에 선택 유지 시간(`+2시간`, `+4시간`, `+8시간`)을 더하는 개별 연장과 `전체 +N시간` 일괄 연장(`POST /api/boost`의 `extend`, `extendAll`)을 추가했습니다.
+2. CLI 확장(`src/boost.rs`): `chain-home quota boost <target> --extend --until <기간|시각>`과 `chain-home quota boost --extend [--scope pool|engine] [--until <기간|시각>]`를 추가했습니다. 직전 만료·미활성 대상에 `--extend`를 호출하면 기본 설정으로 새로 시작하고, 남은 기간 30일 초과·단축 시각·손상된 `boosts.json`·충돌 옵션은 원자적으로 거부합니다.
+3. 대시보드, 문서, 테스트 정비(`README.md`, `README.en.md`, `skills/orchestrate/SKILL.md`, `src/boost/tests.rs`, `src/ui/tests.rs`, `tests/cli/boost.rs`, `tests/cli/ui.rs`): 동시성 잠금(`extendAll`/`clearAll` 공통 `'all'`), 모바일 좁은 폭 줄바꿈, 단위·HTTP·CLI·모의 DOM 회귀 테스트를 반영했습니다.
+
+### English
+
+1. One-click boost extension (`src/boost.rs`, `src/ui/server.rs`, `assets/dashboard.html`): added per-pool/per-engine extend (`+2시간`, `+4시간`, `+8시간`) and bulk `전체 +N시간` (`POST /api/boost` actions `extend` and `extendAll`) so active boosts can be extended directly from their current expiry while preserving score bonus, slot target, and note.
+2. CLI support (`src/boost.rs`): added `chain-home quota boost <target> --extend --until <duration|time>` and `chain-home quota boost --extend [--scope pool|engine] [--until <duration|time>]`. Extending an absent or just-expired valid target starts a default boost; >30d remaining expiry, shortening timestamps, conflicting flags, and corrupt `boosts.json` fail atomically.
+3. Docs and tests (`README.md`, `README.en.md`, `skills/orchestrate/SKILL.md`, `src/boost/tests.rs`, `src/ui/tests.rs`, `tests/cli/boost.rs`, `tests/cli/ui.rs`): covered shared `'all'` concurrency locking, narrow-viewport wrapping, and unit/HTTP/CLI/DOM regression tests.
+
 ## [2.11.0] - 2026-12-24
 
 ### 변경 사항

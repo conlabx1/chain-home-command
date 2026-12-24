@@ -270,7 +270,7 @@ Use a remaining percentage from 0 to 100 and an optional expiry in Unix seconds 
 
 Runtime boosts:
 
-Run `chain-home quota boost` to list active boosts. Specify a pool or engine to add 80 routing points and request a pool capacity of 8 slots for 4 hours by default. Setting or clearing a boost updates only `boosts.json` in the state directory. The real quota percentage and burn rate in `quota.json` stay unchanged.
+Run `chain-home quota boost` to list active boosts. Specify a pool or engine to add 80 routing points and request a pool capacity of 8 slots for 4 hours by default. Boost changes update only `boosts.json` in the state directory. The real quota percentage and burn rate in `quota.json` stay unchanged.
 
 ```sh
 chain-home quota boost
@@ -285,7 +285,8 @@ chain-home quota boost --clear-all
 2. Pool and engine bonuses add up to 200 points. The larger slot request wins, up to 16. Only capacity gained in eligible pools raises the global limit, up to 16 or the existing limit if higher.
 3. Cooldown and the 5% hard floor on fresh readings block boosts. Above 5% through 15%, the slot request is capped at 2. Routing respects `excluded_pools` and tier boundaries. An engine boost expands capacity only when that engine is eligible for the requested tier. When you omit the task count, only a positive score bonus automatically includes an emergency engine. Slot increases alone preserve its priority.
 4. On the live dashboard, select 2, 4 or 8 hours and click a pool's 집중 투입 button or an available engine name once. Check expiry below the gauge and clear individual boosts or all boosts. Offline snapshots are read only.
-5. Loopback `POST /api/boost` requires a single `X-Chain-Home-Action: boost` header and a JSON body such as `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`. Use `clear` or `clearAll` to remove boosts. Orca is optional.
+5. `chain-home quota boost <target> --extend --until 2h` adds 2 hours to a pool or engine's current expiry (starting a default boost if the target is absent or just expired). `chain-home quota boost --extend` adds 4 hours to every active boost. On the dashboard, click `+2시간`, `+4시간`, or `+8시간` to extend one boost or `전체 +N시간` to extend all.
+6. Loopback `POST /api/boost` requires a single `X-Chain-Home-Action: boost` header and a JSON body such as `{"action":"set","scope":"pool","target":"openai","durationSec":7200}`. Use `extend` or `extendAll` to extend boosts and `clear` or `clearAll` to remove them. Orca is optional.
 
 Global CLI settings and worker modes:
 
