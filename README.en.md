@@ -11,6 +11,7 @@ Once installed, connected, and started with the local Web UI (`chain-home ui --o
 ### Runs automatically in the background
 
 - Protected-path and destructive-command guard: the `PreToolUse` hook blocks writes and worker launches in protected paths, direct worker CLI calls inside managed repositories, and common destructive shell commands (`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths).
+- 3-layer deletion surveillance (`[deletion_watch]`): watches `PreToolUse` (shell, script, Git, DB, HTTP, MCP, and destructive overwrite/gutting in `deny`, `ask`, `audit`, or `off` mode), `PostToolUse` (baseline snapshot silent deletion detection), and `Stop` (blocks exit when deletions are unreported). Inspect entries with `chain-home deletion-audit`.
 - Quota- and pace-aware worker routing: `run --tier` and `allocate` choose engines across the four pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) using remaining quota, burn rate, active workers, and reservations, falling back within the same tier when a pool hits its limit.
 - Downgrade and excessive-deletion detection: checks Claude main-session `stream-json` frames and Codex local rollout logs for silent downgrades and excessive deletions, rerouting safely when the working tree is unchanged.
 - Stall monitoring and live workflow tracking: detects stalled CLI workers and Orca sessions, nudges, interrupts, and escalates in order, and reads active Claude `subagents/workflows/` state (phase progress, subagent status, latest tool, changed files) in Web UI and `watch --json` to prevent false stall alerts while background subagents run.
@@ -65,6 +66,7 @@ This starts the loopback dashboard with background stall monitoring and auto-wak
 | `chain-home verify .` | Run discovered TLA+, Kani, and Lean 4 checks using locally installed tools. |
 | `chain-home report` | View an anonymous report of the last 30 days of downgrades, deletion guards, readonly changes, and cached quota. |
 | `chain-home status` | Inspect ledger statistics, no-change rates, blocked actions, and recent events. |
+| `chain-home deletion-audit` | Inspect 3-layer deletion watch audit entries (`--limit`, `--blocked-only`, `--json`). |
 
 Commands such as `run`, `allocate`, `watch`, `modes`, `quota`, `engines`, `check`, `check-automerge`, `scaffold`, and `hook` are normally called behind the scenes by hooks, agents, and the Web UI, or manually for advanced control.
 
@@ -183,7 +185,7 @@ Four core pools track usage without spending model tokens. `openai` reads five-h
 
 When the Orca CLI is available, `orca account list --json` supplies session and weekly limits for both Claude pools. The cache stores quota readings without account details. The query times out after eight seconds and reuses valid results for five minutes. Even with `--refresh`, active manual settings, fallback cooldowns and stream readings at least as recent as the reported Orca update take precedence.
 
-Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable.
+Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable. In user `config.toml`, `[quota]` also supports `disable_claude_probe = true` (or `CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`, disabling both Claude session and Orca quota probes while keeping Codex quota) and `disable_orca_quota_probe = true` (or `CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`, disabling Orca quota probes only); repository `.chain-home.toml` cannot weaken these settings.
 
 The Antigravity probe times out after 12 seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
 
@@ -467,9 +469,15 @@ Place these keys before the first table in your user `config.toml` or `local.tom
 direct_edit_guard = true
 stop_gate_mode = "once"
 stop_gate_max_retry = 1
+
+[deletion_watch]
+enabled = true
+mode = "deny" # deny | ask | audit | off
+hosts = ["claude"]
+stop_on_unreported = true
 ```
 
-The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
+The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. When `[deletion_watch]` is enabled, 3-layer `PreToolUse`, `PostToolUse`, and `Stop` surveillance runs even when `stop_gate_mode = "off"`, and repository `.chain-home.toml` files cannot weaken `[deletion_watch]` or `[quota]`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
 
 CLI and HTTP workers, credentials, and configuration order:
 

@@ -250,6 +250,90 @@ impl ObservabilityReport {
             }
         }
     }
+
+    fn record_watch_deletion(
+        &mut self,
+        event: &LedgerEvent,
+        args: &ReportArgs,
+        pools: &BTreeMap<String, String>,
+    ) {
+        let host = event
+            .detail
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let engine_key = if host.eq_ignore_ascii_case("claude") {
+            "claude"
+        } else if host.eq_ignore_ascii_case("antigravity") {
+            "agy"
+        } else {
+            ""
+        };
+        let pool_key = if engine_key.is_empty() {
+            ""
+        } else {
+            pools
+                .get(engine_key)
+                .map(String::as_str)
+                .unwrap_or(if engine_key == "claude" {
+                    "anthropic"
+                } else {
+                    "agy-gemini"
+                })
+        };
+        if !matches_filter(args.engine.as_deref(), engine_key)
+            || !matches_filter(args.pool.as_deref(), pool_key)
+        {
+            return;
+        }
+        self.totals.deletion_guards += 1;
+        if self.deletion_incidents.len() < 50 {
+            let verdict = match event.event.as_str() {
+                "claude_deletion_blocked" => "CLAUDE_DELETION_BLOCKED",
+                "claude_deletion_detected" => "CLAUDE_DELETION_DETECTED",
+                _ => "UNREPORTED_DELETION_BLOCKED",
+            };
+            self.deletion_incidents.push(DeletionIncident {
+                timestamp_utc: format_utc(event.worker.timestamp, args.coarse_time),
+                engine: if engine_key.is_empty() {
+                    "unknown"
+                } else {
+                    engine_key
+                }
+                .into(),
+                mode: "hook",
+                verdict,
+                rerouted: false,
+            });
+        }
+    }
+
+    fn finalize_totals(&mut self) {
+        let mut total_measured_gate_passed = 0usize;
+        let mut total_measured_pass_tokens = 0u64;
+        for r in &mut self.by_engine {
+            if r.measured_gate_passed > 0 {
+                r.avg_tokens_per_pass =
+                    Some(r.measured_pass_tokens as f64 / r.measured_gate_passed as f64);
+            }
+            total_measured_gate_passed += r.measured_gate_passed;
+            total_measured_pass_tokens =
+                total_measured_pass_tokens.saturating_add(r.measured_pass_tokens);
+            self.totals.completed_runs += r.completed_runs;
+            self.totals.model_downgrades += r.model_downgrades;
+            self.totals.deletion_guards += r.deletion_guards;
+            self.totals.unexpected_readonly_changes += r.unexpected_readonly_changes;
+            self.totals.gate_runs += r.gate_runs;
+            self.totals.gate_passed += r.gate_passed;
+            self.totals.gate_retries += r.gate_retries;
+            self.totals.escalations += r.escalations;
+            self.totals.total_tokens = self.totals.total_tokens.saturating_add(r.total_tokens);
+        }
+        if total_measured_gate_passed > 0 {
+            self.totals.avg_tokens_per_pass =
+                Some(total_measured_pass_tokens as f64 / total_measured_gate_passed as f64);
+        }
+    }
 }
 
 fn collect(
@@ -299,17 +383,27 @@ fn collect(
     .map_err(io::Error::other)?;
     for e in events.into_iter().rev() {
         let w = &e.worker;
-        let key = w.engine.trim().to_ascii_lowercase();
         let age = now.saturating_sub(w.timestamp);
+        if report
+            .window_days
+            .is_some_and(|d| age < 0 || age as u64 > d.saturating_mul(86400))
+        {
+            continue;
+        }
+        if matches!(
+            e.event.as_str(),
+            "claude_deletion_blocked" | "claude_deletion_detected" | "unreported_deletion_blocked"
+        ) {
+            report.record_watch_deletion(&e, args, &pools);
+            continue;
+        }
+        let key = w.engine.trim().to_ascii_lowercase();
         let rerouted = e.event == "worker_model_downgrade" || e.event == "worker_deletion_guard";
         if e.event == "worker_start"
             || (e.event.starts_with("stop_") && !rerouted)
             || (w.change_verdict.is_empty() && !rerouted)
             || !matches_filter(args.engine.as_deref(), &key)
             || !matches_filter(pool, pools.get(&key).unwrap_or(&key))
-            || report
-                .window_days
-                .is_some_and(|d| age < 0 || age as u64 > d.saturating_mul(86400))
         {
             continue;
         }
@@ -322,30 +416,7 @@ fn collect(
     }
     report.by_engine = rows.into_values().collect();
     report.by_engine.sort_by(|a, b| a.engine.cmp(&b.engine));
-    let mut total_measured_gate_passed = 0usize;
-    let mut total_measured_pass_tokens = 0u64;
-    for r in &mut report.by_engine {
-        if r.measured_gate_passed > 0 {
-            r.avg_tokens_per_pass =
-                Some(r.measured_pass_tokens as f64 / r.measured_gate_passed as f64);
-        }
-        total_measured_gate_passed += r.measured_gate_passed;
-        total_measured_pass_tokens =
-            total_measured_pass_tokens.saturating_add(r.measured_pass_tokens);
-        report.totals.completed_runs += r.completed_runs;
-        report.totals.model_downgrades += r.model_downgrades;
-        report.totals.deletion_guards += r.deletion_guards;
-        report.totals.unexpected_readonly_changes += r.unexpected_readonly_changes;
-        report.totals.gate_runs += r.gate_runs;
-        report.totals.gate_passed += r.gate_passed;
-        report.totals.gate_retries += r.gate_retries;
-        report.totals.escalations += r.escalations;
-        report.totals.total_tokens = report.totals.total_tokens.saturating_add(r.total_tokens);
-    }
-    if total_measured_gate_passed > 0 {
-        report.totals.avg_tokens_per_pass =
-            Some(total_measured_pass_tokens as f64 / total_measured_gate_passed as f64);
-    }
+    report.finalize_totals();
     Ok(report)
 }
 

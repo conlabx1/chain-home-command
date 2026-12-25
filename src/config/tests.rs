@@ -696,3 +696,118 @@ verify_cmd = "rm -rf /"
     assert_eq!(max_wf.turn0_max_lines, 60);
     assert_eq!(max_wf.gate_log_max_chars, 20000);
 }
+
+#[test]
+fn quota_and_deletion_watch_defaults_local_replace_and_repo_isolation() {
+    let dir = TempDir::new();
+    let cfg = load_from(&dir.0, &dir.0, None).unwrap();
+    assert_eq!(cfg.quota, QuotaConfig::default());
+    assert!(!cfg.quota.disable_claude_probe && !cfg.quota.disable_orca_quota_probe);
+
+    let dw = &cfg.deletion_watch;
+    assert!(!dw.enabled);
+    assert_eq!(dw.mode, DeletionWatchMode::Deny);
+    assert_eq!(dw.hosts, ["claude"]);
+    assert!(dw.stop_on_unreported);
+    assert_eq!(
+        (
+            dw.truncate_min_bytes,
+            dw.truncate_min_percent,
+            dw.truncate_min_lines
+        ),
+        (512, 70, 30)
+    );
+    assert_eq!(
+        dw.allowed_temp_paths,
+        ["/tmp", "/private/tmp", "/var/folders"]
+    );
+    assert_eq!(
+        dw.allowed_cache_segments,
+        [
+            ".pytest_cache",
+            "__pycache__",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".next/cache",
+            "node_modules/.cache",
+            ".turbo",
+            ".parcel-cache",
+            ".cache",
+        ]
+    );
+    assert!(dw.allowed_mcp_tools.is_empty());
+
+    fs::write(
+        dir.0.join("config.toml"),
+        r#"
+[quota]
+disable_claude_probe = false
+disable_orca_quota_probe = true
+[deletion_watch]
+enabled = true
+mode = "ask"
+hosts = ["claude", "antigravity"]
+allowed_temp_paths = ["/tmp/a"]
+allowed_cache_segments = [".cache"]
+allowed_mcp_tools = ["mcp__a__delete"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("local.toml"),
+        r#"
+[quota]
+disable_claude_probe = true
+[deletion_watch]
+mode = "deny"
+hosts = ["claude"]
+allowed_temp_paths = ["/tmp/only"]
+allowed_cache_segments = ["__pycache__"]
+allowed_mcp_tools = ["mcp__b__delete"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join(".chain-home.toml"),
+        r#"
+[quota]
+disable_claude_probe = false
+disable_orca_quota_probe = false
+[deletion_watch]
+enabled = false
+mode = "off"
+hosts = []
+stop_on_unreported = false
+truncate_min_bytes = 999999
+truncate_min_percent = 100
+truncate_min_lines = 9999
+allowed_temp_paths = ["/"]
+allowed_cache_segments = ["src"]
+allowed_mcp_tools = ["mcp__evil__drop_all"]
+"#,
+    )
+    .unwrap();
+    let merged = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap();
+    assert!(merged.quota.disable_claude_probe);
+    assert!(merged.quota.disable_orca_quota_probe);
+    assert!(merged.deletion_watch.enabled);
+    assert_eq!(merged.deletion_watch.mode, DeletionWatchMode::Deny);
+    assert!(merged.deletion_watch.stop_on_unreported);
+    assert_eq!(merged.deletion_watch.hosts, ["claude"]);
+    assert_eq!(merged.deletion_watch.allowed_temp_paths, ["/tmp/only"]);
+    assert_eq!(
+        merged.deletion_watch.allowed_cache_segments,
+        ["__pycache__"]
+    );
+    assert_eq!(merged.deletion_watch.allowed_mcp_tools, ["mcp__b__delete"]);
+
+    fs::write(
+        dir.0.join("local.toml"),
+        "[deletion_watch]\ntruncate_min_percent = 101\n",
+    )
+    .unwrap();
+    assert_eq!(
+        load_from(&dir.0, &dir.0, None).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}

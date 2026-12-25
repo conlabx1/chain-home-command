@@ -6,6 +6,7 @@ use crate::{
 use serde_json::json;
 
 mod orca_sync;
+mod probe_toggle;
 mod sessions;
 
 #[test]

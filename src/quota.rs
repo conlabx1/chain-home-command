@@ -566,27 +566,10 @@ pub fn inspect_pools(
 
 type SessionHomes = (PathBuf, PathBuf);
 type ClaudeReadings = Vec<(String, PoolCache)>;
-type SessionCache = BTreeMap<SessionHomes, (Instant, Option<PoolCache>, ClaudeReadings)>;
+type SessionCache = BTreeMap<SessionHomes, (Instant, Option<PoolCache>, Option<ClaudeReadings>)>;
 static SESSION_CACHE: OnceLock<Mutex<SessionCache>> = OnceLock::new();
 
-fn session_readings(
-    cache: &Mutex<SessionCache>,
-    homes: SessionHomes,
-    time: i64,
-    refresh: bool,
-) -> (Option<PoolCache>, ClaudeReadings) {
-    if !refresh {
-        let entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, codex, claude)) = entries.get(&homes) {
-            if at.elapsed() < Duration::from_secs(SESSION_PROBE_TTL_SEC as u64) {
-                return (codex.clone(), claude.clone());
-            }
-        }
-    }
-    let codex = probe_codex_sessions(&homes.0, time);
-    let claude = probe_claude_sessions(&homes.1, time);
-    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-    entries.insert(homes, (Instant::now(), codex.clone(), claude.clone()));
+fn prune_session_cache(entries: &mut SessionCache) {
     if entries.len() > SESSION_CACHE_LIMIT {
         if let Some(oldest) = entries
             .iter()
@@ -596,6 +579,32 @@ fn session_readings(
             entries.remove(&oldest);
         }
     }
+}
+
+fn session_readings(
+    cache: &Mutex<SessionCache>,
+    homes: SessionHomes,
+    time: i64,
+    refresh: bool,
+) -> (Option<PoolCache>, ClaudeReadings) {
+    let mut cached_codex: Option<(Instant, Option<PoolCache>)> = None;
+    if !refresh {
+        let entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, codex, claude)) = entries.get(&homes) {
+            if at.elapsed() < Duration::from_secs(SESSION_PROBE_TTL_SEC as u64) {
+                if let Some(claude) = claude {
+                    return (codex.clone(), claude.clone());
+                }
+                cached_codex = Some((*at, codex.clone()));
+            }
+        }
+    }
+    let (codex_at, codex) =
+        cached_codex.unwrap_or_else(|| (Instant::now(), probe_codex_sessions(&homes.0, time)));
+    let claude = probe_claude_sessions(&homes.1, time);
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    entries.insert(homes, (codex_at, codex.clone(), Some(claude.clone())));
+    prune_session_cache(&mut entries);
     (codex, claude)
 }
 
@@ -616,18 +625,64 @@ fn merge_probe_key(
     }
 }
 
-pub fn inspect_pools_with_orca(
+fn codex_session_reading(
+    cache: &Mutex<SessionCache>,
+    homes: &SessionHomes,
+    time: i64,
+    refresh: bool,
+) -> Option<PoolCache> {
+    if !refresh {
+        let entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, codex, _)) = entries.get(homes) {
+            if at.elapsed() < Duration::from_secs(SESSION_PROBE_TTL_SEC as u64) {
+                return codex.clone();
+            }
+        }
+    }
+    let codex = probe_codex_sessions(&homes.0, time);
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    entries.insert(homes.clone(), (Instant::now(), codex.clone(), None));
+    prune_session_cache(&mut entries);
+    codex
+}
+
+fn probe_flags_with(
+    quota_cfg: &crate::config::QuotaConfig,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> (bool, bool) {
+    let claude_disabled = quota_cfg.disable_claude_probe
+        || env_var("CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE").as_deref() == Some("1");
+    let orca_quota_disabled = claude_disabled
+        || quota_cfg.disable_orca_quota_probe
+        || env_var("CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE").as_deref() == Some("1");
+    (claude_disabled, orca_quota_disabled)
+}
+
+struct ProbeOptions {
+    refresh: bool,
+    probe_orca: bool,
+    claude_disabled: bool,
+    orca_quota_disabled: bool,
+    homes: SessionHomes,
+}
+
+fn inspect_pools_with_flags(
     state_dir: &Path,
     dir: &Path,
     engines: &BTreeMap<String, EngineConfig>,
-    refresh: bool,
-    probe_orca: bool,
+    opts: ProbeOptions,
 ) -> io::Result<BTreeMap<String, PoolStatus>> {
     let mut store = QuotaStore::load(state_dir)?;
     let time = now();
     let before = store.clone();
-    let agy_changed = probe_agy_usage(dir, &mut store, time, refresh);
-    let orca_changed = probe_orca_claude_usage(dir, &mut store, time, refresh, probe_orca);
+    let agy_changed = probe_agy_usage(dir, &mut store, time, opts.refresh);
+    let orca_changed = probe_orca_claude_usage(
+        dir,
+        &mut store,
+        time,
+        opts.refresh,
+        opts.probe_orca && !opts.orca_quota_disabled,
+    );
     let has_future_checked = store
         .probe_checked_at
         .values()
@@ -663,6 +718,49 @@ pub fn inspect_pools_with_orca(
             }
         })?;
     }
+    let cache = SESSION_CACHE.get_or_init(Mutex::default);
+    if opts.claude_disabled {
+        if let Some(reading) = codex_session_reading(cache, &opts.homes, time, opts.refresh) {
+            store.merge_session("openai".into(), reading, time);
+        }
+        for pool in ["anthropic", "anthropic-mythos"] {
+            if store.pools.get(pool).is_some_and(|c| {
+                matches!(
+                    c.source.as_str(),
+                    "orca-claude" | "claude-session" | "claude-stream"
+                )
+            }) {
+                store.pools.remove(pool);
+            }
+        }
+    } else {
+        let (codex, claude) = session_readings(cache, opts.homes, time, opts.refresh);
+        if let Some(reading) = codex {
+            store.merge_session("openai".into(), reading, time);
+        }
+        for (name, reading) in claude {
+            store.merge_session(name, reading, time);
+        }
+    }
+    store.statuses(engines, state_dir, now())
+}
+
+pub fn inspect_pools_with_orca(
+    state_dir: &Path,
+    dir: &Path,
+    engines: &BTreeMap<String, EngineConfig>,
+    refresh: bool,
+    probe_orca: bool,
+) -> io::Result<BTreeMap<String, PoolStatus>> {
+    let quota_cfg = match crate::config::load_global_config() {
+        Ok(cfg) => cfg.quota,
+        Err(e) => {
+            eprintln!("chain-home: failed to load global config for quota policy: {e}");
+            return Err(e);
+        }
+    };
+    let (claude_disabled, orca_quota_disabled) =
+        probe_flags_with(&quota_cfg, |k| std::env::var(k).ok());
     let home = |var: &str, name: &str| {
         crate::config::env_path(var).unwrap_or_else(|| crate::paths::home_dir().join(name))
     };
@@ -670,19 +768,18 @@ pub fn inspect_pools_with_orca(
         home("CHAIN_HOME_CODEX_HOME", ".codex"),
         home("CHAIN_HOME_CLAUDE_HOME", ".claude"),
     );
-    let (codex, claude) = session_readings(
-        SESSION_CACHE.get_or_init(Mutex::default),
-        homes,
-        time,
-        refresh,
-    );
-    if let Some(reading) = codex {
-        store.merge_session("openai".into(), reading, time);
-    }
-    for (name, reading) in claude {
-        store.merge_session(name, reading, time);
-    }
-    store.statuses(engines, state_dir, now())
+    inspect_pools_with_flags(
+        state_dir,
+        dir,
+        engines,
+        ProbeOptions {
+            refresh,
+            probe_orca,
+            claude_disabled,
+            orca_quota_disabled,
+            homes,
+        },
+    )
 }
 
 #[derive(Clone, Debug, Serialize)]

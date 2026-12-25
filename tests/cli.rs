@@ -832,6 +832,8 @@ mod checklist;
 mod codex_downgrade;
 #[path = "cli/commands.rs"]
 mod commands;
+#[path = "cli/deletion_watch.rs"]
+mod deletion_watch;
 #[cfg(unix)]
 #[path = "cli/modes.rs"]
 mod modes;

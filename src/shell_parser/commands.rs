@@ -68,7 +68,7 @@ fn is_rsync_value_long_option(opt: &str) -> bool {
     )
 }
 
-fn is_remote_rsync_dest(dest: &str) -> bool {
+pub(super) fn is_remote_rsync_dest(dest: &str) -> bool {
     if dest.starts_with("rsync://") || (dest.starts_with('[') && dest.contains("]:")) {
         return true;
     }
@@ -349,6 +349,9 @@ impl Inspector<'_> {
                 }
             }
         }
+        if has_delete {
+            self.record_rsync_delete(&paths, ctx);
+        }
         if paths.len() < 2 {
             return;
         }
@@ -503,6 +506,7 @@ impl Inspector<'_> {
             idx = (idx + 1 + skip).min(expr.len());
         }
         if has_delete {
+            self.record_find_delete(roots, ctx);
             for root in roots {
                 self.write(root, ctx);
                 self.recursive_delete(root, ctx);
@@ -527,7 +531,7 @@ impl Inspector<'_> {
                     this.find_command_depth(&arg_refs, &exec_ctx, depth + 1);
                 }
             } else {
-                this.command(name, args, &exec_ctx, &[]);
+                this.command(name, args, &exec_ctx, &[], depth);
             }
             this.attest = prior_attest;
         };

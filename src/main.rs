@@ -3,6 +3,7 @@ use chain_home_command::{
     automerge::evaluate_automerge,
     boost, checklist,
     config::{load_config, load_config_with_repo_toml},
+    deletion_watch,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
@@ -143,6 +144,15 @@ enum Commands {
         #[arg(long, default_value_t = 20, help = "표시할 최근 장부 항목 수")]
         limit: usize,
         #[arg(long, help = "통계와 최근 장부를 JSON으로 출력")]
+        json: bool,
+    },
+    #[command(about = "클로드·에이전트 삭제 감시 및 차단 감사 로그 조회")]
+    DeletionAudit {
+        #[arg(long, default_value_t = 50, help = "표시할 최근 감사 항목 수")]
+        limit: usize,
+        #[arg(long, help = "차단·승인요청·은밀감지·미보고차단 항목만 표시")]
+        blocked_only: bool,
+        #[arg(long, help = "JSON으로 출력")]
         json: bool,
     },
     #[command(about = "지정한 경로의 가드 강제 여부와 판정 이유 확인")]
@@ -494,6 +504,11 @@ fn run() -> io::Result<i32> {
         Commands::StaticAudit(args) => return Ok(i32::from(!args.run(false)?)),
         Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true)?)),
         Commands::Status { limit, json } => status::run_status(limit, json)?,
+        Commands::DeletionAudit {
+            limit,
+            blocked_only,
+            json,
+        } => deletion_watch::run_deletion_audit(limit, blocked_only, json)?,
         Commands::Check { path, json } => status::run_check(&path, json)?,
         Commands::ResolvePath { path } => status::run_resolve_path(&path),
         Commands::RecordWorker(args) => args.run()?,

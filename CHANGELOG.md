@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.12.0] - 2026-12-25
+
+### 변경 사항
+
+1. 3계층 은밀 데이터 삭제 감시·차단(`src/shell_parser/deletions.rs`, `src/shell_parser/git_delete.rs`, `src/shell_parser/pipe.rs`, `src/deletion_watch.rs`, `src/deletion_watch/snapshot.rs`, `src/hooks.rs`, `src/config.rs`): 신뢰 설정 `[deletion_watch]`(비신뢰 `.chain-home.toml` 약화 불가)를 추가하고 1계층 `PreToolUse` 전면 차단(셸·PowerShell·인라인 Python/Node/Bun/Deno/Perl/Ruby/osascript·Redis·Mongo·`git -c alias.*`·`xargs`·파이프·`Write` 축소·MCP 삭제 도구), 2계층 `PostToolUse` 사후 실측(작업트리 및 커밋 간 삭제·대량 축소), 3계층 `Stop` 미보고 적발(`deletion-audit` JSONL, `0o600`, 세션 ID SHA-256 해시, 제어문자 제거 및 비밀 마스킹)을 구현했습니다.
+2. Claude 사용량 프로브 선택적 비활성화(`src/quota.rs`, `src/config.rs`, `src/status.rs`, `src/report.rs`, `assets/dashboard.html`): `[quota]`의 `disable_claude_probe` 및 `disable_orca_quota_probe` 신뢰 설정(비신뢰 저장소 설정에서 변경 불가)과 환경변수 오버라이드를 추가해 Claude OAuth/Orca 사용량 조회를 선택적으로 끌 수 있게 했으며, `claude` 캐시 슬롯을 채울 때 기존 Codex 캐시 타임스탬프를 보존하도록 수정했습니다.
+3. 파서·감시 경계 보강 및 회귀 테스트(`src/shell_parser/git_delete.rs`, `src/shell_parser.rs`, `src/shell_parser/deletions.rs`, `src/deletion_watch/snapshot.rs`, `src/deletion_watch/tests.rs`, `src/deletion_watch/tests/review_regressions.rs`, `src/quota/tests/probe_toggle.rs`, `tests/cli/deletion_watch.rs`): UTF-8 안전 `alias.` 접두어 검사, GNU `xargs` `--eof`/`--replace`의 `=` 결합형 처리와 `--process-slot-var` 반영, `node -p`/`-pe` 인라인 추출, Python `subprocess`의 `git` 하위 명령 제한, 커밋 간 파일 축소 단일 보고, 경계 토큰 기반 상위 디렉터리 매칭, 세션 캐시 타임스탬프 보존을 회귀 테스트로 고정했습니다.
+
+### English
+
+1. Three-layer silent data deletion watch and block (`src/shell_parser/deletions.rs`, `src/shell_parser/git_delete.rs`, `src/shell_parser/pipe.rs`, `src/deletion_watch.rs`, `src/deletion_watch/snapshot.rs`, `src/hooks.rs`, `src/config.rs`): added trusted `[deletion_watch]` settings (cannot be weakened by untrusted `.chain-home.toml`) with layer-1 `PreToolUse` blocking (shell, PowerShell, inline Python/Node/Bun/Deno/Perl/Ruby/osascript, Redis, Mongo, `git -c alias.*`, `xargs`, pipes, `Write` gutting, MCP delete tools), layer-2 `PostToolUse` baseline diffing (working-tree and commit-range deletions/truncations), and layer-3 `Stop` unreported-deletion blocking with `deletion-audit` JSONL logging (`0o600`, SHA-256 hashed session IDs, control-char stripping, secret redaction).
+2. Opt-out Claude usage probe toggle (`src/quota.rs`, `src/config.rs`, `src/status.rs`, `src/report.rs`, `assets/dashboard.html`): added trusted `[quota]` flags (`disable_claude_probe`, `disable_orca_quota_probe`) and matching env overrides to skip Claude OAuth/Orca usage polling, while preserving the original Codex cache `Instant` when populating an empty `claude` slot.
+3. Parser/watch edge hardening and regression tests (`src/shell_parser/git_delete.rs`, `src/shell_parser.rs`, `src/shell_parser/deletions.rs`, `src/deletion_watch/snapshot.rs`, `src/deletion_watch/tests.rs`, `src/deletion_watch/tests/review_regressions.rs`, `src/quota/tests/probe_toggle.rs`, `tests/cli/deletion_watch.rs`): fixed UTF-8-safe `alias.` prefix checking, GNU `xargs` `--eof`/`--replace` optional-arg parsing plus `--process-slot-var`, attached `node -p` and `-pe` inline script extraction, scoped Python `subprocess` `git` subcommand matching, single-emission committed truncation detection, bounded-token parent directory matching, and session cache timestamp preservation.
+
 ## [2.11.1] - 2026-12-24
 
 ### 변경 사항

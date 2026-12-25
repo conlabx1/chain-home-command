@@ -68,7 +68,7 @@ chain-home run --tier deep --mode write --workdir . --prompt-file task.txt
 
 Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반영한다. 조회 제한은 8초이며 유효한 캐시는 5분간 사용한다. 화면의 Fable/Mythos는 JSON, 설정, 수동 변경과 라우팅에서 `anthropic-mythos`로 지정한다.
 
-`quota --no-orca`는 Orca 사용량 조회를 건너뛴다. `ui --no-orca`는 Orca 작업과 메시지 조회도 끈다. 전체 명령에서 연동을 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정한다. 자동 갱신 중에 새로고침을 누르면 현재 조회 직후 한 번 더 조회한다.
+`quota --no-orca`는 Orca 사용량 조회를 건너뛴다. `ui --no-orca`는 Orca 작업과 메시지 조회도 끈다. 전체 명령에서 연동을 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정한다. 사용자 `config.toml`의 `[quota]`에서 `disable_claude_probe = true`(Claude 세션·Orca 한도 조회 모두 중단) 또는 `disable_orca_quota_probe = true`(Orca 한도 조회만 중단)로 설정할 수 있다. 자동 갱신 중에 새로고침을 누르면 현재 조회 직후 한 번 더 조회한다.
 
 ## 출시 전 점검
 
@@ -84,7 +84,7 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 2. 변경 후 `chain-home static-audit .`과 프로젝트의 검증 명령을 실행한다. `chain-home init --pre-commit`으로 스테이징 검사도 연결할 수 있다. 기존 사용자 훅은 보존한다.
 3. `chain-home status`에서 이력을 확인하고 실제 실행한 워커의 `ORCH-...` ID만 결과 문장에 넣는다. 병합 적격성은 `chain-home check-automerge . --base main`으로 확인한다.
 
-기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 Claude 호스트에 `PreToolUse`와 `SessionStart`를, Antigravity에는 `PreToolUse`를 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 `PostToolUse`와 `Stop`을 별도로 연결한다.
+기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 Claude 호스트에 `PreToolUse`와 `SessionStart`를, Antigravity에는 `PreToolUse`를 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 `PostToolUse`와 `Stop`을 별도로 연결한다. 사용자 `config.toml`에 `[deletion_watch]`(`enabled = true`, `mode = "deny" | "ask" | "audit" | "off"`)를 켜면 `PreToolUse`(사전 차단·승인요청·감사), `PostToolUse`(스냅샷 은밀 삭제 감지), `Stop`(미보고 삭제 종료 차단) 3계층 감시가 동작하며 `chain-home deletion-audit [--blocked-only] [--json]`으로 감사 기록을 조회한다. 저장소 `.chain-home.toml`은 `[deletion_watch]`와 `[quota]` 설정을 약화시킬 수 없다.
 
 ## 검증과 공유
 

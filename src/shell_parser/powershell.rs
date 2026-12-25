@@ -94,7 +94,7 @@ pub(super) fn powershell_write_targets<'a>(cmd: &str, args: &'a [String]) -> Opt
             target.extend(positional);
             target
         }
-        "remove-item" | "rm" | "ri" | "del" => {
+        "remove-item" | "rm" | "ri" | "del" | "erase" | "rd" => {
             let mut target = flags(&["-path", "-literalpath"]);
             target.extend(positional);
             target
@@ -105,4 +105,18 @@ pub(super) fn powershell_write_targets<'a>(cmd: &str, args: &'a [String]) -> Opt
         targets.push(".");
     }
     Some(targets)
+}
+
+pub(super) fn powershell_delete_targets<'a>(cmd: &str, args: &'a [String]) -> Option<Vec<&'a str>> {
+    if !matches!(cmd, "remove-item" | "ri" | "del" | "erase" | "rd") {
+        return None;
+    }
+    let (named, positional) = powershell_args(args);
+    let mut target: Vec<&'a str> = named
+        .iter()
+        .filter(|(flag, _)| matches!(flag.as_str(), "-path" | "-literalpath"))
+        .map(|(_, value)| *value)
+        .collect();
+    target.extend(positional);
+    Some(target)
 }

@@ -1,6 +1,7 @@
 use crate::{
     classifier::{classify_path, contains_protected_path, protected},
-    config::{config_dir_path, load_config, state_dir_path, ChainHomeConfig},
+    config::{config_dir_path, load_config, state_dir_path, ChainHomeConfig, DeletionWatchMode},
+    deletion_watch::{self, WatchContext},
     ledger::{
         append_event, is_verified_leaf_worker, now, read_events, session_exists, update_session,
         AuditProgress, LedgerEvent, OrcaWorkerRecord, SessionState, WorkerRunSummary,
@@ -67,6 +68,21 @@ impl Host {
             json!({"hookSpecificOutput":{"hookEventName": if event==HookEvent::SessionStart {"SessionStart"} else {"UserPromptSubmit"}, "additionalContext":text}})
         } else {
             json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]})
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::Auto => "auto",
+        }
+    }
+    fn pre_tool_decision(self, mode: DeletionWatchMode, reason: &str) -> Value {
+        match (self, mode) {
+            (Self::Claude, DeletionWatchMode::Ask) => {
+                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":reason}})
+            }
+            _ => self.decision(HookEvent::PreToolUse, Some(reason)),
         }
     }
     fn decision(self, event: HookEvent, reason: Option<&str>) -> Value {
@@ -766,6 +782,93 @@ pub fn handle_hook_with_global(
     })
 }
 
+fn handle_pre_tool_with_watch(
+    host: Host,
+    ctx: &HookContext<'_>,
+    watch_ctx: &WatchContext<'_>,
+    base: &Path,
+    enforced: bool,
+) -> io::Result<Value> {
+    let decision = handle_pre_tool_use(host, ctx, base, enforced)?;
+    if !decision.is_null() && decision != json!({}) {
+        return Ok(decision);
+    }
+    let tool_input = ctx.payload["toolCall"]
+        .get("args")
+        .or_else(|| ctx.payload.get("tool_input"))
+        .unwrap_or(&Value::Null);
+    if let Some((mode, reason)) = deletion_watch::on_pre_tool_use(
+        watch_ctx,
+        &ctx.call.tool_name,
+        tool_input,
+        &ctx.call.shell,
+        &ctx.call.cwd,
+    )? {
+        return Ok(host.pre_tool_decision(mode, &reason));
+    }
+    Ok(decision)
+}
+
+fn check_stop_watch(
+    host: Host,
+    payload: &Value,
+    watch_ctx: &WatchContext<'_>,
+) -> io::Result<Option<Value>> {
+    if !deletion_watch::is_active_for_host(watch_ctx.cfg, host.as_str()) {
+        return Ok(None);
+    }
+    let text = match response_text(payload) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chain-home: deletion_watch failed to read stop response text: {e}");
+            String::new()
+        }
+    };
+    let stop_hook_active = payload["stop_hook_active"].as_bool().unwrap_or(false);
+    Ok(deletion_watch::on_stop(watch_ctx, &text, stop_hook_active)?
+        .map(|reason| host.decision(HookEvent::Stop, Some(&reason))))
+}
+
+fn handle_session_event(
+    event: HookEvent,
+    host: Host,
+    ctx: &HookContext<'_>,
+    base: &Path,
+    managed: bool,
+    load_modes: impl FnOnce() -> io::Result<SessionModes>,
+) -> io::Result<Value> {
+    if event == HookEvent::SessionStart
+        && deletion_watch::is_active_for_host(ctx.cfg, host.as_str())
+    {
+        deletion_watch::on_session_start(ctx.dir, ctx.id, base, ctx.cfg)?;
+    }
+    let modes = if event == HookEvent::SessionStart && host == Host::Claude {
+        load_modes()?
+    } else {
+        SessionModes::default()
+    };
+    let ultracode = modes.claude_ultracode && !is_verified_leaf_worker(ctx.dir, Some(base));
+    let skip_pre_invocation_turn0 = event == HookEvent::PreInvocation
+        && ctx.payload["invocationNum"].as_u64().is_some_and(|n| n > 0);
+    let turn0 =
+        (managed && ctx.cfg.workflow.turn0_snapshot && !skip_pre_invocation_turn0).then(|| {
+            crate::runner::build_turn0_snapshot(
+                base,
+                find_git_root(base).as_deref(),
+                &ctx.cfg.protected_paths,
+                ctx.cfg.workflow.turn0_max_lines,
+            )
+        });
+    Ok(handle_session_context(
+        event,
+        host,
+        ctx.payload,
+        managed,
+        ultracode,
+        turn0.as_deref(),
+    ))
+}
+
 fn handle_hook_with_modes(
     event: HookEvent,
     host: Host,
@@ -777,11 +880,7 @@ fn handle_hook_with_modes(
 ) -> io::Result<Value> {
     let host = host.detect(payload);
     let base = workspace(payload);
-    if event == HookEvent::Stop
-        && (cfg.stop_gate_mode == "off"
-            || payload["fullyIdle"] == false
-            || is_verified_leaf_worker(dir, Some(&base)))
-    {
+    if event == HookEvent::Stop && payload["fullyIdle"] == false {
         return Ok(host.decision(event, None));
     }
     // Apply the same global boundaries to shell inspection and every write target.
@@ -792,10 +891,27 @@ fn handle_hook_with_modes(
         }
     }
     let cfg = guarded.as_ref();
+    let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
+    let model = field(payload, &["model"]).unwrap_or("");
+    let watch_ctx = WatchContext {
+        state_dir: dir,
+        session_id: id,
+        host: host.as_str(),
+        model,
+        base: &base,
+        cfg,
+    };
+    if event == HookEvent::Stop {
+        if let Some(decision) = check_stop_watch(host, payload, &watch_ctx)? {
+            return Ok(decision);
+        }
+        if cfg.stop_gate_mode == "off" || is_verified_leaf_worker(dir, Some(&base)) {
+            return Ok(host.decision(event, None));
+        }
+    }
     let call = Call::parse(payload, &base, cfg);
     let enforced = classify_path(&base.to_string_lossy(), None, cfg, true).enforced
         || classify_path(&call.cwd.to_string_lossy(), None, cfg, true).enforced;
-    let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
     let ctx = HookContext {
         payload,
         call: &call,
@@ -804,7 +920,7 @@ fn handle_hook_with_modes(
         id,
     };
     if event == HookEvent::PreToolUse {
-        return handle_pre_tool_use(host, &ctx, &base, enforced);
+        return handle_pre_tool_with_watch(host, &ctx, &watch_ctx, &base, enforced);
     }
     let managed = enforced
         || call
@@ -817,31 +933,10 @@ fn handle_hook_with_modes(
                 .write_targets()
                 .any(|p| classify_path(&p.to_string_lossy(), None, cfg, false).enforced);
     if matches!(event, HookEvent::SessionStart | HookEvent::PreInvocation) {
-        let modes = if event == HookEvent::SessionStart && host == Host::Claude {
-            load_modes()?
-        } else {
-            SessionModes::default()
-        };
-        let ultracode = modes.claude_ultracode && !is_verified_leaf_worker(dir, Some(&base));
-        let skip_pre_invocation_turn0 = event == HookEvent::PreInvocation
-            && payload["invocationNum"].as_u64().is_some_and(|n| n > 0);
-        let turn0 =
-            (managed && cfg.workflow.turn0_snapshot && !skip_pre_invocation_turn0).then(|| {
-                crate::runner::build_turn0_snapshot(
-                    &base,
-                    find_git_root(&base).as_deref(),
-                    &cfg.protected_paths,
-                    cfg.workflow.turn0_max_lines,
-                )
-            });
-        return Ok(handle_session_context(
-            event,
-            host,
-            payload,
-            managed,
-            ultracode,
-            turn0.as_deref(),
-        ));
+        return handle_session_event(event, host, &ctx, &base, managed, load_modes);
+    }
+    if event == HookEvent::PostToolUse {
+        deletion_watch::on_post_tool_use(&watch_ctx, &call.tool_name)?;
     }
     if !managed
         && !(matches!(event, HookEvent::PostToolUse | HookEvent::Stop) && session_exists(dir, id))

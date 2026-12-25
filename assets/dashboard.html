@@ -854,14 +854,15 @@ function items() {
 
 const changed = e => ['CHANGES_DETECTED','UNEXPECTED_CHANGES_IN_READONLY','PROTECTED_PATH_VIOLATION'].includes(e.changeVerdict);
 const failed = e => Boolean(e.exitCode) || /blocked|error|failed/i.test(e.event)
-  || e.event === 'worker_deletion_guard'
+  || ['worker_deletion_guard','claude_deletion_detected'].includes(e.event)
   || ['INTERRUPTED','EXCESSIVE_DELETION','PROTECTED_PATH_VIOLATION','UNEXPECTED_CHANGES_IN_READONLY'].includes(e.changeVerdict);
 const filters = {'전체': () => true, '변경': changed, '검토': e => e.mode === 'readonly', '오류·중단': failed};
 const verdicts = {
   CHANGES_DETECTED:'변경', NO_CHANGES_DETECTED:'무변경', INTERRUPTED:'중단',
   UNEXPECTED_CHANGES_IN_READONLY:'검토 중 변경', PROTECTED_PATH_VIOLATION:'보호 경로 변경',
   EXCESSIVE_DELETION:'과도한 삭제 차단', worker_deletion_guard:'삭제 차단', worker_model_downgrade:'모델 강등',
-  NOT_GIT_REPO:'저장소 외부', worker_start:'시작'
+  claude_deletion_blocked:'클로드 삭제 차단', claude_deletion_detected:'은밀 삭제 감지',
+  unreported_deletion_blocked:'미보고 삭제 차단', NOT_GIT_REPO:'저장소 외부', worker_start:'시작'
 };
 for (const label of Object.keys(filters)) {
   const button = add(byId('filters'), 'button', '', label);

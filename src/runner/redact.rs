@@ -68,6 +68,10 @@ pub(super) fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
     }
 }
 
+pub(crate) fn redact_text(text: &str) -> String {
+    redactor(env_secrets())(text.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

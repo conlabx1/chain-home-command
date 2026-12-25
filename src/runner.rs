@@ -9,7 +9,7 @@ mod history;
 mod listing;
 mod preflight;
 pub(crate) mod process;
-mod redact;
+pub(crate) mod redact;
 mod registry;
 pub mod scope;
 mod tree;

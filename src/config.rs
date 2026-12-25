@@ -56,6 +56,65 @@ fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_string()).collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuotaConfig {
+    pub disable_claude_probe: bool,
+    pub disable_orca_quota_probe: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeletionWatchMode {
+    Off,
+    Audit,
+    Ask,
+    #[default]
+    Deny,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeletionWatchConfig {
+    pub enabled: bool,
+    pub mode: DeletionWatchMode,
+    pub hosts: Vec<String>,
+    pub stop_on_unreported: bool,
+    pub truncate_min_bytes: usize,
+    pub truncate_min_percent: u8,
+    pub truncate_min_lines: usize,
+    pub allowed_temp_paths: Vec<String>,
+    pub allowed_cache_segments: Vec<String>,
+    pub allowed_mcp_tools: Vec<String>,
+}
+
+impl Default for DeletionWatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: DeletionWatchMode::Deny,
+            hosts: strings(&["claude"]),
+            stop_on_unreported: true,
+            truncate_min_bytes: 512,
+            truncate_min_percent: 70,
+            truncate_min_lines: 30,
+            allowed_temp_paths: strings(&["/tmp", "/private/tmp", "/var/folders"]),
+            allowed_cache_segments: strings(&[
+                ".pytest_cache",
+                "__pycache__",
+                ".mypy_cache",
+                ".ruff_cache",
+                ".next/cache",
+                "node_modules/.cache",
+                ".turbo",
+                ".parcel-cache",
+                ".cache",
+            ]),
+            allowed_mcp_tools: vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeletionGuardConfig {
@@ -365,6 +424,7 @@ impl Default for AllocationConfig {
 #[serde(default)]
 pub struct ChainHomeConfig {
     pub allocation: AllocationConfig,
+    pub quota: QuotaConfig,
     pub watchdog: WatchdogConfig,
     pub workflow: WorkflowConfig,
     pub auto_detect: AutoDetectConfig,
@@ -372,6 +432,7 @@ pub struct ChainHomeConfig {
     #[serde(default)]
     pub excluded_pools: Vec<String>,
     pub deletion_guard: DeletionGuardConfig,
+    pub deletion_watch: DeletionWatchConfig,
     pub bot_home_projects: BTreeMap<String, String>,
     pub workspaces_roots: Vec<String>,
     pub exempt_paths: Vec<String>,
@@ -388,12 +449,14 @@ impl Default for ChainHomeConfig {
     fn default() -> Self {
         Self {
             allocation: AllocationConfig::default(),
+            quota: QuotaConfig::default(),
             watchdog: WatchdogConfig::default(),
             workflow: WorkflowConfig::default(),
             auto_detect: Default::default(),
             registered_projects: Default::default(),
             excluded_pools: vec![],
             deletion_guard: Default::default(),
+            deletion_watch: Default::default(),
             bot_home_projects: Default::default(),
             workspaces_roots: vec![],
             exempt_paths: strings(&["/tmp", "/private/tmp", "/var/folders"]),
@@ -563,6 +626,10 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
                         key.as_str(),
                         "allowed_new_md_prefixes"
                             | "pools"
+                            | "hosts"
+                            | "allowed_temp_paths"
+                            | "allowed_cache_segments"
+                            | "allowed_mcp_tools"
                             | "args_readonly"
                             | "args_write"
                             | "secret_cmd"
@@ -824,6 +891,11 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     }
     if cfg.allocation.min_remaining_percent > 100 {
         return Err(invalid("min_remaining_percent must be between 0 and 100"));
+    }
+    if cfg.deletion_watch.truncate_min_percent > 100 {
+        return Err(invalid(
+            "deletion_watch.truncate_min_percent must be between 0 and 100",
+        ));
     }
     if cfg.allocation.reservation_ttl_sec == 0 {
         return Err(invalid("reservation_ttl_sec must be greater than 0"));

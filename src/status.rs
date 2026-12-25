@@ -106,11 +106,16 @@ pub(crate) fn status(dir: &Path, limit: usize) -> io::Result<Status> {
         deletion_guards: events
             .iter()
             .filter(|e| {
-                e.event == "worker_deletion_guard"
-                    || (!e.worker.change_verdict.is_empty()
-                        && e.event != "worker_start"
-                        && (e.worker.deletion_guarded
-                            || e.worker.change_verdict == "EXCESSIVE_DELETION"))
+                matches!(
+                    e.event.as_str(),
+                    "worker_deletion_guard"
+                        | "claude_deletion_blocked"
+                        | "claude_deletion_detected"
+                        | "unreported_deletion_blocked"
+                ) || (!e.worker.change_verdict.is_empty()
+                    && e.event != "worker_start"
+                    && (e.worker.deletion_guarded
+                        || e.worker.change_verdict == "EXCESSIVE_DELETION"))
             })
             .count(),
         blocked_stops: blocked,

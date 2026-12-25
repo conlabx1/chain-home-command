@@ -34,6 +34,7 @@ pub struct ShellCommandInspection {
     pub raw_worker_blocked: bool,
     pub shell_write_targets: Vec<PathBuf>,
     pub shell_recursive_delete_targets: Vec<PathBuf>,
+    pub deletion_signals: Vec<DeletionSignal>,
     pub has_run_worker_wrapper: bool,
     pub has_orca_worker_start: bool,
     pub has_git_diff_or_status: bool,
@@ -47,7 +48,12 @@ pub struct ShellCommandInspection {
 }
 
 mod commands;
+mod deletions;
+mod git_delete;
 mod lexer;
+mod pipe;
+pub(crate) use deletions::has_dynamic_pattern;
+pub use deletions::{DeletionCategory, DeletionSignal};
 use lexer::{render_literal, variable_char, Lexer, Part, Separator, Token, Word};
 
 #[derive(Clone)]
@@ -231,7 +237,23 @@ fn unwrap_command<'a>(mut words: &'a [String], ctx: &mut Context) -> &'a [String
                         "timeout" | "gtimeout",
                         "-k" | "--kill-after" | "-s" | "--signal"
                     )
-                    | ("xargs", "-n" | "-I" | "-P" | "-L" | "-a" | "-d" | "-s")
+                    | (
+                        "xargs",
+                        "-n" | "-I"
+                            | "-P"
+                            | "-L"
+                            | "-a"
+                            | "-d"
+                            | "-s"
+                            | "-E"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-lines"
+                            | "--arg-file"
+                            | "--delimiter"
+                            | "--max-chars"
+                            | "--process-slot-var"
+                    )
                     | ("caffeinate", "-t" | "-w")
                     | ("time", "-f" | "-o")
                     | ("exec", "-a")
@@ -382,9 +404,18 @@ impl Inspector<'_> {
             })
             .collect()
     }
+    pub(super) fn inspect_nested(&mut self, script: &str, ctx: &Context, depth: u8) {
+        if depth < 4 && !script.trim().is_empty() {
+            let prior = self.attest;
+            self.attest = false;
+            self.inspect(script, &mut ctx.clone(), depth + 1);
+            self.attest = prior;
+        }
+    }
     fn inspect(&mut self, script: &str, ctx: &mut Context, depth: u8) {
         let mut segment = Vec::new();
         let mut stack = Vec::new();
+        let mut piped_bodies = Vec::new();
         let mut tokens = Lexer {
             chars: script.chars().collect(),
             pos: 0,
@@ -409,10 +440,14 @@ impl Inspector<'_> {
                     let prior = self.attest;
                     self.attest &=
                         !conditional && last_reset.is_none_or(|boundary| start > boundary);
-                    self.segment(&segment, ctx, depth);
+                    let incoming = std::mem::take(&mut piped_bodies);
+                    let produced = self.segment(&segment, ctx, depth, incoming);
                     self.attest = prior;
                     if let Token::Break(op) = token {
                         conditional = op == Separator::Or;
+                        if op == Separator::Pipe {
+                            piped_bodies = produced;
+                        }
                     }
                     start = i + 1;
                     segment.clear();
@@ -430,9 +465,16 @@ impl Inspector<'_> {
             }
         }
     }
-    fn segment(&mut self, tokens: &[Token], ctx: &mut Context, depth: u8) {
+    fn segment(
+        &mut self,
+        tokens: &[Token],
+        ctx: &mut Context,
+        depth: u8,
+        incoming_pipe: Vec<String>,
+    ) -> Vec<String> {
         let mut words = vec![];
-        let mut bodies = vec![];
+        let mut bodies = incoming_pipe;
+        let mut trunc_redirects = vec![];
         let mut stream = None;
         let mut local = ctx.clone();
         for token in tokens {
@@ -447,6 +489,13 @@ impl Inspector<'_> {
                                 && (s == "-" || s.bytes().all(|b| b.is_ascii_digit())))
                         {
                             self.write(&s, ctx);
+                            if !op.contains(">>")
+                                && !s.is_empty()
+                                && s != "/dev/null"
+                                && !(cfg!(windows) && s.eq_ignore_ascii_case("NUL"))
+                            {
+                                trunc_redirects.push(s.clone());
+                            }
                         }
                         if op.ends_with("<<<") {
                             bodies.push(s);
@@ -468,22 +517,28 @@ impl Inspector<'_> {
                 _ => (),
             }
         }
+        if !trunc_redirects.is_empty() {
+            let mut redir_ctx = local.clone();
+            let unwrapped = unwrap_command(&words, &mut redir_ctx);
+            self.inspect_redirect_truncations(&trunc_redirects, unwrapped, ctx);
+        }
         if words.is_empty() {
-            return;
+            return vec![];
         }
         if words
             .iter()
             .all(|v| assignment(v).is_some() || v == "export")
         {
             ctx.vars = local.vars;
-            return;
+            return vec![];
         }
-        let bodies: Vec<_> = bodies.iter().map(String::as_str).collect();
         let words = unwrap_command(&words, &mut local);
         let Some((program, args)) = words.split_first() else {
-            return;
+            return vec![];
         };
         let cmd = command_name(program);
+        let produced = pipe::extract_pipe_payload(cmd, args, &bodies);
+        let bodies_ref: Vec<_> = bodies.iter().map(String::as_str).collect();
         if cmd == "cd" {
             let path = args
                 .iter()
@@ -501,7 +556,7 @@ impl Inspector<'_> {
             ctx.cwd = next;
             ctx.vars
                 .insert("PWD".into(), ctx.cwd.to_string_lossy().into_owned());
-            return;
+            return vec![];
         }
         if depth < 4 {
             if is_shell(cmd) {
@@ -513,14 +568,14 @@ impl Inspector<'_> {
                         self.inspect(script, &mut local, depth + 1);
                     }
                 } else if args.is_empty() || args.iter().all(|s| s == "-" || s == "-s") {
-                    for script in &bodies {
+                    for script in &bodies_ref {
                         self.inspect(script, &mut local, depth + 1);
                     }
                 } else if let Some((script, rest)) = args
                     .split_first()
                     .filter(|(s, _)| command_name(s) == "run-worker.sh")
                 {
-                    self.command(command_name(script), rest, &local, &bodies);
+                    self.command(command_name(script), rest, &local, &bodies_ref, depth);
                 }
             }
             if is_powershell(cmd) {
@@ -535,16 +590,23 @@ impl Inspector<'_> {
             }
             if cmd == "eval" {
                 self.inspect(&args.join(" "), ctx, depth + 1);
-                return;
+                return vec![];
             }
         }
         if cmd == "uv" && args.first().is_some_and(|s| s == "run") {
             if let Some(i) = args[1..].iter().position(|s| !s.starts_with('-')) {
-                self.command(command_name(&args[i + 1]), &args[i + 2..], &local, &bodies);
+                self.command(
+                    command_name(&args[i + 1]),
+                    &args[i + 2..],
+                    &local,
+                    &bodies_ref,
+                    depth,
+                );
             }
-            return;
+            return vec![];
         }
-        self.command(cmd, args, &local, &bodies);
+        self.command(cmd, args, &local, &bodies_ref, depth);
+        produced
     }
 
     fn git_command(&mut self, args: &[&str], ctx: &Context) {
@@ -667,7 +729,7 @@ impl Inspector<'_> {
         }
     }
 
-    fn command(&mut self, cmd: &str, args: &[String], ctx: &Context, bodies: &[&str]) {
+    fn command(&mut self, cmd: &str, args: &[String], ctx: &Context, bodies: &[&str], depth: u8) {
         let names: Vec<_> = args.iter().map(String::as_str).collect();
         if matches!(cmd, "echo" | "printf") {
             return;
@@ -773,6 +835,7 @@ impl Inspector<'_> {
             return;
         }
         let cmd = lowercase.as_str();
+        self.inspect_command_deletions(cmd, args, &names, ctx, bodies, depth);
         if let Some(targets) = powershell_write_targets(cmd, args) {
             for target in targets {
                 self.write(target, ctx);

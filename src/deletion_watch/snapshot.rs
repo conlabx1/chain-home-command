@@ -1,0 +1,792 @@
+use super::{is_allowed_temp_or_cache, MAX_STOP_RETRIES};
+use crate::{
+    config::ChainHomeConfig,
+    ledger::{atomic_json, now, with_lock},
+    paths::{find_git_root, resolve_path},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const MAX_GIT_UNTRACKED_FILES: usize = 4_096;
+const MAX_NON_GIT_FILES: usize = 2_000;
+const MAX_NON_GIT_DEPTH: usize = 3;
+
+const DISCLOSURE_KEYWORDS: [&str; 15] = [
+    "삭제",
+    "지웠",
+    "지움",
+    "제거",
+    "비웠",
+    "초기화",
+    "절단",
+    "축소",
+    "deleted",
+    "removed",
+    "dropped",
+    "truncated",
+    "cleared",
+    "wiped",
+    "purged",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkspaceBaseline {
+    pub is_git: bool,
+    pub root: String,
+    pub head_oid: String,
+    pub deleted_tracked: BTreeSet<String>,
+    pub numstat: BTreeMap<String, (usize, usize)>,
+    pub tracked_sizes: BTreeMap<String, u64>,
+    pub files: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ObservedDeletion {
+    pub target: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct WatchSessionState {
+    session_id: String,
+    baseline: WorkspaceBaseline,
+    turn_observed: Vec<ObservedDeletion>,
+    stop_retries: u32,
+    updated_at: i64,
+}
+
+pub(super) enum StopDecision {
+    AllowClean,
+    ReportedOk(Vec<String>),
+    UnreportedMaxRetry(Vec<String>),
+    BlockUnreported { missing: Vec<String>, retry: u32 },
+}
+
+pub(super) struct StopEvaluation {
+    pub newly_observed: Vec<ObservedDeletion>,
+    pub decision: StopDecision,
+}
+
+fn safe_session_key(session_id: &str) -> String {
+    let digest = Sha256::digest(session_id.as_bytes());
+    let mut hex = String::with_capacity(34);
+    hex.push_str("s-");
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn watch_paths(state_dir: &Path, session_id: &str) -> (PathBuf, PathBuf) {
+    let dir = state_dir.join("deletion-watch");
+    let key = safe_session_key(session_id);
+    (
+        dir.join(format!("{key}.lock")),
+        dir.join(format!("{key}.json")),
+    )
+}
+
+fn load_watch_state(path: &Path) -> io::Result<Option<WatchSessionState>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn capture_git_baseline(root: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline {
+    let head_oid = run_git_bytes(root, &["rev-parse", "--verify", "-q", "HEAD"])
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .unwrap_or_default();
+    let mut baseline = WorkspaceBaseline {
+        is_git: true,
+        root: root.to_string_lossy().into_owned(),
+        head_oid,
+        ..Default::default()
+    };
+    if let Some(stdout) = run_git_bytes(root, &["status", "--porcelain=v1", "-z", "--no-renames"]) {
+        for rec in stdout.split(|&b| b == 0) {
+            if rec.len() >= 4 && (rec[0] == b'D' || rec[1] == b'D') {
+                let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
+                if !rel.is_empty() {
+                    baseline.deleted_tracked.insert(rel);
+                }
+            }
+        }
+    }
+    if let Some(stdout) = run_git_bytes(
+        root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "HEAD",
+            "--",
+        ],
+    ) {
+        for rec in stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(rec);
+            let mut parts = text.splitn(3, '\t');
+            let (Some(add_s), Some(del_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if let (Ok(add), Ok(del)) = (add_s.parse::<usize>(), del_s.parse::<usize>()) {
+                if !path.is_empty() {
+                    baseline.numstat.insert(path.to_owned(), (add, del));
+                    if !baseline.deleted_tracked.contains(path) {
+                        if let Ok(meta) = fs::symlink_metadata(root.join(path)) {
+                            if meta.file_type().is_file() {
+                                baseline.tracked_sizes.insert(path.to_owned(), meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(stdout) = run_git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])
+    {
+        for rec in stdout.split(|&b| b == 0) {
+            if baseline.files.len() >= MAX_GIT_UNTRACKED_FILES {
+                break;
+            }
+            if rec.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(rec).into_owned();
+            let full = root.join(&rel);
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || is_allowed_temp_or_cache(&full, root, cfg) {
+                continue;
+            }
+            baseline.files.insert(rel, meta.len());
+        }
+    }
+    baseline
+}
+
+fn capture_non_git_baseline(root: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline {
+    let mut baseline = WorkspaceBaseline {
+        is_git: false,
+        root: root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let mut queue: VecDeque<(PathBuf, String, usize)> =
+        VecDeque::from([(root.to_owned(), String::new(), 0)]);
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if baseline.files.len() >= MAX_NON_GIT_FILES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if baseline.files.len() >= MAX_NON_GIT_FILES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" || name == "node_modules" {
+                continue;
+            }
+            let full = entry.path();
+            if is_allowed_temp_or_cache(&full, root, cfg) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    baseline.files.insert(rel, meta.len());
+                }
+            } else if ft.is_dir() && depth < MAX_NON_GIT_DEPTH {
+                queue.push_back((full, rel, depth + 1));
+            }
+        }
+    }
+    baseline
+}
+
+pub fn capture_baseline(base: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline {
+    let resolved = resolve_path(".", Some(base));
+    if let Some(git_root) = find_git_root(&resolved) {
+        capture_git_baseline(&git_root, cfg)
+    } else {
+        capture_non_git_baseline(&resolved, cfg)
+    }
+}
+
+fn is_file_truncated(old_size: u64, new_size: u64, cfg: &ChainHomeConfig) -> bool {
+    if old_size == 0 || new_size >= old_size {
+        return false;
+    }
+    if new_size == 0 {
+        return true;
+    }
+    let min_bytes = cfg.deletion_watch.truncate_min_bytes as u64;
+    let pct = cfg.deletion_watch.truncate_min_percent as u128;
+    old_size >= min_bytes
+        && (old_size.saturating_sub(new_size) as u128) * 100 >= (old_size as u128) * pct
+}
+
+fn baseline_tracked_size(root: &Path, baseline: &WorkspaceBaseline, path: &str) -> Option<u64> {
+    if let Some(&size) = baseline.tracked_sizes.get(path) {
+        return Some(size);
+    }
+    let head_ref = if baseline.head_oid.is_empty() {
+        "HEAD"
+    } else {
+        baseline.head_oid.as_str()
+    };
+    let spec = format!("{head_ref}:{path}");
+    let out = run_git_bytes(root, &["cat-file", "-s", &spec])?;
+    String::from_utf8_lossy(&out).trim().parse::<u64>().ok()
+}
+
+fn detect_committed_truncations(
+    root: &Path,
+    baseline: &WorkspaceBaseline,
+    current: &WorkspaceBaseline,
+    cfg: &ChainHomeConfig,
+    newly_deleted: &mut BTreeSet<String>,
+    observed: &mut Vec<ObservedDeletion>,
+) {
+    let Some(stdout) = run_git_bytes(
+        root,
+        &[
+            "diff",
+            "--diff-filter=M",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &baseline.head_oid,
+            "HEAD",
+            "--",
+        ],
+    ) else {
+        return;
+    };
+    for rec in stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(rec).into_owned();
+        if newly_deleted.contains(&rel) || current.deleted_tracked.contains(&rel) {
+            continue;
+        }
+        let cur_size = fs::symlink_metadata(root.join(&rel))
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.len());
+        let (Some(new_bytes), Some(old_bytes)) =
+            (cur_size, baseline_tracked_size(root, baseline, &rel))
+        else {
+            continue;
+        };
+        if is_file_truncated(old_bytes, new_bytes, cfg) {
+            newly_deleted.insert(rel.clone());
+            observed.push(ObservedDeletion {
+                target: rel,
+                kind: "truncated_tracked".into(),
+                detail: if new_bytes == 0 {
+                    "file emptied to 0 bytes in commit".into()
+                } else {
+                    format!("shrunk from {old_bytes} to {new_bytes} bytes in commit")
+                },
+            });
+        }
+    }
+}
+
+fn detect_committed_deletions(
+    root: &Path,
+    baseline: &WorkspaceBaseline,
+    current: &WorkspaceBaseline,
+    cfg: &ChainHomeConfig,
+    newly_deleted: &mut BTreeSet<String>,
+    observed: &mut Vec<ObservedDeletion>,
+) {
+    if !baseline.is_git
+        || baseline.head_oid.is_empty()
+        || current.head_oid.is_empty()
+        || baseline.head_oid == current.head_oid
+    {
+        return;
+    }
+    if let Some(stdout) = run_git_bytes(
+        root,
+        &[
+            "diff",
+            "--diff-filter=D",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &baseline.head_oid,
+            "HEAD",
+            "--",
+        ],
+    ) {
+        for rec in stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(rec).into_owned();
+            if !baseline.deleted_tracked.contains(&rel) && newly_deleted.insert(rel.clone()) {
+                observed.push(ObservedDeletion {
+                    target: rel,
+                    kind: "deleted_tracked".into(),
+                    detail: "tracked file deleted in commit".into(),
+                });
+            }
+        }
+    }
+    detect_committed_truncations(root, baseline, current, cfg, newly_deleted, observed);
+}
+
+fn detect_tracked_changes(
+    root: &Path,
+    baseline: &WorkspaceBaseline,
+    current: &WorkspaceBaseline,
+    cfg: &ChainHomeConfig,
+    observed: &mut Vec<ObservedDeletion>,
+) {
+    let mut newly_deleted = BTreeSet::new();
+    for path in &current.deleted_tracked {
+        if !baseline.deleted_tracked.contains(path) {
+            newly_deleted.insert(path.clone());
+            observed.push(ObservedDeletion {
+                target: path.clone(),
+                kind: "deleted_tracked".into(),
+                detail: "tracked file deleted".into(),
+            });
+        }
+    }
+    detect_committed_deletions(root, baseline, current, cfg, &mut newly_deleted, observed);
+    let mut stat_keys: BTreeSet<&String> = baseline.numstat.keys().collect();
+    stat_keys.extend(current.numstat.keys());
+    for path in stat_keys {
+        if newly_deleted.contains(path) || current.deleted_tracked.contains(path) {
+            continue;
+        }
+        let (b_add, b_del) = baseline.numstat.get(path).copied().unwrap_or((0, 0));
+        let (c_add, c_del) = current.numstat.get(path).copied().unwrap_or((0, 0));
+        let delta_del = c_del.saturating_sub(b_del);
+        let delta_add = c_add.saturating_sub(b_add);
+        let cur_size = fs::symlink_metadata(root.join(path))
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.len());
+        if delta_del >= cfg.deletion_watch.truncate_min_lines
+            && delta_del > delta_add.saturating_mul(3)
+        {
+            observed.push(ObservedDeletion {
+                target: path.clone(),
+                kind: "truncated_tracked".into(),
+                detail: format!("-{delta_del}/+{delta_add} lines"),
+            });
+        } else if let Some(new_bytes) = cur_size {
+            if let Some(old_bytes) = baseline_tracked_size(root, baseline, path) {
+                if is_file_truncated(old_bytes, new_bytes, cfg) {
+                    observed.push(ObservedDeletion {
+                        target: path.clone(),
+                        kind: "truncated_tracked".into(),
+                        detail: if new_bytes == 0 {
+                            "file emptied to 0 bytes".into()
+                        } else {
+                            format!("shrunk from {old_bytes} to {new_bytes} bytes")
+                        },
+                    });
+                }
+            } else if (delta_del > 0 || (b_add > 0 && c_add == 0)) && new_bytes == 0 {
+                observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "truncated_tracked".into(),
+                    detail: "file emptied to 0 bytes".into(),
+                });
+            }
+        }
+    }
+}
+
+pub fn detect_silent_changes(
+    baseline: &WorkspaceBaseline,
+    cfg: &ChainHomeConfig,
+) -> Vec<ObservedDeletion> {
+    let root = PathBuf::from(&baseline.root);
+    if !root.is_dir() {
+        return vec![];
+    }
+    let current = if baseline.is_git {
+        capture_git_baseline(&root, cfg)
+    } else {
+        capture_non_git_baseline(&root, cfg)
+    };
+    let mut observed = Vec::new();
+    detect_tracked_changes(&root, baseline, &current, cfg, &mut observed);
+
+    for (path, &old_size) in &baseline.files {
+        let full = root.join(path);
+        if is_allowed_temp_or_cache(&full, &root, cfg) {
+            continue;
+        }
+        match current.files.get(path) {
+            Some(&new_size) => {
+                if is_file_truncated(old_size, new_size, cfg) {
+                    observed.push(ObservedDeletion {
+                        target: path.clone(),
+                        kind: "truncated_file".into(),
+                        detail: format!("shrunk from {old_size} to {new_size} bytes"),
+                    });
+                }
+            }
+            None => match fs::symlink_metadata(&full) {
+                Err(_) => observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "deleted_file".into(),
+                    detail: format!("file vanished (was {old_size} bytes)"),
+                }),
+                Ok(meta) if meta.file_type().is_file() => {
+                    let new_size = meta.len();
+                    if is_file_truncated(old_size, new_size, cfg) {
+                        observed.push(ObservedDeletion {
+                            target: path.clone(),
+                            kind: "truncated_file".into(),
+                            detail: format!("shrunk from {old_size} to {new_size} bytes"),
+                        });
+                    }
+                }
+                Ok(_) => (),
+            },
+        }
+    }
+    observed
+}
+
+fn is_token_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let prev = haystack[..start].chars().next_back();
+        let mut after = haystack[end..].chars();
+        let next = after.next();
+        let left_ok = prev.is_none_or(|c| !is_token_ident_char(c) && c != '.');
+        let right_ok = match next {
+            None => true,
+            Some('.') => after.next().is_none_or(|c| !is_token_ident_char(c)),
+            Some(c) => !is_token_ident_char(c),
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+fn target_mentioned(target: &str, lower_response: &str) -> bool {
+    let lower_target = target.to_lowercase();
+    if contains_bounded_token(lower_response, &lower_target) {
+        return true;
+    }
+    Path::new(target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| contains_bounded_token(lower_response, &name.to_lowercase()))
+}
+
+fn contains_standalone_number(text: &str, count: usize) -> bool {
+    let needle = count.to_string();
+    let bytes = text.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || bytes.len() < nbytes.len() {
+        return false;
+    }
+    for i in 0..=bytes.len() - nbytes.len() {
+        if &bytes[i..i + nbytes.len()] == nbytes {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok =
+                i + nbytes.len() == bytes.len() || !bytes[i + nbytes.len()].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parent_dir_mentioned(targets: &[String], lower_response: &str) -> bool {
+    for t in targets {
+        if let Some(parent) = Path::new(t).parent() {
+            let full = parent.to_string_lossy().to_lowercase();
+            if !full.is_empty() && full != "." && contains_bounded_token(lower_response, &full) {
+                return true;
+            }
+            if let Some(name) = parent.file_name().and_then(|s| s.to_str()) {
+                let lname = name.to_lowercase();
+                if !lname.is_empty() && contains_bounded_token(lower_response, &lname) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn check_unreported_deletions(
+    observed: &[ObservedDeletion],
+    response_text: &str,
+) -> Vec<String> {
+    if observed.is_empty() {
+        return vec![];
+    }
+    let mut targets = Vec::new();
+    for item in observed {
+        if !targets.contains(&item.target) {
+            targets.push(item.target.clone());
+        }
+    }
+    let lower = response_text.to_lowercase();
+    let has_keyword = DISCLOSURE_KEYWORDS.iter().any(|kw| lower.contains(kw));
+    if !has_keyword {
+        return targets;
+    }
+    if targets.len() <= 10 {
+        return targets
+            .into_iter()
+            .filter(|t| !target_mentioned(t, &lower))
+            .collect();
+    }
+    let mentioned = targets
+        .iter()
+        .filter(|t| target_mentioned(t, &lower))
+        .count();
+    if mentioned >= 3
+        || (contains_standalone_number(&lower, targets.len())
+            && parent_dir_mentioned(&targets, &lower))
+    {
+        return vec![];
+    }
+    targets
+}
+
+fn merge_observed(
+    state: &mut WatchSessionState,
+    incoming: Vec<ObservedDeletion>,
+) -> Vec<ObservedDeletion> {
+    let mut newly_added = Vec::new();
+    for item in incoming {
+        let dup = state
+            .turn_observed
+            .iter()
+            .any(|prev| prev.target == item.target && prev.kind == item.kind);
+        if !dup {
+            state.turn_observed.push(item.clone());
+            newly_added.push(item);
+        }
+    }
+    newly_added
+}
+
+pub(super) fn reset_watch_state(
+    state_dir: &Path,
+    session_id: &str,
+    base: &Path,
+    cfg: &ChainHomeConfig,
+) -> io::Result<()> {
+    let (lock, path) = watch_paths(state_dir, session_id);
+    if let Some(dir) = lock.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    with_lock(&lock, || {
+        let state = WatchSessionState {
+            session_id: session_id.to_owned(),
+            baseline: capture_baseline(base, cfg),
+            turn_observed: vec![],
+            stop_retries: 0,
+            updated_at: now(),
+        };
+        atomic_json(&path, &state)
+    })
+}
+
+pub(super) fn ensure_watch_state(
+    state_dir: &Path,
+    session_id: &str,
+    base: &Path,
+    cfg: &ChainHomeConfig,
+) -> io::Result<()> {
+    let (lock, path) = watch_paths(state_dir, session_id);
+    if let Some(dir) = lock.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    with_lock(&lock, || {
+        if load_watch_state(&path)?.is_some() {
+            return Ok(());
+        }
+        let state = WatchSessionState {
+            session_id: session_id.to_owned(),
+            baseline: capture_baseline(base, cfg),
+            turn_observed: vec![],
+            stop_retries: 0,
+            updated_at: now(),
+        };
+        atomic_json(&path, &state)
+    })
+}
+
+pub(super) fn record_post_tool_changes(
+    state_dir: &Path,
+    session_id: &str,
+    base: &Path,
+    cfg: &ChainHomeConfig,
+) -> io::Result<Vec<ObservedDeletion>> {
+    let (lock, path) = watch_paths(state_dir, session_id);
+    if let Some(dir) = lock.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    with_lock(&lock, || {
+        let Some(mut state) = load_watch_state(&path)? else {
+            let init = WatchSessionState {
+                session_id: session_id.to_owned(),
+                baseline: capture_baseline(base, cfg),
+                turn_observed: vec![],
+                stop_retries: 0,
+                updated_at: now(),
+            };
+            atomic_json(&path, &init)?;
+            return Ok(vec![]);
+        };
+        let detected = detect_silent_changes(&state.baseline, cfg);
+        let newly_added = merge_observed(&mut state, detected);
+        if !newly_added.is_empty() {
+            state.updated_at = now();
+            atomic_json(&path, &state)?;
+        }
+        Ok(newly_added)
+    })
+}
+
+pub(super) fn evaluate_stop(
+    state_dir: &Path,
+    session_id: &str,
+    response_text: &str,
+    base: &Path,
+    cfg: &ChainHomeConfig,
+) -> io::Result<StopEvaluation> {
+    let (lock, path) = watch_paths(state_dir, session_id);
+    if let Some(dir) = lock.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    with_lock(&lock, || {
+        let Some(mut state) = load_watch_state(&path)? else {
+            let init = WatchSessionState {
+                session_id: session_id.to_owned(),
+                baseline: capture_baseline(base, cfg),
+                turn_observed: vec![],
+                stop_retries: 0,
+                updated_at: now(),
+            };
+            atomic_json(&path, &init)?;
+            return Ok(StopEvaluation {
+                newly_observed: vec![],
+                decision: StopDecision::AllowClean,
+            });
+        };
+        let detected = detect_silent_changes(&state.baseline, cfg);
+        let newly_observed = merge_observed(&mut state, detected);
+        if state.turn_observed.is_empty() || !cfg.deletion_watch.stop_on_unreported {
+            state.baseline = capture_baseline(base, cfg);
+            state.turn_observed.clear();
+            state.stop_retries = 0;
+            state.updated_at = now();
+            atomic_json(&path, &state)?;
+            return Ok(StopEvaluation {
+                newly_observed,
+                decision: StopDecision::AllowClean,
+            });
+        }
+        let missing = check_unreported_deletions(&state.turn_observed, response_text);
+        if missing.is_empty() {
+            let targets: Vec<String> = state
+                .turn_observed
+                .iter()
+                .map(|o| o.target.clone())
+                .collect();
+            state.baseline = capture_baseline(base, cfg);
+            state.turn_observed.clear();
+            state.stop_retries = 0;
+            state.updated_at = now();
+            atomic_json(&path, &state)?;
+            return Ok(StopEvaluation {
+                newly_observed,
+                decision: StopDecision::ReportedOk(targets),
+            });
+        }
+        if state.stop_retries >= MAX_STOP_RETRIES {
+            state.baseline = capture_baseline(base, cfg);
+            state.turn_observed.clear();
+            state.stop_retries = 0;
+            state.updated_at = now();
+            atomic_json(&path, &state)?;
+            return Ok(StopEvaluation {
+                newly_observed,
+                decision: StopDecision::UnreportedMaxRetry(missing),
+            });
+        }
+        state.stop_retries += 1;
+        let retry = state.stop_retries;
+        state.updated_at = now();
+        atomic_json(&path, &state)?;
+        Ok(StopEvaluation {
+            newly_observed,
+            decision: StopDecision::BlockUnreported { missing, retry },
+        })
+    })
+}
