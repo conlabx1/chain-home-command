@@ -1,4 +1,4 @@
-# Chain Home Command 2.11.0
+# Chain Home Command 2.13.0
 
 Once installed, connected, and started with the local Web UI (`chain-home ui --open --watch`), protection, routing, stall monitoring, and pre-commit checks run mostly in the background. Day-to-day use comes down to a few buttons in the Web UI, so you do not need to memorize CLI flags.
 

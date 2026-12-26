@@ -1,4 +1,4 @@
-# Chain Home Command 2.12.0
+# Chain Home Command 2.13.0
 
 한 번 설치하고 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 보호, 라우팅, 공회전 감시, 커밋 전 검사는 대부분 백그라운드에서 자동으로 돌아갑니다. 일상적으로 사용자가 직접 손대는 부분은 Web UI 버튼 몇 개뿐이며, 복잡한 CLI 옵션을 외울 필요는 없습니다.
 
