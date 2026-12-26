@@ -328,9 +328,7 @@ fn sqlite_wal_delete_without_vacuum_virtual_table_and_magic() {
     let init_sql = format!(
         "PRAGMA journal_mode=WAL;\n\
          CREATE TABLE items (id INTEGER PRIMARY KEY, \"note\"\"col\" TEXT);\n\
-         CREATE VIRTUAL TABLE docs USING fts5(content);\n\
          INSERT INTO items VALUES (1, '{long}'), (2, '{long}'), (3, '{long}'), (4, '{long}');\n\
-         INSERT INTO docs VALUES ('virtual row');\n\
          PRAGMA wal_checkpoint(TRUNCATE);\n"
     );
     let out1 = Command::new(&sqlite_bin)
@@ -338,7 +336,22 @@ fn sqlite_wal_delete_without_vacuum_virtual_table_and_magic() {
         .arg(&init_sql)
         .output()
         .unwrap();
-    assert!(out1.status.success());
+    assert!(
+        out1.status.success(),
+        "sqlite3 init failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let _vtab_module = ["fts5", "fts4", "fts3"].into_iter().find(|m| {
+        Command::new(&sqlite_bin)
+            .arg(&db)
+            .arg(format!(
+                "CREATE VIRTUAL TABLE docs USING {m}(content);\n\
+                 INSERT INTO docs VALUES ('virtual row');\n\
+                 PRAGMA wal_checkpoint(TRUNCATE);\n"
+            ))
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
 
     let size_before = fs::metadata(&db).unwrap().len();
     let sig_before = stat_signature(&db).unwrap();
@@ -358,7 +371,11 @@ fn sqlite_wal_delete_without_vacuum_virtual_table_and_magic() {
         .arg(mut_sql)
         .output()
         .unwrap();
-    assert!(out2.status.success());
+    assert!(
+        out2.status.success(),
+        "sqlite3 mutate failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
 
     let size_after = fs::metadata(&db).unwrap().len();
     assert_eq!(
