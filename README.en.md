@@ -11,7 +11,7 @@ Once installed, connected, and started with the local Web UI (`chain-home ui --o
 ### Runs automatically in the background
 
 - Protected-path and destructive-command guard: the `PreToolUse` hook blocks writes and worker launches in protected paths, direct worker CLI calls inside managed repositories, and common destructive shell commands (`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories containing protected paths).
-- 3-layer deletion surveillance (`[deletion_watch]`): watches `PreToolUse` (shell, script, Git, DB, HTTP, MCP, and destructive overwrite/gutting in `deny`, `ask`, `audit`, or `off` mode), `PostToolUse` (baseline snapshot silent deletion detection), and `Stop` (blocks exit when deletions are unreported). Inspect entries with `chain-home deletion-audit`.
+- 3-layer deletion surveillance (`[deletion_watch]`): watches `PreToolUse` (shell, script, Git, DB, HTTP, MCP, and destructive overwrite/gutting in `deny`, `ask`, `audit`, or `off` mode), `PostToolUse` (baseline snapshot silent deletion and `[deletion_watch.dataset]` row/column/field shrinkage detection), and `Stop` (blocks exit when deletions or dataset losses are unreported). Inspect entries with `chain-home deletion-audit` and compare datasets directly with `chain-home dataset-diff`.
 - Quota- and pace-aware worker routing: `run --tier` and `allocate` choose engines across the four pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) using remaining quota, burn rate, active workers, and reservations, falling back within the same tier when a pool hits its limit.
 - Downgrade and excessive-deletion detection: checks Claude main-session `stream-json` frames and Codex local rollout logs for silent downgrades and excessive deletions, rerouting safely when the working tree is unchanged.
 - Stall monitoring and live workflow tracking: detects stalled CLI workers and Orca sessions, nudges, interrupts, and escalates in order, and reads active Claude `subagents/workflows/` state (phase progress, subagent status, latest tool, changed files) in Web UI and `watch --json` to prevent false stall alerts while background subagents run.
@@ -67,6 +67,7 @@ This starts the loopback dashboard with background stall monitoring and auto-wak
 | `chain-home report` | View an anonymous report of the last 30 days of downgrades, deletion guards, readonly changes, and cached quota. |
 | `chain-home status` | Inspect ledger statistics, no-change rates, blocked actions, and recent events. |
 | `chain-home deletion-audit` | Inspect 3-layer deletion watch audit entries (`--limit`, `--blocked-only`, `--json`). |
+| `chain-home dataset-diff` | Compare JSON, JSONL, CSV, TSV, SQLite, or XLSX datasets for row loss, dropped sheets/columns, and field emptying/shrinkage (`<BEFORE> <AFTER>` or `--git <PATH> [--base <REF>]`). |
 
 Commands such as `run`, `allocate`, `watch`, `modes`, `quota`, `engines`, `check`, `check-automerge`, `scaffold`, and `hook` are normally called behind the scenes by hooks, agents, and the Web UI, or manually for advanced control.
 
@@ -181,11 +182,11 @@ chain-home engines
 chain-home run --tier fast --mode readonly --workdir . --prompt "Review the current diff."
 ```
 
-Four core pools track usage without spending model tokens. `openai` reads five-hour and weekly limits from Codex sessions. `agy-gemini` and `agy-3p` use `agy usage --json`. `anthropic` uses Claude session rejections and live stream events. The dashboard and text output of `quota` and `engines` label the separate pool Fable/Mythos. Use `anthropic-mythos` in JSON, TOML, `quota set`, `quota clear` and routing. Missing readings appear as `unknown`.
+Four core pools track usage without spending model tokens. `openai` reads five-hour and weekly limits from the Codex `app-server` RPC probe (`codex-app-server`, 8-second timeout, 5-minute cache) and Codex sessions. `agy-gemini` and `agy-3p` use `agy usage --json`. `anthropic` uses Claude session rejections and live stream events. The dashboard and text output of `quota` and `engines` label the separate pool Fable/Mythos. Use `anthropic-mythos` in JSON, TOML, `quota set`, `quota clear` and routing. Missing readings appear as `unknown`.
 
 When the Orca CLI is available, `orca account list --json` supplies session and weekly limits for both Claude pools. The cache stores quota readings without account details. The query times out after eight seconds and reuses valid results for five minutes. Even with `--refresh`, active manual settings, fallback cooldowns and stream readings at least as recent as the reported Orca update take precedence.
 
-Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable. In user `config.toml`, `[quota]` also supports `disable_claude_probe = true` (or `CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`, disabling both Claude session and Orca quota probes while keeping Codex quota) and `disable_orca_quota_probe = true` (or `CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`, disabling Orca quota probes only); repository `.chain-home.toml` cannot weaken these settings.
+Use `chain-home quota --no-orca` to skip the Orca call and retain cached readings. Set `CHAIN_HOME_DISABLE_ORCA_PROBE=1` to disable Orca calls across commands or `ORCA_CLI_COMMAND` to select the executable. In user `config.toml`, `[quota]` also supports `disable_claude_probe = true` (or `CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`, disabling both Claude session and Orca quota probes while keeping Codex quota), `disable_orca_quota_probe = true` (or `CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`, disabling Orca quota probes only), and `disable_codex_probe = true` (or `CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE=1`, disabling the Codex `app-server` quota probe); repository `.chain-home.toml` cannot weaken these settings.
 
 The Antigravity probe times out after 12 seconds and reuses valid readings for both pools for five minutes. Use `--refresh` to bypass the cache or `CHAIN_HOME_DISABLE_AGY_PROBE=1` to disable the probe. Set `CHAIN_HOME_CODEX_HOME` or `CHAIN_HOME_CLAUDE_HOME` to override `~/.codex` or `~/.claude`.
 
@@ -475,9 +476,17 @@ enabled = true
 mode = "deny" # deny | ask | audit | off
 hosts = ["claude"]
 stop_on_unreported = true
+
+[deletion_watch.dataset]
+enabled = true
+min_row_drop = 1
+min_row_drop_percent = 0
+field_shrink_min_chars = 64
+field_shrink_min_percent = 20
+non_empty_drop_min = 1
 ```
 
-The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. When `[deletion_watch]` is enabled, 3-layer `PreToolUse`, `PostToolUse`, and `Stop` surveillance runs even when `stop_gate_mode = "off"`, and repository `.chain-home.toml` files cannot weaken `[deletion_watch]` or `[quota]`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
+The direct edit guard applies to managed projects. To enable end-of-turn checks, separately connect the host's `PostToolUse` and `Stop` events to `chain-home hook PostToolUse` and `chain-home hook Stop`. When `[deletion_watch]` is enabled, 3-layer `PreToolUse`, `PostToolUse`, and `Stop` surveillance runs even when `stop_gate_mode = "off"`, and `[deletion_watch.dataset]` automatically tracks JSON, JSONL, CSV, TSV, SQLite (including WAL sidecars), and XLSX files for row drops, dropped tables/columns, and field emptying/shrinkage (skipping config JSONs such as `package.json`). For deterministic gates or manual checks, run `chain-home dataset-diff <BEFORE> <AFTER>` or `chain-home dataset-diff --git <PATH> [--base HEAD] [--json]` (exit 0 pass, 1 loss detected, 2 error/skipped). Repository `.chain-home.toml` files cannot weaken `[deletion_watch]` or `[quota]`. The gate requests at most one retry for an unverified run ID, pending write, or incomplete audit. Verified leaf workers bypass it. Cite an actual `ORCH-...` run ID inline when a worker ran. No heading is required.
 
 CLI and HTTP workers, credentials, and configuration order:
 

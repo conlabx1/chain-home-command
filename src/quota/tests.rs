@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::json;
 
+mod codex_probe;
 mod orca_sync;
 mod probe_toggle;
 mod sessions;

@@ -11,7 +11,7 @@
 ### 켜두면 백그라운드에서 자동으로 돌아가는 것
 
 - 보호 경로와 위험 명령 가드: `PreToolUse` 훅이 보호 경로 쓰기와 워커 실행, 관리 대상 저장소에서의 직접 워커 CLI 호출, 주요 파괴적 셸 명령(`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, 상위 디렉터리 재귀 삭제 등)을 차단합니다.
-- 3계층 삭제 감시(`[deletion_watch]`): `PreToolUse`(셸·스크립트·Git·DB·HTTP·MCP·대규모 덮어쓰기 사전 차단/승인요청/감사), `PostToolUse`(스냅샷 비교 기반 은밀 삭제 감지), `Stop`(미보고 삭제 시 종료 차단)으로 삭제를 감시하고 `chain-home deletion-audit`으로 감사 로그를 조회합니다. `mode`는 `deny`, `ask`, `audit`, `off`를 지원합니다.
+- 3계층 삭제 감시(`[deletion_watch]`): `PreToolUse`(셸·스크립트·Git·DB·HTTP·MCP·대규모 덮어쓰기 사전 차단/승인요청/감사), `PostToolUse`(스냅샷 비교 기반 은밀 삭제 및 `[deletion_watch.dataset]` 데이터셋 행·컬럼·필드 축소 감지), `Stop`(미보고 삭제·누락 시 종료 차단)으로 감시하고 `chain-home deletion-audit`과 `chain-home dataset-diff`로 확인합니다. `mode`는 `deny`, `ask`, `audit`, `off`를 지원합니다.
 - 한도와 페이스 기반 워커 배정: `run --tier`와 `allocate`가 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)의 잔여량, 소진 페이스, 실행 중인 워커와 예약을 반영해 모델을 고르고, 한도 도달 시 같은 등급의 대체 엔진으로 전환합니다.
 - 강등과 과도한 삭제 감지: Claude 메인 세션 `stream-json`과 Codex 로컬 rollout 기록에서 모델 강등 및 과도한 삭제를 감지하고, 변경이 없으면 안전한 대체 풀로 다시 배정합니다.
 - 공회전 감시와 실시간 워크플로 추적: 멈춘 CLI 워커와 Orca 세션을 감지해 `nudge`, `interrupt`, `escalate` 순서로 기상을 요청하고, 활성 Claude `subagents/workflows/` 진행 상태(단계, 서브에이전트, 최근 도구, 변경 파일 수)를 Web UI와 `watch --json`에 반영해 백그라운드 서브에이전트 활동 중 공회전 오탐을 막습니다.
@@ -67,6 +67,7 @@ chain-home ui --open --watch
 | `chain-home report` | 최근 30일의 강등, 삭제 차단, 읽기 전용 변경과 저장된 풀 한도를 익명 리포트로 봅니다. |
 | `chain-home status` | 로컬 장부 전체의 실행 통계, 무변경률, 차단 건수와 최근 이벤트를 조회합니다. |
 | `chain-home deletion-audit` | 삭제 감시(`PreToolUse`, `PostToolUse`, `Stop`) 감사 로그를 조회합니다(`--limit`, `--blocked-only`, `--json`). |
+| `chain-home dataset-diff` | JSON·JSONL·CSV·TSV·SQLite·XLSX 데이터셋의 행 손실, 시트·컬럼 삭제, 필드 비움·축소를 비교합니다(`<BEFORE> <AFTER>` 또는 `--git <PATH> [--base <REF>]`). |
 
 `run`, `allocate`, `watch`, `modes`, `quota`, `engines`, `check`, `check-automerge`, `scaffold`, `hook`은 보통 훅, 에이전트, Web UI가 내부에서 호출하거나 고급 제어가 필요할 때만 직접 실행합니다.
 
@@ -181,11 +182,11 @@ chain-home engines
 chain-home run --tier fast --mode readonly --workdir . --prompt "현재 변경분을 검토하세요."
 ```
 
-기본 풀은 4개입니다. `openai`는 Codex 세션의 5시간 및 주간 사용량, `agy-gemini`와 `agy-3p`는 `agy usage --json`, `anthropic`은 Claude의 한도 거부 기록과 실행 중 받은 스트림을 사용합니다. `quota`와 `engines`의 텍스트 출력 및 대시보드에서는 별도 풀을 Fable/Mythos로 표시합니다. JSON, TOML, `quota set`, `quota clear`와 라우팅에는 `anthropic-mythos`를 사용합니다. 사용량을 확인할 수 없으면 `unknown`으로 표시합니다. 사용량 조회에는 모델 토큰이 들지 않습니다.
+기본 풀은 4개입니다. `openai`는 Codex `app-server` RPC(`codex-app-server`, 8초 타임아웃·5분 캐시)와 Codex 로컬 세션의 5시간 및 주간 사용량, `agy-gemini`와 `agy-3p`는 `agy usage --json`, `anthropic`은 Claude의 한도 거부 기록과 실행 중 받은 스트림을 사용합니다. `quota`와 `engines`의 텍스트 출력 및 대시보드에서는 별도 풀을 Fable/Mythos로 표시합니다. JSON, TOML, `quota set`, `quota clear`와 라우팅에는 `anthropic-mythos`를 사용합니다. 사용량을 확인할 수 없으면 `unknown`으로 표시합니다. 사용량 조회에는 모델 토큰이 들지 않습니다.
 
 Orca CLI가 있으면 `orca account list --json`으로 Claude의 세션 및 주간 한도를 조회합니다. 두 풀의 잔여율과 초기화 시각을 반영하고 계정 정보는 저장하지 않습니다. 최대 8초 기다리며 유효한 결과를 5분간 재사용합니다. `--refresh`로 다시 조회해도 유효한 수동 설정, 한도 도달에 따른 대기, Orca의 갱신 시각과 같거나 더 최근인 스트림 기록은 유지합니다.
 
-`chain-home quota --no-orca`는 이번 조회에서 Orca 호출을 건너뜁니다. 기존 캐시는 유지합니다. 모든 명령에서 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정하세요. 실행 파일은 `ORCA_CLI_COMMAND`로 지정할 수 있습니다. 사용자 `config.toml`의 `[quota]`에서 `disable_claude_probe = true`(환경 변수 `CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`, Claude 세션·Orca 한도 조회 모두 중단) 또는 `disable_orca_quota_probe = true`(환경 변수 `CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`, Orca 한도 조회만 중단)로 영구 설정할 수 있으며, 저장소 `.chain-home.toml`에서는 이 설정을 완화할 수 없습니다.
+`chain-home quota --no-orca`는 이번 조회에서 Orca 호출을 건너뜁니다. 기존 캐시는 유지합니다. 모든 명령에서 끄려면 `CHAIN_HOME_DISABLE_ORCA_PROBE=1`을 설정하세요. 실행 파일은 `ORCA_CLI_COMMAND`로 지정할 수 있습니다. 사용자 `config.toml`의 `[quota]`에서 `disable_claude_probe = true`(환경 변수 `CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`, Claude 세션·Orca 한도 조회 모두 중단), `disable_orca_quota_probe = true`(환경 변수 `CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`, Orca 한도 조회만 중단), `disable_codex_probe = true`(환경 변수 `CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE=1`, Codex `app-server` 한도 조회 중단)로 영구 설정할 수 있으며, 저장소 `.chain-home.toml`에서는 이 설정을 완화할 수 없습니다.
 
 Antigravity 조회는 최대 12초 기다리며 두 풀의 유효한 결과를 5분간 재사용합니다. `--refresh`는 캐시를 건너뜁니다. `CHAIN_HOME_DISABLE_AGY_PROBE=1`은 이 조회를 끕니다. `CHAIN_HOME_CODEX_HOME`과 `CHAIN_HOME_CLAUDE_HOME`은 각각 기본 경로 `~/.codex`, `~/.claude`를 변경합니다.
 
@@ -475,9 +476,17 @@ enabled = true
 mode = "deny" # deny | ask | audit | off
 hosts = ["claude"]
 stop_on_unreported = true
+
+[deletion_watch.dataset]
+enabled = true
+min_row_drop = 1
+min_row_drop_percent = 0
+field_shrink_min_chars = 64
+field_shrink_min_percent = 20
+non_empty_drop_min = 1
 ```
 
-직접 수정 차단은 관리 대상에 적용합니다. 종료 검증을 사용하려면 호스트의 `PostToolUse`와 `Stop` 이벤트에 각각 `chain-home hook PostToolUse`와 `chain-home hook Stop`을 별도로 연결하세요. `[deletion_watch]`를 켜면 `stop_gate_mode = "off"`여도 `PreToolUse`, `PostToolUse`, `Stop` 3계층 삭제 감시가 동작하며, 저장소의 `.chain-home.toml`로는 `[deletion_watch]`와 `[quota]` 설정을 약화시킬 수 없습니다. 미확인 실행 ID, 완료 대기 중인 쓰기, 검사가 끝나지 않은 변경에 대해 한 번만 재시도를 요청합니다. 검증된 하위 워커는 제외합니다. 별도 제목 없이 실행한 워커의 `ORCH-...` ID를 문장에 넣으면 됩니다.
+직접 수정 차단은 관리 대상에 적용합니다. 종료 검증을 사용하려면 호스트의 `PostToolUse`와 `Stop` 이벤트에 각각 `chain-home hook PostToolUse`와 `chain-home hook Stop`을 별도로 연결하세요. `[deletion_watch]`를 켜면 `stop_gate_mode = "off"`여도 `PreToolUse`, `PostToolUse`, `Stop` 3계층 삭제 감시가 동작하며, `[deletion_watch.dataset]`이 JSON·JSONL·CSV·TSV·SQLite(WAL 포함)·XLSX 파일의 행 손실, 시트·컬럼 삭제, 필드 비움·축소를 `PostToolUse`/`Stop`에서 자동 감지합니다(`package.json` 등 설정 JSON 제외). 수동 검증이나 게이트에는 `chain-home dataset-diff <BEFORE> <AFTER>` 또는 `chain-home dataset-diff --git <PATH> [--base HEAD] [--json]`(통과 0, 손실 1, 오류·건너뜀 2)을 사용합니다. 저장소의 `.chain-home.toml`로는 `[deletion_watch]`와 `[quota]` 설정을 약화시킬 수 없습니다. 미확인 실행 ID, 완료 대기 중인 쓰기, 검사가 끝나지 않은 변경에 대해 한 번만 재시도를 요청합니다. 검증된 하위 워커는 제외합니다. 별도 제목 없이 실행한 워커의 `ORCH-...` ID를 문장에 넣으면 됩니다.
 
 CLI·HTTP 워커 실행과 TOML 설정 순서:
 

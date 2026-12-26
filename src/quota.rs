@@ -1,4 +1,5 @@
 mod cli;
+mod codex_probe;
 mod probes;
 
 pub use crate::runner::process::ClaudeRateLimitEvent;
@@ -12,6 +13,7 @@ use cli::display_time;
 use cli::{clear_quota_in, pace_summary};
 pub(crate) use cli::{display_pool, percent};
 pub use cli::{run_quota_clear, run_quota_set, run_quota_status, run_quota_status_with_options};
+use codex_probe::{probe_codex_app_server_usage, CODEX_CACHE_TTL_SEC};
 pub use probes::record_claude_stream_events;
 use probes::{
     probe_agy_usage, probe_claude_sessions, probe_codex_sessions, probe_orca_claude_usage,
@@ -414,6 +416,30 @@ impl QuotaStore {
         self.pools.insert(pool, reading);
     }
 
+    fn merge_codex_session(
+        &mut self,
+        mut reading: PoolCache,
+        time: i64,
+        orca_quota_disabled: bool,
+    ) {
+        if orca_quota_disabled {
+            reading.expire(time);
+            let valid_reading =
+                reading.remaining_percent.is_some() || reading.cooldown_until.is_some();
+            let replace_stale_orca = valid_reading
+                && self.pools.get("openai").is_some_and(|saved| {
+                    saved.source == "orca-codex"
+                        && time.saturating_sub(saved.updated_at) > STALE_PROBE_SEC
+                        && !saved.active_manual(time)
+                });
+            if replace_stale_orca {
+                self.pools.insert("openai".into(), reading);
+                return;
+            }
+        }
+        self.merge_session("openai".into(), reading, time);
+    }
+
     pub(crate) fn statuses(
         self,
         engines: &BTreeMap<String, EngineConfig>,
@@ -437,6 +463,7 @@ impl QuotaStore {
                 "agy-gemini" | "agy-3p" if status.source != "orca-antigravity" => Some("agy-usage"),
                 "agy-gemini" | "agy-3p" | "anthropic" | "anthropic-mythos" => Some("orca-claude"),
                 "openai" if status.source == "orca-codex" => Some("orca-claude"),
+                "openai" if status.source == "codex-app-server" => Some("codex-probe"),
                 _ => None,
             };
             status.probe_backoff_until = probe_key
@@ -444,13 +471,17 @@ impl QuotaStore {
                 .filter(|&u| u > time);
             let probed = matches!(
                 status.source.as_str(),
-                "agy-usage" | "orca-claude" | "orca-codex" | "orca-antigravity"
+                "agy-usage"
+                    | "orca-claude"
+                    | "orca-codex"
+                    | "orca-antigravity"
+                    | "codex-app-server"
             );
             let age = time.saturating_sub(status.updated_at);
-            let ttl = if status.source == "agy-usage" {
-                AGY_CACHE_TTL_SEC
-            } else {
-                ORCA_CACHE_TTL_SEC
+            let ttl = match status.source.as_str() {
+                "agy-usage" => AGY_CACHE_TTL_SEC,
+                "codex-app-server" => CODEX_CACHE_TTL_SEC,
+                _ => ORCA_CACHE_TTL_SEC,
             };
             status.stale = probed
                 && status.updated_at > 0
@@ -649,13 +680,15 @@ fn codex_session_reading(
 fn probe_flags_with(
     quota_cfg: &crate::config::QuotaConfig,
     env_var: impl Fn(&str) -> Option<String>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let claude_disabled = quota_cfg.disable_claude_probe
         || env_var("CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE").as_deref() == Some("1");
     let orca_quota_disabled = claude_disabled
         || quota_cfg.disable_orca_quota_probe
         || env_var("CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE").as_deref() == Some("1");
-    (claude_disabled, orca_quota_disabled)
+    let codex_disabled = quota_cfg.disable_codex_probe
+        || env_var("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE").as_deref() == Some("1");
+    (claude_disabled, orca_quota_disabled, codex_disabled)
 }
 
 struct ProbeOptions {
@@ -663,6 +696,7 @@ struct ProbeOptions {
     probe_orca: bool,
     claude_disabled: bool,
     orca_quota_disabled: bool,
+    codex_disabled: bool,
     homes: SessionHomes,
 }
 
@@ -683,15 +717,25 @@ fn inspect_pools_with_flags(
         opts.refresh,
         opts.probe_orca && !opts.orca_quota_disabled,
     );
+    let codex_changed = probe_codex_app_server_usage(
+        dir,
+        &opts.homes.0,
+        &mut store,
+        time,
+        opts.refresh,
+        !opts.codex_disabled,
+    );
     let has_future_checked = store
         .probe_checked_at
         .values()
         .any(|&checked| checked > time);
-    if agy_changed || orca_changed || has_future_checked {
+    if agy_changed || orca_changed || codex_changed || has_future_checked {
         // Do not hold the lock while waiting for the CLI or replace concurrent user edits.
-        let checked_ttl = ORCA_CACHE_TTL_SEC.max(AGY_CACHE_TTL_SEC);
+        let checked_ttl = ORCA_CACHE_TTL_SEC
+            .max(AGY_CACHE_TTL_SEC)
+            .max(CODEX_CACHE_TTL_SEC);
         store = QuotaStore::update(state_dir, |current| {
-            for key in ["orca-claude", "agy-usage"] {
+            for key in ["orca-claude", "agy-usage", "codex-probe"] {
                 merge_probe_key(
                     &mut current.probe_backoff_until,
                     &before.probe_backoff_until,
@@ -721,7 +765,7 @@ fn inspect_pools_with_flags(
     let cache = SESSION_CACHE.get_or_init(Mutex::default);
     if opts.claude_disabled {
         if let Some(reading) = codex_session_reading(cache, &opts.homes, time, opts.refresh) {
-            store.merge_session("openai".into(), reading, time);
+            store.merge_codex_session(reading, time, opts.orca_quota_disabled);
         }
         for pool in ["anthropic", "anthropic-mythos"] {
             if store.pools.get(pool).is_some_and(|c| {
@@ -736,7 +780,7 @@ fn inspect_pools_with_flags(
     } else {
         let (codex, claude) = session_readings(cache, opts.homes, time, opts.refresh);
         if let Some(reading) = codex {
-            store.merge_session("openai".into(), reading, time);
+            store.merge_codex_session(reading, time, opts.orca_quota_disabled);
         }
         for (name, reading) in claude {
             store.merge_session(name, reading, time);
@@ -759,7 +803,7 @@ pub fn inspect_pools_with_orca(
             return Err(e);
         }
     };
-    let (claude_disabled, orca_quota_disabled) =
+    let (claude_disabled, orca_quota_disabled, codex_disabled) =
         probe_flags_with(&quota_cfg, |k| std::env::var(k).ok());
     let home = |var: &str, name: &str| {
         crate::config::env_path(var).unwrap_or_else(|| crate::paths::home_dir().join(name))
@@ -777,6 +821,7 @@ pub fn inspect_pools_with_orca(
             probe_orca,
             claude_disabled,
             orca_quota_disabled,
+            codex_disabled,
             homes,
         },
     )

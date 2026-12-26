@@ -4,38 +4,60 @@ use crate::config::QuotaConfig;
 #[test]
 fn probe_flags_honor_config_and_env_overrides() {
     let default_cfg = QuotaConfig::default();
-    assert_eq!(probe_flags_with(&default_cfg, |_| None), (false, false));
+    assert_eq!(
+        probe_flags_with(&default_cfg, |_| None),
+        (false, false, false)
+    );
     assert_eq!(
         probe_flags_with(&default_cfg, |k| {
             (k == "CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE").then(|| "1".into())
         }),
-        (false, true)
+        (false, true, false)
     );
     assert_eq!(
         probe_flags_with(&default_cfg, |k| {
             (k == "CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE").then(|| "1".into())
         }),
-        (true, true)
+        (true, true, false)
+    );
+    assert_eq!(
+        probe_flags_with(&default_cfg, |k| {
+            (k == "CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE").then(|| "1".into())
+        }),
+        (false, false, true)
     );
     assert_eq!(
         probe_flags_with(
             &QuotaConfig {
                 disable_claude_probe: false,
                 disable_orca_quota_probe: true,
+                disable_codex_probe: false,
             },
             |_| None
         ),
-        (false, true)
+        (false, true, false)
     );
     assert_eq!(
         probe_flags_with(
             &QuotaConfig {
                 disable_claude_probe: true,
                 disable_orca_quota_probe: false,
+                disable_codex_probe: false,
             },
             |_| None
         ),
-        (true, true)
+        (true, true, false)
+    );
+    assert_eq!(
+        probe_flags_with(
+            &QuotaConfig {
+                disable_claude_probe: false,
+                disable_orca_quota_probe: false,
+                disable_codex_probe: true,
+            },
+            |_| None
+        ),
+        (false, false, true)
     );
 }
 
@@ -96,6 +118,7 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
             probe_orca: true,
             claude_disabled: true,
             orca_quota_disabled: true,
+            codex_disabled: true,
             homes: (codex_home.clone(), claude_home.clone()),
         },
     )?;
@@ -137,6 +160,7 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
             probe_orca: true,
             claude_disabled: true,
             orca_quota_disabled: true,
+            codex_disabled: true,
             homes: (codex_home.clone(), claude_home.clone()),
         },
     )?;
@@ -160,6 +184,7 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
             probe_orca: true,
             claude_disabled: false,
             orca_quota_disabled: true,
+            codex_disabled: true,
             homes: (codex_home, claude_home),
         },
     )?;
@@ -221,6 +246,7 @@ fn disable_claude_probe_strips_session_and_stream_and_caches_codex_readings() ->
             probe_orca: false,
             claude_disabled: true,
             orca_quota_disabled: true,
+            codex_disabled: true,
             homes: (codex_home.clone(), claude_home.clone()),
         },
     )?;
@@ -240,6 +266,7 @@ fn disable_claude_probe_strips_session_and_stream_and_caches_codex_readings() ->
             probe_orca: false,
             claude_disabled: true,
             orca_quota_disabled: true,
+            codex_disabled: true,
             homes: (codex_home.clone(), claude_home.clone()),
         },
     )?;
@@ -260,6 +287,7 @@ fn disable_claude_probe_strips_session_and_stream_and_caches_codex_readings() ->
             probe_orca: false,
             claude_disabled: false,
             orca_quota_disabled: true,
+            codex_disabled: true,
             homes: (codex_home, claude_home),
         },
     )?;

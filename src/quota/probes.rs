@@ -261,7 +261,7 @@ fn agy_pool(group: &Value, bucket: &Value) -> Option<&'static str> {
     }
 }
 
-fn should_keep_saved(saved: &PoolCache, source_updated_at: i64, now_ts: i64) -> bool {
+pub(super) fn should_keep_saved(saved: &PoolCache, source_updated_at: i64, now_ts: i64) -> bool {
     let mut saved = saved.clone();
     saved.expire(now_ts);
     if saved.active_manual(now_ts) {
@@ -421,7 +421,7 @@ pub(super) fn probe_with_backoff(
     })
 }
 
-fn clamp_updated_at(raw: i64, now_ts: i64) -> i64 {
+pub(super) fn clamp_updated_at(raw: i64, now_ts: i64) -> i64 {
     if raw > 0 {
         raw.min(now_ts)
     } else {
@@ -437,7 +437,7 @@ fn effective_source_updated_at(raw: i64, now_ts: i64) -> i64 {
     }
 }
 
-fn latest_expired_boundary(cache: &PoolCache, now_ts: i64) -> Option<i64> {
+pub(super) fn latest_expired_boundary(cache: &PoolCache, now_ts: i64) -> Option<i64> {
     [cache.resets_at, cache.cooldown_until]
         .into_iter()
         .flatten()
@@ -445,7 +445,7 @@ fn latest_expired_boundary(cache: &PoolCache, now_ts: i64) -> Option<i64> {
         .max()
 }
 
-fn recheck_throttled(
+pub(super) fn recheck_throttled(
     store: &QuotaStore,
     key: &str,
     now_ts: i64,
@@ -458,7 +458,7 @@ fn recheck_throttled(
     })
 }
 
-fn is_fresh_orca_source(cache: &PoolCache, source: &str, now_ts: i64) -> bool {
+pub(super) fn is_fresh_orca_source(cache: &PoolCache, source: &str, now_ts: i64) -> bool {
     cache.source == source
         && now_ts.saturating_sub(cache.updated_at) < ORCA_CACHE_TTL_SEC
         && cache.resets_at.is_none_or(|t| t > now_ts)

@@ -75,7 +75,7 @@ pub(super) fn process_group_kill_args(signal: &str, pid: u32) -> Option<[String;
     Some(["-s".into(), signal.into(), "--".into(), format!("-{pid}")])
 }
 
-pub(super) fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     #[cfg(unix)]
     let result = {
         let Some(args) = process_group_kill_args("KILL", pid) else {

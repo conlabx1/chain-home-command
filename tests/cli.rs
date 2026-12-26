@@ -45,6 +45,7 @@ impl Sandbox {
             .env("CHAIN_HOME_STATE_DIR", self.0.join("state"))
             .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
             .env("CHAIN_HOME_DISABLE_ORCA_PROBE", "1")
+            .env("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE", "1")
             .env("CHAIN_HOME_CODEX_HOME", self.0.join("codex"))
             .env("CHAIN_HOME_CLAUDE_HOME", self.0.join("claude"))
             .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
@@ -832,6 +833,8 @@ mod checklist;
 mod codex_downgrade;
 #[path = "cli/commands.rs"]
 mod commands;
+#[path = "cli/dataset_diff.rs"]
+mod dataset_diff;
 #[path = "cli/deletion_watch.rs"]
 mod deletion_watch;
 #[cfg(unix)]

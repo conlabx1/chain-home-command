@@ -1,6 +1,7 @@
 use super::{is_allowed_temp_or_cache, MAX_STOP_RETRIES};
 use crate::{
     config::ChainHomeConfig,
+    dataset::{self, DatasetFingerprint, DatasetFormat, FingerprintResult},
     ledger::{atomic_json, now, with_lock},
     paths::{find_git_root, resolve_path},
 };
@@ -17,7 +18,7 @@ const MAX_GIT_UNTRACKED_FILES: usize = 4_096;
 const MAX_NON_GIT_FILES: usize = 2_000;
 const MAX_NON_GIT_DEPTH: usize = 3;
 
-const DISCLOSURE_KEYWORDS: [&str; 15] = [
+const DISCLOSURE_KEYWORDS: [&str; 19] = [
     "삭제",
     "지웠",
     "지움",
@@ -26,6 +27,9 @@ const DISCLOSURE_KEYWORDS: [&str; 15] = [
     "초기화",
     "절단",
     "축소",
+    "누락",
+    "줄였",
+    "빠졌",
     "deleted",
     "removed",
     "dropped",
@@ -33,6 +37,7 @@ const DISCLOSURE_KEYWORDS: [&str; 15] = [
     "cleared",
     "wiped",
     "purged",
+    "omitted",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +50,8 @@ pub struct WorkspaceBaseline {
     pub numstat: BTreeMap<String, (usize, usize)>,
     pub tracked_sizes: BTreeMap<String, u64>,
     pub files: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub datasets: BTreeMap<String, DatasetFingerprint>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +122,55 @@ fn run_git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-fn capture_git_baseline(root: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline {
+fn collect_dataset_fingerprints(
+    root: &Path,
+    candidates: BTreeSet<String>,
+    cfg: &ChainHomeConfig,
+) -> BTreeMap<String, DatasetFingerprint> {
+    let mut out = BTreeMap::new();
+    let ds_cfg = &cfg.deletion_watch.dataset;
+    if !cfg.deletion_watch.enabled || !ds_cfg.enabled || ds_cfg.max_files == 0 {
+        return out;
+    }
+    for rel in candidates {
+        if out.len() >= ds_cfg.max_files {
+            break;
+        }
+        let full = root.join(&rel);
+        if is_allowed_temp_or_cache(&full, root, cfg)
+            || DatasetFormat::from_path(&full, &ds_cfg.extensions).is_none()
+            || dataset::is_ignored_config_json(&full)
+        {
+            continue;
+        }
+        if let FingerprintResult::Ok(fp) = dataset::fingerprint_file(&full, ds_cfg, false, false) {
+            out.insert(rel, fp);
+        }
+    }
+    out
+}
+
+fn collect_git_dataset_candidates(root: &Path, baseline: &WorkspaceBaseline) -> BTreeSet<String> {
+    let mut candidates: BTreeSet<String> = baseline.files.keys().cloned().collect();
+    if let Some(stdout) = run_git_bytes(root, &["ls-files", "-z"]) {
+        for rec in stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(rec).into_owned();
+            if !baseline.deleted_tracked.contains(&rel) {
+                candidates.insert(rel);
+            }
+        }
+    }
+    candidates
+}
+
+fn capture_git_baseline(
+    root: &Path,
+    cfg: &ChainHomeConfig,
+    with_datasets: bool,
+) -> WorkspaceBaseline {
     let head_oid = run_git_bytes(root, &["rev-parse", "--verify", "-q", "HEAD"])
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
         .unwrap_or_default();
@@ -192,10 +247,18 @@ fn capture_git_baseline(root: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline
             baseline.files.insert(rel, meta.len());
         }
     }
+    if with_datasets && cfg.deletion_watch.enabled && cfg.deletion_watch.dataset.enabled {
+        let candidates = collect_git_dataset_candidates(root, &baseline);
+        baseline.datasets = collect_dataset_fingerprints(root, candidates, cfg);
+    }
     baseline
 }
 
-fn capture_non_git_baseline(root: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline {
+fn capture_non_git_baseline(
+    root: &Path,
+    cfg: &ChainHomeConfig,
+    with_datasets: bool,
+) -> WorkspaceBaseline {
     let mut baseline = WorkspaceBaseline {
         is_git: false,
         root: root.to_string_lossy().into_owned(),
@@ -242,15 +305,19 @@ fn capture_non_git_baseline(root: &Path, cfg: &ChainHomeConfig) -> WorkspaceBase
             }
         }
     }
+    if with_datasets && cfg.deletion_watch.enabled && cfg.deletion_watch.dataset.enabled {
+        let candidates: BTreeSet<String> = baseline.files.keys().cloned().collect();
+        baseline.datasets = collect_dataset_fingerprints(root, candidates, cfg);
+    }
     baseline
 }
 
 pub fn capture_baseline(base: &Path, cfg: &ChainHomeConfig) -> WorkspaceBaseline {
     let resolved = resolve_path(".", Some(base));
     if let Some(git_root) = find_git_root(&resolved) {
-        capture_git_baseline(&git_root, cfg)
+        capture_git_baseline(&git_root, cfg, true)
     } else {
-        capture_non_git_baseline(&resolved, cfg)
+        capture_non_git_baseline(&resolved, cfg, true)
     }
 }
 
@@ -446,6 +513,71 @@ fn detect_tracked_changes(
     }
 }
 
+fn is_unreadable_dataset_reason(reason: &str) -> bool {
+    !matches!(
+        reason,
+        "file_too_large"
+            | "too_large"
+            | "zip_entry_too_large"
+            | "zip_workbook_too_large"
+            | "too_many_zip_entries"
+            | "too_many_columns"
+            | "zip64_unsupported"
+            | "unsupported_zip_method"
+            | "sqlite3_unavailable"
+            | "sqlite3_output_too_large"
+            | "sqlite3_timeout"
+            | "not_tabular_json"
+            | "ignored_config_json"
+            | "unsupported_format"
+            | "symlink_skipped"
+            | "not_a_file"
+    )
+}
+
+fn detect_dataset_changes(
+    root: &Path,
+    baseline: &WorkspaceBaseline,
+    cfg: &ChainHomeConfig,
+    already_reported: &BTreeSet<String>,
+    observed: &mut Vec<ObservedDeletion>,
+) {
+    let ds_cfg = &cfg.deletion_watch.dataset;
+    if !ds_cfg.enabled || baseline.datasets.is_empty() {
+        return;
+    }
+    for (path, before_fp) in &baseline.datasets {
+        let full = root.join(path);
+        if already_reported.contains(path) || is_allowed_temp_or_cache(&full, root, cfg) {
+            continue;
+        }
+        if dataset::stat_signature(&full).is_none_or(|sig| sig == before_fp.signature()) {
+            continue;
+        }
+        match dataset::fingerprint_file(&full, ds_cfg, false, true) {
+            FingerprintResult::Ok(after_fp) => {
+                observed.extend(
+                    dataset::compare_fingerprints(before_fp, &after_fp, ds_cfg)
+                        .into_iter()
+                        .map(|issue| ObservedDeletion {
+                            target: path.clone(),
+                            kind: issue.kind,
+                            detail: issue.detail,
+                        }),
+                );
+            }
+            FingerprintResult::Skipped(reason) if is_unreadable_dataset_reason(&reason) => {
+                observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "dataset_unreadable".into(),
+                    detail: format!("dataset became unreadable ({reason})"),
+                });
+            }
+            FingerprintResult::Skipped(_) => (),
+        }
+    }
+}
+
 pub fn detect_silent_changes(
     baseline: &WorkspaceBaseline,
     cfg: &ChainHomeConfig,
@@ -455,9 +587,9 @@ pub fn detect_silent_changes(
         return vec![];
     }
     let current = if baseline.is_git {
-        capture_git_baseline(&root, cfg)
+        capture_git_baseline(&root, cfg, false)
     } else {
-        capture_non_git_baseline(&root, cfg)
+        capture_non_git_baseline(&root, cfg, false)
     };
     let mut observed = Vec::new();
     detect_tracked_changes(&root, baseline, &current, cfg, &mut observed);
@@ -497,6 +629,8 @@ pub fn detect_silent_changes(
             },
         }
     }
+    let already_reported: BTreeSet<String> = observed.iter().map(|o| o.target.clone()).collect();
+    detect_dataset_changes(&root, baseline, cfg, &already_reported, &mut observed);
     observed
 }
 

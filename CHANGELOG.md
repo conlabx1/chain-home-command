@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.13.0] - 2026-12-26
+
+### 변경 사항
+
+1. 실시간 Codex 쿼터 프로브(`src/quota/codex_probe.rs`, `src/quota.rs`, `src/config/watch.rs`): `disable_claude_probe = true` 환경에서 `orca` 조회가 꺼져 `openai` 풀이 낡은 `orca-codex` 값(`stale: true`)에 고정되던 문제를 해결했습니다. Claude OAuth나 `orca`를 건드리지 않고 공식 `codex app-server` JSON-RPC(`account/rateLimits/read`)로 사용량을 0토큰으로 조회하며, `CODEX_HOME` 격리, 프로세스 그룹 트리 종료, 8초 전체 기한, 512 KiB/256줄 상한, 개인정보·결제 필드 제거, 미래 시각(`updated_at > now_ts`) 거부, `[quota] disable_codex_probe` 및 `CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE=1` 비활성화 토글, 낡은 `orca-codex`의 `codex-session` 자동 폴백 해제를 지원합니다.
+2. 데이터셋 구조 무결성 감시(`src/dataset.rs`, `src/dataset/{text,xlsx,xml,zip,sqlite}.rs`, `src/deletion_watch/snapshot.rs`, `src/config/watch.rs`): 신뢰 설정 `[deletion_watch.dataset]`(비신뢰 `.chain-home.toml` 약화 불가)를 추가하고, JSON, JSONL/NDJSON, CSV, TSV, SQLite(WAL 사이드카 감시 포함, `-readonly`, `PRAGMA query_only = ON`), 다중 시트 XLSX(순수 Rust ZIP+`miniz_oxide` 메모리 해제, 64 MiB 누적 상한, ZIP 헤더 일관성 및 범위 초과 열 차단)의 전후 행 수, 테이블·시트 소실, 컬럼 소실, 비공백 건수 및 문자 길이 급감, 변경 후 파싱 불가(`dataset_unreadable`)를 `PostToolUse`와 `Stop` 훅에서 감지합니다. 변경 없는 파일은 `(size, mtime, wal_size, wal_mtime)`으로 O(1) 건너뛰며, `Stop` 공개 키워드에 `누락`, `줄였`, `빠졌`, `omitted`를 추가했습니다.
+3. 결정론적 `chain-home dataset-diff` CLI(`src/dataset/cli.rs`, `src/main.rs`): `dataset-diff <BEFORE> <AFTER>`와 `dataset-diff --git <PATH> [--base <REF>]`(`git cat-file blob` 스트리밍 상한 적용)를 추가했습니다. 통과 시 종료 코드 0, 행·필드·시트 누락 시 1, 잘못된 인자·상한 초과·파싱 실패 시 2(fail-closed)를 반환합니다.
+4. `diff-auditor` 감사 보완 및 회귀 테스트(`src/dataset/tests.rs`, `src/quota/tests/codex_probe.rs`, `tests/cli/dataset_diff.rs`): XLSX 범위 초과 열(`AMK1`..`XFD1`) 오배정 방지, 중복 시트 이름 구분, 고립 `</si>` 방어, 빈 1행 머리글 건너뛰기, SQLite 쓰기 스레드 분리(파이프 교착 방지) 및 `--`·`./` 경로 보호, 65개 테이블 `truncated_scan` 처리, CSV 끝 구분자 빈 필드 보존, 설정 JSON 무시 목록 확장(22개), `env!("CARGO_PKG_VERSION")` 동기화를 반영했습니다.
+
+### English
+
+1. Live Codex quota probe (`src/quota/codex_probe.rs`, `src/quota.rs`, `src/config/watch.rs`): fixes stale `openai` quota readings stuck on `orca-codex` when `disable_claude_probe = true` by querying the official `codex app-server` JSON-RPC (`account/rateLimits/read`) with zero tokens and zero Claude OAuth or `orca` calls. Enforces `CODEX_HOME` isolation, process-group tree termination, an 8s deadline, 512 KiB / 256-line bounds, strict billing/PII stripping, future-timestamp rejection, `[quota] disable_codex_probe` / `CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE=1` opt-out, and stale `orca-codex` fallback unsticking via `codex-session`.
+2. Dataset structural integrity watch (`src/dataset.rs`, `src/dataset/{text,xlsx,xml,zip,sqlite}.rs`, `src/deletion_watch/snapshot.rs`, `src/config/watch.rs`): adds trusted `[deletion_watch.dataset]` (isolated from untrusted `.chain-home.toml`) to detect row drops, dropped tables/sheets, dropped columns, emptied or shrunk fields, and unreadable corrupted updates (`dataset_unreadable`) across JSON, JSONL/NDJSON, CSV, TSV, SQLite (read-only with WAL sidecar tracking), and multi-sheet XLSX (pure-Rust ZIP + `miniz_oxide` in-memory inflate with 64 MiB workbook cap and strict header checks) inside `PostToolUse`/`Stop`, skipping unchanged files in O(1).
+3. Deterministic `chain-home dataset-diff` CLI (`src/dataset/cli.rs`, `src/main.rs`): supports positional `<BEFORE> <AFTER>` and `--git <PATH> [--base <REF>]` via bounded `git cat-file blob` streaming, exiting `0` on pass, `1` on loss/shrinkage, and `2` on invalid/unreadable/skipped inputs.
+4. Audit hardening and regression tests (`src/dataset/tests.rs`, `src/quota/tests/codex_probe.rs`, `tests/cli/dataset_diff.rs`): fixes XLSX out-of-range column aliasing, duplicate sheet names, stray `</si>`, blank row-1 headers, SQLite stdin-thread deadlock protection and `-`-prefixed filename handling, 65-table truncation handling, CSV trailing delimiters, expanded ignored config JSON list (22 names), and `env!("CARGO_PKG_VERSION")` handshake version sync.
+
 ## [2.12.0] - 2026-12-25
 
 ### 변경 사항

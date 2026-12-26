@@ -6,6 +6,7 @@ mod child_env;
 pub mod classifier;
 pub mod config;
 pub mod contracts;
+pub mod dataset;
 pub mod deletion_watch;
 pub mod hooks;
 pub mod ledger;

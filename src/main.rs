@@ -3,7 +3,7 @@ use chain_home_command::{
     automerge::evaluate_automerge,
     boost, checklist,
     config::{load_config, load_config_with_repo_toml},
-    deletion_watch,
+    dataset, deletion_watch,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
@@ -155,6 +155,8 @@ enum Commands {
         #[arg(long, help = "JSON으로 출력")]
         json: bool,
     },
+    #[command(about = "JSON·JSONL·CSV·TSV·SQLite·XLSX 데이터셋의 행·컬럼·필드 축소 비교")]
+    DatasetDiff(dataset::DatasetDiffArgs),
     #[command(about = "지정한 경로의 가드 강제 여부와 판정 이유 확인")]
     Check {
         #[arg(long, help = "경로 판정을 JSON으로 출력")]
@@ -509,6 +511,7 @@ fn run() -> io::Result<i32> {
             blocked_only,
             json,
         } => deletion_watch::run_deletion_audit(limit, blocked_only, json)?,
+        Commands::DatasetDiff(args) => return dataset::run_dataset_diff_cli(args),
         Commands::Check { path, json } => status::run_check(&path, json)?,
         Commands::ResolvePath { path } => status::run_resolve_path(&path),
         Commands::RecordWorker(args) => args.run()?,

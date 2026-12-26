@@ -44,7 +44,7 @@ use preflight::EngineHealthStore;
 pub use preflight::{build_turn0_snapshot, run_preflight, PreflightArgs};
 use process::Invocation;
 pub(crate) use process::{
-    claude_error_limits, collect_output, executable, process_group, ClaudeRateLimitEvent,
+    claude_error_limits, collect_output, executable, kill_tree, process_group, ClaudeRateLimitEvent,
 };
 pub(crate) use registry::{engine_entries, Engines, CLIS};
 use std::{

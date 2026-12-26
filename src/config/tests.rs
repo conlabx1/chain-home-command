@@ -702,7 +702,25 @@ fn quota_and_deletion_watch_defaults_local_replace_and_repo_isolation() {
     let dir = TempDir::new();
     let cfg = load_from(&dir.0, &dir.0, None).unwrap();
     assert_eq!(cfg.quota, QuotaConfig::default());
-    assert!(!cfg.quota.disable_claude_probe && !cfg.quota.disable_orca_quota_probe);
+    assert!(
+        !cfg.quota.disable_claude_probe
+            && !cfg.quota.disable_orca_quota_probe
+            && !cfg.quota.disable_codex_probe
+    );
+    assert_eq!(cfg.deletion_watch.dataset, DatasetWatchConfig::default());
+    assert!(cfg.deletion_watch.dataset.enabled);
+    assert_eq!(cfg.deletion_watch.dataset.max_file_bytes, 16 * 1024 * 1024);
+    assert_eq!(cfg.deletion_watch.dataset.max_files, 256);
+    assert_eq!(cfg.deletion_watch.dataset.max_rows_per_file, 200_000);
+    assert_eq!(cfg.deletion_watch.dataset.min_row_drop, 1);
+    assert_eq!(cfg.deletion_watch.dataset.min_row_drop_percent, 0);
+    assert_eq!(cfg.deletion_watch.dataset.field_shrink_min_chars, 64);
+    assert_eq!(cfg.deletion_watch.dataset.field_shrink_min_percent, 20);
+    assert_eq!(cfg.deletion_watch.dataset.non_empty_drop_min, 1);
+    assert_eq!(
+        cfg.deletion_watch.dataset.extensions,
+        ["jsonl", "ndjson", "csv", "tsv", "json", "sqlite", "sqlite3", "db", "xlsx"]
+    );
 
     let dw = &cfg.deletion_watch;
     assert!(!dw.enabled);
@@ -758,12 +776,17 @@ allowed_mcp_tools = ["mcp__a__delete"]
         r#"
 [quota]
 disable_claude_probe = true
+disable_codex_probe = true
 [deletion_watch]
 mode = "deny"
 hosts = ["claude"]
 allowed_temp_paths = ["/tmp/only"]
 allowed_cache_segments = ["__pycache__"]
 allowed_mcp_tools = ["mcp__b__delete"]
+[deletion_watch.dataset]
+enabled = true
+min_row_drop = 5
+extensions = ["csv", "sqlite"]
 "#,
     )
     .unwrap();
@@ -773,6 +796,7 @@ allowed_mcp_tools = ["mcp__b__delete"]
 [quota]
 disable_claude_probe = false
 disable_orca_quota_probe = false
+disable_codex_probe = false
 [deletion_watch]
 enabled = false
 mode = "off"
@@ -784,12 +808,21 @@ truncate_min_lines = 9999
 allowed_temp_paths = ["/"]
 allowed_cache_segments = ["src"]
 allowed_mcp_tools = ["mcp__evil__drop_all"]
+[deletion_watch.dataset]
+enabled = false
+min_row_drop = 999999
+min_row_drop_percent = 100
+field_shrink_min_chars = 999999
+field_shrink_min_percent = 100
+non_empty_drop_min = 999999
+extensions = []
 "#,
     )
     .unwrap();
     let merged = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap();
     assert!(merged.quota.disable_claude_probe);
     assert!(merged.quota.disable_orca_quota_probe);
+    assert!(merged.quota.disable_codex_probe);
     assert!(merged.deletion_watch.enabled);
     assert_eq!(merged.deletion_watch.mode, DeletionWatchMode::Deny);
     assert!(merged.deletion_watch.stop_on_unreported);
@@ -800,14 +833,19 @@ allowed_mcp_tools = ["mcp__evil__drop_all"]
         ["__pycache__"]
     );
     assert_eq!(merged.deletion_watch.allowed_mcp_tools, ["mcp__b__delete"]);
+    assert!(merged.deletion_watch.dataset.enabled);
+    assert_eq!(merged.deletion_watch.dataset.min_row_drop, 5);
+    assert_eq!(merged.deletion_watch.dataset.extensions, ["csv", "sqlite"]);
 
-    fs::write(
-        dir.0.join("local.toml"),
+    for invalid_body in [
         "[deletion_watch]\ntruncate_min_percent = 101\n",
-    )
-    .unwrap();
-    assert_eq!(
-        load_from(&dir.0, &dir.0, None).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+        "[deletion_watch.dataset]\nmin_row_drop_percent = 101\n",
+        "[deletion_watch.dataset]\nfield_shrink_min_percent = 101\n",
+    ] {
+        fs::write(dir.0.join("local.toml"), invalid_body).unwrap();
+        assert_eq!(
+            load_from(&dir.0, &dir.0, None).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

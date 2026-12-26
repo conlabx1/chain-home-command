@@ -230,6 +230,7 @@ fn check_allocate(repo: &Path, tmp: &Path) -> io::Result<()> {
         .current_dir(repo)
         .args(["allocate", "--tier", "deep", "--no-orca", "--json"])
         .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
+        .env("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE", "1")
         .env("CHAIN_HOME_PLUGIN_ROOT", &isolated)
         .env("CHAIN_HOME_STATE_DIR", &isolated)
         .env("CHAIN_HOME_CONFIG_DIR", &isolated)
