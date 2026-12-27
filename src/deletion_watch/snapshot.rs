@@ -551,7 +551,10 @@ fn detect_dataset_changes(
         if already_reported.contains(path) || is_allowed_temp_or_cache(&full, root, cfg) {
             continue;
         }
-        if dataset::stat_signature(&full).is_none_or(|sig| sig == before_fp.signature()) {
+        let Some(sig) = dataset::stat_signature(&full) else {
+            continue;
+        };
+        if sig.can_trust_skip() && sig == before_fp.signature() {
             continue;
         }
         match dataset::fingerprint_file(&full, ds_cfg, false, true) {

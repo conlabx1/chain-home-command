@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.13.1] - 2026-12-27
+
+### 변경 사항
+
+1. 데이터셋 O(1) 스킵 키 `inode`·`ctime` 보강(`src/dataset.rs`, `src/deletion_watch/snapshot.rs`): 기존 `(size, mtime, wal_size, wal_mtime)` 키는 파일을 같은 크기로 수정·교체한 뒤 `touch -r`이나 `utimens`로 `mtime`을 복원하면 `PostToolUse`·`Stop` 감시를 우회할 수 있었습니다. Unix에서는 `FileMetaSignature`와 `StatSignature`에 `inode`, `ctime_sec`, `ctime_nanos`(WAL 사이드카 포함)를 추가해 조작 불가능한 메타데이터 변화까지 O(1)로 감지하고, 비Unix(Windows NTFS 등) 환경과 `inode`/`ctime` 필드가 비어 있는 기존 v2.13.0 기준선은 `can_trust_skip()`을 `false`로 판정해 안전 측 재지문(fail-closed)으로 동작합니다.
+2. 회귀 테스트 및 테스트 격리 보강(`src/dataset/tests.rs`, `tests/cli/dataset_diff.rs`, `src/test_support.rs`, `tests/cli.rs`): 구버전 v2.13.0 기준선 역직렬화 호환성, 동일 바이트 크기 덮어쓰기 후 `touch -r`로 `mtime`을 복원한 경우, 동일 크기·`mtime` 임시 파일의 원자적 rename 교체, 그리고 `PostToolUse`·`Stop` 훅에서 동일 크기·`mtime` 복원 행 누락을 차단하는 회귀 테스트를 추가했습니다. 또한 테스트 하네스가 호스트 `~/.config/git/ignore`를 상속하지 않도록 `HOME`·`XDG_CONFIG_HOME` 격리를 보강했습니다.
+
+### English
+
+1. Hardened dataset O(1) skip signature with `inode` and `ctime` (`src/dataset.rs`, `src/deletion_watch/snapshot.rs`): the previous `(size, mtime, wal_size, wal_mtime)` key could be bypassed in `PostToolUse`/`Stop` by replacing a dataset at the same byte size and restoring `mtime` via `touch -r` or `utimens`. On Unix, `FileMetaSignature` and `StatSignature` now include `inode`, `ctime_sec`, and `ctime_nanos` for both the main file and SQLite `-wal` sidecar. Non-Unix platforms (such as Windows NTFS) and legacy v2.13.0 baselines lacking `inode`/`ctime` return `can_trust_skip() == false` and fail closed by re-fingerprinting.
+2. Regression tests and test isolation (`src/dataset/tests.rs`, `tests/cli/dataset_diff.rs`, `src/test_support.rs`, `tests/cli.rs`): added coverage for legacy v2.13.0 JSON deserialization, same-size in-place overwrite with `touch -r` `mtime` restoration, atomic rename replacement with matching size and `mtime`, and end-to-end `PostToolUse`/`Stop` blocking of a same-size `mtime`-restored row drop. Also isolated test git invocations from host `~/.config/git/ignore` via `HOME`/`XDG_CONFIG_HOME`.
+
 ## [2.13.0] - 2026-12-26
 
 ### 변경 사항

@@ -12,6 +12,8 @@ impl TempDir {
 
     pub fn git(&self, args: &[&str]) {
         let output = Command::new("git")
+            .env("HOME", self.0.join("test-home"))
+            .env("XDG_CONFIG_HOME", self.0.join("test-xdg-config"))
             .env("GIT_CONFIG_GLOBAL", self.0.join("test-global-config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-C")

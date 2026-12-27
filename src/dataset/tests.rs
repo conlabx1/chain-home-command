@@ -402,10 +402,10 @@ fn sqlite_wal_delete_without_vacuum_virtual_table_and_magic() {
     let isolated = dir.path().join("wal_probe.db");
     fs::write(&isolated, b"SQLite format 3\0").unwrap();
     let s0 = stat_signature(&isolated).unwrap();
-    assert_eq!(s0.3, 0);
+    assert_eq!(s0.wal.size, 0);
     fs::write(sidecar_path(&isolated, "-wal"), vec![0u8; 4096]).unwrap();
     let s1 = stat_signature(&isolated).unwrap();
-    assert_eq!(s1.3, 4096);
+    assert_eq!(s1.wal.size, 4096);
     assert_ne!(s0, s1);
 }
 
@@ -728,4 +728,104 @@ fn git_cat_file_blob_enforces_max_file_bytes() {
     }
     let ready = cli::prepare_git_before(csv.to_str().unwrap(), "HEAD", 10_000).unwrap();
     assert!(matches!(ready, cli::GitBefore::Ready { .. }));
+}
+
+#[test]
+fn stat_signature_catches_same_size_mtime_restored_overwrite_and_rename() {
+    let dir = TempDir::new("stat-sig-hardening");
+    let csv = dir.path().join("data.csv");
+    let original = "id,val\n1,aaaa\n2,bbbb\n3,cccc\n";
+    fs::write(&csv, original).unwrap();
+    let orig_meta = fs::metadata(&csv).unwrap();
+    let sig_before = stat_signature(&csv).unwrap();
+
+    // Legacy v2.13.0 JSON lacking inode/ctime fields deserializes cleanly and refuses skip.
+    let legacy_json = serde_json::json!({
+        "format": "csv",
+        "fileSize": orig_meta.len(),
+        "mtimeSec": sig_before.file.mtime_sec,
+        "mtimeNanos": sig_before.file.mtime_nanos,
+        "walSize": 0,
+        "walMtimeSec": 0,
+        "walMtimeNanos": 0,
+        "tables": {},
+        "truncatedScan": false
+    });
+    let legacy_fp: DatasetFingerprint = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy_fp.inode, 0);
+    assert_eq!(legacy_fp.ctime_sec, 0);
+    assert!(!legacy_fp.signature().can_trust_skip());
+    let partial_sig = StatSignature {
+        file: FileMetaSignature {
+            size: orig_meta.len(),
+            inode: 42,
+            ctime_sec: 0,
+            ..FileMetaSignature::default()
+        },
+        wal: FileMetaSignature::default(),
+    };
+    assert!(!partial_sig.can_trust_skip());
+
+    #[cfg(unix)]
+    {
+        assert!(sig_before.can_trust_skip());
+        assert_ne!(legacy_fp.signature(), sig_before);
+
+        let ts_ref = dir.path().join("ts_ref");
+        fs::write(&ts_ref, b"").unwrap();
+        assert!(Command::new("touch")
+            .arg("-r")
+            .arg(&csv)
+            .arg(&ts_ref)
+            .status()
+            .unwrap()
+            .success());
+
+        // Advance past coarse filesystem timer granularity before mutating in place.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let replacement = "id,val\n1,aaaaaaaaaaa\n2,bbbb\n";
+        assert_eq!(replacement.len(), original.len());
+        fs::write(&csv, replacement).unwrap();
+        assert!(Command::new("touch")
+            .arg("-r")
+            .arg(&ts_ref)
+            .arg(&csv)
+            .status()
+            .unwrap()
+            .success());
+
+        let after_overwrite = fs::metadata(&csv).unwrap();
+        assert_eq!(after_overwrite.len(), orig_meta.len());
+        assert_eq!(
+            after_overwrite.modified().unwrap(),
+            orig_meta.modified().unwrap()
+        );
+        let sig_overwrite = stat_signature(&csv).unwrap();
+        assert_ne!(
+            sig_overwrite, sig_before,
+            "in-place same-size overwrite with restored mtime must invalidate skip signature"
+        );
+
+        let tmp = dir.path().join("replacement.csv");
+        fs::write(&tmp, replacement).unwrap();
+        assert!(Command::new("touch")
+            .arg("-r")
+            .arg(&ts_ref)
+            .arg(&tmp)
+            .status()
+            .unwrap()
+            .success());
+        fs::rename(&tmp, &csv).unwrap();
+
+        let after_rename = fs::metadata(&csv).unwrap();
+        assert_eq!(after_rename.len(), orig_meta.len());
+        assert_eq!(
+            after_rename.modified().unwrap(),
+            orig_meta.modified().unwrap()
+        );
+        let sig_rename = stat_signature(&csv).unwrap();
+        assert_ne!(sig_rename, sig_before);
+        assert_ne!(sig_rename, sig_overwrite);
+    }
 }

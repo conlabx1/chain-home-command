@@ -107,6 +107,39 @@ pub struct TableFingerprint {
     pub columns: BTreeMap<String, FieldStat>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FileMetaSignature {
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nanos: u32,
+    pub inode: u64,
+    pub ctime_sec: i64,
+    pub ctime_nanos: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatSignature {
+    pub file: FileMetaSignature,
+    pub wal: FileMetaSignature,
+}
+
+impl StatSignature {
+    pub fn can_trust_skip(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let file_ok = self.file.inode != 0 && self.file.ctime_sec != 0;
+            let wal_ok = self.wal == FileMetaSignature::default()
+                || (self.wal.inode != 0 && self.wal.ctime_sec != 0);
+            file_ok && wal_ok
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DatasetFingerprint {
@@ -114,23 +147,39 @@ pub struct DatasetFingerprint {
     pub file_size: u64,
     pub mtime_sec: i64,
     pub mtime_nanos: u32,
+    pub inode: u64,
+    pub ctime_sec: i64,
+    pub ctime_nanos: u32,
     pub wal_size: u64,
     pub wal_mtime_sec: i64,
     pub wal_mtime_nanos: u32,
+    pub wal_inode: u64,
+    pub wal_ctime_sec: i64,
+    pub wal_ctime_nanos: u32,
     pub tables: BTreeMap<String, TableFingerprint>,
     pub truncated_scan: bool,
 }
 
 impl DatasetFingerprint {
-    pub fn signature(&self) -> (u64, i64, u32, u64, i64, u32) {
-        (
-            self.file_size,
-            self.mtime_sec,
-            self.mtime_nanos,
-            self.wal_size,
-            self.wal_mtime_sec,
-            self.wal_mtime_nanos,
-        )
+    pub fn signature(&self) -> StatSignature {
+        StatSignature {
+            file: FileMetaSignature {
+                size: self.file_size,
+                mtime_sec: self.mtime_sec,
+                mtime_nanos: self.mtime_nanos,
+                inode: self.inode,
+                ctime_sec: self.ctime_sec,
+                ctime_nanos: self.ctime_nanos,
+            },
+            wal: FileMetaSignature {
+                size: self.wal_size,
+                mtime_sec: self.wal_mtime_sec,
+                mtime_nanos: self.wal_mtime_nanos,
+                inode: self.wal_inode,
+                ctime_sec: self.wal_ctime_sec,
+                ctime_nanos: self.wal_ctime_nanos,
+            },
+        }
     }
 }
 
@@ -210,32 +259,52 @@ fn mtime_parts(meta: &fs::Metadata) -> (i64, u32) {
     }
 }
 
-pub fn stat_signature(path: &Path) -> Option<(u64, i64, u32, u64, i64, u32)> {
+fn inode_and_ctime(meta: &fs::Metadata) -> (u64, i64, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.ino(),
+            meta.ctime(),
+            u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0, 0)
+    }
+}
+
+fn file_meta_signature(meta: &fs::Metadata) -> FileMetaSignature {
+    let (mtime_sec, mtime_nanos) = mtime_parts(meta);
+    let (inode, ctime_sec, ctime_nanos) = inode_and_ctime(meta);
+    FileMetaSignature {
+        size: meta.len(),
+        mtime_sec,
+        mtime_nanos,
+        inode,
+        ctime_sec,
+        ctime_nanos,
+    }
+}
+
+pub fn stat_signature(path: &Path) -> Option<StatSignature> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    let (mtime_sec, mtime_nanos) = mtime_parts(&meta);
-    let (wal_size, wal_mtime_sec, wal_mtime_nanos) = if is_sqlite_ext(path) {
-        let wal = sidecar_path(path, "-wal");
-        match fs::symlink_metadata(&wal) {
-            Ok(wm) if wm.file_type().is_file() => {
-                let (ws, wn) = mtime_parts(&wm);
-                (wm.len(), ws, wn)
-            }
-            _ => (0, 0, 0),
+    let file = file_meta_signature(&meta);
+    let wal = if is_sqlite_ext(path) {
+        let wal_path = sidecar_path(path, "-wal");
+        match fs::symlink_metadata(&wal_path) {
+            Ok(wm) if wm.file_type().is_file() => file_meta_signature(&wm),
+            _ => FileMetaSignature::default(),
         }
     } else {
-        (0, 0, 0)
+        FileMetaSignature::default()
     };
-    Some((
-        meta.len(),
-        mtime_sec,
-        mtime_nanos,
-        wal_size,
-        wal_mtime_sec,
-        wal_mtime_nanos,
-    ))
+    Some(StatSignature { file, wal })
 }
 
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -296,9 +365,7 @@ pub fn fingerprint_file(
     if meta.len() > cfg.max_file_bytes as u64 {
         return FingerprintResult::Skipped("file_too_large".into());
     }
-    let Some((file_size, mtime_sec, mtime_nanos, wal_size, wal_mtime_sec, wal_mtime_nanos)) =
-        stat_signature(path)
-    else {
+    let Some(sig) = stat_signature(path) else {
         return FingerprintResult::Skipped("unreadable_file".into());
     };
     let parsed = match format {
@@ -317,12 +384,18 @@ pub fn fingerprint_file(
     match parsed {
         Ok(p) => FingerprintResult::Ok(DatasetFingerprint {
             format,
-            file_size,
-            mtime_sec,
-            mtime_nanos,
-            wal_size,
-            wal_mtime_sec,
-            wal_mtime_nanos,
+            file_size: sig.file.size,
+            mtime_sec: sig.file.mtime_sec,
+            mtime_nanos: sig.file.mtime_nanos,
+            inode: sig.file.inode,
+            ctime_sec: sig.file.ctime_sec,
+            ctime_nanos: sig.file.ctime_nanos,
+            wal_size: sig.wal.size,
+            wal_mtime_sec: sig.wal.mtime_sec,
+            wal_mtime_nanos: sig.wal.mtime_nanos,
+            wal_inode: sig.wal.inode,
+            wal_ctime_sec: sig.wal.ctime_sec,
+            wal_ctime_nanos: sig.wal.ctime_nanos,
             tables: p.tables,
             truncated_scan: p.truncated_scan,
         }),

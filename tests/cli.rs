@@ -39,6 +39,7 @@ impl Sandbox {
         command
             .current_dir(self.repo())
             .env("HOME", self.0.join("home"))
+            .env("XDG_CONFIG_HOME", self.0.join("xdg-config"))
             .env("USERPROFILE", self.0.join("profile"))
             .env("CHAIN_HOME_PLUGIN_ROOT", self.0.join("plugin"))
             .env("CHAIN_HOME_CONFIG_DIR", self.0.join("settings"))

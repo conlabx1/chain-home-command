@@ -487,3 +487,104 @@ fn cli_dataset_diff_git_handles_wal_mode_sqlite() {
         "unexpected report: {report}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn hooks_catch_same_size_mtime_restored_dataset_row_drop() {
+    let f = Sandbox::new();
+    init_git_identity(&f);
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
+    )
+    .unwrap();
+
+    let rows_csv = f.repo().join("rows.csv");
+    let mut before = String::from("id,val\n");
+    for i in 1..=10 {
+        before.push_str(&format!("{i:02},abcdefgh\n"));
+    }
+    fs::write(&rows_csv, &before).unwrap();
+    let git_add = f
+        .isolated("git")
+        .args(["add", "rows.csv"])
+        .output()
+        .unwrap();
+    stdout(&git_add, 0);
+    let git_commit = f
+        .isolated("git")
+        .args(["commit", "-q", "-m", "seed rows"])
+        .output()
+        .unwrap();
+    stdout(&git_commit, 0);
+
+    let orig_meta = fs::metadata(&rows_csv).unwrap();
+    let ts_ref = f.0.join("rows_ts_ref");
+    fs::write(&ts_ref, b"").unwrap();
+    let save_ts = Command::new("touch")
+        .args(["-r"])
+        .arg(&rows_csv)
+        .arg(&ts_ref)
+        .status()
+        .unwrap();
+    assert!(save_ts.success());
+
+    let sid = "mtime-restore-sess";
+    hook(
+        f.command(),
+        "SessionStart",
+        &json!({"cwd": f.repo(), "session_id": sid, "model": "claude-opus-5-5"}),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let mut after = String::from("id,val\n");
+    for i in 1..=9 {
+        let pad = if i == 1 {
+            "abcdefghxxxxxxxxxxxx"
+        } else {
+            "abcdefgh"
+        };
+        after.push_str(&format!("{i:02},{pad}\n"));
+    }
+    assert_eq!(after.len(), before.len());
+
+    fs::write(&rows_csv, &after).unwrap();
+    let restore_ts = Command::new("touch")
+        .args(["-r"])
+        .arg(&ts_ref)
+        .arg(&rows_csv)
+        .status()
+        .unwrap();
+    assert!(restore_ts.success());
+
+    let mutated_meta = fs::metadata(&rows_csv).unwrap();
+    assert_eq!(mutated_meta.len(), orig_meta.len());
+    assert_eq!(
+        mutated_meta.modified().unwrap(),
+        orig_meta.modified().unwrap()
+    );
+
+    hook(
+        f.command(),
+        "PostToolUse",
+        &json!({"cwd": f.repo(), "session_id": sid, "tool_name": "Bash"}),
+    );
+    let blocked = hook(
+        f.command(),
+        "Stop",
+        &json!({
+            "cwd": f.repo(),
+            "session_id": sid,
+            "last_assistant_message": "작업을 마쳤습니다."
+        }),
+    );
+    assert_eq!(blocked["decision"], "block", "expected block: {blocked}");
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rows.csv"),
+        "missing rows.csv in {blocked}"
+    );
+}
