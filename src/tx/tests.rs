@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::TempDir;
+use std::process::Command;
 
 fn init_git_repo(root: &Path) {
     fs::create_dir_all(root.join("src")).unwrap();

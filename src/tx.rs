@@ -17,7 +17,6 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 const MAX_COPY_DEPTH: usize = 64;
@@ -258,7 +257,7 @@ fn clone_repo_dir(src: &Path, dst: &Path) -> io::Result<CloneStrategy> {
     fs::create_dir_all(dst)?;
     #[cfg(target_os = "macos")]
     {
-        let status = Command::new("/bin/cp")
+        let status = std::process::Command::new("/bin/cp")
             .args(["-c", "-R"])
             .arg(src.join("."))
             .arg(dst)
@@ -570,12 +569,15 @@ impl WorkspaceTx {
             "tx-{safe_id}-{:012x}",
             rand::random::<u64>() & 0xffff_ffff_ffff
         ));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         builder.create(&tx_root)?;
         let workspace = tx_root.join("workspace");
         let strategy = match clone_repo_dir(repo_root, &workspace) {
