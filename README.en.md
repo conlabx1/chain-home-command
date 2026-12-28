@@ -1,4 +1,4 @@
-# Chain Home Command 3.0.0
+# Chain Home Command 3.1.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -16,13 +16,13 @@ Chain Home Command is a single-binary Rust control and verification layer for mu
 - HMAC-SHA256 signed receipts and trusted attestations: pure-Rust RFC 2104 HMAC-SHA256 using `sha2` and `subtle` signs receipts (`receipt.key` `0o600`, unconditionally protected in `combined_protected_paths`, `CHAIN_HOME_RECEIPT_KEY` scrubbed from child environments) with zero extra crates. Only trusted `verify_cmd` runs produce `OFFICIAL` attestations while ad-hoc `--gate` commands stay `ADVISORY`, binding nested `.gitignore`/`.gitattributes` rules, initialized clean `160000` submodules, and optional `--clean-verify` isolated checkouts.
 - Path ownership and untrusted handoff isolation: `allocate --reserve --path <dir>` rejects overlapping ancestor/descendant reservations, and `run --allowed-path <dir>` blocks out-of-scope edits before running gates while saving the patch under `scope-patches/` with `SCOPE_VIOLATION`. `run --untrusted` fails closed on write/gate runs unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set and replaces raw text and paths with opaque hashed labels in handoffs.
 - Quota- and pace-aware routing and workflow harness: selects engines across four core pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) plus `anthropic-mythos` (displayed as Fable/Mythos) using remaining quota, burn rate, live workers, and reservations. Combines `preflight`, Turn-0 snapshots, `--gate`/`--gate-retries`/`--escalate`, evidence-first `handoff`, Claude main-session and Codex rollout downgrade checks, and stall monitoring (`watch` with Claude `subagents/workflows/` tracking).
-- Multi-vendor pipeline and zero-token audits: `pipeline plan|check` enforces cross-vendor diversity, `max_empty_rounds = 2` halting, human gates, and signed `MergeReceipt` emission. Installing `--pre-commit` runs `static-audit --cached .` on every commit with zero model tokens.
+- Multi-vendor pipeline and zero-token audits: `pipeline plan|check` enforces cross-vendor diversity, `max_empty_rounds = 2` halting, human gates, and signed `MergeReceipt` emission. Installing `--pre-commit` runs `static-audit --cached .` on every commit with zero model tokens. `cargo test` includes seed-reproducible property-based and mutation fuzz tests (`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`).
 
 ### Web UI controls and Unix socket IPC
 
 - Session mode toggles: turn `Claude UltraCode` and `GPT Persistent` ON or OFF in one click. Settings persist in `~/.config/chain-home/modes.json`, sync to `~/.claude/settings.json` and `~/.codex/config.toml`, and restore prior values when turned off.
 - Runtime boosts and one-click extend: pick 2, 4, or 8 hours and click a pool boost button or engine name to temporarily raise score and target slots. Extend active boosts directly with `+2시간`, `+4시간`, `+8시간`, or `전체 +N시간` without clearing and re-adding them.
-- Force wake and manual refresh: click `강제기상` on stalled session badges (sending an interrupt after the first wake) and queue manual refreshes during the 3-second polling cycle.
+- Force wake and manual refresh: click `강제기상` on stalled session badges (sending an interrupt after the first wake) and queue manual refreshes during the 3-second polling cycle. When alerts appear (cooldown, stale, <=20% remaining, stalled, escalated), healthy pools dim and alert cards stand out, with 3-second confirmation notices after mode, boost, and force-wake actions.
 - Unix domain socket IPC and CSRF protection: listens on a `0o600` Unix socket (`ch.sock` inside a `0o700` directory, `--socket`/`--no-socket`) alongside loopback HTTP, with `--no-tcp` on multi-user Unix hosts to disable TCP loopback. Exposes `GET /api/policy` and enforces exact same-port `Origin`/`Referer` and `Sec-Fetch-Site` checks on both TCP and Unix socket transports.
 
 ## 3-step quick start
@@ -33,8 +33,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.0.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.0.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.1.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.1.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -98,8 +98,9 @@ If port 7420 is occupied, pass `--port 0`. On multi-user Unix hosts, pass `chain
 | `chain-home deletion-audit` | Inspect 3-layer deletion watch entries (`--limit`, `--blocked-only`, `--json`). |
 | `chain-home dataset-diff` | Compare JSON, JSONL, CSV, TSV, SQLite, or XLSX files for row drops, dropped sheets/columns, and field shrinkage. |
 | `chain-home audit-history` | Rank bottlenecks strictly from `ledger.jsonl` and `deletion-audit.jsonl` (excludes Claude history and memory). |
-| `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection paired with built-in Defender reference checks. |
+| `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
 | `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
+| `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, and `test-audit` into one read-only gardening report. |
 
 ### Setup and diagnostics
 
@@ -270,8 +271,9 @@ chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-se
 ```
 
 - `audit-history`: reads strictly `ledger.jsonl` and `deletion-audit.jsonl` (non-symlink, 16 MiB cap, malformed-line count reported) to rank engine and workdir bottlenecks, `write_runs` no-change rate, and p95 latency. Claude session history and project memory are excluded.
-- `slop-audit`: runs zero-token detectors for tautological tests (including nested parens and 3-arg `assert_eq!`), no-op wrappers, non-overlapping 3x duplicate blocks (exposing `truncated`), comment-restating-code, and suppressions/markers, paired with a built-in Defender word-boundary reference check.
+- `slop-audit`: runs zero-token detectors for tautological tests (including nested parens and 3-arg `assert_eq!`), no-op wrappers, non-overlapping 3x duplicate blocks (exposing `truncated`), comment-restating-code, suppressions/markers, and 4+ boolean-field `implicit_state_machine` types, paired with a built-in Defender word-boundary reference check.
 - `test-audit`: protects tests touched by regression-fix commits over the last N days as `Keep`, measures empirical runtime medians and flakiness via `--cmd`/`--runs` (1 to 10 runs in isolated process groups with timeout kill), and requires human approval for every recommendation.
+- `garden`: aggregates all three reports into one read-only command with zero edits or deletions (`--days`, `--cmd`, `--runs`, `--json`).
 
 </details>
 

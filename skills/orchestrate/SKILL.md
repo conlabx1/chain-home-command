@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 3.0.0
+# Chain Home Command 3.1.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -103,4 +103,10 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 1. 선언적 역량 정책과 서명 영수증: 신뢰 설정 `[policy]`(`sandbox_mode`, `tx_mode`, `require_signed_receipts`, `max_empty_rounds`, `capabilities`)는 비신뢰 `.chain-home.toml`로 확장할 수 없으며 `chain-home policy show`로 확인한다. 검증 증명과 트랜잭션 영수증(`<state_dir>/receipts/tx-<run_id>.json`)·병합 영수증은 `receipt.key`(`0o600`, 보호 경로 포함) HMAC-SHA256으로 서명하고 `chain-home receipt verify <FILE>`로 검증한다.
 2. OS 샌드박스와 CoW 트랜잭션: `chain-home sandbox check`로 macOS Seatbelt / Linux `bwrap` 지원을 확인하고 `chain-home run --sandbox auto|enforce --tx auto|enforce`로 격리 클론 안에서 실행한다(실패·`.git` 변조·동시 수정 시 `TX_ROLLED_BACK`, 기존 라이브 attestation 보존).
 3. 멀티벤더 파이프라인: `chain-home pipeline plan --tier deep`으로 이종 벤더 구현·감사 페어를 확인하고 `chain-home pipeline check --impl-pool <P1> --audit-pool <P2> [--base <REF>] [--require-attestation] [--require-verify] --emit-receipt <FILE>`로 휴먼 게이트(`delete`, `billing`, `auth`, `migrations`, `close`, CLI 선언 시 `humanApprovalMode: "cli_attested"`)와 `max_empty_rounds = 2` 정지 조건을 판정한다.
-4. 리포트 전용 감사 엔진: `chain-home audit-history`(장부·삭제감시 전용, Claude 이력 제외), `chain-home slop-audit`(내장 Defender 참조 검사), `chain-home test-audit`(N일 회귀 방지 보호 및 `--cmd`/`--runs` 플래키 검출)은 대상 파일을 수정하거나 삭제하지 않고 근거만 출력한다.
+4. 리포트 전용 감사 엔진: `chain-home audit-history`(장부·삭제감시 전용, Claude 이력 제외), `chain-home slop-audit`(내장 Defender 참조 검사·`implicit_state_machine` 탐지), `chain-home test-audit`(N일 회귀 방지 보호 및 `--cmd`/`--runs` 플래키 검출)은 대상 파일을 수정하거나 삭제하지 않고 근거만 출력한다.
+
+## 3.1 사전 재진술·암묵적 불변식·정원 가꾸기
+
+1. 수정 전 3줄 재진술: 4파일 이상이거나 고위험 쓰기 작업 착수 전에 워커는 요구사항, 건드리지 않을 경계, 완료 판정 기준을 자기 말로 3줄 요약한 뒤 편집을 시작한다.
+2. 암묵적 불변식·숨은 상태 머신 점검: TLA+ 명세 작성이나 리팩터링 전 `docs/verification/` 상태 차트 템플릿의 0절 표로 암묵적 불변식을 고정하고, `chain-home slop-audit`의 `implicit_state_machine`(boolean 필드 4개 이상) 탐지를 `enum` 전환 근거로 쓴다.
+3. 통합 정원 가꾸기(`garden`): `chain-home garden [PATH] --days 7 --json`으로 `audit-history`, `slop-audit`, `test-audit` 결과를 한 번에 요약한다(리포트 전용, 자동 수정·삭제 없음, Claude 이력 제외).

@@ -8,6 +8,7 @@ pub mod config;
 pub mod contracts;
 pub mod dataset;
 pub mod deletion_watch;
+pub mod garden;
 pub mod history_audit;
 pub mod hooks;
 pub mod ipc;
@@ -29,6 +30,8 @@ pub mod tx;
 
 pub mod http_api;
 pub mod init;
+#[cfg(test)]
+mod property_tests;
 pub mod runner;
 pub mod selftest;
 #[cfg(test)]

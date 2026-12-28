@@ -589,3 +589,35 @@ pub fn compare_fingerprints(
     }
     issues
 }
+
+#[cfg(test)]
+pub(crate) fn fuzz_parse_bytes(format: DatasetFormat, bytes: &[u8]) {
+    const MAX_FUZZ_ROWS: usize = 512;
+    match format {
+        DatasetFormat::Csv => {
+            let _ = text::parse_delimited(bytes, b',', MAX_FUZZ_ROWS);
+        }
+        DatasetFormat::Tsv => {
+            let _ = text::parse_delimited(bytes, b'\t', MAX_FUZZ_ROWS);
+        }
+        DatasetFormat::Json => {
+            let _ = text::parse_json(bytes, MAX_FUZZ_ROWS, true);
+        }
+        DatasetFormat::Jsonl => {
+            let _ = text::parse_jsonl(bytes, MAX_FUZZ_ROWS);
+        }
+        DatasetFormat::Xlsx => {
+            let _ = xlsx::parse_xlsx(bytes, MAX_FUZZ_ROWS);
+            let _ = zip::parse_zip_directory(bytes);
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let _ = xml::decode_xml_entities(text);
+                let mut pos = 0usize;
+                let mut steps = 0usize;
+                while steps < 512 && xml::next_xml_token(text, &mut pos).is_some() {
+                    steps += 1;
+                }
+            }
+        }
+        DatasetFormat::Sqlite => {}
+    }
+}

@@ -473,9 +473,24 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     let hist = crate::history_audit::analyze_history(state_dir, 30, 5, now())?;
     let slop = crate::slop::scan_repo(repo, 20, 8);
     let tests = crate::test_audit::audit_tests(repo, 30, None, 1, 10)?;
+    let garden = crate::garden::build_report(
+        repo,
+        state_dir,
+        &crate::garden::GardenOptions {
+            limit: 5,
+            max_files: 20,
+            timeout_sec: 10,
+            ..Default::default()
+        },
+        now(),
+    )?;
     verify(
         "v3 report-only audits",
-        hist.claude_history_excluded && slop.report_only && tests.report_only,
+        hist.claude_history_excluded
+            && slop.report_only
+            && tests.report_only
+            && garden.report_only
+            && garden.claude_history_excluded,
     )?;
     Ok(())
 }

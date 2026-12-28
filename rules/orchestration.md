@@ -18,5 +18,5 @@ trigger: always_on
 - `[ORCH-MODEL-DOWNGRADE]`, `[ORCH-DELETION-GUARD]`, `EXCESSIVE_DELETION`, `TX_ROLLED_BACK` 발생 시 원인을 확인하고 다른 계열 풀로 인계한다. `--allow-deletions`와 대량 삭제는 목적·대상·영향·복구 방법을 설명하고 오너 승인 뒤에만 쓴다.
 - 정책·격리·증명: `[policy]`는 신뢰 설정 전용(`.chain-home.toml` 확장 불가)이다. `chain-home policy show`, `sandbox check`, `receipt verify`, `run --sandbox auto|enforce --tx auto|enforce`, `preflight`, `handoff`, `--clean-verify`, `--untrusted`(`--isolated` 필수)를 활용한다.
 - 멀티벤더 파이프라인: `chain-home pipeline plan|check`로 이종 벤더 교차 감사, 공식 서명 증명, 형식 검증(`chain-home verify .`), 휴먼 게이트(`delete`, `billing`, `auth`, `migrations`, `close`), `max_empty_rounds = 2` 정지를 확인한다.
-- 리포트 전용 감사: `chain-home audit-history`(장부·삭제감시만 조회, Claude 이력 제외), `slop-audit`(내장 Defender 참조 검사), `test-audit`(30일 회귀 방지 보호·플래키 검출)는 자동 수정·삭제 없이 근거만 보고한다.
+- 리포트 전용 감사: `chain-home audit-history`(장부·삭제감시만 조회, Claude 이력 제외), `slop-audit`(내장 Defender·`implicit_state_machine` 탐지), `test-audit`(30일 회귀 방지 보호·플래키 검출), 통합 `garden`은 자동 수정·삭제 없이 근거만 보고한다. 4파일 이상·고위험 쓰기 착수 전에는 목표·경계·완료 기준을 3줄로 재진술한다.
 - `check-automerge` 미감지는 안전 증명이 아니다. 워커 실행 시에만 `ORCH-...` ID를 적고 공유 시 `chain-home report --format markdown --coarse-time`을 쓴다.

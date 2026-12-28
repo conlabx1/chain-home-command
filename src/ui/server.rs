@@ -900,3 +900,21 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+pub(crate) fn fuzz_parse_and_route(raw: &[u8], use_unix: bool) -> Result<bool, &'static str> {
+    let mut cursor = io::Cursor::new(raw);
+    let header = read_header(&mut cursor).map_err(|_| "400 Bad Request")?;
+    #[cfg(unix)]
+    let transport = if use_unix {
+        Transport::UnixSocket
+    } else {
+        Transport::Tcp
+    };
+    #[cfg(not(unix))]
+    let transport = {
+        let _ = use_unix;
+        Transport::Tcp
+    };
+    route_with_transport(&header, transport).map(|(_, head)| head)
+}

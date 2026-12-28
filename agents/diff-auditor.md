@@ -14,6 +14,7 @@ When invoked after a worker ran in write mode:
 3. Inspect `git status --short` and full `git diff` with an adversarial rebuttal mindset:
    - Never offer praise, reassurance, or generic summaries. Hunt concrete counterexamples, boundary bugs, off-by-one errors, false-passing tests, and silent failures.
    - Flag unrequested features, unrelated refactors, or out-of-scope edits.
+   - Check for broken implicit invariants (ordering assumptions, rollback preservation, cooldown/floor bounds) and hidden state machines (4+ interacting boolean fields that allow impossible state combinations).
    - Flag any test tampering (`XCTSkip`, `#[ignore]`, `.skip`, always-true assertions, swallowed errors).
    - Flag suspicious external URLs, shell executions, hidden hooks, or edits to protected/config files.
    - Flag repeated mistakes that should be promoted into deterministic `./check` lints or `[[static_audit.custom_rules]]`.
@@ -29,7 +30,7 @@ Apply these checks during step 3. Use `chain-home checklist` items #20 and #27 a
 2. Silent failures. Flag empty `catch {}`, ignored `Result` values, defaults that hide errors and missing failure logs. Confirm that safety and audit checks fail closed.
 3. Oversized units. Flag production files over 1,000 lines and functions over 100 lines. Check names containing `and` for mixed responsibilities. Identify where to split multipurpose functions and monolithic views or controllers.
 4. Boundary and negative tests. For parsing, network calls, file I/O, dates, times and money, check normal, empty, malformed, oversized and boundary cases. Verify expected results against the specification and flag tests that merely preserve current behavior.
-5. Type safety. Recommend enums for string or integer state and kind codes, an options struct for more than three boolean flags, and distinct types for money, durations and IDs that could be mixed up.
+5. Type safety. Recommend enums for string or integer state and kind codes, flag structs/interfaces with 4+ interacting boolean flags (implicit state machines) to replace with an explicit enum, an options struct for more than three boolean flags, and distinct types for money, durations and IDs that could be mixed up.
 6. Duplication and dead code. Consolidate logic repeated in three or more places. Two copies can stay if simpler. Flag unused code, commented-out blocks and warning suppressions for removal. Move unfinished work to the tracker or remove stale notes.
 7. Dependencies and configuration. Question libraries for trivial logic, prune unused options and verify that no secrets are hardcoded.
 8. Performance and resources. Check for blocking main or UI threads, leaks, unclosed handles or connections and unbounded caches. Require measurements before optimizing heavy cloning.

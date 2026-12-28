@@ -1,4 +1,4 @@
-# Chain Home Command 3.0.0
+# Chain Home Command 3.1.0
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -16,13 +16,13 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - HMAC-SHA256 서명 영수증과 신뢰 검증 증명: 외부 암호 크레이트 추가 없이 `sha2`와 `subtle`로 영수증(`receipt.key` `0o600`, `combined_protected_paths` 무조건 차단, `CHAIN_HOME_RECEIPT_KEY` 환경 제거)을 서명합니다. 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate`는 참고(`ADVISORY`)로 구분하며, 하위 `.gitignore`/`.gitattributes` 규칙과 `160000` 서브모듈 상태 검증, `--clean-verify` 격리 체크아웃 검증을 지원합니다.
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 - 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
-- 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check`가 이종 벤더 교차 감사, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 휴먼 게이트, 서명된 `MergeReceipt` 발급을 처리합니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다.
+- 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check`가 이종 벤더 교차 감사, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 휴먼 게이트, 서명된 `MergeReceipt` 발급을 처리합니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
 
 ### Web UI 버튼과 Unix 소켓 제어 채널
 
 - 세션 모드 토글: `Claude UltraCode`와 `GPT Persistent`를 원클릭으로 ON/OFF합니다. 설정은 `~/.config/chain-home/modes.json`에 영구 저장되고 `~/.claude/settings.json`과 `~/.codex/config.toml`에 동기화되며 끄면 이전 값을 복원합니다.
 - 임시 부스트와 원클릭 연장: 2시간, 4시간, 8시간 단위로 풀의 `집중 투입`이나 엔진 이름을 눌러 라우팅 가점과 슬롯 목표를 올립니다. 활성 부스트는 해제하고 다시 넣지 않아도 `+2시간`, `+4시간`, `+8시간` 개별 버튼과 `전체 +N시간` 버튼으로 바로 연장할 수 있습니다.
-- 강제 기상과 새로고침: 공회전 배지가 붙은 세션의 `강제기상` 버튼으로 기상을 요청하고(첫 요청 이후 중단 신호 포함), 3초 자동 갱신 중에도 수동 새로고침을 예약할 수 있습니다.
+- 강제 기상과 새로고침: 공회전 배지가 붙은 세션의 `강제기상` 버튼으로 기상을 요청하고(첫 요청 이후 중단 신호 포함), 3초 자동 갱신 중에도 수동 새로고침을 예약할 수 있습니다. 경보(대기 중, 오래된 조회, 잔여 20% 이하, 공회전, 에스컬레이션)가 뜨면 정상 풀의 시각 비중을 낮춰 경보 대상을 강조하고, 모드, 부스트, 강제기상 처리 직후 3초 확인 알림을 표시합니다.
 - Unix 도메인 소켓 IPC와 보안 헤더: `0o700` 디렉터리 안의 `0o600` 소켓(`ch.sock`, `--socket`/`--no-socket`)을 열고 다중 사용자 Unix 호스트에서는 `--no-tcp`로 TCP 루프백을 끌 수 있습니다. `GET /api/policy`로 정책을 조회하고, TCP와 UDS 모두 동일 포트 `Origin`/`Referer`와 `Sec-Fetch-Site` 검사로 교차 사이트 요청을 차단합니다.
 
 ## 3단계 빠른 시작
@@ -33,8 +33,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.0.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.0.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.1.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.1.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -98,8 +98,9 @@ chain-home static-audit .
 | `chain-home deletion-audit` | 3계층 삭제 감시 감사 로그를 조회합니다(`--limit`, `--blocked-only`, `--json`). |
 | `chain-home dataset-diff` | JSON, JSONL, CSV, TSV, SQLite, XLSX 데이터셋의 행, 시트, 컬럼, 필드 축소를 비교합니다. |
 | `chain-home audit-history` | `ledger.jsonl`과 `deletion-audit.jsonl`만 읽어 병목을 순위화합니다(Claude 이력 및 메모리 제외). |
-| `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사와 내장 Defender 참조 검증을 실행합니다. |
+| `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사(내장 Defender 참조 검증, boolean 4개 이상 `implicit_state_machine` 탐지 포함)를 실행합니다. |
 | `chain-home test-audit [PATH]` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출을 리포트 전용으로 수행합니다. |
+| `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`을 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
 
 ### 설치 및 진단
 
@@ -270,8 +271,9 @@ chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-se
 ```
 
 - `audit-history`: Chain Home의 `ledger.jsonl`과 `deletion-audit.jsonl`(비심볼릭, 16 MiB 상한, 손상 줄 수 보고)만 분석해 엔진 및 작업트리 병목, `write_runs` 기준 무변경률, p95 지연을 순위화합니다. Claude 세션 이력과 프로젝트 메모리는 조회하지 않습니다.
-- `slop-audit`: 항진 테스트(중첩 괄호 및 3인자 `assert_eq!` 포함), 무동작 래퍼, 비중첩 3중 중복 블록(`truncated` 플래그 노출), 코드 재진술 주석, 경고 억제 및 마커를 0토큰으로 찾고 내장 Defender로 단어 경계 기반 진입점 및 교차 참조를 확인합니다.
+- `slop-audit`: 항진 테스트(중첩 괄호 및 3인자 `assert_eq!` 포함), 무동작 래퍼, 비중첩 3중 중복 블록(`truncated` 플래그 노출), 코드 재진술 주석, 경고 억제 및 마커, boolean 필드 4개 이상 `implicit_state_machine` 타입을 0토큰으로 찾고 내장 Defender로 단어 경계 기반 진입점 및 교차 참조를 확인합니다.
 - `test-audit`: 최근 N일 회귀 방지 커밋에 등장한 테스트를 `Keep`으로 보호하고 `--cmd`/`--runs`(1~10회, 격리 환경변수 및 프로세스 그룹 타임아웃 종료) 실측으로 플래키 테스트와 중앙값을 측정해 인간 승인 필수 권고안을 출력합니다.
+- `garden`: 위 3종 리포트를 한 번의 명령으로 묶어 요약하며 자동 수정이나 삭제를 하지 않습니다(`--days`, `--cmd`, `--runs`, `--json`).
 
 </details>
 

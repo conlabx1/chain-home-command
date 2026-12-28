@@ -89,6 +89,8 @@ pub struct HistoryAuditReport {
     pub claude_history_excluded: bool,
     pub window_days: i64,
     pub total_runs: usize,
+    pub total_write_runs: usize,
+    pub total_no_change_count: usize,
     pub total_deletion_audit_entries: usize,
     pub skipped_malformed_lines: usize,
     pub by_engine: Vec<BucketStats>,
@@ -354,6 +356,8 @@ pub fn analyze_history(
 
     let mut by_engine: Vec<BucketStats> =
         engine_map.into_iter().map(|(k, v)| v.finish(k)).collect();
+    let total_write_runs: usize = by_engine.iter().map(|b| b.write_runs).sum();
+    let total_no_change_count: usize = by_engine.iter().map(|b| b.no_change_count).sum();
     by_engine.sort_by(|a, b| {
         b.total_duration_sec
             .partial_cmp(&a.total_duration_sec)
@@ -392,6 +396,8 @@ pub fn analyze_history(
         claude_history_excluded: true,
         window_days,
         total_runs,
+        total_write_runs,
+        total_no_change_count,
         total_deletion_audit_entries: del_entries.len(),
         skipped_malformed_lines,
         by_engine,

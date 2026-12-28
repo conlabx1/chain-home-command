@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.1.0] - 2026-12-28
+
+### 변경 사항
+
+1. 결정론적 속성 기반 및 변이 퍼징 테스트(`src/property_tests.rs`, `src/dataset.rs`, `src/ui.rs`, `src/ui/server.rs`): 신규 크레이트 추가 없이 `rand::rngs::StdRng` 시드(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)로 6개 핵심 경계(`shell_parser` 패닉 방지 및 인용 `rm -rf` 탐지, `paths` 정규화 및 접두어 동치, `policy` 격자 및 `readonly`/`untrusted` 상한, `contracts` 슬롯/부스트 하한/기상 단계/자동 머지 단조성, `dataset` CSV/TSV/JSON/JSONL/ZIP/XLSX/XML 변이 파싱, HTTP/UDS 헤더 퍼징 및 HMAC-SHA256 정준 직렬화/1비트 변조 거부)를 검증합니다.
+2. 숨은 상태 머신(`implicit_state_machine`) 탐지(`src/slop.rs`): Rust, TypeScript/JavaScript, Go, Python의 boolean 필드 4개 이상 타입을 0토큰으로 검출해 명시적 `enum` 또는 상태 머신 전환 대상으로 보고합니다(주석과 Rust `#[cfg(test)]` 제외).
+3. 통합 리포트 전용 `chain-home garden` CLI(`src/garden.rs`, `src/main.rs`, `src/selftest.rs`, `tests/cli/v3_guards.rs`): `audit-history`(장부 및 삭제 감시 전용, Claude 이력 제외), `slop-audit`(`implicit_state_machine` 포함), `test-audit` 결과를 한 번에 요약합니다. 대상 파일을 수정하거나 삭제하지 않습니다.
+4. 사전 재진술과 암묵적 불변식 지침(`templates/verification-standard/statechart-and-tla.template.md`, `agents/diff-auditor.md`, `skills/orchestrate/SKILL.md`, `rules/orchestration.md`): 4파일 이상이거나 고위험 쓰기 착수 전 목표, 경계, 완료 기준 3줄 재진술과 TLA+ 작성 전 암묵적 불변식 및 boolean 4개 이상 상태 머신 추출 절차를 추가했습니다.
+5. Web UI 경보 가독성과 조작 피드백 개선(`assets/dashboard.html`): 쿨다운, 오래된 조회, 잔여 20% 이하 풀 또는 공회전/에스컬레이션 워커가 있을 때 정상 풀의 시각 비중을 낮추고 경보 카드를 강조했으며, `setTimeout` 없이 `tick()` 기반으로 세션 모드, 부스트, 강제기상 요청 완료를 `#notice`에 3초간 확인 표시합니다(1,000줄 이하 유지).
+
+### English
+
+1. Deterministic property-based and mutation fuzzing suite (`src/property_tests.rs`, `src/dataset.rs`, `src/ui.rs`, `src/ui/server.rs`): adds zero-new-dependency `StdRng` property/fuzz tests configurable via `CHAIN_HOME_PROP_SEED` and `CHAIN_HOME_PROP_CASES` covering `shell_parser` panic safety and quoted `rm -rf` detection, `paths` normalization and prefix equivalence, `policy` lattice and fail-closed ceilings, `contracts` slot/boost/wake/automerge invariants, mutated `dataset` CSV/TSV/JSON/JSONL/ZIP/XLSX/XML inputs, and HTTP/UDS header fuzzing plus canonical JSON and 1-bit HMAC tamper rejection.
+2. `implicit_state_machine` detector (`src/slop.rs`): flags Rust, TypeScript/JavaScript, Go, and Python types with 4+ boolean fields as explicit-enum candidates while skipping comments and Rust `#[cfg(test)]` blocks.
+3. Unified report-only `chain-home garden` CLI (`src/garden.rs`, `src/main.rs`, `src/selftest.rs`, `tests/cli/v3_guards.rs`): aggregates `audit-history` (ledger and deletion-audit only, excluding Claude history), `slop-audit` (including `implicit_state_machine`), and `test-audit` into one read-only summary with zero file modifications.
+4. Pre-edit restate and implicit-invariant guidance (`templates/verification-standard/statechart-and-tla.template.md`, `agents/diff-auditor.md`, `skills/orchestrate/SKILL.md`, `rules/orchestration.md`): adds a 3-line pre-edit restate for 4+ file or high-risk write tasks, plus implicit-invariant and 4+ boolean-field state-machine extraction before TLA+ modeling or review.
+5. Web UI alert focus and action confirmation (`assets/dashboard.html`): dims healthy pool cards when cooldown, stale, or <=20% pools appear, highlights stalled/escalated worker cards, and shows 3-second ok confirmation notices for session modes, boosts, and force-wake actions via `tick()` without `setTimeout` (kept under 1,000 lines).
+
 ## [3.0.0] - 2026-12-28
 
 ### 변경 사항

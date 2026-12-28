@@ -252,3 +252,33 @@ args = []
     );
     assert_eq!(fs::read(&att_path).unwrap(), prior_att_bytes);
 }
+
+#[test]
+fn garden_cli_runs_read_only_and_flags_implicit_state_machine() {
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(
+        f.repo().join("src/state.rs"),
+        "pub struct Flow {\n\
+         started: bool,\n\
+         paused: bool,\n\
+         failed: bool,\n\
+         done: bool,\n\
+         }\n",
+    )
+    .unwrap();
+    git_commit_all(&f, "seed implicit state machine");
+
+    let out = f.run(&["garden", ".", "--days", "7", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["reportOnly"], true);
+    assert_eq!(body["claudeHistoryExcluded"], true);
+    assert_eq!(body["summary"]["implicitStateMachines"], 1);
+    assert!(f.repo().join("src/state.rs").exists());
+}
