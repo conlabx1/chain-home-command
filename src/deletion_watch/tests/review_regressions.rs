@@ -148,3 +148,37 @@ fn temp_and_cache_rules_reject_workspace_symlinks_into_temp_or_cache() -> io::Re
     }
     Ok(())
 }
+
+#[test]
+fn ansi_c_and_locale_quoted_rm_commands_are_detected() {
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    let expected = crate::paths::resolve_path("src", Some(&ws.0));
+    for cmd in [
+        "$'rm' -rf src",
+        r"$'\x72\x6d' -rf src",
+        r"$'\162\155' -rf src",
+        r#"$"rm" -rf src"#,
+    ] {
+        let shell = inspect_shell_command(cmd, &ws.0, &cfg);
+        assert!(
+            shell
+                .deletion_signals
+                .iter()
+                .any(|s| s.category == DeletionCategory::FsDelete && s.targets.contains(&expected)),
+            "expected FsDelete for {cmd}, got {:?}",
+            shell.deletion_signals
+        );
+    }
+    let utf8_shell =
+        inspect_shell_command(r"$'\x72\x6d' -rf $'\xeb\xac\xb8\xec\x84\x9c'", &ws.0, &cfg);
+    assert!(utf8_shell.deletion_signals.iter().any(|s| {
+        s.category == DeletionCategory::FsDelete
+            && s.targets
+                .contains(&crate::paths::resolve_path("문서", Some(&ws.0)))
+    }));
+    // Malformed ANSI-C inputs must never panic or loop.
+    for edge in ["$'rm", r"$'abc\", r"$'\x", r"$'\uD800", r"$'\U00110000"] {
+        let _ = inspect_shell_command(edge, &ws.0, &cfg);
+    }
+}

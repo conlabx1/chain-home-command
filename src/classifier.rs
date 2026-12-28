@@ -257,4 +257,24 @@ mod tests {
         fs::write(tmp.0.join(".no-chain-home"), "").unwrap();
         assert!(check(&config).exempt);
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn protected_catches_uncreated_uppercase_path_on_case_insensitive_os() {
+        let tmp = TempDir::new();
+        let cfg = ChainHomeConfig {
+            exempt_paths: vec![],
+            protected_paths: vec![ProtectedPathConfig {
+                path: "secret".into(),
+                allow_exceptions: vec![],
+            }],
+            ..Default::default()
+        };
+        let result = classify_path("SECRET/new-file.txt", Some(&tmp.0), &cfg, false);
+        assert!(result.worker_blocked_protected_path);
+        assert!(
+            !classify_path("SECRET2/new-file.txt", Some(&tmp.0), &cfg, false)
+                .worker_blocked_protected_path
+        );
+    }
 }

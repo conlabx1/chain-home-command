@@ -263,3 +263,135 @@ fn unborn_repo_and_test_path_detection() {
     ]));
     assert!(!any_test_files_changed(&["src/lib.rs".into()]));
 }
+
+#[test]
+fn nested_gitignore_gitattributes_and_gitmodules_invalidate_exclude_hash() {
+    let repo = init_repo();
+    let fp0 = capture_tree_fingerprint(&repo.0).unwrap();
+
+    fs::create_dir_all(repo.0.join("sub")).unwrap();
+    fs::write(repo.0.join("sub/.gitignore"), "*.tmp\n").unwrap();
+    let fp_sub = capture_tree_fingerprint(&repo.0).unwrap();
+    assert_ne!(fp0.exclude_hash, fp_sub.exclude_hash);
+
+    // Even when .gitignore itself is excluded by info/exclude, nested rules remain hashed.
+    let exclude = repo.0.join(".git/info/exclude");
+    let orig_exclude = fs::read_to_string(&exclude).unwrap_or_default();
+    fs::write(&exclude, format!("{orig_exclude}\n.gitignore\n")).unwrap();
+    let fp_hidden_a = capture_tree_fingerprint(&repo.0).unwrap();
+    fs::write(repo.0.join("sub/.gitignore"), "*.bak\n").unwrap();
+    let fp_hidden_b = capture_tree_fingerprint(&repo.0).unwrap();
+    assert_ne!(fp_hidden_a.exclude_hash, fp_hidden_b.exclude_hash);
+    fs::write(&exclude, orig_exclude).unwrap();
+    fs::remove_file(repo.0.join("sub/.gitignore")).unwrap();
+
+    fs::write(repo.0.join(".gitattributes"), "* text=auto\n").unwrap();
+    let fp_attr = capture_tree_fingerprint(&repo.0).unwrap();
+    assert_ne!(fp0.exclude_hash, fp_attr.exclude_hash);
+    fs::remove_file(repo.0.join(".gitattributes")).unwrap();
+
+    fs::write(repo.0.join(".gitmodules"), "[submodule \"m\"]\n").unwrap();
+    let fp_mod = capture_tree_fingerprint(&repo.0).unwrap();
+    assert_ne!(fp0.exclude_hash, fp_mod.exclude_hash);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_nested_rules_fail_closed() {
+    use std::os::unix::fs::symlink;
+    let repo = init_repo();
+    fs::create_dir_all(repo.0.join("sub")).unwrap();
+    let target = repo.0.join("rules.txt");
+    fs::write(&target, "*.cache\n").unwrap();
+    symlink(&target, repo.0.join("sub/.gitignore")).unwrap();
+    assert_eq!(
+        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(repo.0.join("sub/.gitignore")).unwrap();
+    symlink(&target, repo.0.join(".gitattributes")).unwrap();
+    assert_eq!(
+        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn dirty_submodule_is_rejected_and_clean_submodule_passes() {
+    let sub_src = init_repo();
+    let repo = init_repo();
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        sub_src.0.to_str().unwrap(),
+        "vendor/sub",
+    ]);
+    repo.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "add submodule",
+    ]);
+    assert!(capture_tree_fingerprint(&repo.0).is_ok());
+
+    let extra = repo.0.join("vendor/sub/untracked.txt");
+    fs::write(&extra, "dirty\n").unwrap();
+    assert_eq!(
+        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(&extra).unwrap();
+    assert!(capture_tree_fingerprint(&repo.0).is_ok());
+
+    // An uninitialized empty submodule directory must fail closed (must not walk up to parent).
+    let sub_git = repo.0.join("vendor/sub/.git");
+    if sub_git.is_dir() {
+        fs::remove_dir_all(&sub_git).unwrap();
+    } else {
+        fs::remove_file(&sub_git).unwrap();
+    }
+    assert_eq!(
+        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn ignored_nested_dir_gitignore_invalidates_exclude_hash() {
+    let repo = init_repo();
+    fs::create_dir_all(repo.0.join("sub/nested")).unwrap();
+    fs::write(repo.0.join(".gitignore"), "sub/\n").unwrap();
+    fs::write(repo.0.join("sub/nested/.gitignore"), "*.a\n").unwrap();
+    let fp1 = capture_tree_fingerprint(&repo.0).unwrap();
+    fs::write(repo.0.join("sub/nested/.gitignore"), "*.b\n").unwrap();
+    let fp2 = capture_tree_fingerprint(&repo.0).unwrap();
+    assert_ne!(fp1.exclude_hash, fp2.exclude_hash);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_nested_rule_path_fails_closed() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    assert_eq!(
+        strict_utf8_path(b"bad\xffdir/.gitignore")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    let repo = init_repo();
+    let bad_dir = repo.0.join(OsStr::from_bytes(b"bad\xffdir"));
+    if fs::create_dir_all(&bad_dir).is_err() {
+        return; // macOS APFS rejects invalid UTF-8 filenames (EILSEQ); Linux CI exercises FS path.
+    }
+    fs::write(bad_dir.join(".gitignore"), "*.x\n").unwrap();
+    assert_eq!(
+        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}

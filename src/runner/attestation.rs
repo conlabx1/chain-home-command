@@ -5,10 +5,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read},
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -121,7 +122,7 @@ impl Drop for TempCheckoutDir {
     }
 }
 
-fn git_with_index(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<String> {
+fn git_with_index_bytes(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(root)
@@ -138,7 +139,11 @@ fn git_with_index(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Resul
             args.join(" ")
         )));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+fn git_with_index(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<String> {
+    git_with_index_bytes(root, index, args).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 fn hash_bounded_file(hasher: &mut Sha256, label: &[u8], path: &Path) -> io::Result<()> {
@@ -176,9 +181,64 @@ fn hash_bounded_file(hasher: &mut Sha256, label: &[u8], path: &Path) -> io::Resu
     Ok(())
 }
 
+fn strict_utf8_path(bytes: &[u8]) -> io::Result<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 path in attestation"))
+}
+
+fn is_nested_rule_name(rel: &str) -> bool {
+    matches!(
+        Path::new(rel).file_name().and_then(|n| n.to_str()),
+        Some(".gitignore" | ".gitattributes")
+    )
+}
+
+fn collect_nested_rule_files(root: &Path) -> io::Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    for args in [
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(glob)**/.gitignore",
+            ":(glob)**/.gitattributes",
+        ][..],
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+            ":(glob)**/.gitignore",
+            ":(glob)**/.gitattributes",
+        ][..],
+    ] {
+        let listed = git_with_index_bytes(root, None, args)?;
+        for rec in listed.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let rel = strict_utf8_path(rec)?;
+            if is_nested_rule_name(&rel) {
+                files.insert(rel);
+            }
+        }
+    }
+    files.remove(".gitignore");
+    files.remove(".gitattributes");
+    Ok(files)
+}
+
 fn compute_exclude_hash(root: &Path) -> io::Result<String> {
     let mut hasher = Sha256::new();
     hash_bounded_file(&mut hasher, b"gitignore", &root.join(".gitignore"))?;
+    hash_bounded_file(&mut hasher, b"gitattributes", &root.join(".gitattributes"))?;
+    hash_bounded_file(&mut hasher, b"gitmodules", &root.join(".gitmodules"))?;
     let exclude_raw = git_with_index(root, None, &["rev-parse", "--git-path", "info/exclude"])?;
     let exclude_rel = PathBuf::from(exclude_raw.trim());
     let exclude_path = if exclude_rel.is_relative() {
@@ -187,7 +247,87 @@ fn compute_exclude_hash(root: &Path) -> io::Result<String> {
         exclude_rel
     };
     hash_bounded_file(&mut hasher, b"info_exclude", &exclude_path)?;
+    for rel in collect_nested_rule_files(root)? {
+        let label = format!("nested_rule:{rel}\0");
+        hash_bounded_file(&mut hasher, label.as_bytes(), &root.join(&rel))?;
+    }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_submodules_clean(root: &Path, index: &Path) -> io::Result<()> {
+    let staged = git_with_index_bytes(root, Some(index), &["ls-files", "--stage", "-z"])?;
+    for rec in staged.split(|&b| b == 0) {
+        if !rec.starts_with(b"160000 ") {
+            continue;
+        }
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed submodule index entry",
+            ));
+        };
+        let sub_rel = strict_utf8_path(&rec[tab + 1..])?;
+        if sub_rel.is_empty()
+            || !Path::new(&sub_rel)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsafe submodule path cannot be attested",
+            ));
+        }
+        let sub_path = root.join(&sub_rel);
+        let meta = fs::symlink_metadata(&sub_path).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsafe submodule path cannot be attested",
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsafe submodule path cannot be attested",
+            ));
+        }
+        let git_meta = fs::symlink_metadata(sub_path.join(".git")).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "uninitialized submodule cannot be attested",
+            )
+        })?;
+        if git_meta.file_type().is_symlink()
+            || !(git_meta.file_type().is_dir() || git_meta.file_type().is_file())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsafe submodule gitdir cannot be attested",
+            ));
+        }
+        let out = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .arg("-C")
+            .arg(&sub_path)
+            .args([
+                "-c",
+                "core.excludesFile=",
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "-z",
+            ])
+            .output()?;
+        if !out.status.success() || !out.stdout.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dirty submodule cannot be attested",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn build_temp_index(root: &Path) -> io::Result<(TempIndexGuard, TreeFingerprint)> {
@@ -201,6 +341,7 @@ fn build_temp_index(root: &Path) -> io::Result<(TempIndexGuard, TreeFingerprint)
         Err(_) => String::new(),
     };
     git_with_index(root, Some(&guard.0), &["add", "-A"])?;
+    verify_submodules_clean(root, &guard.0)?;
     let tree_hash = git_with_index(root, Some(&guard.0), &["write-tree"])?
         .trim()
         .to_owned();

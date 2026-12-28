@@ -391,7 +391,10 @@ fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
         "null",
         "http://127.0.0.1:42/path",
         "http://[::1]:+12",
-        "http://localhost\r\nOrigin: http://localhost",
+        "http://localhost",
+        "http://[::1]:1",
+        "http://localhost:3000",
+        "http://localhost:7420\r\nOrigin: http://localhost:7420",
     ] {
         assert_eq!(
             route(&format!("{request}\r\nOrigin: {origin}")),
@@ -399,9 +402,9 @@ fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
         );
     }
     for origin in [
-        "http://localhost",
+        "http://localhost:7420",
         "http://127.0.0.1:7420",
-        "http://[::1]:1",
+        "http://[::1]:7420",
     ] {
         assert_eq!(
             route(&format!("{request}\r\nOrigin: {origin}")),
@@ -481,7 +484,7 @@ fn dashboard_boost_controls_are_below_gauge_and_snapshot_has_array() -> io::Resu
 
 #[test]
 fn boost_http_requires_single_action_local_origin_and_bounded_json() {
-    let base = "POST /api/boost HTTP/1.1\r\nHost: localhost";
+    let base = "POST /api/boost HTTP/1.1\r\nHost: localhost:9000";
     let action = "X-Chain-Home-Action: boost";
     for headers in [
         String::new(),
@@ -623,7 +626,7 @@ fn dashboard_includes_session_mode_toggles_and_strict_html_invariants() -> io::R
 
 #[test]
 fn modes_http_requires_single_action_local_origin_and_bounded_json() {
-    let base = "POST /api/modes HTTP/1.1\r\nHost: localhost";
+    let base = "POST /api/modes HTTP/1.1\r\nHost: localhost:7420";
     let action = "X-Chain-Home-Action: modes";
     for headers in [
         String::new(),
@@ -979,3 +982,5 @@ fn workflow_discovery_parses_journal_tail_script_caps_agents_and_prevents_false_
     assert_eq!(child_agent["workflow"]["currentPhase"], "Bash");
     Ok(())
 }
+
+mod security;

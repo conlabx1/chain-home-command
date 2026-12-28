@@ -101,41 +101,31 @@ pub fn resolve_path(raw: &str, base: Option<&Path>) -> PathBuf {
     existing_prefix(&clean)
 }
 
+fn component_matches(c: Component<'_>, p: Component<'_>) -> bool {
+    let (c_os, p_os) = (c.as_os_str(), p.as_os_str());
+    if c_os == p_os {
+        return true;
+    }
+    const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+    match (c_os.to_str(), p_os.to_str()) {
+        (Some(c_s), Some(p_s)) if FOLD_CASE => nfc(c_s).to_lowercase() == nfc(p_s).to_lowercase(),
+        (Some(c_s), Some(p_s)) => nfc(c_s) == nfc(p_s),
+        _ => FOLD_CASE && c_os.eq_ignore_ascii_case(p_os),
+    }
+}
+
 pub fn is_path_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
     let mut parts = candidate.components();
-    parent.components().all(|p| {
-        let Some(c) = parts.next() else {
-            return false;
-        };
-        let (c, p) = (c.as_os_str(), p.as_os_str());
-        if c == p {
-            return true;
-        }
-        match (c.to_str(), p.to_str()) {
-            #[cfg(windows)]
-            (Some(c), Some(p)) => nfc(c).eq_ignore_ascii_case(&nfc(p)),
-            #[cfg(not(windows))]
-            (Some(c), Some(p)) => nfc(c) == nfc(p),
-            _ => cfg!(windows) && c.eq_ignore_ascii_case(p),
-        }
-    })
+    parent
+        .components()
+        .all(|p| parts.next().is_some_and(|c| component_matches(c, p)))
 }
 
 pub(crate) fn strip_path_prefix(candidate: &Path, parent: &Path) -> Option<PathBuf> {
     let mut parts = candidate.components();
     for p in parent.components() {
         let c = parts.next()?;
-        let (c_os, p_os) = (c.as_os_str(), p.as_os_str());
-        if c_os == p_os {
-            continue;
-        }
-        let fold_case = cfg!(any(windows, target_os = "macos"));
-        let matched = match (c_os.to_str(), p_os.to_str()) {
-            (Some(c_s), Some(p_s)) if fold_case => nfc(c_s).eq_ignore_ascii_case(&nfc(p_s)),
-            (Some(c_s), Some(p_s)) => nfc(c_s) == nfc(p_s),
-            _ => fold_case && c_os.eq_ignore_ascii_case(p_os),
-        };
-        if !matched {
+        if !component_matches(c, p) {
             return None;
         }
     }
@@ -253,5 +243,26 @@ mod tests {
             resolve_path("link/../new/file", Some(&tmp.0)),
             resolve_path("real/new/file", Some(&tmp.0))
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn case_insensitive_os_matches_uncreated_mixed_case_tail() {
+        let tmp = TempDir::new();
+        let root = resolve_path(".", Some(&tmp.0));
+        let protected_dir = root.join("secret");
+        assert!(is_path_equal_or_inside(
+            &root.join("SECRET/SubDir/new.txt"),
+            &protected_dir
+        ));
+        assert!(strip_path_prefix(&root.join("SECRET/SubDir/new.txt"), &protected_dir).is_some());
+        assert!(!is_path_equal_or_inside(
+            &root.join("SECRET2/new.txt"),
+            &protected_dir
+        ));
+        assert!(is_path_equal_or_inside(
+            &root.join("CAF\u{00C9}/new.txt"),
+            &root.join("caf\u{00E9}")
+        ));
     }
 }

@@ -37,6 +37,13 @@ pub(super) fn validate_loopback_host(host: &str) -> io::Result<&'static str> {
     }
 }
 
+fn valid_port(port: &str) -> Option<u16> {
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok()
+}
+
 fn valid_authority(value: &str) -> bool {
     let (host, port) = match value.rsplit_once(':') {
         Some((host, port)) if !value.ends_with(']') => (host, Some(port)),
@@ -44,7 +51,65 @@ fn valid_authority(value: &str) -> bool {
     };
     host != "::1"
         && validate_loopback_host(host).is_ok()
-        && port.is_none_or(|s| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok())
+        && port.is_none_or(|s| valid_port(s).is_some())
+}
+
+fn authority_port(value: &str) -> Option<u16> {
+    match value.rsplit_once(':') {
+        Some((_, port)) if !value.ends_with(']') => valid_port(port),
+        _ => Some(80),
+    }
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .is_some_and(|auth| valid_authority(auth) && authority_port(auth) == authority_port(host))
+}
+
+fn referer_matches_host(referer: &str, host: &str) -> bool {
+    let Some(rest) = referer.strip_prefix("http://") else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    valid_authority(auth) && authority_port(auth) == authority_port(host)
+}
+
+fn sec_fetch_site_allowed(header: &str, allow_none: bool) -> bool {
+    match field(header, "Sec-Fetch-Site") {
+        Ok(None) => true,
+        Ok(Some(v)) => {
+            v.eq_ignore_ascii_case("same-origin") || (allow_none && v.eq_ignore_ascii_case("none"))
+        }
+        Err(()) => false,
+    }
+}
+
+fn browser_origin_allowed(
+    header: &str,
+    host: &str,
+    allow_none_fetch_site: bool,
+    check_referer: bool,
+) -> bool {
+    if !sec_fetch_site_allowed(header, allow_none_fetch_site) {
+        return false;
+    }
+    let origin_ok = match field(header, "Origin") {
+        Ok(None) => true,
+        Ok(Some(origin)) => origin_matches_host(origin, host),
+        Err(()) => false,
+    };
+    if !origin_ok {
+        return false;
+    }
+    if !check_referer {
+        return true;
+    }
+    match field(header, "Referer") {
+        Ok(None) => true,
+        Ok(Some(referer)) => referer_matches_host(referer, host),
+        Err(()) => false,
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -71,13 +136,9 @@ fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
     Ok(value)
 }
 
-fn action_allowed(header: &str, expected: &str) -> bool {
+fn action_allowed(header: &str, host: &str, expected: &str) -> bool {
     field(header, "X-Chain-Home-Action") == Ok(Some(expected))
-        && match field(header, "Origin") {
-            Ok(None) => true,
-            Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
-            Err(()) => false,
-        }
+        && browser_origin_allowed(header, host, false, true)
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -246,10 +307,14 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
         .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"));
-    let valid = hosts
+    let host_value = hosts
         .next()
-        .is_some_and(|(_, value)| valid_authority(value.trim()));
-    if !valid || hosts.next().is_some() {
+        .map(|(_, value)| value.trim())
+        .filter(|value| valid_authority(value));
+    let Some(host_value) = host_value else {
+        return Err("403 Forbidden");
+    };
+    if hosts.next().is_some() {
         return Err("403 Forbidden");
     }
     if method == "POST" {
@@ -259,7 +324,7 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
             "/api/modes" => ("modes", Route::Modes),
             _ => return Err("405 Method Not Allowed"),
         };
-        return if action_allowed(header, action) {
+        return if action_allowed(header, host_value, action) {
             Ok((route, false))
         } else {
             Err("403 Forbidden")
@@ -272,7 +337,13 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
     let route = match path {
         "/" => Route::Home,
         "/health" => Route::Health,
-        "/api/snapshot" => Route::Snapshot(query.split('&').any(|pair| pair == "refresh=1")),
+        "/api/snapshot" => {
+            let refresh = query.split('&').any(|pair| pair == "refresh=1");
+            if !browser_origin_allowed(header, host_value, !refresh, true) {
+                return Err("403 Forbidden");
+            }
+            Route::Snapshot(refresh)
+        }
         _ => return Err("404 Not Found"),
     };
     Ok((route, method == "HEAD"))

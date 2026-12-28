@@ -876,4 +876,16 @@ fn sqlite_symlink_wal_sidecar_disables_skip_and_fails_fingerprint() {
         fingerprint_file(&db, &cfg, false, false),
         FingerprintResult::Skipped("sidecar_not_a_file".into())
     );
+
+    fs::remove_file(&shm_link).unwrap();
+    let journal_link = sidecar_path(&db, "-journal");
+    let _ = fs::remove_file(&journal_link);
+    symlink(dir.path().join("missing.journal"), &journal_link).unwrap();
+    let sig_journal = stat_signature(&db).unwrap();
+    assert!(sig_journal.wal_untrusted);
+    assert!(!sig_journal.can_trust_skip());
+    assert_eq!(
+        fingerprint_file(&db, &cfg, false, false),
+        FingerprintResult::Skipped("sidecar_not_a_file".into())
+    );
 }

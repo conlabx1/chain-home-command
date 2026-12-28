@@ -49,7 +49,10 @@ fn sidecar_present(path: &Path, suffix: &str) -> bool {
 }
 
 fn is_wal_without_sidecars(path: &Path) -> bool {
-    if sidecar_present(path, "-wal") || sidecar_present(path, "-shm") {
+    if sidecar_present(path, "-wal")
+        || sidecar_present(path, "-shm")
+        || sidecar_present(path, "-journal")
+    {
         return false;
     }
     let Ok(mut file) = File::open(path) else {
@@ -149,6 +152,7 @@ impl Drop for TempDatasetFile {
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(sidecar_path(&self.path, "-wal"));
         let _ = fs::remove_file(sidecar_path(&self.path, "-shm"));
+        let _ = fs::remove_file(sidecar_path(&self.path, "-journal"));
     }
 }
 

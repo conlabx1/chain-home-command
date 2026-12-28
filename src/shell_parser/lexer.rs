@@ -88,6 +88,108 @@ impl Lexer {
         self.chars[start..].iter().collect()
     }
 
+    fn read_radix_digits(&mut self, max: usize, radix: u32) -> (u32, usize) {
+        let mut val = 0u32;
+        let mut count = 0usize;
+        while count < max {
+            let Some(ch) = self.peek() else {
+                break;
+            };
+            let Some(digit) = ch.to_digit(radix) else {
+                break;
+            };
+            self.pos += 1;
+            val = val.saturating_mul(radix).saturating_add(digit);
+            count += 1;
+        }
+        (val, count)
+    }
+
+    fn flush_raw_bytes(w: &mut Word, bytes: &mut Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                for ch in text.chars() {
+                    literal(w, ch);
+                }
+            }
+            Err(_) => {
+                for &b in bytes.iter() {
+                    literal(w, char::from(b));
+                }
+            }
+        }
+        bytes.clear();
+    }
+
+    fn ansi_c_quote(&mut self, w: &mut Word) {
+        let mut raw_bytes = Vec::new();
+        while let Some(c) = self.take() {
+            if c == '\'' {
+                break;
+            }
+            if c != '\\' {
+                Self::flush_raw_bytes(w, &mut raw_bytes);
+                literal(w, c);
+                continue;
+            }
+            let Some(esc) = self.take() else {
+                Self::flush_raw_bytes(w, &mut raw_bytes);
+                literal(w, '\\');
+                break;
+            };
+            match esc {
+                'x' => {
+                    let (val, count) = self.read_radix_digits(2, 16);
+                    if count > 0 {
+                        raw_bytes.push((val & 0xff) as u8);
+                    } else {
+                        Self::flush_raw_bytes(w, &mut raw_bytes);
+                        literal(w, '\\');
+                        literal(w, 'x');
+                    }
+                }
+                '0'..='7' => {
+                    self.pos -= 1;
+                    let (val, _) = self.read_radix_digits(3, 8);
+                    raw_bytes.push((val & 0xff) as u8);
+                }
+                _ => {
+                    Self::flush_raw_bytes(w, &mut raw_bytes);
+                    match esc {
+                        '\\' | '\'' | '"' => literal(w, esc),
+                        'a' => literal(w, '\x07'),
+                        'b' => literal(w, '\x08'),
+                        'e' | 'E' => literal(w, '\x1b'),
+                        'f' => literal(w, '\x0c'),
+                        'n' => literal(w, '\n'),
+                        'r' => literal(w, '\r'),
+                        't' => literal(w, '\t'),
+                        'v' => literal(w, '\x0b'),
+                        'u' | 'U' => {
+                            let max = if esc == 'u' { 4 } else { 8 };
+                            let (val, count) = self.read_radix_digits(max, 16);
+                            match (count > 0).then(|| char::from_u32(val)).flatten() {
+                                Some(ch) => literal(w, ch),
+                                None => {
+                                    literal(w, '\\');
+                                    literal(w, esc);
+                                }
+                            }
+                        }
+                        other => {
+                            literal(w, '\\');
+                            literal(w, other);
+                        }
+                    }
+                }
+            }
+        }
+        Self::flush_raw_bytes(w, &mut raw_bytes);
+    }
+
     fn word(&mut self) -> Word {
         let mut w = vec![];
         let mut quote = None;
@@ -121,6 +223,8 @@ impl Lexer {
                     }
                 }
                 '`' => w.push(Part::Command(self.substitution('`'))),
+                '$' if quote.is_none() && self.eat('\'') => self.ansi_c_quote(&mut w),
+                '$' if quote.is_none() && self.eat('"') => quote = Some('"'),
                 '$' if self.eat('(') => w.push(Part::Command(self.substitution(')'))),
                 '$' => {
                     let brace = self.eat('{');

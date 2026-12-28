@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.13.3] - 2026-12-28
+
+### 변경 사항
+
+1. macOS APFS 대소문자 보호 경로 통일(`src/paths.rs`): `is_path_equal_or_inside`와 `strip_path_prefix`의 경로 컴포넌트 비교 로직을 `component_matches`로 공용화하고 Windows와 macOS에서 NFC + ASCII 대소문자 폴딩을 적용해 아직 생성되지 않은 대소문자 변형 경로로 보호 경로 판정을 우회할 수 없도록 보강했습니다.
+2. Bash/Zsh ANSI-C·로케일 인용 디코딩(`src/shell_parser/lexer.rs`): `Lexer::word`에서 `$'...'`(`\xHH`, `\uHHHH`, `\UHHHHHHHH`, 8진수, 기본 이스케이프)와 `$"..."` 인용을 디코딩해 `$'rm'`, `$'\x72\x6d'`, `$'\162\155'`, `$"rm"` 형태의 삭제 명령을 감지합니다.
+3. 증명 트리 무결성 강화(`src/runner/attestation.rs`): `compute_exclude_hash`가 루트 `.gitignore`·`.gitattributes`·`.gitmodules`·`.git/info/exclude`와 함께 `git ls-files`(`--cached --others` 및 `--others --ignored`)로 찾은 하위 디렉터리 `.gitignore`/`.gitattributes`(무시된 디렉터리 내부 포함)를 모두 해시하며, 비UTF-8 경로·심볼릭 링크·디렉터리·256 KiB 초과 규칙 파일을 fail-closed로 차단합니다. 또한 `build_temp_index`에서 `160000` 서브모듈 엔트리가 정상 상대 경로·비심볼릭 디렉터리·초기화된 `.git` 보유·`--ignore-submodules=none` 기준 클린 작업트리인지 검증합니다.
+4. Web UI 루프백 CSRF 및 강제 갱신 방어 강화(`src/ui/server.rs`): `Origin`·`Referer`의 포트 번호를 `Host` 헤더와 일치하도록 강제하고 포트 `0`을 거부하며, `Sec-Fetch-Site` 검사를 추가해 외부 웹페이지나 같은 호스트의 다른 포트에서 `POST` 변경 요청 및 `GET /api/snapshot?refresh=1` 강제 갱신(및 `cross-site`/`same-site` 스냅샷 요청)을 차단했습니다.
+5. SQLite `-journal` 롤백 저널 사이드카 차단(`src/dataset.rs`, `src/dataset/sqlite.rs`): `has_non_regular_sqlite_sidecar()`와 `is_wal_without_sidecars()` 대상에 `-journal`을 추가해 심볼릭 링크나 비일반 `-journal` 파일이 O(1) 스킵이나 `sqlite3` 실행을 우회하지 못하도록 했습니다.
+6. 회귀 테스트 추가(`src/paths.rs`, `src/classifier.rs`, `src/deletion_watch/tests/review_regressions.rs`, `src/runner/attestation/tests.rs`, `src/ui/tests.rs`, `src/ui/tests/security.rs`, `src/dataset/tests.rs`): 5개 보강 항목의 경계 테스트와 교차 포트·Fetch Metadata·하위 규칙·서브모듈·`-journal` 회귀 테스트를 추가했습니다.
+
+### English
+
+1. Unified macOS APFS case-folding for protected paths (`src/paths.rs`): factored `component_matches` for both `is_path_equal_or_inside` and `strip_path_prefix`, applying NFC and ASCII case-folding on Windows and macOS so uncreated mixed-case paths cannot bypass `protected()`.
+2. ANSI-C and locale shell quote decoding (`src/shell_parser/lexer.rs`): decoded `$'...'` (hex, unicode, octal, and standard escapes) and `$"..."` inside `Lexer::word`, catching obfuscated commands such as `$'rm'`, `$'\x72\x6d'`, `$'\162\155'`, and `$"rm"`.
+3. Hardened attestation tree rules and submodules (`src/runner/attestation.rs`): `compute_exclude_hash` now hashes root `.gitignore`, `.gitattributes`, `.gitmodules`, `.git/info/exclude`, and all nested `.gitignore`/`.gitattributes` files discovered via `git ls-files` (`--cached --others` and `--others --ignored`, including rules inside ignored directories), failing closed on non-UTF-8 paths, symlinks, directories, or files over 256 KiB. `build_temp_index` also rejects symlinked, non-directory, uninitialized, escaping, or dirty (`--ignore-submodules=none`) `160000` submodules.
+4. Stricter Web UI loopback CSRF and refresh checks (`src/ui/server.rs`): enforced port-exact `Origin` and `Referer` matching against `Host`, rejected port `0`, and validated `Sec-Fetch-Site` on mutations (`POST`) and `/api/snapshot` (blocking `cross-site`, `same-site`, and `none` on `?refresh=1`).
+5. SQLite `-journal` sidecar hardening (`src/dataset.rs`, `src/dataset/sqlite.rs`): included `-journal` alongside `-wal` and `-shm` in `has_non_regular_sqlite_sidecar()` and `is_wal_without_sidecars()`.
+6. Regression tests (`src/paths.rs`, `src/classifier.rs`, `src/deletion_watch/tests/review_regressions.rs`, `src/runner/attestation/tests.rs`, `src/ui/tests.rs`, `src/ui/tests/security.rs`, `src/dataset/tests.rs`): added targeted coverage across all five hardening areas.
+
 ## [2.13.2] - 2026-12-28
 
 ### 변경 사항

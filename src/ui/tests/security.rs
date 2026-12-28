@@ -1,0 +1,112 @@
+use super::*;
+
+#[test]
+fn post_actions_enforce_same_port_origin_referer_and_sec_fetch_site() {
+    for (path, action, expected) in [
+        ("/api/wake", "wake", Route::Wake),
+        ("/api/boost", "boost", Route::Boost),
+        ("/api/modes", "modes", Route::Modes),
+    ] {
+        let base = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:47821\r\nX-Chain-Home-Action: {action}"
+        );
+        assert_eq!(route(&base), Ok((expected, false)));
+        assert_eq!(
+            route(&format!(
+                "{base}\r\nOrigin: http://localhost:47821\r\nReferer: http://127.0.0.1:47821/\r\nSec-Fetch-Site: same-origin"
+            )),
+            Ok((match action {
+                "wake" => Route::Wake,
+                "boost" => Route::Boost,
+                _ => Route::Modes,
+            }, false))
+        );
+        for bad in [
+            "Origin: http://127.0.0.1:3000",
+            "Origin: http://127.0.0.1",
+            "Origin: http://127.0.0.1:0",
+            "Referer: http://127.0.0.1:3000/page",
+            "Referer: http://evil.example/page",
+            "Referer: https://127.0.0.1:47821/",
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Site: same-site",
+            "Sec-Fetch-Site: none",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site",
+        ] {
+            assert_eq!(
+                route(&format!("{base}\r\n{bad}")),
+                Err("403 Forbidden"),
+                "expected 403 for {path} with {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_and_refresh_enforce_fetch_metadata_and_same_port() {
+    let base_refresh = "GET /api/snapshot?refresh=1 HTTP/1.1\r\nHost: localhost:7420";
+    assert_eq!(route(base_refresh), Ok((Route::Snapshot(true), false)));
+    assert_eq!(
+        route(&format!(
+            "{base_refresh}\r\nOrigin: http://127.0.0.1:7420\r\nReferer: http://localhost:7420/\r\nSec-Fetch-Site: same-origin"
+        )),
+        Ok((Route::Snapshot(true), false))
+    );
+    for bad in [
+        "Sec-Fetch-Site: cross-site",
+        "Sec-Fetch-Site: same-site",
+        "Sec-Fetch-Site: none",
+        "Origin: http://evil.example",
+        "Origin: http://localhost:3000",
+        "Referer: http://evil.example/",
+        "Referer: http://localhost:3000/",
+    ] {
+        assert_eq!(
+            route(&format!("{base_refresh}\r\n{bad}")),
+            Err("403 Forbidden"),
+            "expected 403 for refresh with {bad}"
+        );
+    }
+
+    let base_plain = "GET /api/snapshot HTTP/1.1\r\nHost: localhost:7420";
+    assert_eq!(route(base_plain), Ok((Route::Snapshot(false), false)));
+    assert_eq!(
+        route(&format!("{base_plain}\r\nSec-Fetch-Site: same-origin")),
+        Ok((Route::Snapshot(false), false))
+    );
+    assert_eq!(
+        route(&format!("{base_plain}\r\nSec-Fetch-Site: none")),
+        Ok((Route::Snapshot(false), false))
+    );
+    for bad in [
+        "Sec-Fetch-Site: cross-site",
+        "Sec-Fetch-Site: same-site",
+        "Origin: http://localhost:3000",
+        "Origin: http://evil.example",
+        "Referer: http://evil.example/",
+        "Referer: http://localhost:3000/",
+    ] {
+        assert_eq!(
+            route(&format!("{base_plain}\r\n{bad}")),
+            Err("403 Forbidden"),
+            "expected 403 for plain snapshot with {bad}"
+        );
+    }
+    assert_eq!(
+        route(
+            "HEAD /api/snapshot?refresh=1 HTTP/1.1\r\nHost: localhost:7420\r\nSec-Fetch-Site: none"
+        ),
+        Err("403 Forbidden")
+    );
+    assert_eq!(
+        route("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:80"),
+        Ok((Route::Snapshot(false), false))
+    );
+    for bad_host in ["localhost:0", "[::1]:0", "localhost:007420"] {
+        assert_eq!(
+            route(&format!("GET / HTTP/1.1\r\nHost: {bad_host}")),
+            Err("403 Forbidden"),
+            "expected 403 for host {bad_host}"
+        );
+    }
+}

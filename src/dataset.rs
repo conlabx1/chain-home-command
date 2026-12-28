@@ -297,7 +297,7 @@ pub fn has_non_regular_sqlite_sidecar(path: &Path) -> bool {
     if !is_sqlite_ext(path) {
         return false;
     }
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = sidecar_path(path, suffix);
         match fs::symlink_metadata(&sidecar) {
             Ok(meta) if !meta.file_type().is_file() => return true,
