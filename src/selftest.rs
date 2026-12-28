@@ -400,6 +400,83 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
         "checklist",
         tracked.success() && crate::checklist::self_check(&repo)?,
     )?;
+    verify_v3(dir.parent().unwrap_or(&dir), &repo, &dir)?;
+    Ok(())
+}
+
+fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
+    let pol = crate::policy::PolicyConfig::default();
+    let eff = crate::policy::resolve_capabilities(&pol, Some("fast"), "write", true);
+    verify("v3 policy ceiling", !eff.capabilities.fs_write)?;
+
+    let key_path = tmp.join("cfg").join("receipt.key");
+    let key = crate::receipt::ensure_or_load_key(&key_path)?;
+    let rec = crate::receipt::sign_receipt(
+        crate::receipt::ReceiptKind::MergeReceipt,
+        serde_json::json!({"ok": true}),
+        now(),
+        &key,
+    )?;
+    let rec_val: crate::receipt::SignedReceipt<serde_json::Value> =
+        serde_json::from_value(serde_json::to_value(rec)?)?;
+    verify(
+        "v3 signed receipt",
+        crate::receipt::verify_receipt_value(&rec_val, &key).valid,
+    )?;
+
+    #[cfg(unix)]
+    {
+        let sock_dir = PathBuf::from(format!("/tmp/ch-st-{:08x}", rand::random::<u32>()));
+        let sock_path = sock_dir.join("ch.sock");
+        let server = crate::ipc::UnixSocketServer::bind(&sock_path)?;
+        drop(server);
+        let _ = fs::remove_dir_all(&sock_dir);
+        verify("v3 unix socket ipc", !sock_path.exists())?;
+    }
+
+    let sb_spec = crate::sandbox::SandboxSpec {
+        workdir: repo.to_owned(),
+        allowed_paths: vec![],
+        protected_paths: vec![],
+        receipt_key_path: key_path,
+        deny_write_paths: vec![],
+        deny_read_paths: vec![],
+        deny_ipc_dirs: vec![],
+        capabilities: eff,
+        temp_dir: None,
+    };
+    verify(
+        "v3 sandbox profile",
+        crate::sandbox::render_seatbelt_profile(&sb_spec)?.contains("(deny file-write*)"),
+    )?;
+
+    let pipe_verdict =
+        crate::pipeline::evaluate_pipeline_readiness(&crate::pipeline::PipelineEvalInput {
+            implement_pool: "openai".into(),
+            audit_pool: "openai".into(),
+            excluded_pools: Default::default(),
+            static_audit_passed: true,
+            require_attestation: false,
+            attestation_fresh: true,
+            require_formal_verify: false,
+            formal_verify_passed: true,
+            required_human_gates: vec![],
+            approved_human_gates: Default::default(),
+            consecutive_empty_rounds: 0,
+            max_empty_rounds: 2,
+        });
+    verify(
+        "v3 pipeline diversity",
+        pipe_verdict.stage == crate::pipeline::PipelineStage::Halted,
+    )?;
+
+    let hist = crate::history_audit::analyze_history(state_dir, 30, 5, now())?;
+    let slop = crate::slop::scan_repo(repo, 20, 8);
+    let tests = crate::test_audit::audit_tests(repo, 30, None, 1, 10)?;
+    verify(
+        "v3 report-only audits",
+        hist.claude_history_excluded && slop.report_only && tests.report_only,
+    )?;
     Ok(())
 }
 

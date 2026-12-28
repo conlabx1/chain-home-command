@@ -84,6 +84,12 @@ fn git(dir: &Path, args: &[&OsStr]) -> io::Result<Output> {
         .arg("--literal-pathspecs")
         .arg("-C")
         .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .output()
 }

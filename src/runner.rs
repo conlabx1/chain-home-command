@@ -3,7 +3,7 @@ mod attempts;
 pub mod attestation;
 mod codex;
 mod gate;
-mod guard;
+pub(crate) mod guard;
 mod handoff;
 mod history;
 mod listing;
@@ -11,8 +11,9 @@ mod preflight;
 pub(crate) mod process;
 pub(crate) mod redact;
 mod registry;
-pub mod scope;
-mod tree;
+pub(crate) mod scope;
+pub(crate) mod tree;
+mod tx_flow;
 
 use crate::{
     classifier::combined_protected_paths,
@@ -133,6 +134,14 @@ pub struct RunArgs {
     isolated: bool,
     #[arg(long, help = "게이트 검증을 임시 격리 체크아웃에서 실행")]
     clean_verify: bool,
+    #[arg(long, value_enum, help = "OS 커널 샌드박스 모드(off, auto, enforce)")]
+    sandbox: Option<crate::policy::SandboxMode>,
+    #[arg(
+        long,
+        value_enum,
+        help = "CoW 워크스페이스 트랜잭션 모드(off, auto, enforce)"
+    )]
+    tx: Option<crate::policy::TxMode>,
     #[arg(
         long = "allowed-path",
         value_name = "PATH",
@@ -460,6 +469,33 @@ fn resolve_gate_cmd<'a>(
         .map(|cmd| (cmd, attestation::GateSource::TrustedVerifyCmd))
 }
 
+fn new_worker_summary(
+    args: &RunArgs,
+    ctx: &RunContext,
+    name: &str,
+    before: Option<&Tree>,
+) -> (String, WorkerRunSummary) {
+    let id = format!(
+        "ORCH-{}-{:04x}",
+        Utc::now().format("%Y%m%d-%H%M%S"),
+        rand::random::<u16>()
+    );
+    let worker = WorkerRunSummary {
+        run_id: id.clone(),
+        conversation_id: conversation_id(args.conversation_id.clone()),
+        mode: ctx.mode.clone(),
+        workdir: ctx.dir.to_string_lossy().into(),
+        engine: name.into(),
+        timestamp: now(),
+        branch: before
+            .as_ref()
+            .map(|tree| tree.branch.clone())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    (id, worker)
+}
+
 pub fn run(args: RunArgs) -> io::Result<i32> {
     let ctx = prepare_run(&args)?;
     let registry = Engines::new(&load_engine_config()?)?;
@@ -476,28 +512,14 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let (name, engine) = select_engine(&ctx, &registry, &tier_queue, &args)?;
     let (prompt, prompt_file) = resolve_prompt(&ctx, &args)?;
     let before = ctx.root.as_deref().map(Tree::read).transpose()?;
-    let id = format!(
-        "ORCH-{}-{:04x}",
-        Utc::now().format("%Y%m%d-%H%M%S"),
-        rand::random::<u16>()
-    );
+    let (id, worker) = new_worker_summary(&args, &ctx, name, before.as_ref());
     let model = args.model.as_deref().unwrap_or_default();
-    let worker = WorkerRunSummary {
-        run_id: id.clone(),
-        conversation_id: conversation_id(args.conversation_id),
-        mode: ctx.mode.clone(),
-        workdir: ctx.dir.to_string_lossy().into(),
-        engine: name.into(),
-        timestamp: now(),
-        branch: before
-            .as_ref()
-            .map(|tree| tree.branch.clone())
-            .unwrap_or_default(),
-        ..Default::default()
-    };
     let tier = args.tier.as_deref().unwrap_or(&engine.tier);
     let session_modes =
         crate::modes::SessionModes::load_persistent(&config_dir_path(), &state_dir_path())?;
+    let (tx, sandbox_mode, sandbox_spec, max_deletions_cap, exec_root, exec_dir) =
+        tx_flow::prepare_tx_and_sandbox(&ctx, args.sandbox, args.tx, tier, &id)?;
+    let attempt_before = tx.as_ref().map(|t| t.before_tree()).or(before.as_ref());
     let run = Run::start(worker, tier, engine, model)?;
     println!(
         "[PRE-STATUS] {}\n[ORCH-RUN-ID] {id}",
@@ -506,12 +528,14 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let req = Invocation {
         engine: name,
         idle_timeout: None,
-        dir: &ctx.dir,
+        dir: &exec_dir,
         prompt: &prompt,
         mode: &ctx.mode,
         prompt_file,
         model,
         session_modes: &session_modes,
+        sandbox: (sandbox_mode != crate::policy::SandboxMode::Off)
+            .then_some((&sandbox_spec, sandbox_mode)),
     };
     let (gate_cmd, gate_source) = match resolve_gate_cmd(&ctx, args.gate.as_deref()) {
         Some((cmd, src)) => (Some(cmd), Some(src)),
@@ -530,6 +554,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             .min(3),
         escalate_enabled: args.escalate || ctx.cfg.workflow.escalate_on_gate_fail,
         preflight_enabled,
+        defer_attestation: tx.is_some().then(|| std::sync::Mutex::new(None)),
     };
     let outcome = attempts(
         &registry,
@@ -545,14 +570,26 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             allow_deletions: args.allow_deletions,
             untrusted: ctx.untrusted,
             deletion_guard: &ctx.cfg.deletion_guard,
-            dir: &ctx.dir,
+            dir: &exec_dir,
             protected_paths: &ctx.protected_paths,
             excluded: &ctx.excluded,
-            root: ctx.root.as_deref(),
-            before: before.as_ref(),
+            root: exec_root.as_deref(),
+            before: attempt_before,
             after: None,
         },
         &wf,
+    );
+    let pending_att = wf
+        .defer_attestation
+        .and_then(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+    let outcome = tx_flow::finish_workspace_tx(
+        tx,
+        &ctx,
+        &id,
+        args.allow_deletions,
+        max_deletions_cap,
+        pending_att,
+        outcome,
     );
     finalize_run(&ctx, &run, before.as_ref(), outcome)
 }
@@ -686,10 +723,11 @@ fn finalize_run(
     before: Option<&Tree>,
     outcome: io::Result<AttemptOutcome>,
 ) -> io::Result<i32> {
-    let (mut result, deletion_blocked, cached_after) = match outcome {
-        Ok(AttemptOutcome::Completed(code, after)) => (Ok(code), false, after),
-        Ok(AttemptOutcome::DeletionBlocked) => (Ok(2), true, None),
-        Err(e) => (Err(e), false, None),
+    let (mut result, deletion_blocked, tx_rolled_back, cached_after) = match outcome {
+        Ok(AttemptOutcome::Completed(code, after)) => (Ok(code), false, false, after),
+        Ok(AttemptOutcome::DeletionBlocked) => (Ok(2), true, false, None),
+        Ok(AttemptOutcome::TxRolledBack) => (Ok(2), false, true, None),
+        Err(e) => (Err(e), false, false, None),
     };
     let after = cached_after.map_or_else(
         || ctx.root.as_deref().map(Tree::read).transpose(),
@@ -704,6 +742,8 @@ fn finalize_run(
     if deletion_blocked {
         verdict = "EXCESSIVE_DELETION";
         run.lock().worker.deletion_guarded = true;
+    } else if tx_rolled_back {
+        verdict = "TX_ROLLED_BACK";
     }
     if let (Some(dir), Some(tree), Some(prior)) = (ctx.root.as_ref(), after, before) {
         let changes = review_changes(ctx, dir, &tree, prior)?;

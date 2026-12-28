@@ -110,3 +110,63 @@ fn snapshot_and_refresh_enforce_fetch_metadata_and_same_port() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_transport_allows_local_ipc_and_checks_action_header() {
+    use super::server::{route_with_transport, Transport};
+    assert_eq!(
+        route_with_transport("GET /health HTTP/1.1", Transport::UnixSocket),
+        Ok((Route::Health, false))
+    );
+    assert_eq!(
+        route_with_transport("GET /api/policy HTTP/1.1", Transport::UnixSocket),
+        Ok((Route::Policy, false))
+    );
+    assert_eq!(
+        route_with_transport("POST /api/boost HTTP/1.1", Transport::UnixSocket),
+        Err("403 Forbidden")
+    );
+    assert_eq!(
+        route_with_transport(
+            "POST /api/boost HTTP/1.1\r\nX-Chain-Home-Action: boost",
+            Transport::UnixSocket
+        ),
+        Ok((Route::Boost, false))
+    );
+    assert_eq!(
+        route_with_transport(
+            "POST /api/boost HTTP/1.1\r\nX-Chain-Home-Action: boost\r\nOrigin: http://127.0.0.1:47821\r\nSec-Fetch-Site: same-origin",
+            Transport::UnixSocket
+        ),
+        Ok((Route::Boost, false))
+    );
+    for bad in [
+        "Sec-Fetch-Site: cross-site",
+        "Sec-Fetch-Site: same-site",
+        "Origin: http://evil.example",
+        "Referer: http://evil.example/",
+        "Origin: https://127.0.0.1:47821",
+    ] {
+        assert_eq!(
+            route_with_transport(
+                &format!("POST /api/boost HTTP/1.1\r\nX-Chain-Home-Action: boost\r\n{bad}"),
+                Transport::UnixSocket
+            ),
+            Err("403 Forbidden"),
+            "expected 403 for UDS request with {bad}"
+        );
+        assert_eq!(
+            route_with_transport(
+                &format!("GET /api/policy HTTP/1.1\r\n{bad}"),
+                Transport::UnixSocket
+            ),
+            Err("403 Forbidden"),
+            "expected 403 for UDS GET request with {bad}"
+        );
+    }
+    assert_eq!(
+        route("GET /api/policy HTTP/1.1\r\nHost: localhost:7420\r\nSec-Fetch-Site: cross-site"),
+        Err("403 Forbidden")
+    );
+}

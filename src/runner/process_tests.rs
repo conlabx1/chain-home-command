@@ -62,6 +62,7 @@ fn prepare(engine: &str, mode: &str, prompt: &str) -> PreparedCli {
         prompt_file: None,
         model: "",
         session_modes: &session_modes,
+        sandbox: None,
     };
     prepare_cli(&invocation, &cli(engine), "run", None).unwrap()
 }
@@ -145,6 +146,7 @@ fn agy_alias_accepts_both_print_flags_for_long_prompts() {
         prompt_file: None,
         model: "",
         session_modes: &session_modes,
+        sandbox: None,
     };
     for flag in ["--print", "-p"] {
         let cfg = EngineConfig {

@@ -33,6 +33,7 @@ pub(super) struct WorkflowLoopConfig<'a> {
     pub max_gate_retries: u32,
     pub escalate_enabled: bool,
     pub preflight_enabled: bool,
+    pub defer_attestation: Option<std::sync::Mutex<Option<VerificationAttestation>>>,
 }
 
 fn execute_attempt(
@@ -224,6 +225,27 @@ enum GateStep {
     Exhausted,
 }
 
+fn save_or_defer_attestation(
+    cfg: &WorkflowLoopConfig<'_>,
+    state_dir: &Path,
+    att: VerificationAttestation,
+) -> io::Result<VerificationAttestation> {
+    if let Some(slot) = &cfg.defer_attestation {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(att.clone());
+        return Ok(att);
+    }
+    match attestation::save_signed_attestation(state_dir, &crate::receipt::default_key_path(), &att)
+    {
+        Ok(signed) => Ok(signed),
+        Err(e) if cfg.ctx.cfg.policy.require_signed_receipts => Err(e),
+        Err(e) => {
+            eprintln!("chain-home: warning: attestation signing failed ({e}); saving unsigned");
+            attestation::save_attestation(state_dir, &att)?;
+            Ok(att)
+        }
+    }
+}
+
 fn run_gate_with_attestation(
     cfg: &WorkflowLoopConfig<'_>,
     state_dir: &Path,
@@ -235,7 +257,7 @@ fn run_gate_with_attestation(
 ) -> io::Result<(gate::GateResult, bool)> {
     let Some(root) = policy.root else {
         return Ok((
-            gate::run_gate(&cfg.ctx.dir, gate_cmd, timeout, max_chars)?,
+            gate::run_gate(policy.dir, gate_cmd, timeout, max_chars)?,
             false,
         ));
     };
@@ -247,8 +269,7 @@ fn run_gate_with_attestation(
     };
     let (before_fp, result) = if cfg.clean_verify {
         let (checkout, fp) = attestation::prepare_clean_checkout(root)?;
-        let run_dir = cfg
-            .ctx
+        let run_dir = policy
             .dir
             .strip_prefix(root)
             .ok()
@@ -259,7 +280,7 @@ fn run_gate_with_attestation(
         (fp, res)
     } else {
         let fp = attestation::capture_tree_fingerprint(root)?;
-        let res = gate::run_gate(&cfg.ctx.dir, gate_cmd, timeout, max_chars)?;
+        let res = gate::run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
         (fp, res)
     };
     let after_fp = attestation::capture_tree_fingerprint(root)?;
@@ -271,23 +292,32 @@ fn run_gate_with_attestation(
         .ok_or_else(|| io::Error::other("missing pre-run tree"))?;
     let changed_files = Tree::read(root)?.changed_files(root, before)?;
     let test_files_changed = attestation::any_test_files_changed(&changed_files);
-    let att = VerificationAttestation {
-        run_id: run.id(),
-        timestamp: now(),
-        repo_hash: attestation::repo_hash(root),
-        source,
-        official,
-        valid,
-        dirty_during_verify,
-        execution_mode,
-        tree_hash: after_fp.tree_hash,
-        exclude_hash: after_fp.exclude_hash,
-        cmd_hash: attestation::compute_cmd_hash(source, gate_cmd, cfg.ctx.verify_cmd.as_deref()),
-        exit_code: result.exit_code,
-        timed_out: result.timed_out,
-        test_files_changed,
-    };
-    attestation::save_attestation(state_dir, &att)?;
+    let att = save_or_defer_attestation(
+        cfg,
+        state_dir,
+        VerificationAttestation {
+            run_id: run.id(),
+            timestamp: now(),
+            repo_hash: attestation::repo_hash(cfg.ctx.root.as_deref().unwrap_or(root)),
+            source,
+            official,
+            valid,
+            dirty_during_verify,
+            execution_mode,
+            tree_hash: after_fp.tree_hash,
+            exclude_hash: after_fp.exclude_hash,
+            cmd_hash: attestation::compute_cmd_hash(
+                source,
+                gate_cmd,
+                cfg.ctx.verify_cmd.as_deref(),
+            ),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            test_files_changed,
+            receipt_sig: None,
+            receipt_key_id: None,
+        },
+    )?;
     let status = if !att.valid {
         "INVALID"
     } else if att.official {
@@ -301,11 +331,9 @@ fn run_gate_with_attestation(
         att.test_files_changed,
         att.execution_mode.as_str()
     );
-    {
-        let mut active = run.lock();
-        active.worker.attestation_official = Some(att.official);
-        active.worker.test_files_changed = att.test_files_changed;
-    }
+    let mut active = run.lock();
+    active.worker.attestation_official = Some(att.official);
+    active.worker.test_files_changed = att.test_files_changed;
     Ok((result, dirty_during_verify))
 }
 

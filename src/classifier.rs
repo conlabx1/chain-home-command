@@ -40,6 +40,15 @@ pub(crate) fn combined_protected_paths(
             paths.push(entry.clone());
         }
     }
+    let key_entry = ProtectedPathConfig {
+        path: crate::receipt::default_key_path()
+            .to_string_lossy()
+            .into_owned(),
+        allow_exceptions: vec![],
+    };
+    if !key_entry.path.is_empty() && !paths.contains(&key_entry) {
+        paths.push(key_entry);
+    }
     Ok(paths)
 }
 

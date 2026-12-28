@@ -1,6 +1,6 @@
 use super::*;
 use chain_home_command::runner::attestation::{
-    check_attestation_freshness, repo_hash, AttestationFreshness,
+    check_attestation_freshness_with_policy, repo_hash, AttestationFreshness,
 };
 
 fn git_commit(f: &Sandbox, message: &str) {
@@ -182,7 +182,7 @@ fn failed_post_gate_tree_read_never_records_an_attestation() {
     shell_tool(
         bin.join("git"),
         r#"
-if test "${3-}" = status && test -f ../gate-ran && test ! -f ../read-failed; then
+if case " $* " in *" status "*) true;; *) false;; esac && test -f ../gate-ran && test ! -f ../read-failed; then
     touch ../read-failed
     exit 1
 fi
@@ -798,15 +798,43 @@ command = "{}"
         f.0.join("state/attestations")
             .join(format!("{}.json", repo_hash(&f.repo())));
     assert!(att_file.is_file());
+    let key_path = f.0.join("settings/receipt.key");
+    let wrong_key = f.0.join("settings/wrong.key");
+    chain_home_command::receipt::ensure_or_load_key(&wrong_key).unwrap();
     assert_eq!(
-        check_attestation_freshness(&f.0.join("state"), &f.repo(), Some(verify_cmd)).unwrap(),
+        check_attestation_freshness_with_policy(
+            &f.0.join("state"),
+            Some(&wrong_key),
+            &f.repo(),
+            Some(verify_cmd),
+            true
+        )
+        .unwrap(),
+        AttestationFreshness::InvalidSignature
+    );
+    assert_eq!(
+        check_attestation_freshness_with_policy(
+            &f.0.join("state"),
+            Some(&key_path),
+            &f.repo(),
+            Some(verify_cmd),
+            true
+        )
+        .unwrap(),
         AttestationFreshness::FreshOfficial
     );
 
     // 1-byte post-verify mutation -> Stale!
     fs::write(f.repo().join("src/lib.rs"), "pub fn v() -> i32 { 3 }\n").unwrap();
     assert_eq!(
-        check_attestation_freshness(&f.0.join("state"), &f.repo(), Some(verify_cmd)).unwrap(),
+        check_attestation_freshness_with_policy(
+            &f.0.join("state"),
+            Some(&key_path),
+            &f.repo(),
+            Some(verify_cmd),
+            true
+        )
+        .unwrap(),
         AttestationFreshness::Stale
     );
 
@@ -836,7 +864,14 @@ command = "{}"
     assert_eq!(adv_event["attestationOfficial"], false);
     assert_eq!(adv_event["testFilesChanged"], true);
     assert_eq!(
-        check_attestation_freshness(&f.0.join("state"), &f.repo(), Some(verify_cmd)).unwrap(),
+        check_attestation_freshness_with_policy(
+            &f.0.join("state"),
+            Some(&key_path),
+            &f.repo(),
+            Some(verify_cmd),
+            true
+        )
+        .unwrap(),
         AttestationFreshness::FreshAdvisory
     );
 

@@ -8,7 +8,7 @@ use std::{
     borrow::Cow,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -112,10 +112,41 @@ fn browser_origin_allowed(
     }
 }
 
+#[cfg(unix)]
+fn unix_origin_allowed(header: &str) -> bool {
+    if !sec_fetch_site_allowed(header, true) {
+        return false;
+    }
+    let origin_ok = match field(header, "Origin") {
+        Ok(None) => true,
+        Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
+        Err(()) => false,
+    };
+    if !origin_ok {
+        return false;
+    }
+    match field(header, "Referer") {
+        Ok(None) => true,
+        Ok(Some(referer)) => referer.strip_prefix("http://").is_some_and(|rest| {
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            valid_authority(auth)
+        }),
+        Err(()) => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Transport {
+    Tcp,
+    #[cfg(unix)]
+    UnixSocket,
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Route {
     Home,
     Snapshot(bool),
+    Policy,
     Health,
     Wake,
     Boost,
@@ -295,7 +326,15 @@ fn read_json_body<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&buf).map_err(|_| BAD)
 }
 
+#[cfg(test)]
 pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
+    route_with_transport(header, Transport::Tcp)
+}
+
+pub(super) fn route_with_transport(
+    header: &str,
+    transport: Transport,
+) -> Result<(Route, bool), &'static str> {
     let mut lines = header.lines();
     let mut request = lines.next().unwrap_or_default().split_ascii_whitespace();
     let method = request.next().ok_or("400 Bad Request")?;
@@ -303,20 +342,32 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
     if !matches!(request.next(), Some("HTTP/1.0" | "HTTP/1.1")) || request.next().is_some() {
         return Err("400 Bad Request");
     }
-    let mut hosts = lines
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"));
-    let host_value = hosts
-        .next()
-        .map(|(_, value)| value.trim())
-        .filter(|value| valid_authority(value));
-    let Some(host_value) = host_value else {
-        return Err("403 Forbidden");
+    let host_value = match transport {
+        Transport::Tcp => {
+            let mut hosts = lines
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"));
+            let host = hosts
+                .next()
+                .map(|(_, value)| value.trim())
+                .filter(|value| valid_authority(value));
+            let Some(host) = host else {
+                return Err("403 Forbidden");
+            };
+            if hosts.next().is_some() {
+                return Err("403 Forbidden");
+            }
+            Some(host)
+        }
+        #[cfg(unix)]
+        Transport::UnixSocket => {
+            if !unix_origin_allowed(header) {
+                return Err("403 Forbidden");
+            }
+            None
+        }
     };
-    if hosts.next().is_some() {
-        return Err("403 Forbidden");
-    }
     if method == "POST" {
         let (action, route) = match target {
             "/api/wake" => ("wake", Route::Wake),
@@ -324,7 +375,11 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
             "/api/modes" => ("modes", Route::Modes),
             _ => return Err("405 Method Not Allowed"),
         };
-        return if action_allowed(header, host_value, action) {
+        let allowed = match host_value {
+            Some(host) => action_allowed(header, host, action),
+            None => field(header, "X-Chain-Home-Action") == Ok(Some(action)),
+        };
+        return if allowed {
             Ok((route, false))
         } else {
             Err("403 Forbidden")
@@ -337,10 +392,20 @@ pub(super) fn route(header: &str) -> Result<(Route, bool), &'static str> {
     let route = match path {
         "/" => Route::Home,
         "/health" => Route::Health,
+        "/api/policy" => {
+            if let Some(host) = host_value {
+                if !browser_origin_allowed(header, host, true, true) {
+                    return Err("403 Forbidden");
+                }
+            }
+            Route::Policy
+        }
         "/api/snapshot" => {
             let refresh = query.split('&').any(|pair| pair == "refresh=1");
-            if !browser_origin_allowed(header, host_value, !refresh, true) {
-                return Err("403 Forbidden");
+            if let Some(host) = host_value {
+                if !browser_origin_allowed(header, host, !refresh, true) {
+                    return Err("403 Forbidden");
+                }
             }
             Route::Snapshot(refresh)
         }
@@ -358,12 +423,43 @@ pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
             break;
         }
         len += 1;
+        if buf[len - 1] == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NUL byte in request headers",
+            ));
+        }
         if let Some(head) = buf[..len]
             .strip_suffix(b"\r\n\r\n")
             .or_else(|| buf[..len].strip_suffix(b"\n\n"))
         {
-            return String::from_utf8(head.to_vec())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            let text = String::from_utf8(head.to_vec())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            // Reject bare CR or whitespace inside header field names.
+            let bytes = text.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bare CR in request headers",
+                    ));
+                }
+            }
+            for line in text.lines().skip(1).take_while(|l| !l.is_empty()) {
+                let Some((key, _)) = line.split_once(':') else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed header line",
+                    ));
+                };
+                if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid header field name",
+                    ));
+                }
+            }
+            return Ok(text);
         }
     }
     Err(io::Error::new(
@@ -412,7 +508,9 @@ pub(super) struct Server {
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
-    clients: AtomicUsize,
+    tcp_clients: AtomicUsize,
+    #[cfg(unix)]
+    ipc_clients: AtomicUsize,
 }
 
 enum ApiError {
@@ -430,7 +528,9 @@ impl Server {
             mode_paths: modes::ModePaths::from_env(),
             cache: Mutex::new(None),
             orca_refreshing: AtomicUsize::new(0),
-            clients: AtomicUsize::new(0),
+            tcp_clients: AtomicUsize::new(0),
+            #[cfg(unix)]
+            ipc_clients: AtomicUsize::new(0),
         }
     }
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
@@ -527,13 +627,21 @@ impl Server {
         serde_json::to_vec(&result).map_err(|_| ApiError::Reject("500 Internal Server Error"))
     }
 
-    pub(super) fn handle(&self, mut stream: impl Read + Write) -> io::Result<()> {
+    pub(super) fn handle(&self, stream: impl Read + Write) -> io::Result<()> {
+        self.handle_with_transport(stream, Transport::Tcp)
+    }
+
+    pub(super) fn handle_with_transport(
+        &self,
+        mut stream: impl Read + Write,
+        transport: Transport,
+    ) -> io::Result<()> {
         let mut reader = io::BufReader::new(&mut stream);
         let header = match read_header(&mut reader) {
             Ok(header) => header,
             Err(_) => return reject(&mut stream, "400 Bad Request"),
         };
-        let (route, head) = match route(&header) {
+        let (route, head) = match route_with_transport(&header, transport) {
             Ok(request) => request,
             Err(status) => return reject(&mut stream, status),
         };
@@ -552,6 +660,16 @@ impl Server {
                 Cow::Borrowed(DASHBOARD.as_bytes()),
             )),
             Route::Health => Ok((JSON, Cow::Borrowed(br#"{"ok":true}"#))),
+            Route::Policy => load_global_config()
+                .and_then(|cfg| {
+                    serde_json::to_vec(&cfg.policy)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                })
+                .map(|b| (JSON, Cow::Owned(b)))
+                .map_err(|e| {
+                    eprintln!("chain-home: {e}");
+                    ApiError::Reject("500 Internal Server Error")
+                }),
             Route::Snapshot(refresh) => self
                 .snapshot(refresh)
                 .map(|b| (JSON, Cow::Owned(b)))
@@ -568,11 +686,20 @@ impl Server {
     }
 }
 
-struct Client(Arc<Server>);
+struct Client {
+    server: Arc<Server>,
+    #[cfg(unix)]
+    ipc: bool,
+}
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.0.clients.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(unix)]
+        if self.ipc {
+            self.server.ipc_clients.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        self.server.tcp_clients.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -580,12 +707,16 @@ fn accept(server: &Arc<Server>, mut stream: TcpStream) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let client = Client(Arc::clone(server));
-    if server.clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
+    let client = Client {
+        server: Arc::clone(server),
+        #[cfg(unix)]
+        ipc: false,
+    };
+    if server.tcp_clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
         return reject(&mut stream, "503 Service Unavailable");
     }
     thread::Builder::new().spawn(move || {
-        if let Err(e) = client.0.handle(stream) {
+        if let Err(e) = client.server.handle(stream) {
             eprintln!("chain-home: UI request failed: {e}");
         }
     })?;
@@ -612,61 +743,152 @@ fn open_browser(url: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn accept_unix(server: &Arc<Server>, stream: std::os::unix::net::UnixStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let client = Client {
+        server: Arc::clone(server),
+        ipc: true,
+    };
+    if server.ipc_clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
+        let mut s = stream;
+        return reject(&mut s, "503 Service Unavailable");
+    }
+    thread::Builder::new().spawn(move || {
+        if let Err(e) = client
+            .server
+            .handle_with_transport(stream, Transport::UnixSocket)
+        {
+            eprintln!("chain-home: IPC request failed: {e}");
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn bind_unix_socket(args: &UiArgs) -> io::Result<Option<crate::ipc::UnixSocketServer>> {
+    if args.no_socket {
+        return Ok(None);
+    }
+    let require_socket = args.socket.is_some() || args.no_tcp;
+    let path = args
+        .socket
+        .clone()
+        .unwrap_or_else(|| crate::ipc::default_socket_path(&state_dir_path()));
+    match crate::ipc::UnixSocketServer::bind(&path) {
+        Ok(sock) => {
+            println!("Chain Home IPC: {}", sock.path().display());
+            Ok(Some(sock))
+        }
+        Err(e) if require_socket => Err(e),
+        Err(e) => {
+            eprintln!("chain-home: warning: IPC socket disabled ({e})");
+            Ok(None)
+        }
+    }
+}
+
+fn spawn_watchdog(
+    args: &UiArgs,
+    dir: &Path,
+    shutdown: &Arc<AtomicBool>,
+) -> io::Result<Option<thread::JoinHandle<()>>> {
+    let cfg = load_global_config()?.watchdog;
+    if args.no_orca || orca::disabled() || !cfg.enabled || (!args.watch && !cfg.auto_wake_in_ui) {
+        return Ok(None);
+    }
+    let shutdown = shutdown.clone();
+    let dir = dir.to_path_buf();
+    let handle = thread::Builder::new().spawn(move || {
+        let state = state_dir_path();
+        let opts = watchdog::WatchOptions {
+            wake: true,
+            ..Default::default()
+        };
+        while !shutdown.load(Ordering::Relaxed) {
+            if let Err(e) = watchdog::run_pass(&dir, &state, &cfg, opts) {
+                eprintln!("chain-home: watchdog: {e}");
+            }
+            watchdog::wait_interval(&shutdown, cfg.check_interval_sec);
+        }
+    })?;
+    Ok(Some(handle))
+}
+
 pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
-    let bind_host = validate_loopback_host(&args.host)?;
-    let listener = TcpListener::bind((bind_host, args.port))?;
-    let local_addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
+    let listener = if args.no_tcp {
+        None
+    } else {
+        let bind_host = validate_loopback_host(&args.host)?;
+        let listener = TcpListener::bind((bind_host, args.port))?;
+        listener.set_nonblocking(true)?;
+        Some(listener)
+    };
+    let local_addr = listener.as_ref().map(TcpListener::local_addr).transpose()?;
+    #[cfg(unix)]
+    let unix_socket = bind_unix_socket(&args)?;
+    #[cfg(unix)]
+    if args.no_tcp && unix_socket.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--no-tcp requires an active Unix socket listener",
+        ));
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
-    let url = format!("http://{local_addr}");
-    println!("Chain Home UI: {url}");
-    io::stdout().flush()?;
-    if args.open {
-        if let Err(e) = open_browser(&url) {
-            eprintln!("chain-home: {e}");
+    if let Some(addr) = local_addr {
+        let url = format!("http://{addr}");
+        println!("Chain Home UI: {url}");
+        io::stdout().flush()?;
+        if args.open {
+            if let Err(e) = open_browser(&url) {
+                eprintln!("chain-home: {e}");
+            }
         }
+    } else {
+        println!("Chain Home UI: disabled (--no-tcp)");
+        io::stdout().flush()?;
     }
-    let cfg = load_global_config()?.watchdog;
-    let monitor =
-        if !args.no_orca && !orca::disabled() && cfg.enabled && (args.watch || cfg.auto_wake_in_ui)
-        {
-            let shutdown = shutdown.clone();
-            let dir = dir.clone();
-            Some(thread::Builder::new().spawn(move || {
-                let state = state_dir_path();
-                let opts = watchdog::WatchOptions {
-                    wake: true,
-                    ..Default::default()
-                };
-                while !shutdown.load(Ordering::Relaxed) {
-                    if let Err(e) = watchdog::run_pass(&dir, &state, &cfg, opts) {
-                        eprintln!("chain-home: watchdog: {e}");
-                    }
-                    watchdog::wait_interval(&shutdown, cfg.check_interval_sec);
-                }
-            })?)
-        } else {
-            None
-        };
+    let monitor = spawn_watchdog(&args, &dir, &shutdown)?;
     let server = Arc::new(Server::new(args, dir));
     let mut result = Ok(());
     while !shutdown.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if let Err(e) = accept(&server, stream) {
-                    eprintln!("chain-home: {e}");
+        let mut did_work = false;
+        if let Some(ref listener) = listener {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    did_work = true;
+                    if let Err(e) = accept(&server, stream) {
+                        eprintln!("chain-home: {e}");
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    result = Err(e);
+                    break;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
+        }
+        #[cfg(unix)]
+        if let Some(ref sock) = unix_socket {
+            match sock.accept() {
+                Ok(stream) => {
+                    did_work = true;
+                    if let Err(e) = accept_unix(&server, stream) {
+                        eprintln!("chain-home: {e}");
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => eprintln!("chain-home: IPC accept failed: {e}"),
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
+        }
+        if !did_work {
+            thread::sleep(Duration::from_millis(100));
         }
     }
     shutdown.store(true, Ordering::Relaxed);

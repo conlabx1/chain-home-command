@@ -8,7 +8,17 @@ use std::{
 };
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()?;
     if !out.status.success() {
         return Err(io::Error::other("could not inspect git working tree"));
     }
@@ -61,7 +71,7 @@ fn numstat(root: &Path, base: &str) -> io::Result<BTreeMap<PathBuf, (usize, usiz
 }
 
 #[derive(Default)]
-pub(super) struct DeletionReport {
+pub(crate) struct DeletionReport {
     pub deleted_files: Vec<PathBuf>,
     pub gutted_files: Vec<PathBuf>,
     pub deleted_lines: usize,
@@ -75,7 +85,7 @@ pub(super) struct RestoreReport {
     pub error: Option<String>,
 }
 
-pub(super) struct Tree {
+pub(crate) struct Tree {
     pub has_head: bool,
     deleted_tracked: BTreeSet<PathBuf>,
     untracked: BTreeSet<PathBuf>,
@@ -195,7 +205,7 @@ impl Tree {
         self.untracked.contains(path)
     }
 
-    pub(super) fn deletion_report(&self, root: &Path, before: &Tree) -> io::Result<DeletionReport> {
+    pub(crate) fn deletion_report(&self, root: &Path, before: &Tree) -> io::Result<DeletionReport> {
         let mut report = DeletionReport::default();
         if !before.has_head {
             return Ok(report);
@@ -258,6 +268,12 @@ impl Tree {
             let result = Command::new("git")
                 .arg("-C")
                 .arg(root)
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
                 .arg("--literal-pathspecs")
                 .arg("checkout")
                 .arg(base)

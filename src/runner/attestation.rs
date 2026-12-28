@@ -56,7 +56,7 @@ pub struct TreeFingerprint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VerificationAttestation {
     pub run_id: String,
     pub timestamp: i64,
@@ -72,12 +72,17 @@ pub struct VerificationAttestation {
     pub exit_code: i32,
     pub timed_out: bool,
     pub test_files_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_key_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttestationFreshness {
     FreshOfficial,
     FreshAdvisory,
+    InvalidSignature,
     Stale,
     Missing,
 }
@@ -126,7 +131,14 @@ fn git_with_index_bytes(root: &Path, index: Option<&Path>, args: &[&str]) -> io:
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(root)
-        .args(["-c", "core.excludesFile="])
+        .args([
+            "-c",
+            "core.excludesFile=",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args);
     if let Some(idx) = index {
         cmd.env("GIT_INDEX_FILE", idx);
@@ -313,6 +325,10 @@ fn verify_submodules_clean(root: &Path, index: &Path) -> io::Result<()> {
             .args([
                 "-c",
                 "core.excludesFile=",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "status",
                 "--porcelain=v1",
                 "--no-renames",
@@ -432,20 +448,60 @@ pub fn save_attestation(state_dir: &Path, att: &VerificationAttestation) -> io::
     })
 }
 
+pub fn save_signed_attestation(
+    state_dir: &Path,
+    key_path: &Path,
+    att: &VerificationAttestation,
+) -> io::Result<VerificationAttestation> {
+    let key = crate::receipt::ensure_or_load_key(key_path)?;
+    let (sig, kid) = crate::receipt::sign_attestation_fields(att, &key)?;
+    let mut signed = att.clone();
+    signed.receipt_sig = Some(sig);
+    signed.receipt_key_id = Some(kid);
+    save_attestation(state_dir, &signed)?;
+    Ok(signed)
+}
+
 pub fn check_attestation_freshness(
     state_dir: &Path,
     root: &Path,
     trusted_verify_cmd: Option<&str>,
 ) -> io::Result<AttestationFreshness> {
+    check_attestation_freshness_with_policy(state_dir, None, root, trusted_verify_cmd, false)
+}
+
+pub fn check_attestation_freshness_with_policy(
+    state_dir: &Path,
+    key_path: Option<&Path>,
+    root: &Path,
+    trusted_verify_cmd: Option<&str>,
+    require_signed: bool,
+) -> io::Result<AttestationFreshness> {
     let hash = repo_hash(root);
     let path = state_dir.join("attestations").join(format!("{hash}.json"));
-    let data = match fs::read(&path) {
+    let data = match crate::receipt::read_regular_file_bounded(&path, MAX_EXCLUDE_BYTES, false) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AttestationFreshness::Missing),
         Err(e) => return Err(e),
     };
     let att: VerificationAttestation =
         serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if att.repo_hash != hash {
+        return Ok(AttestationFreshness::InvalidSignature);
+    }
+    if att.receipt_sig.is_some() || att.receipt_key_id.is_some() {
+        let kp = key_path
+            .map(Path::to_owned)
+            .unwrap_or_else(crate::receipt::default_key_path);
+        let Ok(key) = crate::receipt::load_key_strict(&kp) else {
+            return Ok(AttestationFreshness::InvalidSignature);
+        };
+        if !crate::receipt::verify_attestation_fields(&att, &key).unwrap_or(false) {
+            return Ok(AttestationFreshness::InvalidSignature);
+        }
+    } else if require_signed {
+        return Ok(AttestationFreshness::InvalidSignature);
+    }
     if !att.valid || att.dirty_during_verify || att.timed_out || att.exit_code != 0 {
         return Ok(AttestationFreshness::Stale);
     }

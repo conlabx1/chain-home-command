@@ -279,6 +279,7 @@ pub(super) struct Invocation<'a> {
     pub prompt_file: Option<&'a Path>,
     pub model: &'a str,
     pub session_modes: &'a crate::modes::SessionModes,
+    pub sandbox: Option<(&'a crate::sandbox::SandboxSpec, crate::policy::SandboxMode)>,
 }
 
 struct PreparedCli {
@@ -608,11 +609,54 @@ fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[Strin
 }
 
 impl Invocation<'_> {
+    fn build_worker_command(
+        &self,
+        cmd: &Path,
+        argv: &[String],
+        engine: &EngineConfig,
+        wrapped: Option<&crate::sandbox::WrappedCommand>,
+        keys: &[&str],
+    ) -> io::Result<(Command, Vec<String>)> {
+        let mut command = match wrapped {
+            Some(w) => {
+                let mut c = Command::new(&w.program);
+                c.args(&w.args);
+                c
+            }
+            None => {
+                let mut c = Command::new(cmd);
+                c.args(argv);
+                c
+            }
+        };
+        command.current_dir(self.dir);
+        let mut secrets: Vec<_> = PROVIDER_KEYS
+            .into_iter()
+            .chain([engine.api_key_env.as_str(), engine.secret_env.as_str()])
+            .filter_map(|name| env::var(name).ok())
+            .collect();
+        if !engine.secret_cmd.is_empty() {
+            if engine.secret_env.is_empty() {
+                return Err(io::Error::other("secret_env is required for secret_cmd"));
+            }
+            if keys.contains(&engine.secret_env.as_str()) {
+                let secret = credential("", &engine.secret_cmd, self.dir, &engine.unset_env)?;
+                command.env(&engine.secret_env, &secret);
+                secrets.push(secret);
+            }
+        }
+        clean_with_credentials(&mut command, &engine.unset_env, keys);
+        if let Some(w) = wrapped {
+            for (k, v) in &w.env_overrides {
+                command.env(k, v);
+            }
+        }
+        Ok((command, secrets))
+    }
+
     pub fn cli(&self, engine: &EngineConfig, run: &Run) -> io::Result<Output> {
         let cmd = executable(&engine.command, self.dir)
             .ok_or_else(|| io::Error::other("worker executable unavailable"))?;
-        let mut command = Command::new(&cmd);
-        command.current_dir(self.dir);
         let mut prompt_file = self.prompt_file.map(Path::to_owned);
         if prompt_file.is_none()
             && engine
@@ -624,24 +668,35 @@ impl Invocation<'_> {
         let id = run.id();
         let mut prepared = prepare_cli(self, engine, &id, prompt_file.as_deref())?;
         record_session_modes(self, run, &prepared.applied_modes);
-        command.args(&prepared.argv);
-        let mut secrets: Vec<_> = PROVIDER_KEYS
-            .into_iter()
-            .chain([engine.api_key_env.as_str(), engine.secret_env.as_str()])
-            .filter_map(|name| env::var(name).ok())
-            .collect();
+        let wrapped = match self.sandbox {
+            Some((spec, mode)) => {
+                for dir in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
+                    if !dir.exists() {
+                        let mut builder = fs::DirBuilder::new();
+                        builder.recursive(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt;
+                            builder.mode(0o700);
+                        }
+                        if let Err(e) = builder.create(dir) {
+                            eprintln!(
+                                "chain-home: warning: failed to prepare masked sandbox dir: {e}"
+                            );
+                        }
+                    }
+                }
+                let w = crate::sandbox::wrap_command(&cmd, &prepared.argv, mode, spec)?;
+                if w.active {
+                    eprintln!("[ORCH-SANDBOX] active backend={}", w.backend);
+                }
+                Some(w)
+            }
+            None => None,
+        };
         let keys = allowed_keys(&cmd, engine);
-        if !engine.secret_cmd.is_empty() {
-            if engine.secret_env.is_empty() {
-                return Err(io::Error::other("secret_env is required for secret_cmd"));
-            }
-            if keys.contains(&engine.secret_env.as_str()) {
-                let secret = credential("", &engine.secret_cmd, self.dir, &engine.unset_env)?;
-                command.env(&engine.secret_env, &secret);
-                secrets.push(secret);
-            }
-        }
-        clean_with_credentials(&mut command, &engine.unset_env, &keys);
+        let (mut command, mut secrets) =
+            self.build_worker_command(&cmd, &prepared.argv, engine, wrapped.as_ref(), &keys)?;
         command.env("CHAIN_HOME_RUN_ID", &id);
         let leaf = self.mode == "write"
             && (engine.leaf_token.unwrap_or(false)
@@ -686,6 +741,7 @@ impl Invocation<'_> {
             revoke_leaf_token(&state.dir, &id)?;
         }
         drop(state);
+        drop(wrapped);
         let redact = redactor(secrets);
         let mut stdout = String::from_utf8_lossy(&collected.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&collected.stderr).into_owned();

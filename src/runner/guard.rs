@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn resolve_excluded_pools(
+pub(crate) fn resolve_excluded_pools(
     cfg: &ChainHomeConfig,
     project: Option<&RegisteredProject>,
     cli_pools: &[String],
@@ -40,7 +40,7 @@ pub(crate) fn is_protected_path(
         || root.is_some_and(|root| root != dir && protected(path, Some(root), protected_paths))
 }
 
-pub(super) fn is_protected_change(
+pub(crate) fn is_protected_change(
     relative: &Path,
     dir: &Path,
     root: &Path,
@@ -86,6 +86,7 @@ pub(super) fn lock_repo(state: &Path, root: &Path, readonly: bool) -> io::Result
 pub(super) enum AttemptOutcome {
     Completed(i32, Option<Tree>),
     DeletionBlocked,
+    TxRolledBack,
 }
 
 pub(super) struct DeletionGuardTrip {

@@ -28,6 +28,7 @@ pub(crate) fn clean_with_credentials(
                         | "CHAIN_HOME_CONVERSATION_ID"
                         | "CHAIN_HOME_RUN_ID"
                         | "CHAIN_HOME_LEAF_TOKEN"
+                        | "CHAIN_HOME_RECEIPT_KEY"
                         | "PARENT_CONV_ID"
                 )
                 || (PROVIDER_KEYS.contains(&upper.as_str())

@@ -1,4 +1,4 @@
-# Chain Home Command 2.13.3
+# Chain Home Command 3.0.0
 
 한 번 설치하고 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 보호, 라우팅, 공회전 감시, 커밋 전 검사는 대부분 백그라운드에서 자동으로 돌아갑니다. 일상적으로 사용자가 직접 손대는 부분은 Web UI 버튼 몇 개뿐이며, 복잡한 CLI 옵션을 외울 필요는 없습니다.
 
@@ -55,7 +55,7 @@ chain-home init --pre-commit
 chain-home ui --open --watch
 ```
 
-로컬 루프백 서버가 열리고 백그라운드 감시와 자동 기상이 함께 시작됩니다. 기본 포트 7420을 사용 중이면 `--port 0`을 추가하세요.
+로컬 루프백 서버가 열리고 백그라운드 감시와 자동 기상이 함께 시작됩니다. 기본 포트 7420을 사용 중이면 `--port 0`을 추가하세요. 다중 사용자 Unix 호스트에서 TCP 루프백을 끄고 Unix 소켓(`ch.sock`)만 열려면 `chain-home ui --no-tcp`를 사용하세요.
 
 ## 필요할 때만 직접 쓰는 CLI 명령
 
@@ -68,6 +68,13 @@ chain-home ui --open --watch
 | `chain-home status` | 로컬 장부 전체의 실행 통계, 무변경률, 차단 건수와 최근 이벤트를 조회합니다. |
 | `chain-home deletion-audit` | 삭제 감시(`PreToolUse`, `PostToolUse`, `Stop`) 감사 로그를 조회합니다(`--limit`, `--blocked-only`, `--json`). |
 | `chain-home dataset-diff` | JSON·JSONL·CSV·TSV·SQLite·XLSX 데이터셋의 행 손실, 시트·컬럼 삭제, 필드 비움·축소를 비교합니다(`<BEFORE> <AFTER>` 또는 `--git <PATH> [--base <REF>]`). |
+| `chain-home policy show` | 신뢰 설정 `[policy]`의 등급·모드·비신뢰 유효 권한을 확인합니다(`fs_write`, `network`, `max_deletions`, `require_human_gate`는 샌드박스·트랜잭션·파이프라인 활성 시 강제; `shell`, `dataset_mutate`는 선언적 메타데이터이며 데이터셋 변경은 `[deletion_watch.dataset]`이 감시). |
+| `chain-home receipt verify` | HMAC-SHA256 서명 영수증 및 `VerificationAttestation` 무결성을 검증합니다(`key-id` 조회 포함). |
+| `chain-home sandbox check` | macOS Seatbelt / Linux `bwrap` 지원 여부와 생성 프로파일을 점검합니다(`run --sandbox off|auto|enforce`). |
+| `chain-home pipeline plan|check` | 이종 벤더 교차 감사 페어를 계획하고 휴먼 게이트·증명·무진전 정지 판정 및 서명된 `MergeReceipt`를 발급합니다. |
+| `chain-home audit-history` | `ledger.jsonl`과 `deletion-audit.jsonl`만 조회해 병목을 순위화합니다(Claude 이력·메모리 제외). |
+| `chain-home slop-audit` | 0토큰 리포트 전용 코드 슬롭 감사와 내장 Defender 참조 검증을 수행합니다. |
+| `chain-home test-audit` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출 기반 리포트 전용 테스트 감사를 수행합니다. |
 
 `run`, `allocate`, `watch`, `modes`, `quota`, `engines`, `check`, `check-automerge`, `scaffold`, `hook`은 보통 훅, 에이전트, Web UI가 내부에서 호출하거나 고급 제어가 필요할 때만 직접 실행합니다.
 

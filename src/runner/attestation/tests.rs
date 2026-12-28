@@ -45,6 +45,8 @@ fn make_attestation(
         exit_code: 0,
         timed_out: false,
         test_files_changed: false,
+        receipt_sig: None,
+        receipt_key_id: None,
     }
 }
 
@@ -393,5 +395,59 @@ fn non_utf8_nested_rule_path_fails_closed() {
     assert_eq!(
         capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
         io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn signed_attestation_enforces_signature_and_require_signed_policy() {
+    let repo = init_repo();
+    let state = TempDir::new();
+    let key_path = state.0.join("cfg").join("receipt.key");
+    let fp = capture_tree_fingerprint(&repo.0).unwrap();
+    let cmd = "cargo test";
+    let att = make_attestation(
+        &repo.0,
+        &fp,
+        GateSource::TrustedVerifyCmd,
+        cmd,
+        Some(cmd),
+        false,
+    );
+    save_attestation(&state.0, &att).unwrap();
+    assert_eq!(
+        check_attestation_freshness_with_policy(
+            &state.0,
+            Some(&key_path),
+            &repo.0,
+            Some(cmd),
+            true
+        )
+        .unwrap(),
+        AttestationFreshness::InvalidSignature
+    );
+    save_signed_attestation(&state.0, &key_path, &att).unwrap();
+    assert_eq!(
+        check_attestation_freshness_with_policy(
+            &state.0,
+            Some(&key_path),
+            &repo.0,
+            Some(cmd),
+            true
+        )
+        .unwrap(),
+        AttestationFreshness::FreshOfficial
+    );
+    let wrong_key = state.0.join("cfg").join("other.key");
+    crate::receipt::ensure_or_load_key(&wrong_key).unwrap();
+    assert_eq!(
+        check_attestation_freshness_with_policy(
+            &state.0,
+            Some(&wrong_key),
+            &repo.0,
+            Some(cmd),
+            true
+        )
+        .unwrap(),
+        AttestationFreshness::InvalidSignature
     );
 }

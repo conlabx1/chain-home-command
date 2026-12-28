@@ -3,17 +3,17 @@ use chain_home_command::{
     automerge::evaluate_automerge,
     boost, checklist,
     config::{load_config, load_config_with_repo_toml},
-    dataset, deletion_watch,
+    dataset, deletion_watch, history_audit,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
     modes,
     paths::{find_git_root, resolve_path},
-    quota, report,
+    pipeline, policy, quota, receipt, report,
     runner::{self, RunArgs},
-    selftest,
+    sandbox, selftest, slop,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
-    status, ui, verify, watchdog,
+    status, test_audit, ui, verify, watchdog,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -75,6 +75,20 @@ enum Commands {
     },
     #[command(about = "풀별 잔여 한도와 대기 시간 조회 및 수동 설정")]
     Quota(QuotaArgs),
+    #[command(about = "신뢰 설정의 선언적 역량 정책과 유효 권한 확인")]
+    Policy(policy::PolicyArgs),
+    #[command(about = "서명된 검증 영수증 키 식별자 조회 및 무결성 검증")]
+    Receipt(receipt::ReceiptArgs),
+    #[command(about = "OS 커널 샌드박스 지원 여부와 생성 프로파일 확인")]
+    Sandbox(sandbox::SandboxArgs),
+    #[command(about = "멀티벤더 교차 감사 파이프라인 계획과 서명된 MergeReceipt 판정")]
+    Pipeline(pipeline::PipelineArgs),
+    #[command(about = "Chain Home 장부·삭제감시 실측 기반 병목 감사(Claude 이력 제외)")]
+    AuditHistory(history_audit::HistoryAuditArgs),
+    #[command(about = "0토큰 리포트 전용 코드 슬롭 감사 및 내장 Defender 참조 검증")]
+    SlopAudit(slop::SlopAuditArgs),
+    #[command(about = "30일 회귀 방지 보호 및 N회 플래키 검출 기반 리포트 전용 테스트 감사")]
+    TestAudit(test_audit::TestAuditArgs),
     #[command(
         about = "세션별 자동 모드(Claude UltraCode, GPT Astra Persistent) 조회 및 ON/OFF 전환"
     )]
@@ -464,6 +478,13 @@ fn run() -> io::Result<i32> {
         Commands::Engines { json } => runner::engines(json)?,
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
         Commands::Allocate(args) => allocate::run(args)?,
+        Commands::Policy(args) => policy::run(args)?,
+        Commands::Receipt(args) => return receipt::run(args),
+        Commands::Sandbox(args) => sandbox::run(args)?,
+        Commands::Pipeline(args) => return pipeline::run(args),
+        Commands::AuditHistory(args) => history_audit::run(args)?,
+        Commands::SlopAudit(args) => slop::run(args)?,
+        Commands::TestAudit(args) => test_audit::run(args)?,
         Commands::Quota(args) => args.run()?,
         Commands::Modes(args) => modes::run_modes(args)?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),

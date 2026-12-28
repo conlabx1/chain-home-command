@@ -53,6 +53,12 @@ pub struct UiArgs {
     pub(super) watch: bool,
     #[arg(long, help = "외부 쿼터 프로브를 포함해 즉시 새로고침")]
     refresh: bool,
+    #[arg(long, value_name = "FILE", help = "Unix 도메인 소켓 제어 채널 경로")]
+    socket: Option<PathBuf>,
+    #[arg(long, help = "Unix 도메인 소켓 제어 채널 비활성화")]
+    no_socket: bool,
+    #[arg(long, help = "TCP 루프백 리스너를 끄고 Unix 소켓만 수신(Unix 전용)")]
+    no_tcp: bool,
     #[arg(
         long,
         conflicts_with = "snapshot",
@@ -309,6 +315,19 @@ pub(crate) fn render_snapshot_html(snapshot: &DashboardSnapshot) -> io::Result<S
 }
 
 pub fn run_ui(args: UiArgs) -> io::Result<()> {
+    #[cfg(not(unix))]
+    if args.socket.is_some() || args.no_tcp {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--socket and --no-tcp require a Unix platform",
+        ));
+    }
+    if args.no_tcp && args.no_socket {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot combine --no-tcp with --no-socket",
+        ));
+    }
     let dir = resolve_path(&args.workdir, None);
     if !dir.is_dir() {
         return Err(io::Error::new(

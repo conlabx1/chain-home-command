@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 2.11.0
+# Chain Home Command 3.0.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -97,3 +97,10 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 1. 신뢰 검증 증명: 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고, CLI `--gate` 임의 명령은 참고 기록(`ADVISORY`)으로 구분한다. `[ORCH-ATTESTATION]`에서 트리 해시와 `test_files_changed`를 확인한다. `--clean-verify`를 붙이면 임시 격리 체크아웃에서 검증한다. 실행 중 또는 이후 추적·미추적 파일, 제외 규칙(`.gitignore`, `.git/info/exclude`), `verify_cmd`가 바뀌면 증명은 무효화된다.
 2. 디렉터리 소유권 가드: `chain-home allocate --reserve --path <dir>`로 예약별 소유 경로를 지정해 정규화된 구성요소의 상하위 중복 배정을 차단한다. `chain-home run --allowed-path <dir>`는 Git 저장소에서만 허용하며, 보호 경로·허용 경로 위반은 게이트와 증명 저장 전에 차단하고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 거부한다(작업트리 자동 복구 없음).
 3. 보수적 승격과 비신뢰 인계 차단: `chain-home check-automerge`는 보호 경로와 대량 삭제를 수동 검토로 단방향 승격하며, 미감지를 안전 증명으로 표기하지 않는다. `chain-home run --untrusted`는 쓰기·게이트 실행 시 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1`이 없으면 즉시 거부하고, Turn-0 스냅샷과 원문 출력을 억제하며 `handoff`에는 정제된 불투명 해시 라벨(`file-<12hex>`)과 검증된 메타데이터만 남긴다.
+
+## 3.0 정책·서명·격리·파이프라인·감사
+
+1. 선언적 역량 정책과 서명 영수증: 신뢰 설정 `[policy]`(`sandbox_mode`, `tx_mode`, `require_signed_receipts`, `max_empty_rounds`, `capabilities`)는 비신뢰 `.chain-home.toml`로 확장할 수 없으며 `chain-home policy show`로 확인한다. 검증 증명과 트랜잭션 영수증(`<state_dir>/receipts/tx-<run_id>.json`)·병합 영수증은 `receipt.key`(`0o600`, 보호 경로 포함) HMAC-SHA256으로 서명하고 `chain-home receipt verify <FILE>`로 검증한다.
+2. OS 샌드박스와 CoW 트랜잭션: `chain-home sandbox check`로 macOS Seatbelt / Linux `bwrap` 지원을 확인하고 `chain-home run --sandbox auto|enforce --tx auto|enforce`로 격리 클론 안에서 실행한다(실패·`.git` 변조·동시 수정 시 `TX_ROLLED_BACK`, 기존 라이브 attestation 보존).
+3. 멀티벤더 파이프라인: `chain-home pipeline plan --tier deep`으로 이종 벤더 구현·감사 페어를 확인하고 `chain-home pipeline check --impl-pool <P1> --audit-pool <P2> [--base <REF>] [--require-attestation] [--require-verify] --emit-receipt <FILE>`로 휴먼 게이트(`delete`, `billing`, `auth`, `migrations`, `close`, CLI 선언 시 `humanApprovalMode: "cli_attested"`)와 `max_empty_rounds = 2` 정지 조건을 판정한다.
+4. 리포트 전용 감사 엔진: `chain-home audit-history`(장부·삭제감시 전용, Claude 이력 제외), `chain-home slop-audit`(내장 Defender 참조 검사), `chain-home test-audit`(N일 회귀 방지 보호 및 `--cmd`/`--runs` 플래키 검출)은 대상 파일을 수정하거나 삭제하지 않고 근거만 출력한다.

@@ -1,4 +1,4 @@
-# Chain Home Command 2.13.3
+# Chain Home Command 3.0.0
 
 Once installed, connected, and started with the local Web UI (`chain-home ui --open --watch`), protection, routing, stall monitoring, and pre-commit checks run mostly in the background. Day-to-day use comes down to a few buttons in the Web UI, so you do not need to memorize CLI flags.
 
@@ -55,7 +55,7 @@ For zero-token audits only, run `chain-home init` to install `lite` mode. Auto d
 chain-home ui --open --watch
 ```
 
-This starts the loopback dashboard with background stall monitoring and auto-wake enabled. If port 7420 is busy, add `--port 0`.
+This starts the loopback dashboard with background stall monitoring and auto-wake enabled. If port 7420 is busy, add `--port 0`. On multi-user Unix hosts, pass `chain-home ui --no-tcp` to disable TCP loopback and listen only on the Unix socket (`ch.sock`).
 
 ## CLI commands to run when needed
 
@@ -68,6 +68,13 @@ This starts the loopback dashboard with background stall monitoring and auto-wak
 | `chain-home status` | Inspect ledger statistics, no-change rates, blocked actions, and recent events. |
 | `chain-home deletion-audit` | Inspect 3-layer deletion watch audit entries (`--limit`, `--blocked-only`, `--json`). |
 | `chain-home dataset-diff` | Compare JSON, JSONL, CSV, TSV, SQLite, or XLSX datasets for row loss, dropped sheets/columns, and field emptying/shrinkage (`<BEFORE> <AFTER>` or `--git <PATH> [--base <REF>]`). |
+| `chain-home policy show` | Inspect effective capabilities from trusted `[policy]` (`fs_write`, `network`, `max_deletions`, and `require_human_gate` are enforced when sandbox/tx/pipeline are active; `shell` and `dataset_mutate` are declarative metadata, while dataset mutations are guarded by `[deletion_watch.dataset]`). |
+| `chain-home receipt verify` | Verify HMAC-SHA256 signed receipts and `VerificationAttestation` integrity (`key-id` also supported). |
+| `chain-home sandbox check` | Inspect macOS Seatbelt / Linux `bwrap` availability and rendered profile (`run --sandbox off|auto|enforce`). |
+| `chain-home pipeline plan|check` | Plan cross-vendor audit pairs, enforce human gates and empty-round limits, and emit signed `MergeReceipt` files. |
+| `chain-home audit-history` | Measure bottlenecks solely from `ledger.jsonl` and `deletion-audit.jsonl` (explicitly excludes Claude history/memory). |
+| `chain-home slop-audit` | Run zero-token report-only slop detection paired with built-in Defender reference checks. |
+| `chain-home test-audit` | Run report-only test auditing with 30-day regression-catcher protection and N-run flake detection. |
 
 Commands such as `run`, `allocate`, `watch`, `modes`, `quota`, `engines`, `check`, `check-automerge`, `scaffold`, and `hook` are normally called behind the scenes by hooks, agents, and the Web UI, or manually for advanced control.
 

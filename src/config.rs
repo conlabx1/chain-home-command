@@ -350,6 +350,7 @@ pub struct ChainHomeConfig {
     pub quota: QuotaConfig,
     pub watchdog: WatchdogConfig,
     pub workflow: WorkflowConfig,
+    pub policy: crate::policy::PolicyConfig,
     pub auto_detect: AutoDetectConfig,
     pub registered_projects: BTreeMap<String, RegisteredProject>,
     #[serde(default)]
@@ -375,6 +376,7 @@ impl Default for ChainHomeConfig {
             quota: QuotaConfig::default(),
             watchdog: WatchdogConfig::default(),
             workflow: WorkflowConfig::default(),
+            policy: crate::policy::PolicyConfig::default(),
             auto_detect: Default::default(),
             registered_projects: Default::default(),
             excluded_pools: vec![],
