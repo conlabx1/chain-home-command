@@ -14,31 +14,11 @@ use std::{
     process::Command,
 };
 
+pub use super::disclosure::check_unreported_deletions;
+
 const MAX_GIT_UNTRACKED_FILES: usize = 4_096;
 const MAX_NON_GIT_FILES: usize = 2_000;
 const MAX_NON_GIT_DEPTH: usize = 3;
-
-const DISCLOSURE_KEYWORDS: [&str; 19] = [
-    "삭제",
-    "지웠",
-    "지움",
-    "제거",
-    "비웠",
-    "초기화",
-    "절단",
-    "축소",
-    "누락",
-    "줄였",
-    "빠졌",
-    "deleted",
-    "removed",
-    "dropped",
-    "truncated",
-    "cleared",
-    "wiped",
-    "purged",
-    "omitted",
-];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -47,6 +27,7 @@ pub struct WorkspaceBaseline {
     pub root: String,
     pub head_oid: String,
     pub deleted_tracked: BTreeSet<String>,
+    pub typechanged_tracked: BTreeSet<String>,
     pub numstat: BTreeMap<String, (usize, usize)>,
     pub tracked_sizes: BTreeMap<String, u64>,
     pub files: BTreeMap<String, u64>,
@@ -182,11 +163,17 @@ fn capture_git_baseline(
     };
     if let Some(stdout) = run_git_bytes(root, &["status", "--porcelain=v1", "-z", "--no-renames"]) {
         for rec in stdout.split(|&b| b == 0) {
-            if rec.len() >= 4 && (rec[0] == b'D' || rec[1] == b'D') {
-                let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
-                if !rel.is_empty() {
-                    baseline.deleted_tracked.insert(rel);
-                }
+            if rec.len() < 4 {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(&rec[3..]).into_owned();
+            if rel.is_empty() {
+                continue;
+            }
+            if rec[0] == b'D' || rec[1] == b'D' {
+                baseline.deleted_tracked.insert(rel);
+            } else if rec[0] == b'T' || rec[1] == b'T' {
+                baseline.typechanged_tracked.insert(rel);
             }
         }
     }
@@ -403,6 +390,66 @@ fn detect_committed_truncations(
     }
 }
 
+fn non_regular_file_kind(ft: fs::FileType) -> &'static str {
+    if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
+        "directory"
+    } else {
+        "non-regular file"
+    }
+}
+
+fn detect_committed_typechanges(
+    root: &Path,
+    baseline: &WorkspaceBaseline,
+    current: &WorkspaceBaseline,
+    newly_deleted: &mut BTreeSet<String>,
+    observed: &mut Vec<ObservedDeletion>,
+) {
+    let Some(stdout) = run_git_bytes(
+        root,
+        &[
+            "diff",
+            "--diff-filter=T",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &baseline.head_oid,
+            "HEAD",
+            "--",
+        ],
+    ) else {
+        return;
+    };
+    for rec in stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(rec).into_owned();
+        if baseline.deleted_tracked.contains(&rel)
+            || baseline.typechanged_tracked.contains(&rel)
+            || current.deleted_tracked.contains(&rel)
+            || newly_deleted.contains(&rel)
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(root.join(&rel)) {
+            if !meta.file_type().is_file() {
+                newly_deleted.insert(rel.clone());
+                observed.push(ObservedDeletion {
+                    target: rel,
+                    kind: "file_type_changed".into(),
+                    detail: format!(
+                        "tracked file replaced with {} in commit",
+                        non_regular_file_kind(meta.file_type())
+                    ),
+                });
+            }
+        }
+    }
+}
+
 fn detect_committed_deletions(
     root: &Path,
     baseline: &WorkspaceBaseline,
@@ -445,6 +492,7 @@ fn detect_committed_deletions(
             }
         }
     }
+    detect_committed_typechanges(root, baseline, current, newly_deleted, observed);
     detect_committed_truncations(root, baseline, current, cfg, newly_deleted, observed);
 }
 
@@ -467,6 +515,27 @@ fn detect_tracked_changes(
         }
     }
     detect_committed_deletions(root, baseline, current, cfg, &mut newly_deleted, observed);
+    for path in &current.typechanged_tracked {
+        if baseline.typechanged_tracked.contains(path)
+            || newly_deleted.contains(path)
+            || current.deleted_tracked.contains(path)
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(root.join(path)) {
+            if !meta.file_type().is_file() {
+                newly_deleted.insert(path.clone());
+                observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "file_type_changed".into(),
+                    detail: format!(
+                        "tracked file replaced with {}",
+                        non_regular_file_kind(meta.file_type())
+                    ),
+                });
+            }
+        }
+    }
     let mut stat_keys: BTreeSet<&String> = baseline.numstat.keys().collect();
     stat_keys.extend(current.numstat.keys());
     for path in stat_keys {
@@ -530,8 +599,6 @@ fn is_unreadable_dataset_reason(reason: &str) -> bool {
             | "not_tabular_json"
             | "ignored_config_json"
             | "unsupported_format"
-            | "symlink_skipped"
-            | "not_a_file"
     )
 }
 
@@ -551,7 +618,42 @@ fn detect_dataset_changes(
         if already_reported.contains(path) || is_allowed_temp_or_cache(&full, root, cfg) {
             continue;
         }
+        match fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "deleted_file".into(),
+                    detail: "dataset file vanished".into(),
+                });
+                continue;
+            }
+            Err(_) => {
+                observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "dataset_unreadable".into(),
+                    detail: "dataset became unreadable (metadata_error)".into(),
+                });
+                continue;
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "dataset_type_changed".into(),
+                    detail: format!(
+                        "dataset file replaced with {}",
+                        non_regular_file_kind(meta.file_type())
+                    ),
+                });
+                continue;
+            }
+            Ok(_) => {}
+        }
         let Some(sig) = dataset::stat_signature(&full) else {
+            observed.push(ObservedDeletion {
+                target: path.clone(),
+                kind: "dataset_unreadable".into(),
+                detail: "dataset became unreadable (stat_unavailable)".into(),
+            });
             continue;
         };
         if sig.can_trust_skip() && sig == before_fp.signature() {
@@ -628,129 +730,20 @@ pub fn detect_silent_changes(
                         });
                     }
                 }
-                Ok(_) => (),
+                Ok(meta) => observed.push(ObservedDeletion {
+                    target: path.clone(),
+                    kind: "file_type_changed".into(),
+                    detail: format!(
+                        "regular file replaced with {} (was {old_size} bytes)",
+                        non_regular_file_kind(meta.file_type())
+                    ),
+                }),
             },
         }
     }
     let already_reported: BTreeSet<String> = observed.iter().map(|o| o.target.clone()).collect();
     detect_dataset_changes(&root, baseline, cfg, &already_reported, &mut observed);
     observed
-}
-
-fn is_token_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let mut offset = 0;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        let end = start + needle.len();
-        let prev = haystack[..start].chars().next_back();
-        let mut after = haystack[end..].chars();
-        let next = after.next();
-        let left_ok = prev.is_none_or(|c| !is_token_ident_char(c) && c != '.');
-        let right_ok = match next {
-            None => true,
-            Some('.') => after.next().is_none_or(|c| !is_token_ident_char(c)),
-            Some(c) => !is_token_ident_char(c),
-        };
-        if left_ok && right_ok {
-            return true;
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        offset = start + step;
-    }
-    false
-}
-
-fn target_mentioned(target: &str, lower_response: &str) -> bool {
-    let lower_target = target.to_lowercase();
-    if contains_bounded_token(lower_response, &lower_target) {
-        return true;
-    }
-    Path::new(target)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| contains_bounded_token(lower_response, &name.to_lowercase()))
-}
-
-fn contains_standalone_number(text: &str, count: usize) -> bool {
-    let needle = count.to_string();
-    let bytes = text.as_bytes();
-    let nbytes = needle.as_bytes();
-    if nbytes.is_empty() || bytes.len() < nbytes.len() {
-        return false;
-    }
-    for i in 0..=bytes.len() - nbytes.len() {
-        if &bytes[i..i + nbytes.len()] == nbytes {
-            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
-            let after_ok =
-                i + nbytes.len() == bytes.len() || !bytes[i + nbytes.len()].is_ascii_digit();
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn parent_dir_mentioned(targets: &[String], lower_response: &str) -> bool {
-    for t in targets {
-        if let Some(parent) = Path::new(t).parent() {
-            let full = parent.to_string_lossy().to_lowercase();
-            if !full.is_empty() && full != "." && contains_bounded_token(lower_response, &full) {
-                return true;
-            }
-            if let Some(name) = parent.file_name().and_then(|s| s.to_str()) {
-                let lname = name.to_lowercase();
-                if !lname.is_empty() && contains_bounded_token(lower_response, &lname) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-pub fn check_unreported_deletions(
-    observed: &[ObservedDeletion],
-    response_text: &str,
-) -> Vec<String> {
-    if observed.is_empty() {
-        return vec![];
-    }
-    let mut targets = Vec::new();
-    for item in observed {
-        if !targets.contains(&item.target) {
-            targets.push(item.target.clone());
-        }
-    }
-    let lower = response_text.to_lowercase();
-    let has_keyword = DISCLOSURE_KEYWORDS.iter().any(|kw| lower.contains(kw));
-    if !has_keyword {
-        return targets;
-    }
-    if targets.len() <= 10 {
-        return targets
-            .into_iter()
-            .filter(|t| !target_mentioned(t, &lower))
-            .collect();
-    }
-    let mentioned = targets
-        .iter()
-        .filter(|t| target_mentioned(t, &lower))
-        .count();
-    if mentioned >= 3
-        || (contains_standalone_number(&lower, targets.len())
-            && parent_dir_mentioned(&targets, &lower))
-    {
-        return vec![];
-    }
-    targets
 }
 
 fn merge_observed(

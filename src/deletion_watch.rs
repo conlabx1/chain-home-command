@@ -1,3 +1,4 @@
+mod disclosure;
 pub mod snapshot;
 
 use crate::{
@@ -73,6 +74,7 @@ pub fn is_active_for_host(cfg: &ChainHomeConfig, host: &str) -> bool {
 fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     for prefix in path.ancestors() {
         if let Ok(real) = fs::canonicalize(prefix) {
+            let real = crate::paths::strip_verbatim_prefix(real);
             if let Ok(tail) = path.strip_prefix(prefix) {
                 return if tail.as_os_str().is_empty() {
                     real
@@ -137,14 +139,36 @@ fn is_strict_descendant(candidate: &Path, root: &Path) -> bool {
     is_path_equal_or_inside(candidate, root) && !same_path(candidate, root)
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let stripped = crate::paths::strip_verbatim_prefix(path.to_owned());
+    let mut out = PathBuf::new();
+    for part in stripped.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(part.as_os_str());
+                }
+            }
+            _ => out.push(part.as_os_str()),
+        }
+    }
+    out
+}
+
 fn has_allowed_cache_segment(resolved: &Path, canon_cwd: &Path, segments: &[String]) -> bool {
-    if !is_strict_descendant(resolved, canon_cwd) {
+    let norm_resolved = lexical_normalize(resolved);
+    let norm_cwd = lexical_normalize(canon_cwd);
+    if same_path(&norm_resolved, &norm_cwd) {
         return false;
     }
-    let skip = canon_cwd.components().count();
-    let rel: Vec<String> = resolved
+    let Some(rel_path) = crate::paths::strip_path_prefix(&norm_resolved, &norm_cwd) else {
+        return false;
+    };
+    let rel: Vec<String> = rel_path
         .components()
-        .skip(skip)
         .filter_map(|c| match c {
             Component::Normal(s) => s.to_str().map(str::to_owned),
             _ => None,
@@ -178,6 +202,15 @@ fn has_allowed_cache_segment(resolved: &Path, canon_cwd: &Path, segments: &[Stri
         }
     }
     false
+}
+
+fn lexical_under_cwd(path: &Path, cwd: &Path, canon_cwd: &Path) -> Option<PathBuf> {
+    let abs_cwd = lexical_normalize(&absolute_path(".", Some(cwd)));
+    let abs_path = lexical_normalize(&absolute_path(&path.to_string_lossy(), Some(cwd)));
+    let norm_canon_cwd = lexical_normalize(canon_cwd);
+    crate::paths::strip_path_prefix(&abs_path, &abs_cwd)
+        .or_else(|| crate::paths::strip_path_prefix(&abs_path, &norm_canon_cwd))
+        .map(|rel| norm_canon_cwd.join(rel))
 }
 
 pub fn is_allowed_temp_or_cache(path: &Path, cwd: &Path, cfg: &ChainHomeConfig) -> bool {
@@ -219,6 +252,17 @@ pub fn is_allowed_temp_or_cache(path: &Path, cwd: &Path, cfg: &ChainHomeConfig) 
         return false;
     }
     let canon_cwd = canonicalize_with_symlinks(Path::new("."), cwd);
+    if let Some(ref ccwd) = canon_cwd {
+        if let Some(lexical) = lexical_under_cwd(path, cwd, ccwd) {
+            if !has_allowed_cache_segment(
+                &lexical,
+                ccwd,
+                &cfg.deletion_watch.allowed_cache_segments,
+            ) {
+                return false;
+            }
+        }
+    }
     let cwd_is_workspace_inside_temp = canon_cwd
         .as_ref()
         .is_some_and(|c| canon_roots.iter().any(|root| is_strict_descendant(c, root)));

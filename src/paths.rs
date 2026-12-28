@@ -40,6 +40,17 @@ fn ordinary_path(path: PathBuf) -> PathBuf {
     result
 }
 
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        ordinary_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 fn existing_prefix(path: &Path) -> PathBuf {
     for prefix in path.ancestors() {
         if let Ok(real) = fs::canonicalize(prefix) {
@@ -108,6 +119,27 @@ pub fn is_path_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
             _ => cfg!(windows) && c.eq_ignore_ascii_case(p),
         }
     })
+}
+
+pub(crate) fn strip_path_prefix(candidate: &Path, parent: &Path) -> Option<PathBuf> {
+    let mut parts = candidate.components();
+    for p in parent.components() {
+        let c = parts.next()?;
+        let (c_os, p_os) = (c.as_os_str(), p.as_os_str());
+        if c_os == p_os {
+            continue;
+        }
+        let fold_case = cfg!(any(windows, target_os = "macos"));
+        let matched = match (c_os.to_str(), p_os.to_str()) {
+            (Some(c_s), Some(p_s)) if fold_case => nfc(c_s).eq_ignore_ascii_case(&nfc(p_s)),
+            (Some(c_s), Some(p_s)) => nfc(c_s) == nfc(p_s),
+            _ => fold_case && c_os.eq_ignore_ascii_case(p_os),
+        };
+        if !matched {
+            return None;
+        }
+    }
+    Some(parts.as_path().to_owned())
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {

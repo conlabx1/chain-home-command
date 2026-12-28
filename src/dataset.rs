@@ -107,8 +107,7 @@ pub struct TableFingerprint {
     pub columns: BTreeMap<String, FieldStat>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileMetaSignature {
     pub size: u64,
     pub mtime_sec: i64,
@@ -122,10 +121,14 @@ pub struct FileMetaSignature {
 pub struct StatSignature {
     pub file: FileMetaSignature,
     pub wal: FileMetaSignature,
+    pub wal_untrusted: bool,
 }
 
 impl StatSignature {
     pub fn can_trust_skip(&self) -> bool {
+        if self.wal_untrusted {
+            return false;
+        }
         #[cfg(unix)]
         {
             let file_ok = self.file.inode != 0 && self.file.ctime_sec != 0;
@@ -179,6 +182,7 @@ impl DatasetFingerprint {
                 ctime_sec: self.wal_ctime_sec,
                 ctime_nanos: self.wal_ctime_nanos,
             },
+            wal_untrusted: false,
         }
     }
 }
@@ -289,13 +293,30 @@ fn file_meta_signature(meta: &fs::Metadata) -> FileMetaSignature {
     }
 }
 
+pub fn has_non_regular_sqlite_sidecar(path: &Path) -> bool {
+    if !is_sqlite_ext(path) {
+        return false;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sidecar_path(path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) if !meta.file_type().is_file() => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 pub fn stat_signature(path: &Path) -> Option<StatSignature> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     let file = file_meta_signature(&meta);
-    let wal = if is_sqlite_ext(path) {
+    let wal_untrusted = has_non_regular_sqlite_sidecar(path);
+    let wal = if is_sqlite_ext(path) && !wal_untrusted {
         let wal_path = sidecar_path(path, "-wal");
         match fs::symlink_metadata(&wal_path) {
             Ok(wm) if wm.file_type().is_file() => file_meta_signature(&wm),
@@ -304,7 +325,11 @@ pub fn stat_signature(path: &Path) -> Option<StatSignature> {
     } else {
         FileMetaSignature::default()
     };
-    Some(StatSignature { file, wal })
+    Some(StatSignature {
+        file,
+        wal,
+        wal_untrusted,
+    })
 }
 
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -368,6 +393,9 @@ pub fn fingerprint_file(
     let Some(sig) = stat_signature(path) else {
         return FingerprintResult::Skipped("unreadable_file".into());
     };
+    if format == DatasetFormat::Sqlite && sig.wal_untrusted {
+        return FingerprintResult::Skipped("sidecar_not_a_file".into());
+    }
     let parsed = match format {
         DatasetFormat::Sqlite => sqlite::parse_sqlite(path, cfg.max_rows_per_file),
         DatasetFormat::Csv => read_bounded(path, cfg.max_file_bytes)

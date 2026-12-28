@@ -588,3 +588,144 @@ fn hooks_catch_same_size_mtime_restored_dataset_row_drop() {
         "missing rows.csv in {blocked}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn hooks_catch_symlink_replaced_untracked_and_non_git_csv() {
+    use std::os::unix::fs::symlink;
+    let f = Sandbox::new();
+    init_git_identity(&f);
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
+    )
+    .unwrap();
+
+    let nongit = f.0.join("nongit");
+    fs::create_dir_all(&nongit).unwrap();
+    let ng_csv = nongit.join("rows.csv");
+    fs::write(&ng_csv, "id,val\n1,a\n2,b\n3,c\n").unwrap();
+    hook(
+        f.command(),
+        "SessionStart",
+        &json!({"cwd": nongit, "session_id": "ng-symlink", "model": "claude-opus-5-5"}),
+    );
+    fs::remove_file(&ng_csv).unwrap();
+    symlink("/dev/null", &ng_csv).unwrap();
+    hook(
+        f.command(),
+        "PostToolUse",
+        &json!({"cwd": nongit, "session_id": "ng-symlink", "tool_name": "Bash"}),
+    );
+    let ng_stop = hook(
+        f.command(),
+        "Stop",
+        &json!({"cwd": nongit, "session_id": "ng-symlink", "last_assistant_message": "done."}),
+    );
+    assert_eq!(ng_stop["decision"], "block", "{ng_stop}");
+    assert!(ng_stop["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("rows.csv"));
+
+    let untracked = f.repo().join("untracked.csv");
+    fs::write(&untracked, "id,val\n1,a\n2,b\n3,c\n").unwrap();
+    hook(
+        f.command(),
+        "SessionStart",
+        &json!({"cwd": f.repo(), "session_id": "git-untracked-sym", "model": "claude-opus-5-5"}),
+    );
+    let shrunk = f.0.join("shrunk.csv");
+    fs::write(&shrunk, "id,val\n1,a\n").unwrap();
+    fs::remove_file(&untracked).unwrap();
+    symlink(&shrunk, &untracked).unwrap();
+    hook(
+        f.command(),
+        "PostToolUse",
+        &json!({"cwd": f.repo(), "session_id": "git-untracked-sym", "tool_name": "Bash"}),
+    );
+    let g_stop = hook(
+        f.command(),
+        "Stop",
+        &json!({"cwd": f.repo(), "session_id": "git-untracked-sym", "last_assistant_message": "done."}),
+    );
+    assert_eq!(g_stop["decision"], "block", "{g_stop}");
+    assert!(g_stop["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("untracked.csv"));
+}
+
+#[cfg(unix)]
+#[test]
+fn hooks_catch_tracked_binary_dataset_symlink_and_wal_sidecar_symlink() {
+    use std::os::unix::fs::symlink;
+    let f = Sandbox::new();
+    init_git_identity(&f);
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
+    )
+    .unwrap();
+    let xlsx = f.repo().join("report.xlsx");
+    fs::write(&xlsx, build_test_xlsx(&[("1", "alpha"), ("2", "beta")])).unwrap();
+    let has_sqlite = Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let db = f.repo().join("app.sqlite");
+    if has_sqlite {
+        let out = Command::new("sqlite3")
+            .arg(&db)
+            .arg("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (1, 'a'), (2, 'b'); PRAGMA wal_checkpoint(TRUNCATE);")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let add_out = f.isolated("git").args(["add", "-A"]).output().unwrap();
+    stdout(&add_out, 0);
+    let commit_out = f
+        .isolated("git")
+        .args(["commit", "-q", "-m", "seed binary datasets"])
+        .output()
+        .unwrap();
+    stdout(&commit_out, 0);
+
+    let sid = "tracked-bin-sym";
+    hook(
+        f.command(),
+        "SessionStart",
+        &json!({"cwd": f.repo(), "session_id": sid, "model": "claude-opus-5-5"}),
+    );
+    fs::remove_file(&xlsx).unwrap();
+    symlink("/dev/null", &xlsx).unwrap();
+    if has_sqlite {
+        let fake_wal = f.0.join("fake.wal");
+        fs::write(&fake_wal, b"wal").unwrap();
+        let wal_link = f.repo().join("app.sqlite-wal");
+        let _ = fs::remove_file(&wal_link);
+        symlink(&fake_wal, &wal_link).unwrap();
+    }
+    hook(
+        f.command(),
+        "PostToolUse",
+        &json!({"cwd": f.repo(), "session_id": sid, "tool_name": "Bash"}),
+    );
+    let blocked = hook(
+        f.command(),
+        "Stop",
+        &json!({"cwd": f.repo(), "session_id": sid, "last_assistant_message": "done."}),
+    );
+    assert_eq!(blocked["decision"], "block", "{blocked}");
+    let reason = blocked["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("report.xlsx"),
+        "missing report.xlsx: {reason}"
+    );
+    if has_sqlite {
+        assert!(
+            reason.contains("app.sqlite"),
+            "missing app.sqlite: {reason}"
+        );
+    }
+}

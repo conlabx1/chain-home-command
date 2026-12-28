@@ -95,3 +95,56 @@ fn review_regressions_utf8_xargs_node_python_commit_gutting_and_parent_boundary(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn temp_and_cache_rules_reject_workspace_symlinks_into_temp_or_cache() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    let tmp_dir = TempDir::new();
+    let tmp_target = tmp_dir.0.join("shrunk.csv");
+    fs::write(&tmp_target, "id,val\n1,a\n")?;
+
+    let ws_tmp_link = ws.0.join("data.csv");
+    symlink(&tmp_target, &ws_tmp_link)?;
+    assert!(!is_allowed_temp_or_cache(&ws_tmp_link, &ws.0, &cfg));
+
+    let cache_dir = ws.0.join(".pytest_cache");
+    fs::create_dir_all(&cache_dir)?;
+    let cache_target = cache_dir.join("shrunk.csv");
+    fs::write(&cache_target, "id,val\n1,a\n")?;
+    let ws_cache_link = ws.0.join("cached.csv");
+    symlink(&cache_target, &ws_cache_link)?;
+    assert!(!is_allowed_temp_or_cache(&ws_cache_link, &ws.0, &cfg));
+
+    // ParentDir traversal through an allowed cache segment must not bypass lexical check.
+    assert!(!is_allowed_temp_or_cache(
+        Path::new(".pytest_cache/../data.csv"),
+        &ws.0,
+        &cfg
+    ));
+    assert!(!is_allowed_temp_or_cache(
+        Path::new(".pytest_cache/../cached.csv"),
+        &ws.0,
+        &cfg
+    ));
+
+    // Sibling path outside workspace inside a temp root remains recognized as temp.
+    let sibling =
+        ws.0.parent()
+            .expect("temp parent")
+            .join("sibling-scratch.txt");
+    fs::write(&sibling, "scratch\n")?;
+    let sibling_res = is_allowed_temp_or_cache(Path::new("../sibling-scratch.txt"), &ws.0, &cfg);
+    let _ = fs::remove_file(&sibling);
+    assert!(sibling_res);
+
+    // Case-mismatched workspace prefix must still be recognized as inside workspace.
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let upper = PathBuf::from(ws_tmp_link.to_string_lossy().to_uppercase());
+        assert!(!is_allowed_temp_or_cache(&upper, &ws.0, &cfg));
+    }
+    Ok(())
+}

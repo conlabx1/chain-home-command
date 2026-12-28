@@ -41,8 +41,15 @@ impl Drop for ChildGuard {
     }
 }
 
+fn sidecar_present(path: &Path, suffix: &str) -> bool {
+    !matches!(
+        fs::symlink_metadata(sidecar_path(path, suffix)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    )
+}
+
 fn is_wal_without_sidecars(path: &Path) -> bool {
-    if sidecar_path(path, "-wal").exists() || sidecar_path(path, "-shm").exists() {
+    if sidecar_present(path, "-wal") || sidecar_present(path, "-shm") {
         return false;
     }
     let Ok(mut file) = File::open(path) else {

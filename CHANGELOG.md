@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.13.2] - 2026-12-28
+
+### 변경 사항
+
+1. 데이터셋·일반 파일·Git 추적 파일 심볼릭 링크 및 타입 변경 감시 보강(`src/deletion_watch/snapshot.rs`, `src/deletion_watch/disclosure.rs`, `src/deletion_watch.rs`): 기준선에 일반 파일로 잡힌 데이터셋이 심볼릭 링크나 디렉터리 등 비일반 파일로 교체되거나 사라지면 `stat_signature()`의 `None` 분기에서 건너뛰지 않고 `dataset_type_changed`, `deleted_file`, `dataset_unreadable`로 보고하도록 변경했습니다. `is_unreadable_dataset_reason`에서도 `symlink_skipped`와 `not_a_file` 제외를 제거했습니다. 비Git 및 미추적 파일(`baseline.files`)의 비일반 파일 교체와 Git 추적 파일의 타입 변경(`git status T` 및 `git diff --diff-filter=T`, 추적 바이너리 데이터셋 포함; 기존 추적 심볼릭 링크의 일반 파일 전환은 제외)도 `file_type_changed`로 감지하며, `is_allowed_temp_or_cache`에서도 작업공간 내부의 원래 경로(lexical path)를 함께 검사해 작업공간 파일을 `/tmp`나 `.pytest_cache` 같은 캐시 경로를 가리키는 심볼릭 링크로 교체해도 `PreToolUse`·`PostToolUse`·`Stop` 감시를 우회하지 못하도록 막았습니다. `snapshot.rs` 파일 크기를 1,000줄 이하로 유지하기 위해 공개 응답 검사 로직을 `disclosure.rs`로 분리했습니다.
+2. SQLite `-wal`/`-shm` 사이드카 심볼릭 링크 차단(`src/dataset.rs`, `src/dataset/sqlite.rs`): `has_non_regular_sqlite_sidecar()`와 `StatSignature::wal_untrusted`를 추가해 `-wal`/`-shm`이 심볼릭 링크나 비일반 파일(끊어진 링크 포함)이면 O(1) 스킵을 불허하고 `sidecar_not_a_file`로 실패 처리해 `sqlite3`가 링크를 따라가지 못하도록 차단했습니다. `is_wal_without_sidecars()`도 `.exists()` 대신 `symlink_metadata` 기반으로 교체했고, 미사용 `FileMetaSignature` serde derive를 제거했습니다.
+3. 회귀 테스트 추가(`src/dataset/tests.rs`, `src/deletion_watch/tests.rs`, `src/deletion_watch/tests/review_regressions.rs`, `tests/cli/dataset_diff.rs`): SQLite `-wal`/`-shm` 심볼릭 링크 스킵 무효화 및 `sidecar_not_a_file` 차단, 디렉터리·`/dev/null` 심볼릭 링크 교체, 추적 심볼릭 링크의 일반 파일 전환 비오탐, `.pytest_cache/../` 경로 우회 및 대소문자 불일치 접두사 차단, 임시 디렉터리 내부 형제 경로 허용, 비Git·미추적 CSV 및 추적 `.xlsx`/`.sqlite`의 `PostToolUse`·`Stop` 차단 회귀 테스트를 추가했습니다. (후속 강화 대상: SQLite `-journal` 롤백 저널 사이드카.)
+
+### English
+
+1. Hardened symlink and non-regular file-type replacement detection (`src/deletion_watch/snapshot.rs`, `src/deletion_watch/disclosure.rs`, `src/deletion_watch.rs`): when a baseline regular-file dataset disappears or is replaced with a symlink, directory, or other non-regular file, `detect_dataset_changes` now reports `deleted_file`, `dataset_type_changed`, or `dataset_unreadable` instead of skipping `stat_signature() == None`, and `symlink_skipped`/`not_a_file` are no longer ignored as unreadable reasons. Non-git/untracked files (`baseline.files`) and Git tracked files (`git status` `T` and `git diff --diff-filter=T`, covering tracked binary datasets while ignoring tracked-symlink-to-regular transitions) now report `file_type_changed`. `is_allowed_temp_or_cache` also checks the lexical workspace path so replacing a workspace file with a symlink pointing into `/tmp` or a cache directory (such as `.pytest_cache`) cannot bypass `PreToolUse`, `PostToolUse`, or `Stop` surveillance. Extracted disclosure checks into `disclosure.rs` to keep `snapshot.rs` well under 1,000 lines.
+2. Blocked SQLite `-wal`/`-shm` symlink sidecars (`src/dataset.rs`, `src/dataset/sqlite.rs`): added `has_non_regular_sqlite_sidecar()` and `StatSignature::wal_untrusted` so non-regular or dangling symlink `-wal`/`-shm` sidecars disable O(1) skipping and return `sidecar_not_a_file` before invoking `sqlite3`. Replaced `.exists()` with `symlink_metadata` in `is_wal_without_sidecars()`, and removed unused serde derives from `FileMetaSignature`.
+3. Regression tests (`src/dataset/tests.rs`, `src/deletion_watch/tests.rs`, `src/deletion_watch/tests/review_regressions.rs`, `tests/cli/dataset_diff.rs`): added coverage for symlinked `-wal`/`-shm` sidecars, directory and `/dev/null` symlink replacements, non-false-positive tracked symlink-to-regular conversion, `.pytest_cache/../` traversal and case-mismatched workspace prefix rejection, sibling temp-root paths, and end-to-end `PostToolUse`/`Stop` blocking on non-git/untracked CSVs and tracked `.xlsx`/`.sqlite` datasets. (Follow-up hardening note: SQLite `-journal` rollback journal sidecars.)
+
 ## [2.13.1] - 2026-12-27
 
 ### 변경 사항

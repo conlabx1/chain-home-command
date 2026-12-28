@@ -763,6 +763,7 @@ fn stat_signature_catches_same_size_mtime_restored_overwrite_and_rename() {
             ..FileMetaSignature::default()
         },
         wal: FileMetaSignature::default(),
+        wal_untrusted: false,
     };
     assert!(!partial_sig.can_trust_skip());
 
@@ -828,4 +829,51 @@ fn stat_signature_catches_same_size_mtime_restored_overwrite_and_rename() {
         assert_ne!(sig_rename, sig_before);
         assert_ne!(sig_rename, sig_overwrite);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_symlink_wal_sidecar_disables_skip_and_fails_fingerprint() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new("sqlite-wal-symlink");
+    let Some(sqlite_bin) = crate::runner::executable("sqlite3", dir.path()) else {
+        return;
+    };
+    let cfg = DatasetWatchConfig::default();
+    let db = dir.path().join("app.sqlite");
+    let status = Command::new(&sqlite_bin)
+        .arg(&db)
+        .arg("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (1, 'a'), (2, 'b'); PRAGMA wal_checkpoint(TRUNCATE);")
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+
+    let fp_before = fp_ok(&db, &cfg, false, false);
+    assert!(fp_before.signature().can_trust_skip());
+    let target_wal = dir.path().join("real.wal");
+    fs::write(&target_wal, b"fake wal bytes").unwrap();
+    let wal_link = sidecar_path(&db, "-wal");
+    let _ = fs::remove_file(&wal_link);
+    symlink(&target_wal, &wal_link).unwrap();
+
+    let sig_wal = stat_signature(&db).unwrap();
+    assert!(sig_wal.wal_untrusted);
+    assert!(!sig_wal.can_trust_skip());
+    assert_ne!(sig_wal, fp_before.signature());
+    assert_eq!(
+        fingerprint_file(&db, &cfg, false, false),
+        FingerprintResult::Skipped("sidecar_not_a_file".into())
+    );
+
+    fs::remove_file(&wal_link).unwrap();
+    let shm_link = sidecar_path(&db, "-shm");
+    let _ = fs::remove_file(&shm_link);
+    symlink(dir.path().join("missing.shm"), &shm_link).unwrap();
+    let sig_shm = stat_signature(&db).unwrap();
+    assert!(sig_shm.wal_untrusted);
+    assert!(!sig_shm.can_trust_skip());
+    assert_eq!(
+        fingerprint_file(&db, &cfg, false, false),
+        FingerprintResult::Skipped("sidecar_not_a_file".into())
+    );
 }

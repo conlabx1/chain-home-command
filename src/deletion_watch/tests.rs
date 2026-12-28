@@ -902,4 +902,79 @@ fn p1_tracked_snapshot_catches_one_line_byte_gutting_and_committed_deletions() -
     Ok(())
 }
 
+#[test]
+fn dataset_and_regular_file_replaced_with_dir_reports_type_change() -> io::Result<()> {
+    let dir = TempDir::new();
+    let cfg = active_cfg();
+    let csv = dir.0.join("metrics.csv");
+    fs::write(&csv, "id,val\n1,a\n2,b\n")?;
+    let baseline = capture_baseline(&dir.0, &cfg);
+    fs::remove_file(&csv)?;
+    fs::create_dir(&csv)?;
+
+    let obs = detect_silent_changes(&baseline, &cfg);
+    assert!(
+        obs.iter()
+            .any(|o| o.target == "metrics.csv" && o.kind == "file_type_changed"),
+        "expected file_type_changed, got {obs:?}"
+    );
+
+    let mut ds_only = baseline.clone();
+    ds_only.files.clear();
+    let ds_obs = detect_silent_changes(&ds_only, &cfg);
+    assert!(
+        ds_obs
+            .iter()
+            .any(|o| o.target == "metrics.csv" && o.kind == "dataset_type_changed"),
+        "expected dataset_type_changed, got {ds_obs:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_replacements_detected_without_tracked_symlink_false_positive() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let cfg = active_cfg();
+    let nongit = TempDir::new();
+    let ng_csv = nongit.0.join("rows.csv");
+    fs::write(&ng_csv, "id,val\n1,a\n2,b\n")?;
+    let ng_base = capture_baseline(&nongit.0, &cfg);
+    fs::remove_file(&ng_csv)?;
+    symlink("/dev/null", &ng_csv)?;
+    let ng_obs = detect_silent_changes(&ng_base, &cfg);
+    assert!(ng_obs.iter().any(|o| o.target == "rows.csv"));
+
+    let repo = TempDir::new();
+    repo.git(&["init", "-q"]);
+    repo.git(&["config", "user.email", "test@example.com"]);
+    repo.git(&["config", "user.name", "Test"]);
+    fs::write(repo.0.join("target.txt"), "hello\n")?;
+    symlink("target.txt", repo.0.join("was_link.txt"))?;
+    repo.git(&["add", "target.txt", "was_link.txt"]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+    fs::write(repo.0.join("untracked.csv"), "id,val\n1,a\n2,b\n3,c\n")?;
+    let g_base = capture_baseline(&repo.0, &cfg);
+
+    let shrunk = repo.0.join("shrunk.csv");
+    fs::write(&shrunk, "id,val\n1,a\n")?;
+    fs::remove_file(repo.0.join("untracked.csv"))?;
+    symlink(&shrunk, repo.0.join("untracked.csv"))?;
+    fs::remove_file(repo.0.join("was_link.txt"))?;
+    fs::write(repo.0.join("was_link.txt"), "now regular\n")?;
+    repo.git(&["add", "was_link.txt"]);
+    repo.git(&["commit", "-q", "-m", "link to regular"]);
+
+    let g_obs = detect_silent_changes(&g_base, &cfg);
+    assert!(
+        g_obs.iter().any(|o| o.target == "untracked.csv"),
+        "expected untracked.csv symlink replacement in {g_obs:?}"
+    );
+    assert!(
+        !g_obs.iter().any(|o| o.target == "was_link.txt"),
+        "unexpected false positive for was_link.txt in {g_obs:?}"
+    );
+    Ok(())
+}
+
 mod review_regressions;
