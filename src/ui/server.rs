@@ -778,10 +778,7 @@ fn bind_unix_socket(args: &UiArgs) -> io::Result<Option<crate::ipc::UnixSocketSe
         .clone()
         .unwrap_or_else(|| crate::ipc::default_socket_path(&state_dir_path()));
     match crate::ipc::UnixSocketServer::bind(&path) {
-        Ok(sock) => {
-            println!("Chain Home IPC: {}", sock.path().display());
-            Ok(Some(sock))
-        }
+        Ok(sock) => Ok(Some(sock)),
         Err(e) if require_socket => Err(e),
         Err(e) => {
             eprintln!("chain-home: warning: IPC socket disabled ({e})");
@@ -851,6 +848,10 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
     } else {
         println!("Chain Home UI: disabled (--no-tcp)");
         io::stdout().flush()?;
+    }
+    #[cfg(unix)]
+    if let Some(ref sock) = unix_socket {
+        eprintln!("Chain Home IPC: {}", sock.path().display());
     }
     let monitor = spawn_watchdog(&args, &dir, &shutdown)?;
     let server = Arc::new(Server::new(args, dir));
