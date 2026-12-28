@@ -114,6 +114,8 @@ chain-home static-audit .
 
 - Windows 샌드박스 미지원: OS 커널 샌드박스는 macOS Seatbelt와 Linux `bwrap`만 지원합니다. Windows는 미지원(`unavailable`)으로 판정되므로 `--sandbox enforce`는 즉시 실패(fail-closed)하고 `--sandbox auto`는 경고 후 비격리 상태로 실행됩니다.
 - `[policy]` 강제 범위: 기본 설정은 `sandbox_mode = "off"`, `tx_mode = "off"`입니다. `fs_write`, `network`, `max_deletions`, `require_human_gate` 제한은 샌드박스, 트랜잭션, `pipeline check`를 켰을 때만 강제됩니다. `shell`과 `dataset_mutate`는 선언적 메타데이터이며 데이터셋 변경은 `[deletion_watch.dataset]`이 감시합니다. 실행 전 `chain-home policy show`로 실제 유효 권한부터 확인하세요.
+- `WorkspaceTx` 연동 워크트리 거부: 트랜잭션 모드는 단독 `.git` 디렉터리만 허용합니다. `git worktree`로 연결된 작업트리는 `.git`이 포인터 파일이라 클론 안의 `git` 명령이 원본 공유 `.git`을 건드릴 수 있으므로 거부합니다(`--tx enforce`는 즉시 실패, `--tx auto`는 `[ORCH-TX] fallback=in_place` 경고 후 제자리 실행). 여러 워크트리로 병렬 실행하는 구성이면 켜기 전에 확인하세요.
+- HMAC-SHA256 영수증의 대칭키 경계: 영수증 서명은 대칭키 기반이라 `receipt.key`를 가진 쪽이나 키에 접근 가능한 비격리 동일 사용자 프로세스는 누구나 영수증을 만들 수 있습니다. 외부 제3자용 부인방지 증명이 아닌, 샌드박스로 키 접근을 막은 상태에서 로컬 변조를 감지하는 용도로 사용하세요.
 - 정적 셸 가드의 경계: `PreToolUse` 보호 경로 셸 가드는 일상적 실수를 줄이는 정적 검사기이며 `node -e`, 동적 `eval`, 임의 스크립트 간접 실행까지 완전히 막는 OS 샌드박스가 아닙니다. 강한 격리가 필요하면 macOS/Linux에서 `--sandbox enforce`와 OS 권한 분리를 함께 사용하세요.
 - 0토큰 및 리포트 전용 감사 범위: `static-audit`은 전체 AST 파싱이 아닌 정규식 및 문자열 기반 1차 검사이며 바이너리, 512 KiB 초과 파일, 서브모듈, 병합 충돌, 읽기 불가 파일은 건너뛰고 `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`로 노출합니다. `audit-history`, `slop-audit`, `test-audit`은 대상 파일을 수정하거나 삭제하지 않는 리포트 전용이며, `audit-history`는 `ledger.jsonl`과 `deletion-audit.jsonl`만 조회해 Claude 세션 이력과 프로젝트 메모리를 제외합니다.
 - 형식 검증 범위: TLA+ 모델(`RunnerGuard`, `TxPipelineGuard`)은 프로토콜 상태 머신을, Kani는 `src/contracts.rs`의 순수 결정 함수를 검증합니다. 임의의 운영체제 런타임이나 하위 프로세스 동작 전체를 자동 증명하지는 않습니다.
@@ -230,7 +232,7 @@ chain-home sandbox check --tier fast --mode write --print-profile
 chain-home run --tier fast --mode write --workdir . --prompt "작은 버그 수정" --sandbox enforce --tx enforce
 ```
 
-`WorkspaceTx`(`--tx auto|enforce`)는 macOS에서 APFS `cp -c -R` CoW 클론(미지원 환경은 안전한 재귀 복사)을 만들고 단독 `.git` 디렉터리만 허용합니다(연동 워크트리 거부). 커밋 전에 `static-audit`, 보호 경로(클론과 라이브 양쪽), `.git` 내부 파일(`config`, `config.worktree`, `info/exclude`, `info/attributes`, 재귀 `hooks/`), 탈출 및 재진입 상대 심볼릭 링크, 삭제 가드(3배 비율), `deletion_watch`, 동시 수정 여부(`TxConflict`), 서명 키 유효성을 검증합니다. 실패 시 역순 롤백 저널로 원상 복구하고 `TX_ROLLED_BACK`으로 중단하며, 커밋 성공 뒤에만 지연 `attestation`을 저장해 실패 시 기존 라이브 증명을 보존합니다. 트랜잭션 영수증은 `<state_dir>/receipts/tx-<run_id>.json`에 저장됩니다.
+`WorkspaceTx`(`--tx auto|enforce`)는 macOS에서 APFS `cp -c -R` CoW 클론(미지원 환경은 안전한 재귀 복사)을 만들고 단독 `.git` 디렉터리만 허용합니다. `git worktree`로 연결된 작업트리는 `--tx enforce`에서 즉시 거부하고 `--tx auto`에서는 `[ORCH-TX] fallback=in_place` 경고 후 제자리 실행으로 전환합니다. 커밋 전에 `static-audit`, 보호 경로(클론과 라이브 양쪽), `.git` 내부 파일(`config`, `config.worktree`, `info/exclude`, `info/attributes`, 재귀 `hooks/`), 탈출 및 재진입 상대 심볼릭 링크, 삭제 가드(3배 비율), `deletion_watch`, 동시 수정 여부(`TxConflict`), 서명 키 유효성을 검증합니다. 실패 시 역순 롤백 저널로 원상 복구하고 `TX_ROLLED_BACK`으로 중단하며, 커밋 성공 뒤에만 지연 `attestation`을 저장해 실패 시 기존 라이브 증명을 보존합니다. 트랜잭션 영수증은 `<state_dir>/receipts/tx-<run_id>.json`에 저장됩니다.
 
 서명 영수증과 신뢰 검증 증명:
 
@@ -239,7 +241,7 @@ chain-home receipt key-id --json
 chain-home receipt verify path/to/receipt.json --json
 ```
 
-서명 키 `receipt.key`는 `0o700` 디렉터리 안 `0o600` 파일로 관리하며 심볼릭 링크나 과다 권한은 거부합니다. 첫 서명 시 지연 생성되며 `combined_protected_paths`로 무조건 보호되고 자식 프로세스 환경에서 `CHAIN_HOME_RECEIPT_KEY`는 제거됩니다. 신뢰 설정 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록되고 임의 `--gate`는 참고(`ADVISORY`)로 남습니다. 증명은 임시 인덱스 기반 Git 트리 해시, 루트 및 하위 `.gitignore`/`.gitattributes`/`.gitmodules` 제외 규칙 해시, 초기화된 클린 서브모듈 확인(`--ignore-submodules=none`), `test_files_changed`를 묶으며 `--clean-verify`로 임시 격리 체크아웃 검증을 수행합니다. 서명 검증 실패 시 `AttestationFreshness::InvalidSignature`로 거부합니다.
+서명 키 `receipt.key`는 `0o700` 디렉터리 안 `0o600` 파일로 관리하며 심볼릭 링크나 과다 권한은 거부합니다. 첫 서명 시 지연 생성되며 `combined_protected_paths`로 무조건 보호되고 자식 프로세스 환경에서 `CHAIN_HOME_RECEIPT_KEY`는 제거됩니다. HMAC-SHA256은 대칭키 서명이므로 `receipt.key`를 읽을 수 있는 쪽이면 누구나 서명을 생성할 수 있습니다. 외부 제3자용 증명보다는 `--sandbox enforce`와 함께 로컬 변조를 막는 용도로 사용하세요. 신뢰 설정 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록되고 임의 `--gate`는 참고(`ADVISORY`)로 남습니다. 증명은 임시 인덱스 기반 Git 트리 해시, 루트 및 하위 `.gitignore`/`.gitattributes`/`.gitmodules` 제외 규칙 해시, 초기화된 클린 서브모듈 확인(`--ignore-submodules=none`), `test_files_changed`를 묶으며 `--clean-verify`로 임시 격리 체크아웃 검증을 수행합니다. 서명 검증 실패 시 `AttestationFreshness::InvalidSignature`로 거부합니다.
 
 </details>
 
