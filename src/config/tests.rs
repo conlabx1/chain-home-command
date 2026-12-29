@@ -698,7 +698,7 @@ verify_cmd = "rm -rf /"
 }
 
 #[test]
-fn quota_and_deletion_watch_defaults_local_replace_and_repo_isolation() {
+fn quota_and_deletion_watch_defaults() {
     let dir = TempDir::new();
     let cfg = load_from(&dir.0, &dir.0, None).unwrap();
     assert_eq!(cfg.quota, QuotaConfig::default());
@@ -754,7 +754,11 @@ fn quota_and_deletion_watch_defaults_local_replace_and_repo_isolation() {
         ]
     );
     assert!(dw.allowed_mcp_tools.is_empty());
+}
 
+#[test]
+fn quota_and_deletion_watch_local_replace_and_repo_isolation() {
+    let dir = TempDir::new();
     fs::write(
         dir.0.join("config.toml"),
         r#"
@@ -836,7 +840,11 @@ extensions = []
     assert!(merged.deletion_watch.dataset.enabled);
     assert_eq!(merged.deletion_watch.dataset.min_row_drop, 5);
     assert_eq!(merged.deletion_watch.dataset.extensions, ["csv", "sqlite"]);
+}
 
+#[test]
+fn deletion_watch_rejects_invalid_percentages() {
+    let dir = TempDir::new();
     for invalid_body in [
         "[deletion_watch]\ntruncate_min_percent = 101\n",
         "[deletion_watch.dataset]\nmin_row_drop_percent = 101\n",

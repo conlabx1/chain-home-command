@@ -85,5 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash -n install.sh
+      - run: bash -n scripts/chain-home-updater.sh
+      - run: python3 tests/updater.py
       - run: bash -n scripts/pii-scan.sh
       - run: ./scripts/pii-scan.sh

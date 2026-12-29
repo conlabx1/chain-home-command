@@ -328,7 +328,7 @@ fn compound_writes_and_directory_history_respect_subshell_scope() {
     );
     assert_eq!(
         r.shell_write_targets,
-        ["f", "$f"].map(|p| resolve_path(p, Some(&tmp.0)))
+        ["f", "*"].map(|p| resolve_path(p, Some(&tmp.0)))
     );
     let script = r#"echo 1 > "$OLDPWD/before"; (cd /tmp && echo x > "$OLDPWD/src/a"); { cd sub && touch "$OLDPWD/b"; }; cd next && touch "$OLDPWD/c"; cd - && touch d"#;
     assert_eq!(
@@ -764,3 +764,5 @@ fn find_expression_walker_rsync_del_rm_abbrev_and_curl_output_dir() {
     let deep = "find . -exec find . -exec find . -exec find . -exec find . -exec find . -exec rm -rf {} + \\; \\; \\; \\; \\;";
     let _ = inspect(deep, &tmp.0);
 }
+
+mod functions;

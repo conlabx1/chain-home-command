@@ -1,4 +1,4 @@
-# Chain Home Command 3.1.0
+# Chain Home Command 3.2.0
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -33,8 +33,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.1.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.1.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.2.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.2.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -57,6 +57,26 @@ chain-home static-audit .
 ```
 
 기본 포트 7420이 사용 중이면 `--port 0`을 붙이고, 다중 사용자 Unix 호스트에서 TCP 루프백을 끄려면 `chain-home ui --no-tcp`를 사용하세요. Windows는 OS 샌드박스를 지원하지 않으며, `fs_write`와 `network` 제한은 샌드박스, 트랜잭션, 파이프라인을 켰을 때만 강제됩니다. 격리 강제를 기대하기 전에 `chain-home policy show`로 실제 유효 권한과 `sandboxMode`/`txMode` 값을 먼저 확인하세요.
+
+### 셸 함수와 반복문으로 전달한 경로
+
+`PreToolUse`는 함수를 정의할 때 본문을 저장하고 호출 시 `$1`, `$2`, `"$@"` 등을 인자에 연결합니다. `local`, `declare`, `typeset`, `readonly`, `export`와 단순 `dirname`, `mktemp` 결과를 추적합니다. 함수는 최대 4단계와 전체 32회, `for … in …`은 최대 4단계와 반복문당 32개 항목까지 검사합니다. 이 범위를 넘는 동작이나 동적으로 생성한 명령에는 탐지 한계가 있습니다.
+
+macOS `open -a`로 지정한 앱과 위치 인자, `launchctl bootout` 등 변경 명령의 경로가 `protected_paths`에 해당하면 쓰기로 판정합니다. 보호 범위 밖의 `open README.md`와 조회 명령인 `launchctl print`, `launchctl list`는 쓰기로 기록하지 않습니다.
+
+## SLSA Attestation으로 기존 플러그인 자동 업데이트
+
+macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-updater.sh)를 실행하면 최신 정식 릴리스를 한 번 확인합니다. 기존 `~/.gemini/config/plugins/chain-home/bin/chain-home-guard`, Git, Python 3, [출처 증명 검증을 지원하는 GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)가 필요합니다. 스크립트는 예약 작업을 등록하지 않습니다.
+
+1. 먼저 저장소 루트에서 `scripts/chain-home-updater.sh --dry-run`을 실행합니다. 더 높은 `vX.Y.Z` 버전이 있으면 설치 직전까지 검증합니다. 같거나 낮으면 `Up to date`로 종료합니다.
+2. 검증 후 `scripts/chain-home-updater.sh`를 실행합니다. 플러그인과 호스트 스킬을 백업한 뒤 파일별로 원자적으로 교체하고 설치된 실행 파일의 버전과 `--self-test`를 다시 확인합니다.
+3. 문제가 생기면 `~/.config/chain-home/logs/updater.log`에서 실패 단계와 `ROLLED BACK` 또는 `ROLLBACK INCOMPLETE`를 확인합니다. 백업은 `~/.config/chain-home/backups/plugin-pre-<버전>-<시각>`에 남습니다. 복구가 끝나지 않았으면 백업과 `host-skills.tsv`에서 기존 파일의 존재 여부부터 확인합니다.
+
+업데이터는 `SHA256SUMS.txt`, 플랫폼 압축 파일, `chain-home-plugin-assets.tar.gz`, 압축을 푼 `chain-home` 모두에 대해 `gh attestation verify`를 실행합니다. 저장소, 서명 워크플로, 태그가 일치해야 하며 자체 호스팅 러너의 증명은 거부합니다. 두 압축 파일의 SHA256, 허용 파일 목록, 매니페스트와 실행 파일의 버전, 자체 시험 중 하나라도 실패하면 설치를 중단합니다.
+
+교체 대상은 `bin/chain-home-guard`와 플러그인 묶음 안의 `plugin.json`, `skills/orchestrate/SKILL.md`, `skills/launch-checklist/SKILL.md`, `agents/diff-auditor.md`입니다. 기존 훅, 규칙, 프로젝트 설정, 스크립트, 보안 감사 에이전트는 유지합니다. 이미 있는 `.claude/skills`, `.codex/skills`, `.agents/skills`, `.hermes/skills/software-development` 아래에는 두 스킬을 동기화합니다.
+
+설치 후 `agy`가 있으면 플러그인을 검증합니다. macOS에서는 `com.chainhome.ui`를 재시작하고 기본 주소 `http://127.0.0.1:47821`의 `/health`와 `/api/snapshot` 버전을 확인합니다. 다른 포트는 `--ui-url`로 지정합니다. 관리되는 UI가 없는 설치는 `--skip-ui-restart`를 사용합니다. `--skip-agy-validate`는 플러그인 검증만 생략합니다. 나머지 경로와 저장소 옵션은 `--help`에서 확인할 수 있습니다.
 
 ## CLI 명령 지도
 
@@ -250,6 +270,8 @@ chain-home receipt verify path/to/receipt.json --json
 <summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 3종</summary>
 
 `pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
+
+`pipeline check`는 경로 구분자, 기호, camelCase와 PascalCase의 단어 경계에서 식별자를 나눕니다. 숫자 접미사를 뺀 단어도 검사합니다. `src/login.rs`, `userAuth.ts`, `oauth2.rs`는 `auth` 승인을 요구하며 `author.rs`와 `tokenize.rs`는 통과합니다. `accountClose.ts`에는 `close`가 적용되고 `disclose.rs`에는 적용되지 않습니다. 슬래시가 포함된 사용자 지정 규칙은 연속된 경로 구성 요소와 일치해야 합니다. 경로명 기반 휴먼 게이트만으로는 악의적인 파일 이름 변경을 막을 수 없습니다.
 
 ```sh
 chain-home pipeline plan --tier deep --workdir . --json

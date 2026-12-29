@@ -1,4 +1,4 @@
-# Chain Home Command 3.1.0
+# Chain Home Command 3.2.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -33,8 +33,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.1.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.1.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.2.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.2.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -57,6 +57,26 @@ chain-home static-audit .
 ```
 
 If port 7420 is occupied, pass `--port 0`. On multi-user Unix hosts, pass `chain-home ui --no-tcp` to listen only on `ch.sock`. Windows does not support OS kernel sandboxing, and `fs_write` and `network` restrictions apply only when sandbox, transaction, or pipeline modes are enabled. Always check `chain-home policy show` first to verify actual effective permissions and current `sandboxMode`/`txMode` values.
+
+### Paths passed through shell functions and loops
+
+`PreToolUse` stores function bodies at definition time and binds `$1`, `$2`, `"$@"` and other arguments at each call. It tracks `local`, `declare`, `typeset`, `readonly`, `export` and simple `dirname` and `mktemp` substitutions. Inspection covers up to four levels and 32 total function calls, and up to four levels and 32 items per explicit `for … in …` loop. Dynamically generated commands and operations beyond those bounds can escape detection.
+
+The guard records a write when an app selected by `open -a`, a positional path passed to `open`, or a path passed to a mutating `launchctl` command such as `bootout` matches `protected_paths`. Opening an unprotected `README.md` and running `launchctl print` or `launchctl list` leave the write list empty.
+
+## SLSA Attestation auto-updater for an existing plugin
+
+The [updater](scripts/chain-home-updater.sh) checks the latest stable release once per invocation on macOS and GNU/Linux, on arm64 and x86_64. It requires an existing `~/.gemini/config/plugins/chain-home/bin/chain-home-guard`, Git, Python 3, and [GitHub CLI with attestation verification](https://cli.github.com/manual/gh_attestation_verify). It installs no schedule.
+
+1. Run `scripts/chain-home-updater.sh --dry-run` from the repository root. A higher `vX.Y.Z` goes through all pre-install checks. An equal or older version returns `Up to date`.
+2. Run `scripts/chain-home-updater.sh` to back up the plugin and host skills, replace each selected file atomically, and check the installed version and `--self-test` again.
+3. On failure, check `~/.config/chain-home/logs/updater.log` for the failed stage and either `ROLLED BACK` or `ROLLBACK INCOMPLETE`. Backups remain under `~/.config/chain-home/backups/plugin-pre-<version>-<timestamp>`. If recovery was incomplete, use `host-skills.tsv` to identify which host files existed before the update.
+
+The updater runs `gh attestation verify` on `SHA256SUMS.txt`, the platform archive, `chain-home-plugin-assets.tar.gz`, and the extracted `chain-home`. It requires the expected repository, signer workflow and tag, and rejects self-hosted runners. Both archive digests, the exact file lists, both version checks and the candidate self-test must pass before installation.
+
+Only `bin/chain-home-guard` and the four files in the plugin bundle change. Those files are `plugin.json`, `skills/orchestrate/SKILL.md`, `skills/launch-checklist/SKILL.md`, and `agents/diff-auditor.md`. Existing hooks, rules, project settings, scripts and the security auditor are preserved. The two skills also sync into existing `.claude/skills`, `.codex/skills`, `.agents/skills` and `.hermes/skills/software-development` directories.
+
+After installation, the updater validates the plugin with `agy` when available. On macOS it restarts `com.chainhome.ui`, polls `/health` and checks the `/api/snapshot` version at `http://127.0.0.1:47821` by default. Set `--ui-url` for a different port or use `--skip-ui-restart` on installations without a managed UI. `--skip-agy-validate` skips the optional plugin validation. Use `--help` for repository and path overrides.
 
 ## CLI command map
 
@@ -250,6 +270,8 @@ chain-home receipt verify path/to/receipt.json --json
 <summary>3. Multi-vendor pipeline and three report-only audit engines</summary>
 
 `pipeline plan` respects `--exclude-pool` and global/project/repository `excluded_pools` to pair distinct provider families (including alias and prefix normalization). `pipeline check` enforces `static-audit`, provider diversity, consecutive empty-round halting (`max_empty_rounds = 2`), fresh signed attestations (`--require-attestation`), strict formal verification (`--require-verify`, keeping JSON stdout unpolluted), and human gates derived from porcelain `-z` renames and `--base` commit diffs, emitting a signed `MergeReceipt` when ready.
+
+`pipeline check` splits path identifiers at separators, punctuation, camelCase and PascalCase boundaries. It also checks stems with trailing digits removed. `src/login.rs`, `userAuth.ts` and `oauth2.rs` trigger `auth`. `author.rs` and `tokenize.rs` do not. `accountClose.ts` triggers `close` while `disclose.rs` does not. Custom rules containing a slash require consecutive complete path segments. Path-name human gates alone cannot defend against adversarial file renaming.
 
 ```sh
 chain-home pipeline plan --tier deep --workdir . --json

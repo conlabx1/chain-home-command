@@ -644,6 +644,22 @@ fallback_engine="codex"
     assert!(!stdout(&run, 23).contains("ORCH-FALLBACK"));
 }
 
+fn assert_only_usage_persisted(path: &Path, first: &Value) {
+    let saved = fs::read_to_string(path).unwrap();
+    for field in [
+        "excluded",
+        "email",
+        "organization",
+        "home",
+        "accounts",
+        "usageMetadata",
+        "planType",
+    ] {
+        assert!(!saved.contains(field));
+        assert!(!first.to_string().contains(field));
+    }
+}
+
 #[test]
 fn orca_quota_caches_both_pools_and_persists_only_usage() {
     let f = Sandbox::new();
@@ -702,19 +718,7 @@ type response.json"#,
     assert_eq!(first["anthropic-mythos"]["pool"], "anthropic-mythos");
     assert_eq!(first["anthropic-mythos"]["inCooldown"], true);
     let path = f.0.join("state/quota.json");
-    let saved = fs::read_to_string(&path).unwrap();
-    for field in [
-        "excluded",
-        "email",
-        "organization",
-        "home",
-        "accounts",
-        "usageMetadata",
-        "planType",
-    ] {
-        assert!(!saved.contains(field));
-        assert!(!first.to_string().contains(field));
-    }
+    assert_only_usage_persisted(&path, &first);
     let mut cached = quota_store(&f);
     for pool in ["anthropic", "anthropic-mythos"] {
         cached["pools"][pool]["updatedAt"] = json!(now() - 280);

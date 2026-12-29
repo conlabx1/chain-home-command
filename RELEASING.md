@@ -20,6 +20,8 @@ cargo build --release --locked
 ./target/release/chain-home --self-test
 ./target/release/chain-home static-audit . --allow-new-md
 bash -n install.sh
+bash -n scripts/chain-home-updater.sh
+python3 tests/updater.py
 bash -n scripts/pii-scan.sh
 ./scripts/pii-scan.sh
 ```
@@ -47,30 +49,24 @@ grep -q '[^[:space:]]' "$notes" && git tag -a "$tag" -F "$notes" && git push ori
 
 ## 게시와 확인
 
-태그 푸시로 Release 워크플로가 시작됩니다. 태그와 매니페스트 버전이 일치하면 macOS와 GNU/Linux의 arm64 및 x86_64 바이너리, Windows x64 바이너리를 빌드합니다. 게시 작업은 압축 파일 5개를 모아 `SHA256SUMS.txt`를 생성하고, 변경 기록의 해당 버전을 릴리스 본문으로 게시합니다. `release.yml`은 릴리스 압축 파일, 바이너리, `SHA256SUMS.txt`에 대한 GitHub Actions 빌드 출처 증명(attestation)도 생성합니다. 같은 태그로 수동 실행하려면 `gh workflow run release.yml --ref "$tag"`를 사용합니다.
+태그와 매니페스트 버전이 일치하면 Release 워크플로가 macOS와 GNU/Linux의 arm64 및 x86_64, Windows x64용 압축 파일 5개를 빌드합니다. Unix 압축 파일에는 `chain-home`만 담습니다. 라이선스 원문은 별도 파일로 첨부합니다.
 
-자동 게시가 중단되어 수동 게시가 필요한 경우, 해당 태그의 Release 실행이 종료되고 릴리스가 아직 생성되지 않았는지 확인합니다. 빌드 5개가 모두 성공한 실행의 ID를 `run_id`에 지정합니다. 다음은 GNU/Linux에서 검증한 태그의 주석을 릴리스 노트로 게시하는 명령입니다.
+게시 작업은 `plugin.json`, 두 스킬의 `SKILL.md`, `agents/diff-auditor.md`를 `chain-home-plugin-assets.tar.gz`로 묶고 압축 파일 6개의 `SHA256SUMS.txt`를 생성해 검산합니다. 워크플로는 실행 파일, 압축 파일, 체크섬 목록에 대한 빌드 출처 증명을 발급합니다.
 
-```sh
-set -e
-artifacts=$(mktemp -d)
-dist=$(mktemp -d)
-gh run download "$run_id" --pattern 'chain-home-*' --dir "$artifacts"
-for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-  cp "$artifacts/chain-home-$target/chain-home-$target.tar.gz" "$dist/"
-done
-cp "$artifacts/chain-home-x86_64-pc-windows-msvc/chain-home-x86_64-pc-windows-msvc.zip" "$dist/"
-(cd "$dist" && sha256sum *.tar.gz *.zip > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
-gh release create "$tag" "$dist"/* --verify-tag --title "$tag" --notes-from-tag
-```
+게시가 중단되면 실패 원인을 확인한 뒤 동일 태그의 Release 워크플로를 다시 실행합니다. 로컬에서 체크섬을 다시 만들거나 파일만 수동으로 올리면 업데이터가 요구하는 워크플로와 태그의 출처 증명이 누락될 수 있습니다.
 
-게시한 태그, 본문, 첨부 파일을 조회합니다. 변경 기록과 본문이 일치하고 압축 파일 5개와 체크섬 목록이 있는지 확인합니다. 게시된 파일을 새 디렉터리에 받아 다시 검사합니다.
+게시한 태그와 본문, 압축 파일 6개, 라이선스 원문, 체크섬 목록을 확인합니다. 새 디렉터리에 내려받아 체크섬과 해당 태그의 출처 증명을 확인합니다.
 
 ```sh
 gh release view "$tag" --json tagName,isDraft,body,assets,url
 download=$(mktemp -d)
 gh release download "$tag" --dir "$download"
 (cd "$download" && sha256sum --check SHA256SUMS.txt)
+for file in "$download"/SHA256SUMS.txt "$download"/chain-home-*.tar.gz "$download"/chain-home-*.zip; do
+  gh attestation verify "$file" --repo conlabx1/chain-home-command \
+    --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml \
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+done
 ```
 
-macOS에서는 마지막 검사에 `shasum -a 256 -c SHA256SUMS.txt`를 사용할 수 있습니다. 빌드 출처는 `gh attestation verify <file> --repo conlabx1/chain-home-command`로 검증할 수 있습니다. [GitHub CLI 릴리스 생성 명령](https://cli.github.com/manual/gh_release_create)
+macOS에서는 `shasum -a 256 -c SHA256SUMS.txt`로 검산할 수 있습니다. 이전 버전의 플러그인이 있는 시험 환경에서 `scripts/chain-home-updater.sh --dry-run`을 실행해 압축 해제 후 실행 파일의 출처 증명과 자체 시험까지 확인합니다. [GitHub CLI 출처 증명 검증 옵션](https://cli.github.com/manual/gh_attestation_verify)

@@ -236,15 +236,119 @@ pub fn resolve_capabilities(
     }
 }
 
-fn gate_matches_path(gate: &str, lower_path: &str) -> bool {
-    let tokens: &[&str] = match gate {
-        "billing" => &["billing", "payment", "checkout", "stripe", "invoice"],
-        "auth" => &["auth", "oauth", "jwt", "session", "credential", "rbac"],
-        "migrations" => &["migration", "schema", "alembic", "prisma/migrations"],
-        "close" => &["close", "archive", "shutdown", "terminate"],
-        custom => return !custom.is_empty() && lower_path.contains(custom),
+fn push_identifier(tokens: &mut Vec<String>, word: &str) {
+    let word = word.to_lowercase();
+    let stem = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    let stem = (stem.len() != word.len() && stem.chars().count() >= 2).then(|| stem.to_owned());
+    tokens.push(word);
+    tokens.extend(stem);
+}
+
+fn path_identifier_tokens(path: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for part in path
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        let mut start = 0;
+        let mut chars = part.char_indices().peekable();
+        let mut prev_upper = false;
+        let mut prev_digit = false;
+        while let Some((i, c)) = chars.next() {
+            let next_lower = chars.peek().is_some_and(|(_, next)| next.is_lowercase());
+            // Keep acronym runs together except for the first capital of the next word.
+            if i > 0
+                && ((c.is_uppercase() && (!prev_upper || next_lower))
+                    || (prev_digit && c.is_alphabetic()))
+            {
+                push_identifier(&mut tokens, &part[start..i]);
+                start = i;
+            }
+            prev_upper = c.is_uppercase();
+            prev_digit = c.is_ascii_digit();
+        }
+        push_identifier(&mut tokens, &part[start..]);
+    }
+    tokens
+}
+
+fn contains_segments(path: &str, pattern: &str) -> bool {
+    let path = path.to_lowercase();
+    let pattern = pattern.to_lowercase();
+    let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let required: Vec<_> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    !required.is_empty() && segments.windows(required.len()).any(|w| w == required)
+}
+
+fn contains_token_seq(tokens: &[String], required: &[&str]) -> bool {
+    !required.is_empty()
+        && tokens
+            .windows(required.len())
+            .any(|w| w.iter().map(String::as_str).eq(required.iter().copied()))
+}
+
+fn gate_matches_path(gate: &str, normalized_path: &str) -> bool {
+    let tokens = path_identifier_tokens(normalized_path);
+    let candidates: &[&str] = match gate {
+        "billing" => &[
+            "billing", "payment", "payments", "checkout", "stripe", "invoice", "invoices",
+        ],
+        "auth" => {
+            if contains_token_seq(&tokens, &["sign", "in"])
+                || contains_token_seq(&tokens, &["log", "in"])
+            {
+                return true;
+            }
+            &[
+                "auth",
+                "authn",
+                "authz",
+                "oauth",
+                "jwt",
+                "session",
+                "sessions",
+                "credential",
+                "credentials",
+                "rbac",
+                "login",
+                "signin",
+                "password",
+                "passwords",
+                "token",
+                "tokens",
+                "permission",
+                "permissions",
+            ]
+        }
+        "migrations" if contains_segments(normalized_path, "prisma/migrations") => return true,
+        "migrations" => &["migration", "migrations", "schema", "schemas", "alembic"],
+        "close" => &[
+            "close",
+            "closed",
+            "closing",
+            "archive",
+            "archived",
+            "shutdown",
+            "terminate",
+            "termination",
+        ],
+        "" => return false,
+        custom if custom.contains('/') => return contains_segments(normalized_path, custom),
+        custom if custom.chars().any(|c| !c.is_alphanumeric()) => {
+            let lower_path = normalized_path.to_lowercase();
+            let basename = lower_path.rsplit('/').next().unwrap_or(&lower_path);
+            if basename == custom {
+                return true;
+            }
+            let seq = path_identifier_tokens(custom);
+            let refs: Vec<_> = seq.iter().map(String::as_str).collect();
+            return contains_token_seq(&tokens, &refs);
+        }
+        _ => std::slice::from_ref(&gate),
     };
-    tokens.iter().any(|tok| lower_path.contains(tok))
+    tokens
+        .iter()
+        .any(|word| candidates.contains(&word.as_str()))
 }
 
 pub fn matched_human_gates(
@@ -254,13 +358,13 @@ pub fn matched_human_gates(
 ) -> Vec<String> {
     let mut matched = Vec::new();
     for raw_gate in &caps.require_human_gate {
-        let gate = raw_gate.trim().to_ascii_lowercase();
+        let gate = raw_gate.trim().replace('\\', "/").to_lowercase();
         let hit = if gate == "delete" {
             has_deletions
         } else {
             changed_paths
                 .iter()
-                .any(|p| gate_matches_path(&gate, &p.replace('\\', "/").to_ascii_lowercase()))
+                .any(|p| gate_matches_path(&gate, &p.replace('\\', "/")))
         };
         if hit && !matched.contains(&gate) {
             matched.push(gate);
@@ -390,6 +494,108 @@ mod tests {
         ];
         let matched = matched_human_gates(&sec.capabilities, &paths, true);
         assert_eq!(matched, vec!["delete", "billing", "auth", "migrations"]);
+    }
+
+    #[test]
+    fn path_gates_match_identifiers_without_substring_false_positives() {
+        let caps = CapabilitySet::strict();
+        for (gate, path) in [
+            ("auth", "src/auth.rs"),
+            ("auth", "src/auth/login.rs"),
+            ("auth", "src/login.rs"),
+            ("auth", "src/password.rs"),
+            ("auth", "src/token_store.rs"),
+            ("auth", "src/permission.rs"),
+            ("auth", "src/userAuth.ts"),
+            ("auth", "src/OAuthClient.ts"),
+            ("auth", "src/oauth2.go"),
+            ("auth", "src/v2auth.rs"),
+            ("auth", "src/oauth2client.ts"),
+            ("auth", "src/sign_in.rs"),
+            ("auth", "src/logIn.ts"),
+            ("auth", r"src\userAuth2.ts"),
+            ("close", "src/close_account.rs"),
+            ("close", "src/accountClose.ts"),
+            ("close", "src/archived.rs"),
+            ("billing", "src/customerInvoices.ts"),
+            ("billing", "src/payments.rs"),
+            ("migrations", "prisma/migrations/001/migration.sql"),
+            ("migrations", "src/Schemas.sql"),
+        ] {
+            assert_eq!(
+                matched_human_gates(&caps, &[path.into()], false),
+                [gate],
+                "{path}"
+            );
+        }
+        for path in [
+            "src/author.rs",
+            "src/authors/bio.rs",
+            "src/disclose.rs",
+            "src/tokenize.rs",
+            "src/unclosed_note.rs",
+            "src/paymentplan.rs",
+            "src/schematic.rs",
+        ] {
+            assert!(
+                matched_human_gates(&caps, &[path.into()], false).is_empty(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifier_stems_acronyms_and_custom_gate_segments() {
+        assert!(gate_matches_path(
+            "réglages/équipe",
+            "src/RÉGLAGES/Équipe/a"
+        ));
+        assert_eq!(
+            path_identifier_tokens("userAuth/OAuthClient/HTTPServer.oauth2_auth2-v3"),
+            [
+                "user", "auth", "o", "auth", "client", "http", "server", "oauth2", "oauth",
+                "auth2", "auth", "v3"
+            ]
+        );
+        let caps = CapabilitySet {
+            require_human_gate: vec![
+                "".into(),
+                "team/users".into(),
+                r"ops\keys".into(),
+                "api-keys".into(),
+                "config.toml".into(),
+                "record".into(),
+            ],
+            ..CapabilitySet::strict()
+        };
+        for path in [r"src\TEAM\Users\userRecord.rs", "Team/users/record.rs"] {
+            assert_eq!(
+                matched_human_gates(&caps, &[path.into()], false),
+                ["team/users", "record"]
+            );
+        }
+        assert_eq!(
+            matched_human_gates(&caps, &["ops/keys/service.rs".into()], false),
+            ["ops/keys"]
+        );
+        assert_eq!(
+            matched_human_gates(&caps, &["src/api_keys.rs".into()], false),
+            ["api-keys"]
+        );
+        assert_eq!(
+            matched_human_gates(&caps, &["app/Config.TOML".into()], false),
+            ["config.toml"]
+        );
+        for path in [
+            "myteam/users/records.rs",
+            "team/a/users/precord.rs",
+            "team/users2.rs",
+        ] {
+            assert!(
+                matched_human_gates(&caps, &[path.into()], false).is_empty(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

@@ -198,7 +198,7 @@ fn jsonl_and_json_modes_and_config_ignore() {
 }
 
 #[test]
-fn xlsx_multisheet_stored_deflate_entities_rph_and_zip_guards() {
+fn xlsx_multisheet_stored_deflate_entities_and_rph() {
     let dir = TempDir::new("xlsx");
     let cfg = DatasetWatchConfig::default();
 
@@ -281,8 +281,12 @@ fn xlsx_multisheet_stored_deflate_entities_rph_and_zip_guards() {
     assert!(issues
         .iter()
         .any(|i| i.kind == "dataset_field_shrunk" && i.field.as_deref() == Some("desc")));
+}
 
-    // Malformed ZIP rejected cleanly
+#[test]
+fn xlsx_rejects_malformed_and_oversized_archives() {
+    let dir = TempDir::new("zip_guards");
+    let cfg = DatasetWatchConfig::default();
     let bad_p = dir.path().join("bad.xlsx");
     fs::write(&bad_p, b"not a zip file").unwrap();
     assert_eq!(
@@ -397,8 +401,11 @@ fn sqlite_wal_delete_without_vacuum_virtual_table_and_magic() {
     assert!(issues
         .iter()
         .any(|i| i.kind == "dataset_field_shrunk" && i.field.as_deref() == Some("note\"col")));
+}
 
-    // Confirm sibling -wal sidecar size is tracked in stat_signature even when main DB is untouched
+#[test]
+fn sqlite_signature_tracks_wal_without_changes_to_main_file() {
+    let dir = TempDir::new("wal");
     let isolated = dir.path().join("wal_probe.db");
     fs::write(&isolated, b"SQLite format 3\0").unwrap();
     let s0 = stat_signature(&isolated).unwrap();

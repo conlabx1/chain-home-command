@@ -77,27 +77,9 @@ pub(super) fn detect(repo: &Repo) -> (&'static str, Capabilities) {
             r"(?i)stripe-signatur[e]|x-hub-signature-25[6]|svix-signatur[e]|verifyWebhoo[k]"
         ));
     let images = any(|f| f.image) || repo.contains(rx!(r"<im[g]\b|next/imag[e]|Image\s+src="));
-    let ci = any(|f| {
-        f.lower.starts_with(".github/workflows/")
-            || matches!(f.lower.as_str(), ".gitlab-ci.yml" | "jenkinsfile" | "check")
-    });
+    let ci = any(is_ci_file);
     let cloud = any(File::cloud);
     let e2e = any(|f| rx!(r"playwright|cypress|e2e|selftest|uxselftest").is_match(&f.lower));
-    let profile = if public && (auth || payments || database || cloud) {
-        "web-saas"
-    } else if public {
-        "web-app"
-    } else if desktop {
-        "desktop-app"
-    } else if any(|f| f.name() == "Cargo.toml" || rx!(r"main\.(rs|py|go)$").is_match(&f.lower)) {
-        if web_ui {
-            "cli-tool+web-ui"
-        } else {
-            "cli-tool"
-        }
-    } else {
-        "library"
-    };
     let flags = [
         ("has_web_ui", web_ui),
         ("has_public_web", public),
@@ -117,5 +99,42 @@ pub(super) fn detect(repo: &Repo) -> (&'static str, Capabilities) {
         ("is_desktop_gui", desktop),
         ("has_ui", web_ui || desktop),
     ];
-    (profile, flags.into_iter().filter(|(_, v)| *v).collect())
+    let flags = flags.into_iter().filter(|(_, v)| *v).collect();
+    (profile_name(repo, &flags), flags)
+}
+
+fn profile_name(repo: &Repo, flags: &Capabilities) -> &'static str {
+    let public = flags.contains_key("has_public_web");
+    let service = [
+        "has_multiuser_auth",
+        "has_payments",
+        "has_database",
+        "has_cloud_ops",
+    ]
+    .iter()
+    .any(|key| flags.contains_key(key));
+    if public && service {
+        "web-saas"
+    } else if public {
+        "web-app"
+    } else if flags.contains_key("is_desktop_gui") {
+        "desktop-app"
+    } else if repo
+        .files
+        .iter()
+        .any(|f| f.name() == "Cargo.toml" || rx!(r"main\.(rs|py|go)$").is_match(&f.lower))
+    {
+        if flags.contains_key("has_web_ui") {
+            "cli-tool+web-ui"
+        } else {
+            "cli-tool"
+        }
+    } else {
+        "library"
+    }
+}
+
+fn is_ci_file(f: &File) -> bool {
+    f.lower.starts_with(".github/workflows/")
+        || matches!(f.lower.as_str(), ".gitlab-ci.yml" | "jenkinsfile" | "check")
 }

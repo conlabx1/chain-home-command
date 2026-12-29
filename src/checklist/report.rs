@@ -153,12 +153,7 @@ impl Review<'_> {
         {
             return Ok(row);
         }
-        let patterns = item
-            .path_patterns
-            .iter()
-            .map(|p| Pattern::compile(p))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(io::Error::other)?;
+        let patterns = compile_patterns(&item.path_patterns)?;
         if row.layer == "attestation" {
             self.attest(
                 &mut row,
@@ -235,6 +230,14 @@ impl Review<'_> {
         row.ai_prompt = Some(item.ai_prompt);
         Ok(row)
     }
+}
+
+fn compile_patterns(patterns: &[String]) -> io::Result<Vec<Pattern>> {
+    patterns
+        .iter()
+        .map(|p| Pattern::compile(p))
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)
 }
 
 fn first(files: &[String], n: usize) -> String {

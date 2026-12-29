@@ -15,7 +15,7 @@ pub(super) enum Separator {
     Background,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Token {
     Word(Word),
     Redirect(String),
@@ -229,8 +229,10 @@ impl Lexer {
                 '$' => {
                     let brace = self.eat('{');
                     let start = self.pos;
-                    while self.peek().is_some_and(variable_char) {
-                        self.pos += 1;
+                    if !self.eat('@') && !self.eat('*') {
+                        while self.peek().is_some_and(variable_char) {
+                            self.pos += 1;
+                        }
                     }
                     if self.pos > start && (!brace || self.peek() == Some('}')) {
                         w.push(Part::Var(self.chars[start..self.pos].iter().collect()));
@@ -251,6 +253,38 @@ impl Lexer {
         w
     }
 
+    fn heredoc(&mut self, delimiter: &str, strip: bool) -> String {
+        let mut body = String::new();
+        while self.peek().is_some() {
+            let start = self.pos;
+            while self.peek().is_some_and(|v| v != '\n') {
+                self.pos += 1;
+            }
+            let line: String = self.chars[start..self.pos].iter().collect();
+            self.eat('\n');
+            let text = if strip {
+                line.trim_start_matches('\t')
+            } else {
+                &line
+            };
+            if text.trim_end_matches('\r') == delimiter {
+                break;
+            }
+            body.push_str(text);
+            body.push('\n');
+        }
+        body
+    }
+
+    // PowerShell accepts a leading ampersand as a call operator.
+    fn is_call_operator(&self, previous: Option<&Token>) -> bool {
+        matches!(previous, None | Some(Token::Break(_) | Token::GroupStart))
+            && self.chars[self.pos..]
+                .iter()
+                .find(|&&v| !matches!(v, ' ' | '\t'))
+                .is_some_and(|v| !";&|)\n".contains(*v))
+    }
+
     pub(super) fn tokens(mut self) -> Vec<Token> {
         let mut result = vec![];
         let mut pending: Vec<(usize, String, bool)> = vec![];
@@ -258,27 +292,8 @@ impl Lexer {
             if c == '\n' {
                 self.pos += 1;
                 for (idx, delimiter, strip) in pending.drain(..) {
-                    let mut body = String::new();
-                    while self.peek().is_some() {
-                        let start = self.pos;
-                        while self.peek().is_some_and(|v| v != '\n') {
-                            self.pos += 1;
-                        }
-                        let line: String = self.chars[start..self.pos].iter().collect();
-                        self.eat('\n');
-                        let text = if strip {
-                            line.trim_start_matches('\t')
-                        } else {
-                            &line
-                        };
-                        if text.trim_end_matches('\r') == delimiter {
-                            break;
-                        }
-                        body.push_str(text);
-                        body.push('\n');
-                    }
                     if let Token::HereDoc(text) = &mut result[idx] {
-                        *text = body;
+                        *text = self.heredoc(&delimiter, strip);
                     }
                 }
                 if !matches!(
@@ -336,18 +351,7 @@ impl Lexer {
                 ';' | '&' | '|' => {
                     self.pos += 1;
                     let doubled = self.eat(c);
-                    if c == '&'
-                        && !doubled
-                        && matches!(
-                            result.last(),
-                            None | Some(Token::Break(_) | Token::GroupStart)
-                        )
-                        && self.chars[self.pos..]
-                            .iter()
-                            .find(|&&v| !matches!(v, ' ' | '\t'))
-                            .is_some_and(|v| !";&|)\n".contains(*v))
-                    {
-                        // A leading ampersand is the PowerShell call operator, not a job separator.
+                    if c == '&' && !doubled && self.is_call_operator(result.last()) {
                         result.push(Token::Word(vec![Part::Literal("&".into())]));
                         continue;
                     }

@@ -400,33 +400,27 @@ fn orca_probe_recovers_partial_mythos_on_fresh_anthropic_without_looping() {
         .get_mut("anthropic-mythos")
         .unwrap()
         .updated_at = time + 500;
-    let mut skewed_calls = 0;
-    assert!(!probes::probe_orca_claude_usage_with(
-        &mut skewed_store,
-        time + 5,
-        false,
-        || {
-            skewed_calls += 1;
-            Some(no_fable.clone())
-        }
-    ));
-    assert_eq!(skewed_calls, 0);
+    assert_skipped_probe(skewed_store, time + 5, no_fable);
 
     let mut manual_store = make_store();
     let mut manual = PoolCache::new("manual", time + 10);
     manual.resets_at = Some(time + 3_600);
     manual_store.pools.insert("anthropic-mythos".into(), manual);
-    let mut manual_calls = 0;
+    assert_skipped_probe(manual_store, time + 5, payload);
+}
+
+fn assert_skipped_probe(mut store: QuotaStore, time: i64, response: serde_json::Value) {
+    let mut calls = 0;
     assert!(!probes::probe_orca_claude_usage_with(
-        &mut manual_store,
-        time + 5,
+        &mut store,
+        time,
         false,
         || {
-            manual_calls += 1;
-            Some(payload.clone())
+            calls += 1;
+            Some(response.clone())
         }
     ));
-    assert_eq!(manual_calls, 0);
+    assert_eq!(calls, 0);
 }
 
 #[test]

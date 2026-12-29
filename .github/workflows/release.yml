@@ -55,6 +55,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: bash -n install.sh
+      - run: bash -n scripts/chain-home-updater.sh
+      - run: python3 tests/updater.py
       - run: bash -n scripts/pii-scan.sh
       - run: ./scripts/pii-scan.sh
 
@@ -118,12 +120,11 @@ jobs:
           binary = Path("target") / target / "release" / "chain-home"
           Path("dist").mkdir()
           with tarfile.open(f"dist/chain-home-{target}.tar.gz", "w:gz", format=tarfile.USTAR_FORMAT) as archive:
-              for path in (binary, Path("LICENSE-MIT"), Path("LICENSE-APACHE")):
-                  entry = tarfile.TarInfo(path.name)
-                  entry.size = path.stat().st_size
-                  entry.mode = 0o755 if path == binary else 0o644
-                  with path.open("rb") as contents:
-                      archive.addfile(entry, contents)
+              entry = tarfile.TarInfo(binary.name)
+              entry.size = binary.stat().st_size
+              entry.mode = 0o755
+              with binary.open("rb") as contents:
+                  archive.addfile(entry, contents)
       - name: Package the Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
@@ -165,15 +166,45 @@ jobs:
           pattern: chain-home-*
           merge-multiple: true
           path: dist
+      - name: Package deterministic plugin assets
+        shell: python
+        run: |
+          import gzip
+          import tarfile
+          from pathlib import Path
+
+          assets = (
+              "plugin.json",
+              "skills/orchestrate/SKILL.md",
+              "skills/launch-checklist/SKILL.md",
+              "agents/diff-auditor.md",
+          )
+          with Path("dist/chain-home-plugin-assets.tar.gz").open("xb") as output:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0, compresslevel=9) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+                      for name in assets:
+                          path = Path(name)
+                          if not path.is_file() or path.is_symlink():
+                              raise SystemExit(f"Expected a regular plugin file: {name}")
+                          entry = tarfile.TarInfo(name)
+                          entry.size = path.stat().st_size
+                          entry.mtime = 0
+                          entry.uid = 0
+                          entry.gid = 0
+                          entry.mode = 0o644
+                          with path.open("rb") as contents:
+                              archive.addfile(entry, contents)
       - name: Generate the checksum manifest
         working-directory: dist
         run: |
           sha256sum chain-home-*.tar.gz chain-home-*.zip > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
-      - name: Attest checksum manifest
+      - name: Attest checksum manifest and plugin assets
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/SHA256SUMS.txt
+          subject-path: |
+            dist/SHA256SUMS.txt
+            dist/chain-home-plugin-assets.tar.gz
       - name: Extract the tagged changelog entry
         run: |
           awk -v heading="[${GITHUB_REF_NAME#v}]" '
@@ -184,5 +215,8 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           body_path: ${{ runner.temp }}/release-notes.md
-          files: dist/*
+          files: |
+            dist/*
+            LICENSE-MIT
+            LICENSE-APACHE
           fail_on_unmatched_files: true

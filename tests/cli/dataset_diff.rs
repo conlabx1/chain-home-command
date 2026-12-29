@@ -85,16 +85,7 @@ fn build_test_xlsx(rows: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-#[test]
-fn hooks_catch_small_row_drop_column_drop_field_shrink_and_ignore_package_json() {
-    let f = Sandbox::new();
-    init_git_identity(&f);
-    fs::write(
-        f.0.join("settings/config.toml"),
-        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
-    )
-    .unwrap();
-
+fn seed_hook_datasets(f: &Sandbox) {
     // 50-row CSV (dropping 2 rows is 4%, well below the 70% byte threshold!)
     let mut csv_50 = String::from("id,name,summary\n");
     for i in 1..=50 {
@@ -132,6 +123,19 @@ fn hooks_catch_small_row_drop_column_drop_field_shrink_and_ignore_package_json()
             .unwrap(),
         0,
     );
+}
+
+#[test]
+fn hooks_catch_small_row_drop_column_drop_field_shrink_and_ignore_package_json() {
+    let f = Sandbox::new();
+    init_git_identity(&f);
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
+    )
+    .unwrap();
+
+    seed_hook_datasets(&f);
 
     let sid = "dataset-hook-sess";
     hook(
@@ -210,11 +214,7 @@ fn hooks_catch_small_row_drop_column_drop_field_shrink_and_ignore_package_json()
     assert_eq!(allowed, json!({}));
 }
 
-#[test]
-fn cli_dataset_diff_positional_and_git_modes_cover_all_formats() {
-    let f = Sandbox::new();
-    init_git_identity(&f);
-
+fn assert_positional_dataset_diff(f: &Sandbox) {
     // Positional mode: exit 0 pass, exit 1 loss, exit 2 invalid/missing
     let b_csv = f.repo().join("pos_before.csv");
     let a_csv = f.repo().join("pos_after.csv");
@@ -257,6 +257,14 @@ fn cli_dataset_diff_positional_and_git_modes_cover_all_formats() {
         a_csv.to_str().unwrap(),
     ]);
     assert_eq!(bad_pct.status.code(), Some(2));
+}
+
+#[test]
+fn cli_dataset_diff_positional_and_git_modes_cover_all_formats() {
+    let f = Sandbox::new();
+    init_git_identity(&f);
+
+    assert_positional_dataset_diff(&f);
 
     // --git mode on CSV, JSONL, XLSX, and SQLite
     let g_csv = f.repo().join("tracked.csv");

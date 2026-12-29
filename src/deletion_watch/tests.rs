@@ -131,29 +131,29 @@ fn temp_and_cache_rules_reject_root_globs_protected_and_symlink_escapes() {
     }
 }
 
-#[test]
-fn shell_six_vectors_and_fail_closed_detection() {
-    let ws = TempDir::new();
-    let cfg = active_cfg();
-    let existing = ws.0.join("existing.txt");
-    fs::write(&existing, "important content\n").unwrap();
-
-    let check = |cmd: &str, expected: DeletionCategory| {
-        let shell = inspect_shell_command(cmd, &ws.0, &cfg);
-        let signals = inspect_tool_call("Bash", &json!({}), &shell, &ws.0, &ws.0, &cfg);
+fn check_shell(ws: &TempDir, cfg: &ChainHomeConfig, cmd: &str, expected: Option<DeletionCategory>) {
+    let shell = inspect_shell_command(cmd, &ws.0, cfg);
+    let signals = inspect_tool_call("Bash", &json!({}), &shell, &ws.0, &ws.0, cfg);
+    if let Some(category) = expected {
         assert!(
-            signals.iter().any(|s| s.category == expected),
-            "expected {expected:?} for `{cmd}`, got {signals:?}"
+            signals.iter().any(|s| s.category == category),
+            "expected {category:?} for {cmd}, got {signals:?}"
         );
-    };
-    let check_clean = |cmd: &str| {
-        let shell = inspect_shell_command(cmd, &ws.0, &cfg);
-        let signals = inspect_tool_call("Bash", &json!({}), &shell, &ws.0, &ws.0, &cfg);
+    } else {
         assert!(
             signals.is_empty(),
-            "expected no signal for `{cmd}`, got {signals:?}"
+            "expected clean for {cmd}, got {signals:?}"
         );
-    };
+    }
+}
+
+#[test]
+fn shell_filesystem_deletion_and_truncation_fail_closed() {
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    fs::write(ws.0.join("existing.txt"), "important content\n").unwrap();
+    let check = |cmd: &str, category| check_shell(&ws, &cfg, cmd, Some(category));
+    let check_clean = |cmd: &str| check_shell(&ws, &cfg, cmd, None);
 
     // 1. FsDelete + fail-closed + temp/cache allowlist
     check("rm existing.txt", DeletionCategory::FsDelete);
@@ -213,6 +213,15 @@ fn shell_six_vectors_and_fail_closed_detection() {
     check_clean("echo ok > /dev/null 2>&1");
     check_clean("echo fresh > brand_new_file.txt");
     check_clean(": > /tmp/chain-home-ok-trunc.txt");
+}
+
+#[test]
+fn shell_script_and_git_deletion_signals() {
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    fs::write(ws.0.join("existing.txt"), "important content\n").unwrap();
+    let check = |cmd: &str, category| check_shell(&ws, &cfg, cmd, Some(category));
+    let check_clean = |cmd: &str| check_shell(&ws, &cfg, cmd, None);
 
     // 3. ScriptDelete
     check(
@@ -280,6 +289,15 @@ fn shell_six_vectors_and_fail_closed_detection() {
     check_clean("git clean -nfd");
     check_clean("git restore --staged foo.rs");
     check_clean("git status");
+}
+
+#[test]
+fn shell_database_and_external_deletion_signals() {
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    fs::write(ws.0.join("existing.txt"), "important content\n").unwrap();
+    let check = |cmd: &str, category| check_shell(&ws, &cfg, cmd, Some(category));
+    let check_clean = |cmd: &str| check_shell(&ws, &cfg, cmd, None);
 
     // 5. DbDelete
     check(
@@ -351,7 +369,7 @@ fn shell_six_vectors_and_fail_closed_detection() {
 }
 
 #[test]
-fn direct_write_edit_truncation_and_mcp_verbs() {
+fn direct_write_and_edit_truncation() {
     let ws = TempDir::new();
     let cfg = active_cfg();
     let empty_shell = ShellCommandInspection::default();
@@ -423,8 +441,13 @@ fn direct_write_edit_truncation_and_mcp_verbs() {
         &cfg,
     );
     assert!(small_edit.is_empty());
+}
 
-    // MCP destructive verb matching + camelCase + allowlist.
+#[test]
+fn mcp_destructive_verbs_and_exceptions() {
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    let empty_shell = ShellCommandInspection::default();
     for tool in [
         "mcp__db__deleteRecord",
         "mcp__svc__bulk_remove_items",
@@ -622,25 +645,7 @@ fn p1_shell_parser_and_temp_allowlist_regressions() {
     let ws = TempDir::new();
     let cfg = active_cfg();
     fs::write(ws.0.join("existing.txt"), "important content\n").unwrap();
-
-    let inspect_signals = |cmd: &str| {
-        let shell = inspect_shell_command(cmd, &ws.0, &cfg);
-        inspect_tool_call("Bash", &json!({}), &shell, &ws.0, &ws.0, &cfg)
-    };
-    let check = |cmd: &str, expected: DeletionCategory| {
-        let signals = inspect_signals(cmd);
-        assert!(
-            signals.iter().any(|s| s.category == expected),
-            "expected {expected:?} for `{cmd}`, got {signals:?}"
-        );
-    };
-    let check_clean = |cmd: &str| {
-        let signals = inspect_signals(cmd);
-        assert!(
-            signals.is_empty(),
-            "expected clean for `{cmd}`, got {signals:?}"
-        );
-    };
+    let check = |cmd: &str, category| check_shell(&ws, &cfg, cmd, Some(category));
 
     // P1-1: brace expansion and xargs placeholders must never be allowed as temp.
     assert!(!is_allowed_temp_or_cache(
@@ -695,6 +700,15 @@ fn p1_shell_parser_and_temp_allowlist_regressions() {
         "cat <<'SH' | bash\nrm -rf src\nSH",
         DeletionCategory::FsDelete,
     );
+}
+
+#[test]
+fn shell_git_aliases_and_script_flag_regressions() {
+    let ws = TempDir::new();
+    let cfg = active_cfg();
+    fs::write(ws.0.join("existing.txt"), "important content\n").unwrap();
+    let check = |cmd: &str, category| check_shell(&ws, &cfg, cmd, Some(category));
+    let check_clean = |cmd: &str| check_shell(&ws, &cfg, cmd, None);
 
     // P1-4: destructive git forms & -c alias.! shell recursion.
     check("git checkout .", DeletionCategory::GitDestructive);

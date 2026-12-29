@@ -603,9 +603,26 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn run_sh(script: &str, spec: &SandboxSpec) -> std::process::Output {
+        use std::process::Command;
+        let wrapped = wrap_command(
+            Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            SandboxMode::Enforce,
+            spec,
+        )
+        .unwrap();
+        let mut cmd = Command::new(&wrapped.program);
+        cmd.args(&wrapped.args);
+        for (k, v) in &wrapped.env_overrides {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_seatbelt_blocks_outside_protected_git_state_key_and_hardlink() {
-        use std::process::Command;
         if !detect_sandbox_support().is_supported() {
             return;
         }
@@ -643,22 +660,6 @@ mod tests {
             ),
             temp_dir: None,
         };
-        let run_sh = |script: &str, spec: &SandboxSpec| {
-            let wrapped = wrap_command(
-                Path::new("/bin/sh"),
-                &["-c".into(), script.into()],
-                SandboxMode::Enforce,
-                spec,
-            )
-            .unwrap();
-            let mut cmd = Command::new(&wrapped.program);
-            cmd.args(&wrapped.args);
-            for (k, v) in &wrapped.env_overrides {
-                cmd.env(k, v);
-            }
-            cmd.output().unwrap()
-        };
-
         assert!(run_sh(
             &format!("echo hi > '{}'", workdir.join("ok.txt").display()),
             &write_spec

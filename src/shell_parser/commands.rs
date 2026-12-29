@@ -1,4 +1,4 @@
-use super::{command_name, unwrap_command, Context, Inspector};
+use super::{command_name, unwrap_command, Context, Inspector, PY_ARGV, PY_TARGET, PY_WRITE};
 use crate::paths::resolve_path;
 
 const MAX_FIND_EXEC_DEPTH: u8 = 4;
@@ -518,7 +518,7 @@ impl Inspector<'_> {
         let has_placeholder = embedded.iter().any(|tok| tok.contains("{}"));
         let run = |this: &mut Self, words: Vec<String>| {
             let mut exec_ctx = ctx.clone();
-            let unwrapped = unwrap_command(&words, &mut exec_ctx);
+            let (unwrapped, _) = unwrap_command(&words, &mut exec_ctx);
             let Some((program, args)) = unwrapped.split_first() else {
                 return;
             };
@@ -543,6 +543,222 @@ impl Inspector<'_> {
         } else {
             let words = embedded.iter().map(|&tok| tok.to_owned()).collect();
             run(self, words);
+        }
+    }
+}
+
+impl Inspector<'_> {
+    pub(super) fn git_command(&mut self, args: &[&str], ctx: &Context) {
+        let mut git_ctx = ctx.clone();
+        let mut args = args.iter();
+        let mut work_tree = None;
+        let action = loop {
+            match args.next().copied() {
+                Some("-C") => {
+                    if let Some(path) = args.next() {
+                        git_ctx.cwd = resolve_path(path, Some(&git_ctx.cwd));
+                    }
+                }
+                Some("--work-tree") => work_tree = args.next().copied(),
+                Some("-c" | "--git-dir" | "--namespace" | "--config-env") => {
+                    args.next();
+                }
+                Some(s) if s.starts_with("-C") => {
+                    git_ctx.cwd = resolve_path(&s[2..], Some(&git_ctx.cwd));
+                }
+                Some(s) if s.starts_with("--work-tree=") => {
+                    work_tree = s.strip_prefix("--work-tree=")
+                }
+                Some(s) if s.starts_with('-') => (),
+                Some(s) => break s,
+                None => return,
+            }
+        };
+        if let Some(path) = work_tree {
+            git_ctx.cwd = resolve_path(path, Some(&git_ctx.cwd));
+        }
+        self.git_action(action, args.as_slice(), &git_ctx);
+    }
+
+    fn git_action(&mut self, action: &str, args: &[&str], git_ctx: &Context) {
+        let (options, explicit_paths) = match args.iter().position(|s| *s == "--") {
+            Some(i) => (&args[..i], Some(&args[i + 1..])),
+            None => (args, None),
+        };
+        match action {
+            "diff" | "status" => {
+                self.result.has_git_diff_or_status = true;
+                self.check(super::CheckKind::Git, git_ctx.cwd.clone());
+                return;
+            }
+            "apply" => {
+                if !options
+                    .iter()
+                    .any(|s| matches!(*s, "--check" | "--stat" | "--summary" | "--numstat"))
+                {
+                    self.write(".", git_ctx);
+                }
+                return;
+            }
+            "reset" => {
+                if options.contains(&"--hard") {
+                    self.write(".", git_ctx);
+                }
+                return;
+            }
+            "checkout" | "restore" | "clean" | "rm" | "mv" | "switch" => (),
+            _ => return,
+        }
+        let valued = match action {
+            "checkout" => "bB",
+            "restore" => "s",
+            "clean" => "e",
+            _ => "",
+        };
+        let mut paths = Vec::new();
+        let mut short = String::new();
+        let mut iter = options.iter().copied();
+        while let Some(arg) = iter.next() {
+            if arg.starts_with("--") {
+                if matches!(
+                    arg,
+                    "--source" | "--exclude" | "--orphan" | "--conflict" | "--pathspec-from-file"
+                ) {
+                    iter.next();
+                }
+            } else if let Some(flags) = arg.strip_prefix('-') {
+                for (i, flag) in flags.char_indices() {
+                    short.push(flag);
+                    if valued.contains(flag) {
+                        if i + 1 == flags.len() {
+                            iter.next();
+                        }
+                        break;
+                    }
+                }
+            } else {
+                paths.push(arg);
+            }
+        }
+        let force = short.contains('f') || options.contains(&"--force");
+        let dry_run = short.contains('n') || options.contains(&"--dry-run");
+        let staged = short.contains('S') || options.contains(&"--staged");
+        let worktree = short.contains('W') || options.contains(&"--worktree");
+        let new_branch = short.contains(['b', 'B']) || options.contains(&"--orphan");
+        let path_file = options
+            .iter()
+            .any(|s| s.starts_with("--pathspec-from-file"));
+        match action {
+            "checkout" => {
+                if force || path_file || explicit_paths.is_some() {
+                    paths.clear();
+                } else if new_branch || paths.is_empty() {
+                    return;
+                }
+            }
+            "switch" if force || options.contains(&"--discard-changes") => paths.clear(),
+            "restore" if !staged || worktree => (),
+            "clean" if force && !dry_run => (),
+            "rm" | "mv" if !dry_run => (),
+            _ => return,
+        }
+        paths.extend_from_slice(explicit_paths.unwrap_or_default());
+        if paths.is_empty() {
+            self.write(".", git_ctx);
+        }
+        for path in paths {
+            self.write(path, git_ctx);
+        }
+    }
+
+    pub(super) fn inplace_command(&mut self, cmd: &str, args: &[String], ctx: &Context) {
+        let mut inplace = false;
+        let mut expression = false;
+        let mut options = true;
+        let mut files = vec![];
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            i += 1;
+            if !options || !a.starts_with('-') {
+                if expression {
+                    files.push(a);
+                } else {
+                    expression = true;
+                }
+                continue;
+            }
+            if a == "--" {
+                options = false;
+                continue;
+            }
+            if matches!(a.as_str(), "-e" | "-f" | "--expression" | "--file")
+                || cmd == "perl" && !a.starts_with("--") && a.ends_with('e')
+            {
+                expression = true;
+                i += 1;
+            } else if a.starts_with("-e")
+                || a.starts_with("-f")
+                || a.starts_with("--expression=")
+                || a.starts_with("--file=")
+            {
+                expression = true;
+                continue;
+            }
+            if a == "--in-place"
+                || a.starts_with("--in-place=")
+                || !a.starts_with("--") && a[1..].contains('i')
+            {
+                inplace = true;
+                if cmd == "sed"
+                    && a == "-i"
+                    && args
+                        .get(i)
+                        .is_some_and(|s| s.is_empty() || s.starts_with('.'))
+                {
+                    i += 1;
+                }
+            }
+        }
+        if inplace {
+            for f in files {
+                self.write(f, ctx);
+            }
+        }
+    }
+
+    pub(super) fn python_command(&mut self, args: &[String], bodies: &[&str], ctx: &Context) {
+        let mut scripts = bodies.to_vec();
+        let first_arg = if let Some(index) = args.iter().position(|s| s == "-c") {
+            if let Some(code) = args.get(index + 1) {
+                scripts.push(code);
+            }
+            index + 2
+        } else {
+            args.iter().position(|s| s == "-").map_or(0, |i| i + 1)
+        };
+        for script in scripts.into_iter().filter(|s| PY_WRITE.is_match(s)) {
+            let mut found = false;
+            for captures in PY_TARGET.captures_iter(script) {
+                for path in captures.iter().skip(1).flatten() {
+                    self.write(path.as_str(), ctx);
+                    found = true;
+                }
+            }
+            for capture in PY_ARGV.captures_iter(script) {
+                if let Some(arg) = capture[1]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|n| args.get(first_arg.saturating_add(n)))
+                {
+                    self.write(arg, ctx);
+                    found = true;
+                }
+            }
+            if !found {
+                self.write(".", ctx);
+            }
         }
     }
 }

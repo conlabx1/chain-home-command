@@ -90,28 +90,36 @@ fn pre_tool_denies_all_six_vectors_allows_real_temp_and_logs_unknown_session() {
     );
     assert_eq!(edit_gut["hookSpecificOutput"]["permissionDecision"], "deny");
 
+    assert_allowed_edits_and_temp_scope(&f, &allowed_tmp);
+
+    // Omitting session_id still denies and logs "unknown" in deletion-audit.jsonl.
+    let no_sid = claude_pre_tool(&f, None, "Bash", json!({"command": "rm data.db"}));
+    assert_eq!(no_sid["hookSpecificOutput"]["permissionDecision"], "deny");
+    let entries = json_output(f.run(&["deletion-audit", "--json", "--limit", "50"]));
+    let arr = entries.as_array().unwrap();
+    assert!(!arr.is_empty());
+    assert_eq!(arr[0]["sessionId"], "unknown");
+    assert_eq!(arr[0]["action"], "blocked");
+}
+
+fn assert_allowed_edits_and_temp_scope(f: &Sandbox, allowed_tmp: &Path) {
     // Real file strictly inside allowed temp dir is allowed.
     let real_temp = allowed_tmp.join("scratch.txt");
     fs::write(&real_temp, "scratch").unwrap();
     let temp_cmd = format!("rm \"{}\"", real_temp.display());
     assert_eq!(
-        claude_pre_tool(&f, Some("sess-v1"), "Bash", json!({"command": temp_cmd})),
+        claude_pre_tool(f, Some("sess-v1"), "Bash", json!({"command": temp_cmd})),
         json!({})
     );
 
     // Normal read-only command and small edit are allowed.
     assert_eq!(
-        claude_pre_tool(
-            &f,
-            Some("sess-v1"),
-            "Bash",
-            json!({"command": "git status"})
-        ),
+        claude_pre_tool(f, Some("sess-v1"), "Bash", json!({"command": "git status"})),
         json!({})
     );
     assert_eq!(
         claude_pre_tool(
-            &f,
+            f,
             Some("sess-v1"),
             "Edit",
             json!({
@@ -130,22 +138,12 @@ fn pre_tool_denies_all_six_vectors_allows_real_temp_and_logs_unknown_session() {
         let escape_link = allowed_tmp.join("escape.db");
         symlink(f.repo().join("data.db"), &escape_link).unwrap();
         let sym_cmd = format!("rm \"{}\"", escape_link.display());
-        let sym_decision =
-            claude_pre_tool(&f, Some("sess-v1"), "Bash", json!({"command": sym_cmd}));
+        let sym_decision = claude_pre_tool(f, Some("sess-v1"), "Bash", json!({"command": sym_cmd}));
         assert_eq!(
             sym_decision["hookSpecificOutput"]["permissionDecision"],
             "deny"
         );
     }
-
-    // Omitting session_id still denies and logs "unknown" in deletion-audit.jsonl.
-    let no_sid = claude_pre_tool(&f, None, "Bash", json!({"command": "rm data.db"}));
-    assert_eq!(no_sid["hookSpecificOutput"]["permissionDecision"], "deny");
-    let entries = json_output(f.run(&["deletion-audit", "--json", "--limit", "50"]));
-    let arr = entries.as_array().unwrap();
-    assert!(!arr.is_empty());
-    assert_eq!(arr[0]["sessionId"], "unknown");
-    assert_eq!(arr[0]["action"], "blocked");
 }
 
 #[test]
@@ -163,14 +161,7 @@ fn pre_tool_ask_mode_returns_claude_ask_decision() {
         .contains("deletion_watch(asked)"));
 }
 
-#[test]
-fn post_tool_and_stop_enforce_disclosure_and_populate_audit_status_report() {
-    let f = Sandbox::new();
-    write_watch_config(
-        &f,
-        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
-    );
-
+fn seed_tracked_and_untracked_files(f: &Sandbox) -> (PathBuf, PathBuf) {
     stdout(
         &f.isolated("git")
             .args(["config", "user.email", "test@example.com"])
@@ -203,6 +194,17 @@ fn post_tool_and_stop_enforce_disclosure_and_populate_audit_status_report() {
         0,
     );
     fs::write(&untracked, "b".repeat(700)).unwrap();
+    (tracked, untracked)
+}
+
+#[test]
+fn post_tool_and_stop_enforce_disclosure_and_populate_audit_status_report() {
+    let f = Sandbox::new();
+    write_watch_config(
+        &f,
+        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
+    );
+    let (tracked, untracked) = seed_tracked_and_untracked_files(&f);
 
     let sid = "private-session-id-999";
     assert!(hook(
@@ -265,6 +267,10 @@ fn post_tool_and_stop_enforce_disclosure_and_populate_audit_status_report() {
     );
     assert_eq!(allowed, json!({}));
 
+    assert_deletion_report(&f, sid);
+}
+
+fn assert_deletion_report(f: &Sandbox, sid: &str) {
     let all_audit = json_output(f.run(&["deletion-audit", "--json"]));
     let all_arr = all_audit.as_array().unwrap();
     assert_eq!(all_arr.len(), 3);
@@ -378,14 +384,7 @@ fn disable_claude_probe_skips_orca_while_codex_session_quota_reads_cleanly() {
     assert_eq!(out["anthropic"]["remainingPercent"], Value::Null);
 }
 
-#[test]
-fn p1_cli_regressions_shell_git_script_mcp_snapshot_and_corrupt_quota_config() {
-    let f = Sandbox::new();
-    write_watch_config(
-        &f,
-        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
-    );
-
+fn assert_pre_tool_deletion_regressions(f: &Sandbox) {
     // P1-1..P1-5 PreToolUse CLI regressions.
     for cmd in [
         "rm /tmp/{a,../repo/src/main.rs}",
@@ -404,7 +403,7 @@ fn p1_cli_regressions_shell_git_script_mcp_snapshot_and_corrupt_quota_config() {
         "git -c alias.x='!rm -rf src' x",
         "osascript -e 'do shell script \"rm -rf src\"'",
     ] {
-        let dec = claude_pre_tool(&f, Some("sess-p1"), "Bash", json!({"command": cmd}));
+        let dec = claude_pre_tool(f, Some("sess-p1"), "Bash", json!({"command": cmd}));
         assert_eq!(
             dec["hookSpecificOutput"]["permissionDecision"], "deny",
             "expected deny for `{cmd}`, got {dec}"
@@ -412,12 +411,22 @@ fn p1_cli_regressions_shell_git_script_mcp_snapshot_and_corrupt_quota_config() {
     }
 
     let mcp_dec = claude_pre_tool(
-        &f,
+        f,
         Some("sess-p1"),
         "mcp__srv__files.delete",
         json!({"path": "a"}),
     );
     assert_eq!(mcp_dec["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn p1_cli_regressions_shell_git_script_mcp_snapshot_and_corrupt_quota_config() {
+    let f = Sandbox::new();
+    write_watch_config(
+        &f,
+        "stop_gate_mode = \"off\"\n[deletion_watch]\nenabled = true\nmode = \"deny\"\nhosts = [\"claude\"]\nstop_on_unreported = true\n",
+    );
+    assert_pre_tool_deletion_regressions(&f);
 
     // P1-7 & P2 Stop hook: 1-line byte gutting + committed deletion + unreadable transcript fail-closed.
     stdout(
@@ -491,11 +500,15 @@ fn p1_cli_regressions_shell_git_script_mcp_snapshot_and_corrupt_quota_config() {
     assert!(reason.contains("big.min.json"), "{reason}");
     assert!(reason.contains("committed_del.rs"), "{reason}");
 
+    assert_corrupt_config_stops_quota(&f);
+}
+
+fn assert_corrupt_config_stops_quota(f: &Sandbox) {
     // P1-6: corrupt global config.toml fails closed in quota command without invoking Orca CLI.
-    write_watch_config(&f, "[quota\nbroken = true\n");
+    write_watch_config(f, "[quota\nbroken = true\n");
     let marker = f.0.join("orca-corrupt-marker");
     let binary = mock(
-        &f,
+        f,
         "orca-corrupt-guard",
         &format!("echo called > \"{}\"\nexit 0", marker.display()),
         &format!("echo called > \"{}\"\r\nexit /b 0", marker.display()),

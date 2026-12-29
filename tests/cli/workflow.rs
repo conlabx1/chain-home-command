@@ -685,30 +685,7 @@ fn untrusted_deletion_guard_reports_counts_without_filenames() {
     assert!(!out.contains("DELETE_CANARY") && !err.contains("DELETE_CANARY"));
 }
 
-#[test]
-fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output() {
-    let f = Sandbox::new();
-    let hits = f.0.join("worker.hits");
-    let captured_prompt = f.0.join("captured-prompt.txt");
-    let worker = mock(
-        &f,
-        "untrusted-cli",
-        &format!(
-            "echo hit >> '{}'\ncat > '{}'\nprintf 'draft\\n' >> work.txt\nprintf 'ok\\n'",
-            hits.display(),
-            captured_prompt.display()
-        ),
-        "",
-    );
-    fs::write(
-        f.0.join("settings/config.toml"),
-        format!(
-            "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
-            worker.display()
-        ),
-    )
-    .unwrap();
-
+fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &Path) {
     // Fail-closed: untrusted write without --isolated or CHAIN_HOME_ISOLATED=1 must not spawn worker.
     let blocked_write = f
         .command()
@@ -775,7 +752,7 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
         .output()
         .unwrap();
     assert_eq!(readonly_ok.status.code(), Some(0));
-    let prompt_ro = fs::read_to_string(&captured_prompt).unwrap();
+    let prompt_ro = fs::read_to_string(captured_prompt).unwrap();
     assert!(!prompt_ro.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
     assert!(prompt_ro.contains("safe review"));
 
@@ -799,6 +776,33 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
         .output()
         .unwrap();
     assert_eq!(isolated_flag_ok.status.code(), Some(0));
+}
+
+#[test]
+fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output() {
+    let f = Sandbox::new();
+    let hits = f.0.join("worker.hits");
+    let captured_prompt = f.0.join("captured-prompt.txt");
+    let worker = mock(
+        &f,
+        "untrusted-cli",
+        &format!(
+            "echo hit >> '{}'\ncat > '{}'\nprintf 'draft\\n' >> work.txt\nprintf 'ok\\n'",
+            hits.display(),
+            captured_prompt.display()
+        ),
+        "",
+    );
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
+            worker.display()
+        ),
+    )
+    .unwrap();
+
+    assert_untrusted_isolation_modes(&f, &hits, &captured_prompt);
 
     // Untrusted write+gate succeeds with CHAIN_HOME_ISOLATED=1 and suppresses raw gate canary.
     let isolated_out = f

@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.2.0] - 2026-12-29
+
+### 변경 사항
+
+1. `PreToolUse`가 셸 함수 호출과 `for` 반복문의 인자, 지역 변수, `dirname`과 `mktemp` 결과를 따라 쓰기와 재귀 삭제 경로를 확인합니다. `open`과 변경용 `launchctl` 명령은 보호 경로에 한해 쓰기로 기록합니다.
+2. `pipeline check`의 휴먼 게이트가 식별자 경계와 숫자 접미사를 구분합니다. `login.rs`는 인증 승인을 요구하고 `author.rs`는 제외합니다. 경로명만으로 악의적인 파일 이름 변경을 방어할 수 없습니다.
+3. `scripts/chain-home-updater.sh`가 SLSA Attestation과 SHA256을 확인한 후 실행 파일과 `chain-home-plugin-assets.tar.gz`의 허용 파일 4개를 교체합니다. 기존 호스트 스킬을 동기화하며 설치 후 검증 실패 시 복구합니다. Unix 압축 파일에는 실행 파일만 담고 라이선스 원문은 별도 첨부합니다.
+
+### English
+
+1. `PreToolUse` follows shell function calls, `for` loops, declarations and simple `dirname` and `mktemp` substitutions to identify write and recursive deletion targets. It records protected paths passed to `open` and mutating `launchctl` commands.
+2. `pipeline check` matches identifier boundaries and numeric suffixes. `login.rs` triggers `auth` while `author.rs` does not. Path-name human gates alone cannot defend against adversarial file renaming.
+3. The SLSA Attestation auto-updater in `scripts/chain-home-updater.sh` verifies provenance and SHA256 before replacing the binary and four files from `chain-home-plugin-assets.tar.gz`. It syncs existing host skill roots and rolls back failed installations. Unix archives contain only the executable. License texts ship separately.
+
 ## [3.1.0] - 2026-12-28
 
 ### 변경 사항

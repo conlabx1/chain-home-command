@@ -608,6 +608,23 @@ fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[Strin
     }
 }
 
+fn prepare_masked_dirs(spec: &crate::sandbox::SandboxSpec) {
+    for dir in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
+        if !dir.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(e) = builder.create(dir) {
+                eprintln!("chain-home: warning: failed to prepare masked sandbox dir: {e}");
+            }
+        }
+    }
+}
+
 impl Invocation<'_> {
     fn build_worker_command(
         &self,
@@ -670,22 +687,7 @@ impl Invocation<'_> {
         record_session_modes(self, run, &prepared.applied_modes);
         let wrapped = match self.sandbox {
             Some((spec, mode)) => {
-                for dir in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
-                    if !dir.exists() {
-                        let mut builder = fs::DirBuilder::new();
-                        builder.recursive(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::DirBuilderExt;
-                            builder.mode(0o700);
-                        }
-                        if let Err(e) = builder.create(dir) {
-                            eprintln!(
-                                "chain-home: warning: failed to prepare masked sandbox dir: {e}"
-                            );
-                        }
-                    }
-                }
+                prepare_masked_dirs(spec);
                 let w = crate::sandbox::wrap_command(&cmd, &prepared.argv, mode, spec)?;
                 if w.active {
                     eprintln!("[ORCH-SANDBOX] active backend={}", w.backend);

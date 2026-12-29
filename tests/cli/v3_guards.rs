@@ -118,8 +118,7 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn run_sandbox_and_tx_block_git_write_persist_receipt_and_preserve_attestation() {
+fn sandbox_transaction_fixture() -> Sandbox {
     use std::os::unix::fs::PermissionsExt;
     let f = Sandbox::new();
     let bin = f.0.join("bin");
@@ -156,6 +155,13 @@ args = []
         stub_bad_git.display()
     );
     fs::write(f.0.join("settings/config.toml"), cfg).unwrap();
+    f
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_sandbox_and_tx_block_git_write_persist_receipt_and_preserve_attestation() {
+    let f = sandbox_transaction_fixture();
 
     // 1. Clean sandboxed tx commits and persists a signed receipt verifiable by CLI.
     let ok = f.run(&[
@@ -281,4 +287,81 @@ fn garden_cli_runs_read_only_and_flags_implicit_state_machine() {
     assert_eq!(body["claudeHistoryExcluded"], true);
     assert_eq!(body["summary"]["implicitStateMachines"], 1);
     assert!(f.repo().join("src/state.rs").exists());
+}
+
+fn protected_shell_decision(f: &Sandbox, script: &str) -> Value {
+    let payload = json!({
+        "cwd": f.repo(), "session_id": "guard", "tool_name": "Bash",
+        "tool_input": {"command": script}
+    });
+    hook(f.command(), "PreToolUse", &payload)["hookSpecificOutput"]["permissionDecision"].clone()
+}
+
+#[test]
+fn pre_tool_use_denies_function_and_for_loop_writes_to_protected_paths() {
+    let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "[[protected_paths]]\npath = '~/.gemini'\n",
+    )
+    .unwrap();
+    for command in [
+        r#"atomic_install() { local src="$1"; local dst="$2"; local parent; parent="$(/usr/bin/dirname "$dst")"; tmp="$(/usr/bin/mktemp "$parent/.tmp.XXXX")"; /bin/cp "$src" "$tmp"; /bin/mv -f "$tmp" "$dst"; }; atomic_install stage ~/.gemini/config/plugins/chain-home/bin/chain-home-guard"#,
+        r#"for p in allowed ~/.gemini/b; do cp src "$p"; done"#,
+        r#"function wipe { rm -rf "$@"; }; wipe allowed ~/.gemini/x"#,
+    ] {
+        assert_eq!(protected_shell_decision(&f, command), "deny", "{command}");
+    }
+    let unused = r#"unused() { cp src ~/.gemini/x; }; echo ok"#;
+    assert_eq!(protected_shell_decision(&f, unused), Value::Null);
+}
+
+#[test]
+fn pre_tool_use_denies_protected_app_and_launch_agent_but_allows_queries() {
+    let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "[[protected_paths]]\npath = '~/Applications/Chain Home Control.app'\n\
+         [[protected_paths]]\npath = '~/Library/LaunchAgents'\n",
+    )
+    .unwrap();
+    for command in [
+        r#"open -a "Chain Home Control""#,
+        "launchctl bootout gui/501 ~/Library/LaunchAgents/com.chainhome.updater.plist",
+    ] {
+        assert_eq!(protected_shell_decision(&f, command), "deny", "{command}");
+    }
+    for command in ["open README.md", "launchctl print gui/501/com.chainhome.ui"] {
+        assert_eq!(
+            protected_shell_decision(&f, command),
+            Value::Null,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn pipeline_check_matches_login_but_not_author() {
+    for (file, code, stage, missing) in [
+        ("src/login.rs", 1, "human_gate_wait", json!(["auth"])),
+        ("src/author.rs", 0, "signed_merge_ready", json!([])),
+    ] {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join(file), "pub fn example() {}\n").unwrap();
+        let out = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--json",
+        ]);
+        let result: Value = serde_json::from_str(&stdout(&out, code)).unwrap();
+        assert_eq!(result["stage"], stage, "{file}");
+        assert_eq!(result["missingHumanGates"], missing, "{file}");
+    }
 }

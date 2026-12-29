@@ -61,16 +61,10 @@ fn probe_flags_honor_config_and_env_overrides() {
     );
 }
 
-#[test]
-fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others() -> io::Result<()> {
-    let state = TempDir::new();
-    let homes_dir = TempDir::new();
-    let codex_home = homes_dir.0.join("codex");
-    let claude_home = homes_dir.0.join("claude");
+fn write_probe_sessions(codex_home: &Path, claude_home: &Path, time: i64) -> io::Result<()> {
     fs::create_dir_all(codex_home.join("sessions"))?;
     fs::create_dir_all(claude_home.join("projects/app"))?;
 
-    let time = now();
     fs::write(
         codex_home.join("sessions/rollout-live.jsonl"),
         json!({
@@ -87,6 +81,17 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
         })
         .to_string(),
     )?;
+    Ok(())
+}
+
+#[test]
+fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others() -> io::Result<()> {
+    let state = TempDir::new();
+    let homes_dir = TempDir::new();
+    let codex_home = homes_dir.0.join("codex");
+    let claude_home = homes_dir.0.join("claude");
+    let time = now();
+    write_probe_sessions(&codex_home, &claude_home, time)?;
 
     let mut orca_anth = PoolCache::new("orca-claude", time - 10);
     orca_anth.remaining_percent = Some(77.0);
@@ -109,19 +114,22 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
     })?;
 
     let engines = BTreeMap::new();
-    let statuses = inspect_pools_with_flags(
-        &state.0,
-        &state.0,
-        &engines,
-        ProbeOptions {
-            refresh: false,
-            probe_orca: true,
-            claude_disabled: true,
-            orca_quota_disabled: true,
-            codex_disabled: true,
-            homes: (codex_home.clone(), claude_home.clone()),
-        },
-    )?;
+    let inspect = |claude_disabled| {
+        inspect_pools_with_flags(
+            &state.0,
+            &state.0,
+            &engines,
+            ProbeOptions {
+                refresh: false,
+                probe_orca: true,
+                claude_disabled,
+                orca_quota_disabled: true,
+                codex_disabled: true,
+                homes: (codex_home.clone(), claude_home.clone()),
+            },
+        )
+    };
+    let statuses = inspect(true)?;
 
     // In-memory orca-claude entries for anthropic/anthropic-mythos are stripped,
     // claude session rejections are skipped, while codex & agy remain active.
@@ -151,19 +159,7 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
         s.pools.insert("anthropic".into(), manual.clone());
         s.pools.insert("anthropic-mythos".into(), fallback.clone());
     })?;
-    let preserved = inspect_pools_with_flags(
-        &state.0,
-        &state.0,
-        &engines,
-        ProbeOptions {
-            refresh: false,
-            probe_orca: true,
-            claude_disabled: true,
-            orca_quota_disabled: true,
-            codex_disabled: true,
-            homes: (codex_home.clone(), claude_home.clone()),
-        },
-    )?;
+    let preserved = inspect(true)?;
     assert_eq!(preserved["anthropic"].source, "manual");
     assert_eq!(preserved["anthropic"].remaining_percent, Some(42.0));
     assert_eq!(preserved["anthropic-mythos"].source, "limit-fallback");
@@ -175,19 +171,7 @@ fn disable_claude_probe_hides_orca_claude_without_disk_writes_and_keeps_others()
         s.pools.remove("anthropic");
         s.pools.remove("anthropic-mythos");
     })?;
-    let orca_only_off = inspect_pools_with_flags(
-        &state.0,
-        &state.0,
-        &engines,
-        ProbeOptions {
-            refresh: false,
-            probe_orca: true,
-            claude_disabled: false,
-            orca_quota_disabled: true,
-            codex_disabled: true,
-            homes: (codex_home, claude_home),
-        },
-    )?;
+    let orca_only_off = inspect(false)?;
     assert_eq!(orca_only_off["anthropic"].source, "claude-session");
     assert!(orca_only_off["anthropic"].in_cooldown);
     assert_eq!(orca_only_off["openai"].source, "codex-session");

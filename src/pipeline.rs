@@ -620,7 +620,7 @@ fn run_check(opts: CheckOptions) -> io::Result<i32> {
     let approved_human_gates: BTreeSet<String> = opts
         .approve_gate
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().replace('\\', "/").to_lowercase())
         .collect();
     let verify_cmd = project.and_then(|p| p.verify_cmd.as_deref());
     let key_path = receipt::default_key_path();
