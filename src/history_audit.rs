@@ -3,12 +3,13 @@ use crate::{
     deletion_watch::DeletionAuditEntry,
     ledger::{now, read_events, LedgerEvent},
     receipt::read_regular_file_bounded,
-    status::print_json,
+    status::{print_json, write_stdout},
 };
 use clap::Args;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     io,
     path::{Path, PathBuf},
 };
@@ -413,7 +414,9 @@ pub fn run(args: HistoryAuditArgs) -> io::Result<()> {
     if args.json {
         print_json(&report)?;
     } else {
-        println!(
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
             "[AUDIT-HISTORY] days={} runs={} deletion_audit={} malformed={} claude_history_excluded={}",
             report.window_days,
             report.total_runs,
@@ -422,14 +425,16 @@ pub fn run(args: HistoryAuditArgs) -> io::Result<()> {
             report.claude_history_excluded
         );
         for f in &report.findings {
-            println!(
+            let _ = writeln!(
+                out,
                 "- [{:?}/{:?}] {} ({}) | {}",
                 f.win_size, f.risk, f.title, f.baseline_metric, f.evidence
             );
         }
         if report.findings.is_empty() {
-            println!("No threshold bottlenecks detected in the selected window.");
+            out.push_str("No threshold bottlenecks detected in the selected window.\n");
         }
+        write_stdout(&out)?;
     }
     Ok(())
 }

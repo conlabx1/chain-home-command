@@ -8,11 +8,20 @@ use crate::{
     paths::resolve_path,
 };
 use serde::Serialize;
-use std::{collections::BTreeSet, io, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    path::Path,
+};
+
+pub fn write_stdout(text: &str) -> io::Result<()> {
+    io::stdout().lock().write_all(text.as_bytes())
+}
 
 pub fn print_json(value: &impl Serialize) -> io::Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    let json = serde_json::to_string_pretty(value)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{json}")
 }
 
 #[derive(Serialize)]

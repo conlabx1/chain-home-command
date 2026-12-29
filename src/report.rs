@@ -576,7 +576,7 @@ pub fn run(args: ReportArgs) -> io::Result<()> {
         .map_err(|_| io::Error::other("cannot read local report data"))?;
     match args.output {
         Some(path) => save(&path, &data),
-        None => io::stdout().lock().write_all(data.as_bytes()),
+        None => crate::status::write_stdout(&data),
     }
 }
 

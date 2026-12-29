@@ -1,9 +1,9 @@
 use chain_home_command::{
     allocate,
     automerge::evaluate_automerge,
-    boost, bug_check, checklist,
+    bench_gate, bisect, boost, bug_check, checklist,
     config::{load_config, load_config_with_repo_toml},
-    dataset, deletion_watch, garden, history_audit,
+    dataset, deletion_watch, fault_inject, garden, history_audit,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
@@ -11,7 +11,7 @@ use chain_home_command::{
     paths::{find_git_root, resolve_path},
     pipeline, policy, quota, receipt, report,
     runner::{self, RunArgs},
-    sandbox, selftest, slop,
+    sandbox, selftest, skill_audit, skill_eval, slop,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
     status, test_audit, ui, verify, watchdog,
 };
@@ -91,6 +91,16 @@ enum Commands {
     TestAudit(test_audit::TestAuditArgs),
     #[command(about = "다국어 실측 버그 패턴(42종) 및 언어별 읽기 전용 도구 검사(리포트 전용)")]
     BugCheck(bug_check::BugCheckArgs),
+    #[command(about = "변경 줄에 임시 결함을 주입해 테스트 방어력 측정")]
+    FaultInject(fault_inject::FaultInjectArgs),
+    #[command(about = "교차 반복 ABBA 방식으로 지연·최대 메모리 회귀 측정")]
+    BenchGate(bench_gate::BenchGateArgs),
+    #[command(about = "격리 클론에서 fail-closed O(log N) 이분 탐색으로 최초 회귀 커밋 탐지")]
+    Bisect(bisect::BisectArgs),
+    #[command(about = "0토큰 리포트 전용 스킬·규칙 비대화·기계규칙·중복 지침 감사")]
+    SkillAudit(skill_audit::SkillAuditArgs),
+    #[command(about = "블라인드 이종 벤더 심사로 스킬 변경·규칙 제거(ablation) 효용성 측정")]
+    SkillEval(skill_eval::SkillEvalArgs),
     #[command(
         about = "장부·슬롭·암묵적 상태 머신·테스트·버그 감사를 묶은 리포트 전용 정원 가꾸기"
     )]
@@ -105,14 +115,19 @@ enum Commands {
     Verify(verify::VerifyArgs),
     #[command(about = "출시 전 50개 항목 검사와 변경 파일별 검토 목록 출력")]
     Checklist(checklist::ChecklistArgs),
-    #[command(about = "저장소에 5종 검증 표준 템플릿(docs/verification/) 생성")]
+    #[command(about = "저장소에 5종 검증 표준 템플릿(docs/verification/) 또는 판단 스킬 생성")]
     Scaffold {
-        #[arg(default_value = ".", help = "검증 템플릿을 설치할 저장소 경로")]
+        #[arg(default_value = ".", help = "템플릿을 설치할 저장소 경로")]
         dir: PathBuf,
-        #[arg(long, help = "기존 검증 템플릿 교체")]
+        #[arg(long, help = "기존 템플릿 교체")]
         force: bool,
         #[arg(long, help = "파일을 쓰기 전에 변경 예정 경로 확인")]
         dry_run: bool,
+        #[arg(
+            long,
+            help = "핵심 판단 스킬 3종(.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md) 생성"
+        )]
+        judgment_skills: bool,
     },
     #[command(about = "현재 저장소와 AI 도구(Claude, Antigravity, Codex)에 가드·스킬 설치")]
     Init {
@@ -375,6 +390,74 @@ struct AuditArgs {
     )]
     allow_branding: bool,
 }
+fn print_automerge(
+    r: &chain_home_command::automerge::AutoMergeResult,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        return status::print_json(r);
+    }
+    let mut text = if r.eligible {
+        format!(
+            "[AUTOMERGE-CHECK] ELIGIBLE (no escalation triggers matched; not a safety proof) ({} files, {} lines)\n",
+            r.files, r.lines
+        )
+    } else {
+        format!(
+            "[AUTOMERGE-CHECK] MANUAL_REVIEW_REQUIRED ({} files, {} lines)\n",
+            r.files, r.lines
+        )
+    };
+    for reason in &r.reasons {
+        text.push_str(&format!("{reason}\n"));
+    }
+    status::write_stdout(&text)
+}
+
+fn print_static_audit(
+    r: &chain_home_command::static_audit::AuditResult,
+    json: bool,
+) -> io::Result<()> {
+    if json {
+        return status::print_json(r);
+    }
+    let mut text = if r.passed {
+        "[STATIC-DIFF-AUDIT] PASS\n".to_owned()
+    } else {
+        format!("[STATIC-DIFF-AUDIT] FAIL ({}건)\n", r.findings.len())
+    };
+    if !r.passed {
+        for f in &r.findings {
+            let line = f.line.map(|n| format!(":{n}")).unwrap_or_default();
+            text.push_str(&format!("{}{} [{}] {}\n", f.path, line, f.rule, f.message));
+        }
+    }
+    if !r.coverage_complete {
+        let breakdown = r
+            .skip_reasons
+            .iter()
+            .map(|(reason, count)| format!("{}={count}", reason.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "검사 범위: 스캔 {}건, 제외 {}건 ({breakdown})\n",
+            r.scanned_files,
+            r.skipped_files.len()
+        ));
+        for skipped in r.skipped_files.iter().take(10) {
+            text.push_str(&format!(
+                "- {} ({})\n",
+                skipped.path,
+                skipped.reason.as_str()
+            ));
+        }
+        if r.skipped_files.len() > 10 {
+            text.push_str(&format!("... (+{} more)\n", r.skipped_files.len() - 10));
+        }
+    }
+    status::write_stdout(&text)
+}
+
 impl AuditArgs {
     fn run(&self, automatic: bool) -> io::Result<bool> {
         let dir = resolve_path(&self.path, None);
@@ -398,59 +481,11 @@ impl AuditArgs {
         let root: PathBuf = repo.unwrap_or(dir);
         if automatic {
             let r = evaluate_automerge(&root, &options, &cfg)?;
-            if self.json {
-                status::print_json(&r)?;
-            } else {
-                if r.eligible {
-                    println!(
-                        "[AUTOMERGE-CHECK] ELIGIBLE (no escalation triggers matched; not a safety proof) ({} files, {} lines)",
-                        r.files, r.lines
-                    );
-                } else {
-                    println!(
-                        "[AUTOMERGE-CHECK] MANUAL_REVIEW_REQUIRED ({} files, {} lines)",
-                        r.files, r.lines
-                    );
-                }
-                for reason in r.reasons {
-                    println!("{reason}");
-                }
-            }
+            print_automerge(&r, self.json)?;
             Ok(r.eligible)
         } else {
             let r = evaluate_static_audit(&root, &options, &cfg.static_audit)?;
-            if self.json {
-                status::print_json(&r)?;
-            } else {
-                if r.passed {
-                    println!("[STATIC-DIFF-AUDIT] PASS");
-                } else {
-                    println!("[STATIC-DIFF-AUDIT] FAIL ({}건)", r.findings.len());
-                    for f in &r.findings {
-                        let line = f.line.map(|n| format!(":{n}")).unwrap_or_default();
-                        println!("{}{} [{}] {}", f.path, line, f.rule, f.message);
-                    }
-                }
-                if !r.coverage_complete {
-                    let breakdown = r
-                        .skip_reasons
-                        .iter()
-                        .map(|(reason, count)| format!("{}={count}", reason.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    println!(
-                        "검사 범위: 스캔 {}건, 제외 {}건 ({breakdown})",
-                        r.scanned_files,
-                        r.skipped_files.len()
-                    );
-                    for skipped in r.skipped_files.iter().take(10) {
-                        println!("- {} ({})", skipped.path, skipped.reason.as_str());
-                    }
-                    if r.skipped_files.len() > 10 {
-                        println!("... (+{} more)", r.skipped_files.len() - 10);
-                    }
-                }
-            }
+            print_static_audit(&r, self.json)?;
             Ok(r.passed)
         }
     }
@@ -466,37 +501,36 @@ fn optional<T: std::str::FromStr>(s: &str, name: &str) -> io::Result<Option<T>> 
     }
 }
 
-fn run() -> io::Result<i32> {
-    let cli = Cli::parse();
-    if cli.self_test {
-        selftest::run()?;
-        return Ok(0);
-    }
-    match cli
-        .command
-        .ok_or_else(|| io::Error::other("choose a subcommand or --self-test"))?
-    {
-        Commands::Run(args) => return runner::run(args),
-        Commands::Preflight(args) => return runner::run_preflight(args),
-        Commands::Handoff(args) => runner::run_handoff(args)?,
-        Commands::Watch(args) => watchdog::run(args)?,
-        Commands::Ui(args) => ui::run_ui(args)?,
-        Commands::Engines { json } => runner::engines(json)?,
+fn dispatch_audits(command: Commands) -> io::Result<i32> {
+    match command {
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
-        Commands::Allocate(args) => allocate::run(args)?,
-        Commands::Policy(args) => policy::run(args)?,
-        Commands::Receipt(args) => return receipt::run(args),
-        Commands::Sandbox(args) => sandbox::run(args)?,
-        Commands::Pipeline(args) => return pipeline::run(args),
         Commands::AuditHistory(args) => history_audit::run(args)?,
         Commands::SlopAudit(args) => slop::run(args)?,
         Commands::TestAudit(args) => test_audit::run(args)?,
         Commands::BugCheck(args) => return bug_check::run(args),
+        Commands::FaultInject(args) => return fault_inject::run(args),
+        Commands::BenchGate(args) => return bench_gate::run(args),
+        Commands::Bisect(args) => return bisect::run(args),
+        Commands::SkillAudit(args) => skill_audit::run(args)?,
+        Commands::SkillEval(args) => return skill_eval::run(args),
         Commands::Garden(args) => garden::run_report(args)?,
-        Commands::Quota(args) => args.run()?,
-        Commands::Modes(args) => modes::run_modes(args)?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => report::run(args)?,
+        Commands::StaticAudit(args) => return Ok(i32::from(!args.run(false)?)),
+        Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true)?)),
+        Commands::DeletionAudit {
+            limit,
+            blocked_only,
+            json,
+        } => deletion_watch::run_deletion_audit(limit, blocked_only, json)?,
+        Commands::DatasetDiff(args) => return dataset::run_dataset_diff_cli(args),
+        other => return dispatch_setup(other),
+    }
+    Ok(0)
+}
+
+fn dispatch_setup(command: Commands) -> io::Result<i32> {
+    match command {
         Commands::Init {
             mode,
             host,
@@ -524,7 +558,14 @@ fn run() -> io::Result<i32> {
             dir,
             force,
             dry_run,
-        } => init::scaffold(&dir, force, dry_run)?,
+            judgment_skills,
+        } => {
+            if judgment_skills {
+                init::scaffold_judgment_skills(&dir, force, dry_run)?;
+            } else {
+                init::scaffold(&dir, force, dry_run)?;
+            }
+        }
         Commands::Hook { event, host } => {
             let payload = serde_json::from_reader(io::stdin().lock())?;
             let result = run_hook(event, host, &payload)?;
@@ -532,15 +573,7 @@ fn run() -> io::Result<i32> {
                 status::print_json(&result)?;
             }
         }
-        Commands::StaticAudit(args) => return Ok(i32::from(!args.run(false)?)),
-        Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true)?)),
         Commands::Status { limit, json } => status::run_status(limit, json)?,
-        Commands::DeletionAudit {
-            limit,
-            blocked_only,
-            json,
-        } => deletion_watch::run_deletion_audit(limit, blocked_only, json)?,
-        Commands::DatasetDiff(args) => return dataset::run_dataset_diff_cli(args),
         Commands::Check { path, json } => status::run_check(&path, json)?,
         Commands::ResolvePath { path } => status::run_resolve_path(&path),
         Commands::RecordWorker(args) => args.run()?,
@@ -562,13 +595,47 @@ fn run() -> io::Result<i32> {
                 workdir.as_deref().map(Path::new),
             )?;
         }
+        _ => return Err(io::Error::other("unhandled subcommand")),
     }
     Ok(0)
+}
+
+fn dispatch(command: Commands) -> io::Result<i32> {
+    match command {
+        Commands::Run(args) => return runner::run(args),
+        Commands::Preflight(args) => return runner::run_preflight(args),
+        Commands::Handoff(args) => runner::run_handoff(args)?,
+        Commands::Watch(args) => watchdog::run(args)?,
+        Commands::Ui(args) => ui::run_ui(args)?,
+        Commands::Engines { json } => runner::engines(json)?,
+        Commands::Allocate(args) => allocate::run(args)?,
+        Commands::Policy(args) => policy::run(args)?,
+        Commands::Receipt(args) => return receipt::run(args),
+        Commands::Sandbox(args) => sandbox::run(args)?,
+        Commands::Pipeline(args) => return pipeline::run(args),
+        Commands::Quota(args) => args.run()?,
+        Commands::Modes(args) => modes::run_modes(args)?,
+        other => return dispatch_audits(other),
+    }
+    Ok(0)
+}
+
+fn run() -> io::Result<i32> {
+    let cli = Cli::parse();
+    if cli.self_test {
+        selftest::run()?;
+        return Ok(0);
+    }
+    let command = cli
+        .command
+        .ok_or_else(|| io::Error::other("choose a subcommand or --self-test"))?;
+    dispatch(command)
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("chain-home: {e}");
             ExitCode::from(2)

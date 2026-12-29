@@ -678,3 +678,35 @@ fn dogfood_false_positive_regressions() {
     .unwrap();
     assert!(ids(&cached_rep.findings).contains("crash_rust_unwrap"));
 }
+
+#[test]
+fn multiline_string_with_braces_in_cfg_test_does_not_leak_unwrap() {
+    let rs = concat!(
+        "pub fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    #[test]\n",
+        "    fn writes_struct_fixture() {\n",
+        "        let _body = \"pub struct Flags {\\n\\\n",
+        "             a: bool,\\n\\\n",
+        "             b: bool,\\n\\\n",
+        "             c: bool,\\n\\\n",
+        "             d: bool,\\n\\\n",
+        "             }\\n\";\n",
+        "        assert_eq!(Some(1).unwrap(), 1);\n",
+        "    }\n",
+        "\n",
+        "    #[test]\n",
+        "    fn second_test_also_stays_inside_cfg_test() {\n",
+        "        let v = Some(42).unwrap();\n",
+        "        assert_eq!(v, 42);\n",
+        "    }\n",
+        "}\n",
+    );
+    let findings = eval_single("src/garden_like.rs", rs);
+    assert!(
+        !ids(&findings).contains("crash_rust_unwrap"),
+        "unexpected findings: {findings:?}"
+    );
+}

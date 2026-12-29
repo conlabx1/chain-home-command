@@ -1,4 +1,4 @@
-# Chain Home Command 3.3.0
+# Chain Home Command 3.4.0
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -34,8 +34,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.3.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.3.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.4.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.4.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -85,7 +85,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 | 명령 | 용도 |
 | --- | --- |
-| `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--bug-gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
+| `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
 | `chain-home preflight` | 작업 디렉터리와 엔진 바이너리 상태를 사전 점검하고 Turn-0 스냅샷을 출력합니다. |
 | `chain-home handoff [RUN_ID]` | 저장된 증거 중심 인계 번들을 조회합니다(생략 시 최신 실행). |
 | `chain-home allocate` | 잔여 한도, 페이스, 가동 워커, 예약을 반영해 병렬 작업을 배정하고 `--reserve --path <dir>`로 예약합니다. |
@@ -105,8 +105,8 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home sandbox check` | macOS Seatbelt / Linux `bwrap` 지원 여부와 생성 프로파일(`--print-profile`)을 점검합니다. |
 | `chain-home receipt key-id` | 서명 키 식별자(`keyId`)만 출력합니다(키 원문 미노출). |
 | `chain-home receipt verify <FILE>` | HMAC-SHA256 서명 영수증과 `VerificationAttestation` 무결성을 검증합니다. |
-| `chain-home pipeline plan` | 이종 벤더 구현/감사 페어, 제외 풀, 휴먼 게이트, `max_empty_rounds` 계획을 계산합니다. |
-| `chain-home pipeline check` | 결정론적 관문, 이종 벤더, 서명 증명, 형식 검증, 휴먼 게이트를 판정하고 서명된 `MergeReceipt`를 발급합니다. |
+| `chain-home pipeline plan` | 이종 벤더 구현/감사 페어(`--blinded`로 최대 2 구현 슬롯 + 2 블라인드 리뷰어 슬롯), 제외 풀, 휴먼 게이트, `max_empty_rounds` 계획을 계산합니다. |
+| `chain-home pipeline check` | 결정론적 관문, 이종 벤더, 서명 증명, 형식 검증, 실행 재현(`--require-live-repro`), 휴먼 게이트를 판정하고 서명된 `MergeReceipt`를 발급합니다. |
 
 ### 정적 감사, 데이터셋 감시, 리포트 전용 감사
 
@@ -122,14 +122,19 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사(내장 Defender 참조 검증, boolean 4개 이상 `implicit_state_machine` 탐지 포함)를 실행합니다. |
 | `chain-home test-audit [PATH]` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출을 리포트 전용으로 수행합니다. |
 | `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 읽기 전용 도구(`--tools`)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
-| `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`, `bug-check`를 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
+| `chain-home fault-inject [PATH]` | 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다. |
+| `chain-home bench-gate` | 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정합니다. |
+| `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 격리 클론에서 fail-closed O(log N) 이분 탐색으로 최초 회귀 커밋을 찾습니다. |
+| `chain-home skill-audit [PATH]` | 0토큰 리포트 전용으로 스킬·규칙 파일의 비대화, 산문 속 기계 규칙, 파일 간 중복 지침을 감사한다. |
+| `chain-home skill-eval` | 이종 벤더 블라인드 심사로 스킬 변경 또는 단일 줄 제거(`--ablate-line`)의 품질 효용성을 평가합니다(`--dry-run` 지원). |
+| `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`, `bug-check`, `skill-audit`를 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
 
 ### 설치 및 진단
 
 | 명령 | 용도 |
 | --- | --- |
 | `chain-home init` | 저장소와 호스트(Claude, Antigravity, Codex)에 스킬, 훅, 검증 템플릿, `--pre-commit`, `--provider-neutral`을 설치합니다. |
-| `chain-home scaffold [DIR]` | `docs/verification/`에 검증 표준 템플릿 5종과 안내서를 생성합니다. |
+| `chain-home scaffold [DIR]` | `docs/verification/` 검증 표준 템플릿 5종 또는 `--judgment-skills` 핵심 판단 스킬 3종을 생성합니다. |
 | `chain-home check [PATH]` | 지정한 경로에 가드가 적용되는지와 판정 이유를 확인합니다. |
 | `chain-home --self-test` | 임시 저장소에서 기본/엄격 모드, 감사, 라우팅, v3 정책/서명/IPC/샌드박스/파이프라인/감사를 자체 점검합니다. |
 

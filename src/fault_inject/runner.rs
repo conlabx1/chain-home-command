@@ -1,0 +1,370 @@
+use super::{
+    git_cmd, is_safe_rel_path,
+    mutators::{apply_line_mutation, MutantCandidate},
+    FaultInjectReport, MutantResult, MutantStatus,
+};
+use crate::{
+    child_env::clean_with_credentials,
+    runner::{gate::detect_zero_work_output, process},
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub(crate) const SKIP_COPY_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".build",
+    "dist",
+    "build",
+    ".venv",
+];
+
+pub(crate) struct TempWorkDir {
+    path: PathBuf,
+}
+
+impl TempWorkDir {
+    pub(crate) fn new(prefix: &str) -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "chain-home: warning: failed to remove temp dir {}: {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+struct FileRestoreGuard {
+    path: PathBuf,
+    original: Vec<u8>,
+    restored: bool,
+}
+
+impl FileRestoreGuard {
+    fn new(path: PathBuf, original: Vec<u8>) -> Self {
+        Self {
+            path,
+            original,
+            restored: false,
+        }
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if !self.restored {
+            fs::write(&self.path, &self.original)?;
+            self.restored = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileRestoreGuard {
+    fn drop(&mut self) {
+        if !self.restored {
+            if let Err(err) = fs::write(&self.path, &self.original) {
+                eprintln!(
+                    "chain-home: warning: failed to restore {}: {err}",
+                    self.path.display()
+                );
+            }
+            self.restored = true;
+        }
+    }
+}
+
+pub(crate) fn copy_workspace_isolated(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        fs::create_dir_all(&cur_dst)?;
+        let entries = fs::read_dir(&cur_src)?;
+        for entry in entries {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if ft.is_dir() {
+                if name.to_str().is_some_and(|n| SKIP_COPY_DIRS.contains(&n)) {
+                    continue;
+                }
+                stack.push((entry.path(), cur_dst.join(&name)));
+            } else if ft.is_file() {
+                fs::copy(entry.path(), cur_dst.join(&name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_staged_blob_bytes(repo_root: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let spec = format!(":{rel}");
+    let out = git_cmd(repo_root, &["show", "--end-of-options", &spec])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.lines().next().unwrap_or("git show failed");
+        return Err(io::Error::other(format!("staged blob read failed: {msg}")));
+    }
+    Ok(out.stdout)
+}
+
+pub(crate) fn apply_cached_overlay(repo_root: &Path, temp_root: &Path) -> io::Result<()> {
+    let out = git_cmd(
+        repo_root,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+        ],
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.lines().next().unwrap_or("git diff --cached failed");
+        return Err(io::Error::other(format!("cached overlay failed: {msg}")));
+    }
+    let mut parts = out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(status_bytes) = parts.next() {
+        let status = String::from_utf8_lossy(status_bytes);
+        let Some(first) = parts.next() else {
+            break;
+        };
+        let rel_bytes = if status.starts_with('R') || status.starts_with('C') {
+            let Some(second) = parts.next() else {
+                break;
+            };
+            if status.starts_with('R') {
+                if let Ok(old_raw) = std::str::from_utf8(first) {
+                    let old_rel = old_raw.replace('\\', "/");
+                    if is_safe_rel_path(&old_rel) {
+                        if let Err(err) = fs::remove_file(temp_root.join(&old_rel)) {
+                            if err.kind() != io::ErrorKind::NotFound {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            second
+        } else {
+            first
+        };
+        let Ok(rel_raw) = std::str::from_utf8(rel_bytes) else {
+            continue;
+        };
+        let rel = rel_raw.replace('\\', "/");
+        if !is_safe_rel_path(&rel) {
+            continue;
+        }
+        let target = temp_root.join(&rel);
+        if status.starts_with('D') {
+            if let Err(err) = fs::remove_file(&target) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let blob = read_staged_blob_bytes(repo_root, &rel)?;
+        fs::write(&target, blob)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn build_shell_command(cmd: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", cmd]);
+        c
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{cmd}\""));
+        c
+    }
+}
+
+pub(crate) struct ShellRun {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub duration_sec: f64,
+    pub combined_output: String,
+}
+
+pub(crate) fn run_shell_command(dir: &Path, cmd: &str, timeout: Duration) -> io::Result<ShellRun> {
+    let started = Instant::now();
+    let mut command = build_shell_command(cmd);
+    command
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    clean_with_credentials(&mut command, &[], &[]);
+    process::process_group(&mut command);
+    let mut child = command.spawn()?;
+    let collected = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)?;
+    let mut combined = String::from_utf8_lossy(&collected.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&collected.stderr);
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    Ok(ShellRun {
+        exit_code: collected.code,
+        timed_out: collected.timed_out,
+        duration_sec: started.elapsed().as_secs_f64(),
+        combined_output: combined,
+    })
+}
+
+fn round_one_decimal(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn run_single_mutant(
+    temp_root: &Path,
+    cmd: &str,
+    timeout: Duration,
+    candidate: &MutantCandidate,
+) -> io::Result<MutantResult> {
+    let target_path = temp_root.join(&candidate.file);
+    let original_bytes = fs::read(&target_path)?;
+    let original_str = String::from_utf8(original_bytes.clone())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mutant target is not UTF-8"))?;
+    let mutated_str = apply_line_mutation(&original_str, candidate.line, &candidate.mutated_line)
+        .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mutant target line out of range",
+        )
+    })?;
+    let mut guard = FileRestoreGuard::new(target_path.clone(), original_bytes);
+    fs::write(&target_path, mutated_str.as_bytes())?;
+    let run_res = run_shell_command(temp_root, cmd, timeout);
+    guard.restore()?;
+    let run = run_res?;
+    let status = if run.timed_out {
+        MutantStatus::Timeout
+    } else if run.exit_code != 0 {
+        MutantStatus::Killed
+    } else {
+        MutantStatus::Survived
+    };
+    Ok(MutantResult {
+        file: candidate.file.clone(),
+        line: candidate.line,
+        operator: candidate.operator.to_owned(),
+        original: candidate.original.clone(),
+        mutated: candidate.mutated.clone(),
+        status,
+        duration_sec: (run.duration_sec * 1000.0).round() / 1000.0,
+    })
+}
+
+pub(crate) fn execute_fault_injection(
+    src_root: &Path,
+    cached: bool,
+    cmd: &str,
+    timeout_sec: u64,
+    candidates: &[MutantCandidate],
+) -> io::Result<FaultInjectReport> {
+    let temp = TempWorkDir::new("chain-home-fault")?;
+    copy_workspace_isolated(src_root, temp.path())?;
+    if cached {
+        apply_cached_overlay(src_root, temp.path())?;
+        for candidate in candidates {
+            if is_safe_rel_path(&candidate.file) {
+                let target = temp.path().join(&candidate.file);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let blob = read_staged_blob_bytes(src_root, &candidate.file)?;
+                fs::write(&target, blob)?;
+            }
+        }
+    }
+    let timeout = Duration::from_secs(timeout_sec);
+    let baseline = run_shell_command(temp.path(), cmd, timeout)?;
+    let baseline_failure = if baseline.timed_out {
+        Some(format!("기준선 테스트 시간 초과 ({timeout_sec}s)"))
+    } else if baseline.exit_code != 0 {
+        Some(format!("기준선 테스트 실패 (exit {})", baseline.exit_code))
+    } else {
+        detect_zero_work_output(cmd, &baseline.combined_output)
+            .map(|m| format!("기준선 실행에서 0건 테스트 감지 ({m})"))
+    };
+    if let Some(reason) = baseline_failure {
+        return Ok(FaultInjectReport {
+            report_only: false,
+            isolated: true,
+            baseline_passed: false,
+            mutants_tested: 0,
+            killed: 0,
+            timed_out: 0,
+            survived: 0,
+            mutation_score_pct: 0.0,
+            results: Vec::new(),
+            failure_reason: Some(reason),
+        });
+    }
+    let mut results = Vec::with_capacity(candidates.len());
+    let mut killed = 0usize;
+    let mut timed_out = 0usize;
+    let mut survived = 0usize;
+    for candidate in candidates {
+        let res = run_single_mutant(temp.path(), cmd, timeout, candidate)?;
+        match res.status {
+            MutantStatus::Killed => killed += 1,
+            MutantStatus::Timeout => timed_out += 1,
+            MutantStatus::Survived => survived += 1,
+        }
+        results.push(res);
+    }
+    let total = results.len();
+    let score = if total == 0 {
+        0.0
+    } else {
+        round_one_decimal(((killed + timed_out) as f64 / total as f64) * 100.0)
+    };
+    Ok(FaultInjectReport {
+        report_only: false,
+        isolated: true,
+        baseline_passed: true,
+        mutants_tested: total,
+        killed,
+        timed_out,
+        survived,
+        mutation_score_pct: score,
+        results,
+        failure_reason: None,
+    })
+}

@@ -7,10 +7,12 @@ use super::{
     tree::Tree,
 };
 use crate::{child_env::clean_with_credentials, ledger::now};
+use regex::Regex;
 use std::{
     io,
     path::Path,
     process::{Command, Stdio},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -21,6 +23,169 @@ pub(crate) struct GateResult {
     pub timed_out: bool,
     pub duration_sec: f64,
     pub output_summary: String,
+    pub zero_work_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestRunnerKind {
+    Cargo,
+    Pytest,
+    Unittest,
+    Swift,
+    Go,
+    Js,
+    Gradle,
+}
+
+fn token_basename(tok: &str) -> &str {
+    let stripped = tok.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+    stripped.rsplit(['/', '\\']).next().unwrap_or(stripped)
+}
+
+fn detect_test_runners(cmd: &str) -> Vec<TestRunnerKind> {
+    let mut found = Vec::new();
+    let mut push_unique = |kind: TestRunnerKind| {
+        if !found.contains(&kind) {
+            found.push(kind);
+        }
+    };
+    for segment in cmd.split([';', '|', '&', '\n']) {
+        let tokens: Vec<String> = segment
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c| matches!(c, '\'' | '"'))
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        for (idx, tok) in tokens.iter().enumerate() {
+            let base = token_basename(tok);
+            let rest = &tokens[idx + 1..];
+            let has_test = rest.iter().any(|t| t == "test");
+            if base == "cargo" && has_test {
+                push_unique(TestRunnerKind::Cargo);
+            } else if base == "swift" && has_test {
+                push_unique(TestRunnerKind::Swift);
+            } else if base == "go" && has_test {
+                push_unique(TestRunnerKind::Go);
+            } else if matches!(base, "npm" | "pnpm") && has_test {
+                push_unique(TestRunnerKind::Js);
+            } else if matches!(base, "gradlew" | "gradlew.bat") && has_test {
+                push_unique(TestRunnerKind::Gradle);
+            } else if base == "pytest"
+                || (tok == "-m" && rest.first().is_some_and(|t| t == "pytest"))
+            {
+                push_unique(TestRunnerKind::Pytest);
+            } else if base == "unittest"
+                || (tok == "-m" && rest.first().is_some_and(|t| t == "unittest"))
+            {
+                push_unique(TestRunnerKind::Unittest);
+            } else if matches!(base, "jest" | "vitest") {
+                push_unique(TestRunnerKind::Js);
+            }
+        }
+    }
+    found
+}
+
+fn sum_regex_counts(re: &Regex, text: &str) -> usize {
+    re.captures_iter(text)
+        .filter_map(|cap| cap.get(1)?.as_str().parse::<usize>().ok())
+        .fold(0usize, usize::saturating_add)
+}
+
+fn check_runner_zero_work(kind: TestRunnerKind, output: &str) -> Option<&'static str> {
+    static CARGO_PASSED: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\b(\d+)\s+passed;").ok());
+    static ANY_PASSED: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(\d+)\s+passed\b").ok());
+    static UNITTEST_RAN: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\bRan\s+(\d+)\s+tests?\b").ok());
+    static SWIFT_EXEC: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\bExecuted\s+(\d+)\s+tests?\b").ok());
+    static JS_ZERO_TOTAL: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?i)Tests:\s*0\s+total\b").ok());
+
+    match kind {
+        TestRunnerKind::Cargo => {
+            let total_passed = CARGO_PASSED
+                .as_ref()
+                .map_or(0, |re| sum_regex_counts(re, output));
+            if total_passed == 0
+                && (output.contains("running 0 tests") || output.contains("0 passed; 0 failed"))
+            {
+                return Some("cargo_test_zero_tests");
+            }
+        }
+        TestRunnerKind::Pytest | TestRunnerKind::Unittest => {
+            let passed = ANY_PASSED
+                .as_ref()
+                .map_or(0, |re| sum_regex_counts(re, output));
+            let ran = UNITTEST_RAN
+                .as_ref()
+                .map_or(0, |re| sum_regex_counts(re, output));
+            if passed == 0 && ran == 0 {
+                let lower = output.to_ascii_lowercase();
+                if lower.contains("collected 0 items") || lower.contains("no tests ran") {
+                    return Some("pytest_zero_tests");
+                }
+                if output.contains("Ran 0 tests") {
+                    return Some("unittest_zero_tests");
+                }
+            }
+        }
+        TestRunnerKind::Swift => {
+            let executed = SWIFT_EXEC
+                .as_ref()
+                .map_or(0, |re| sum_regex_counts(re, output));
+            if executed == 0 && output.contains("Executed 0 tests") {
+                return Some("swift_test_zero_tests");
+            }
+        }
+        TestRunnerKind::Go => {
+            let has_real_ok = output.lines().any(|line| {
+                let t = line.trim();
+                let is_ok_pkg = t.starts_with("ok")
+                    && t.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace());
+                (is_ok_pkg && !t.contains("[no tests to run]")) || t.starts_with("--- PASS:")
+            });
+            if !has_real_ok
+                && (output.contains("[no test files]") || output.contains("no tests to run"))
+            {
+                return Some("go_test_zero_tests");
+            }
+        }
+        TestRunnerKind::Js => {
+            let passed = ANY_PASSED
+                .as_ref()
+                .map_or(0, |re| sum_regex_counts(re, output));
+            let zero_total = JS_ZERO_TOTAL.as_ref().is_some_and(|re| re.is_match(output));
+            if passed == 0 && (zero_total || output.to_ascii_lowercase().contains("no tests found"))
+            {
+                return Some("js_test_zero_tests");
+            }
+        }
+        TestRunnerKind::Gradle => {
+            let passed = ANY_PASSED
+                .as_ref()
+                .map_or(0, |re| sum_regex_counts(re, output));
+            let lower = output.to_ascii_lowercase();
+            if passed == 0
+                && (lower.contains("0 tests completed") || lower.contains("no tests found"))
+            {
+                return Some("gradle_test_zero_tests");
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn detect_zero_work_output(cmd: &str, output: &str) -> Option<&'static str> {
+    for kind in detect_test_runners(cmd) {
+        if let Some(reason) = check_runner_zero_work(kind, output) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 fn char_to_byte(text: &str, char_index: usize) -> usize {
@@ -132,12 +297,18 @@ pub(crate) fn run_gate(
     let output_summary = truncate_head_tail(&redacted, max_chars);
     let exit_code = collected.code;
     let timed_out = collected.timed_out;
+    let zero_work_reason = if !timed_out && exit_code == 0 {
+        detect_zero_work_output(cmd, &redacted)
+    } else {
+        None
+    };
     Ok(GateResult {
         passed: !timed_out && exit_code == 0,
         exit_code,
         timed_out,
         duration_sec: started.elapsed().as_secs_f64(),
         output_summary,
+        zero_work_reason,
     })
 }
 
@@ -218,7 +389,11 @@ pub(super) fn run_gate_with_attestation(
     max_chars: usize,
 ) -> io::Result<(GateResult, bool)> {
     let Some(root) = policy.root else {
-        return Ok((run_gate(policy.dir, gate_cmd, timeout, max_chars)?, false));
+        let mut res = run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
+        if !cfg.allow_zero_work && res.zero_work_reason.is_some() {
+            res.passed = false;
+        }
+        return Ok((res, false));
     };
     let source = cfg.gate_source.unwrap_or(GateSource::CliAdvisory);
     let execution_mode = if cfg.clean_verify {
@@ -226,7 +401,7 @@ pub(super) fn run_gate_with_attestation(
     } else {
         VerifyExecutionMode::InPlace
     };
-    let (before_fp, result) = if cfg.clean_verify {
+    let (before_fp, mut result) = if cfg.clean_verify {
         let (checkout, fp) = attestation::prepare_clean_checkout(root)?;
         let run_dir = policy
             .dir
@@ -242,9 +417,14 @@ pub(super) fn run_gate_with_attestation(
         let res = run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
         (fp, res)
     };
+    let zero_work_blocked = !cfg.allow_zero_work && result.zero_work_reason.is_some();
+    if zero_work_blocked {
+        result.passed = false;
+    }
     let after_fp = attestation::capture_tree_fingerprint(root)?;
     let dirty_during_verify = before_fp != after_fp;
-    let valid = !dirty_during_verify && !result.timed_out && result.exit_code == 0;
+    let valid =
+        !dirty_during_verify && !result.timed_out && result.exit_code == 0 && !zero_work_blocked;
     let official = source == GateSource::TrustedVerifyCmd && valid;
     let before = policy
         .before
@@ -365,6 +545,76 @@ mod tests {
         assert_eq!(
             redact("leaked sk-super-secret-token-999 here".into()),
             "leaked [REDACTED] here"
+        );
+    }
+
+    #[test]
+    fn detect_zero_work_output_covers_all_runners_without_false_positives() {
+        assert_eq!(
+            detect_zero_work_output(
+                "cargo test --lib",
+                "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;"
+            ),
+            Some("cargo_test_zero_tests")
+        );
+        // Never falsely flag unit=500 + doc-tests=0!
+        let cargo_multi = "running 500 tests\ntest result: ok. 500 passed; 0 failed;\n\n   Doc-tests app\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;\n";
+        assert_eq!(detect_zero_work_output("cargo test", cargo_multi), None);
+        // Non-test-runner command is ignored.
+        assert_eq!(
+            detect_zero_work_output("echo ok", "running 0 tests\n0 passed; 0 failed"),
+            None
+        );
+
+        assert_eq!(
+            detect_zero_work_output("pytest -q", "collected 0 items\nno tests ran in 0.01s"),
+            Some("pytest_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("pytest -q", "3 passed in 0.12s\ncollected 0 items"),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output("python3 -m unittest", "Ran 0 tests in 0.000s\n\nOK"),
+            Some("unittest_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("swift test", "Executed 0 tests, with 0 failures"),
+            Some("swift_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("swift test", "Executed 4 tests, with 0 failures"),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output("go test ./...", "?   pkg/a   [no test files]\n"),
+            Some("go_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output(
+                "go test -v -run DoesNotMatch ./...",
+                "testing: warning: no tests to run\nPASS\nok  \texample.com/zw\t0.356s [no tests to run]\n"
+            ),
+            Some("go_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output(
+                "go test ./...",
+                "ok  \texample.com/zw/a\t0.284s\n?   \texample.com/zw/b\t[no test files]\n"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output("npx jest", "No tests found, exiting with code 0"),
+            Some("js_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("pnpm test", "Tests: 0 total\n"),
+            Some("js_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("./gradlew test", "0 tests completed"),
+            Some("gradle_test_zero_tests")
         );
     }
 }

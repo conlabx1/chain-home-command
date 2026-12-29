@@ -484,3 +484,46 @@ fn bug_fix_gate_stop_hook_and_run_help_cli() {
     let help_text = stdout(&help, 0);
     assert!(help_text.contains("--bug-gate"), "{help_text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn broken_pipe_on_stdout_exits_silently_without_panic() {
+    use std::io::Read;
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    let body: String = (0..250)
+        .map(|i| format!("pub fn f{i}(x: Option<i32>) -> i32 {{ x.unwrap() }}\n"))
+        .collect();
+    fs::write(f.repo().join("src/noisy.rs"), body).unwrap();
+    git_commit_all(&f, "seed noisy findings");
+
+    for args in [
+        &["bug-check", ".", "--full", "--json"][..],
+        &["bug-check", ".", "--full"][..],
+    ] {
+        let mut child = f
+            .command()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut first = [0u8; 1];
+        out.read_exact(&mut first).unwrap();
+        drop(out);
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "args={args:?} stderr={err}");
+        assert!(
+            err.is_empty() && !err.contains("panicked"),
+            "args={args:?} stderr={err}"
+        );
+    }
+}

@@ -19,7 +19,7 @@ When invoked after a worker ran in write mode:
    - Flag suspicious external URLs, shell executions, hidden hooks, or edits to protected/config files.
    - Flag repeated mistakes that should be promoted into deterministic `./check` lints or `[[static_audit.custom_rules]]`.
    - Require executable evidence (exact command, exit code, and file:line citation) before issuing `VERDICT: PASS` or `VERDICT: FAIL`.
-4. Re-run the project's test and verification commands independently and verify real exit codes and counts.
+4. Re-run the project's test and verification commands independently and verify real exit codes and counts. Reject zero-work test runs (0 tests executed), use `chain-home fault-inject` or `chain-home bisect` when test strength or regression origin is uncertain, and require live reproduction before escalating review findings (`pipeline check --require-live-repro`).
 5. Never modify files yourself. Report findings concisely with exact `file:line` evidence, without bold markers, em dashes or en dashes, or unmotivated "not X, but Y" phrasing.
 
 ## 9-Point Code Quality Rubric

@@ -4,12 +4,13 @@ use crate::{
     receipt::read_regular_file_bounded,
     runner::{kill_tree, process_group},
     slop::count_tautological_assertions,
-    status::print_json,
+    status::{print_json, write_stdout},
 };
 use clap::Args;
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     io,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -402,7 +403,9 @@ pub fn run(args: TestAuditArgs) -> io::Result<()> {
     if args.json {
         print_json(&report)?;
     } else {
-        println!(
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
             "[TEST-AUDIT] report_only=true scanned={} regression_catchers={} days={} history_available={}",
             report.test_files_scanned,
             report.regression_catchers,
@@ -410,19 +413,22 @@ pub fn run(args: TestAuditArgs) -> io::Result<()> {
             report.history_available
         );
         if let Some(emp) = &report.empirical {
-            println!(
+            let _ = writeln!(
+                out,
                 "empirical runs={} min={}ms median={}ms max={}ms flaky={}",
                 emp.runs, emp.min_ms, emp.median_ms, emp.max_ms, emp.flaky
             );
         }
         for r in &report.recommendations {
             if r.action != TestAction::Keep || r.regression_catcher {
-                println!(
+                let _ = writeln!(
+                    out,
                     "- [{:?}] {} (tests={} ignored={} taut={}) {}",
                     r.action, r.path, r.test_count, r.ignored_count, r.tautological_count, r.reason
                 );
             }
         }
+        write_stdout(&out)?;
     }
     Ok(())
 }

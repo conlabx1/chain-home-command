@@ -329,7 +329,10 @@ fn apply(dir: &Path, patch: &str, check: bool) -> io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut input = child.stdin.take().unwrap();
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("patch stdin unavailable"))?;
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || input.write_all(patch.as_bytes()));
         let result = child.wait_with_output()?;

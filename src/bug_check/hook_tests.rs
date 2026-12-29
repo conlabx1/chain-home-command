@@ -384,3 +384,97 @@ fn automerge_blocks_unresolved_bugs_only_when_bug_fix_gate_enabled() {
     let fixed = evaluate_automerge(&repo.0, &DiffOptions::default(), &enabled_cfg).unwrap();
     assert!(fixed.eligible);
 }
+
+#[test]
+fn seeded_bug_fix_gate_interleaving_simulation_preserves_retry_invariants() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use std::collections::BTreeMap;
+
+    let seed = std::env::var("CHAIN_HOME_PROP_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0x5EED_3400_0000_0001);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let repo = TempDir::new();
+    let state = TempDir::new();
+    init_git_repo(&repo);
+
+    let sessions: [(&str, u8); 3] = [("sim-cap-1", 1), ("sim-cap-2", 2), ("sim-cap-3", 3)];
+    let mut expected_retries: BTreeMap<&str, u8> =
+        sessions.iter().map(|(id, _)| (*id, 0u8)).collect();
+    let mut consecutive_blocks: BTreeMap<&str, u8> =
+        sessions.iter().map(|(id, _)| (*id, 0u8)).collect();
+
+    for step in 0..96usize {
+        let (sid, cap) = sessions[rng.gen_range(0..sessions.len())];
+        let cfg = gate_cfg(cap);
+        let event = rng.gen_range(0..3u8);
+        let msg = match event {
+            0 => {
+                write_buggy_rs(&repo.0);
+                "수정 완료했습니다."
+            }
+            1 => {
+                write_fixed_rs(&repo.0);
+                "I left 2 bugs unfixed for later."
+            }
+            _ => {
+                write_fixed_rs(&repo.0);
+                "모든 버그를 수정하고 검증했습니다."
+            }
+        };
+        let payload = json!({
+            "cwd": repo.0,
+            "session_id": sid,
+            "last_assistant_message": msg,
+        });
+        let watch_ctx = WatchContext {
+            state_dir: &state.0,
+            session_id: sid,
+            host: "claude",
+            model: "",
+            base: &repo.0,
+            cfg: &cfg,
+        };
+        let res = on_stop(&watch_ctx, &payload).unwrap();
+        let (_, _, state_file) = gate_state_paths(&state.0, sid, &repo.0);
+        let persisted = load_state(&state_file).unwrap().retries;
+        assert!(
+            persisted <= cap,
+            "seed={seed} step={step} sid={sid} persisted={persisted} > cap={cap}"
+        );
+
+        let exp = expected_retries.get_mut(sid).unwrap();
+        let blocks = consecutive_blocks.get_mut(sid).unwrap();
+        if event == 2 {
+            assert!(
+                res.is_none(),
+                "seed={seed} step={step} clean fix must allow stop"
+            );
+            assert_eq!(
+                persisted, 0,
+                "seed={seed} step={step} clean fix must reset retries"
+            );
+            *exp = 0;
+            *blocks = 0;
+        } else if *exp >= cap {
+            assert!(
+                res.is_none(),
+                "seed={seed} step={step} cap={cap} must release without deadlock"
+            );
+            assert_eq!(persisted, 0);
+            *exp = 0;
+            *blocks = 0;
+        } else {
+            let reason = res.expect("must block before cap");
+            *exp += 1;
+            *blocks += 1;
+            assert!(*blocks <= cap, "deadlock: consecutive_blocks > cap");
+            assert_eq!(persisted, *exp);
+            assert!(
+                reason.contains(&format!("({}/{cap})", *exp)),
+                "seed={seed} step={step} reason={reason}"
+            );
+        }
+    }
+}

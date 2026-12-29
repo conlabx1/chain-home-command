@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     config::{ProtectedPathConfig, RegisteredProject},
+    ledger::OrcaWorkerRecord,
     test_support::TempDir,
 };
 

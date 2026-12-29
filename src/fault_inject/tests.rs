@@ -1,0 +1,314 @@
+use super::{
+    evaluate, exit_code_for_report, format_human_report,
+    mutators::{apply_line_mutation, generate_mutants_for_file},
+    FaultInjectOptions, MutantStatus,
+};
+use crate::{runner::gate::detect_zero_work_output, test_support::TempDir};
+use std::fs;
+
+fn strong_check_cmd(needle: &str, file: &str) -> String {
+    #[cfg(unix)]
+    {
+        format!("grep -Fq '{needle}' {file}")
+    }
+    #[cfg(windows)]
+    {
+        format!("findstr /L /C:\"{needle}\" {file} >NUL")
+    }
+}
+
+#[test]
+fn all_five_operators_generate_valid_mutations_and_skip_noise() {
+    let rust_src = r##"// a == b && true
+let msg = "x == y && true || false";
+let raw = r#"a < b && c > d"#;
+let v: Vec<usize> = items.iter().collect::<Vec<usize>>();
+fn clamp<T: Ord>(a: T, b: T) -> Result<T, String> {
+    let shifted = (1 << 2) >> 1;
+    let eq = a == b;
+    let bound = count <= limit && count < max_val && count > 0 && count >= min_val;
+    let flag = ready || active;
+    let ok = true;
+    if !ok { return Err("bad".into()); }
+    match shifted { 1 => Ok(a), _ => Ok(b) }
+}
+#[cfg(test)]
+mod tests {
+    fn hidden() {
+        let ignored = 1 == 2 && true;
+        if !ignored {}
+    }
+}
+"##;
+    let mutants = generate_mutants_for_file("src/lib.rs", rust_src, None);
+    let ops: Vec<&str> = mutants.iter().map(|m| m.operator).collect();
+    assert!(ops.contains(&"eq_flip"), "missing eq_flip: {mutants:?}");
+    assert!(
+        ops.contains(&"cmp_boundary"),
+        "missing cmp_boundary: {mutants:?}"
+    );
+    assert!(
+        ops.contains(&"logic_flip"),
+        "missing logic_flip: {mutants:?}"
+    );
+    assert!(ops.contains(&"bool_flip"), "missing bool_flip: {mutants:?}");
+    assert!(
+        ops.contains(&"guard_invert"),
+        "missing guard_invert: {mutants:?}"
+    );
+    // Comment line 1, string lines 2-3, generic lines 4-5, shift line 6, match arrow line 12,
+    // and #[cfg(test)] lines 14..=20 must NOT produce spurious mutants.
+    for m in &mutants {
+        assert!(
+            (7..=11).contains(&m.line),
+            "unexpected mutant on line {}: {:?}",
+            m.line,
+            m
+        );
+    }
+
+    let js_src = "if (a === b) { const x: Array<Record<string, number>> = []; return false; }\n";
+    let js_muts = generate_mutants_for_file("src/app.ts", js_src, None);
+    assert!(js_muts
+        .iter()
+        .any(|m| m.operator == "eq_flip" && m.mutated.contains("!==")));
+    assert!(js_muts
+        .iter()
+        .any(|m| m.operator == "bool_flip" && m.mutated.contains("true")));
+    assert!(
+        !js_muts.iter().any(|m| m.operator == "cmp_boundary"),
+        "TS generics must not mutate: {js_muts:?}"
+    );
+
+    let py_src = "# comment a and b\nif ready and valid:\n    return True\n";
+    let py_muts = generate_mutants_for_file("app.py", py_src, None);
+    assert!(py_muts
+        .iter()
+        .any(|m| m.operator == "logic_flip" && m.mutated.contains("ready or valid")));
+    assert!(py_muts
+        .iter()
+        .any(|m| m.operator == "bool_flip" && m.mutated.contains("return False")));
+    assert!(py_muts.iter().all(|m| m.line != 1));
+}
+
+#[test]
+fn mutates_utf8_lines_with_korean_and_emoji_without_panicking() {
+    let src = "let msg = \"한글🚀\"; if !ok && count <= 3 { /* 확인 */ return true; }\n";
+    let mutants = generate_mutants_for_file("src/demo.rs", src, None);
+    assert!(mutants.iter().any(|m| m.operator == "guard_invert"));
+    assert!(mutants.iter().any(|m| m.operator == "logic_flip"));
+    assert!(mutants.iter().any(|m| m.operator == "cmp_boundary"));
+    assert!(mutants.iter().any(|m| m.operator == "bool_flip"));
+    for m in &mutants {
+        let updated = apply_line_mutation(src, m.line, &m.mutated_line);
+        assert!(updated.is_some());
+        assert!(updated.unwrap().contains("한글🚀"));
+    }
+}
+
+#[test]
+fn apply_line_mutation_preserves_line_endings() {
+    let lf = "a\nb == c\nd\n";
+    assert_eq!(
+        apply_line_mutation(lf, 2, "b != c").as_deref(),
+        Some("a\nb != c\nd\n")
+    );
+    let crlf = "a\r\nb == c\r\nd\r\n";
+    assert_eq!(
+        apply_line_mutation(crlf, 2, "b != c").as_deref(),
+        Some("a\r\nb != c\r\nd\r\n")
+    );
+}
+
+#[test]
+fn zero_work_detector_catches_empty_runs_without_false_positive_on_doctests() {
+    assert!(detect_zero_work_output(
+        "cargo test",
+        "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;"
+    )
+    .is_some());
+    assert!(detect_zero_work_output("pytest", "collected 0 items\nno tests ran").is_some());
+    assert!(
+        detect_zero_work_output("python3 -m unittest", "Ran 0 tests in 0.000s\n\nOK").is_some()
+    );
+    // Multi-binary cargo test: unit tests passed, doctests had 0 tests -> NOT zero-work.
+    let multi = "running 12 tests\ntest result: ok. 12 passed; 0 failed;\n\n   Doc-tests foo\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;\n";
+    assert!(detect_zero_work_output("cargo test", multi).is_none());
+}
+
+#[test]
+fn weak_test_survives_and_live_workspace_remains_untouched() {
+    let tmp = TempDir::new();
+    let original = "function check(x) {\n    return x == 1;\n}\n";
+    let file_path = tmp.0.join("app.js");
+    fs::write(&file_path, original).unwrap();
+    let files = vec!["app.js".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: "exit 0",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let report = evaluate(&tmp.0, &opts).unwrap();
+    assert!(!report.report_only);
+    assert!(report.isolated);
+    assert!(report.baseline_passed);
+    assert_eq!(report.mutants_tested, 1);
+    assert_eq!(report.survived, 1);
+    assert_eq!(report.killed, 0);
+    assert_eq!(report.results[0].status, MutantStatus::Survived);
+    assert_eq!(exit_code_for_report(&report, true, false), 1);
+    assert_eq!(exit_code_for_report(&report, false, false), 0);
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+    assert!(format_human_report(&report).contains("생존 1"));
+}
+
+#[test]
+fn strong_test_kills_mutant_and_returns_zero() {
+    let tmp = TempDir::new();
+    let original = "function check(x) {\n    if (x == 1) { return 42; }\n}\n";
+    let file_path = tmp.0.join("app.js");
+    fs::write(&file_path, original).unwrap();
+    let files = vec!["app.js".to_owned()];
+    let cmd = strong_check_cmd("x == 1", "app.js");
+    let opts = FaultInjectOptions {
+        cmd: &cmd,
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let report = evaluate(&tmp.0, &opts).unwrap();
+    assert!(report.baseline_passed);
+    assert_eq!(report.mutants_tested, 1);
+    assert_eq!(report.killed, 1);
+    assert_eq!(report.survived, 0);
+    assert_eq!(report.mutation_score_pct, 100.0);
+    assert_eq!(report.results[0].status, MutantStatus::Killed);
+    assert_eq!(exit_code_for_report(&report, true, false), 0);
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), original);
+}
+
+#[test]
+fn baseline_failure_and_zero_mutants_fail_closed_with_exit_2() {
+    let tmp = TempDir::new();
+    fs::write(tmp.0.join("app.js"), "const ok = true;\n").unwrap();
+    let files = vec!["app.js".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: "exit 1",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let report = evaluate(&tmp.0, &opts).unwrap();
+    assert!(!report.baseline_passed);
+    assert_eq!(report.mutants_tested, 0);
+    assert_eq!(exit_code_for_report(&report, false, true), 2);
+    assert!(format_human_report(&report).contains("FAIL-CLOSED"));
+
+    fs::write(tmp.0.join("plain.js"), "const x = 1 + 2;\n").unwrap();
+    let plain = vec!["plain.js".to_owned()];
+    let zero_opts = FaultInjectOptions {
+        cmd: "exit 0",
+        base: None,
+        cached: false,
+        files: &plain,
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let zero_report = evaluate(&tmp.0, &zero_opts).unwrap();
+    assert!(zero_report.baseline_passed);
+    assert_eq!(zero_report.mutants_tested, 0);
+    assert_eq!(exit_code_for_report(&zero_report, false, false), 2);
+    assert_eq!(exit_code_for_report(&zero_report, false, true), 0);
+}
+
+#[test]
+fn rejects_base_flag_injection_and_unsafe_file_paths() {
+    let tmp = TempDir::new();
+    fs::write(tmp.0.join("a.js"), "const a = true;\n").unwrap();
+
+    let bad_base = FaultInjectOptions {
+        cmd: "exit 0",
+        base: Some("--output=/tmp/pwn"),
+        cached: false,
+        files: &[],
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let err = evaluate(&tmp.0, &bad_base).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    for bad in ["../escape.js", "-flag.js", ""] {
+        let files = vec![bad.to_owned()];
+        let opts = FaultInjectOptions {
+            cmd: "exit 0",
+            base: None,
+            cached: false,
+            files: &files,
+            max_mutants: 12,
+            timeout_sec: 15,
+        };
+        let err = evaluate(&tmp.0, &opts).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "path={bad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_file_override() {
+    let tmp = TempDir::new();
+    let real = tmp.0.join("real.js");
+    fs::write(&real, "const a = true;\n").unwrap();
+    std::os::unix::fs::symlink(&real, tmp.0.join("link.js")).unwrap();
+    let files = vec!["link.js".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: "exit 0",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let err = evaluate(&tmp.0, &opts).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn cached_mode_tests_staged_blob_without_touching_working_tree() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    tmp.git(&["config", "user.email", "test@example.com"]);
+    tmp.git(&["config", "user.name", "Test"]);
+    let app = tmp.0.join("app.js");
+    fs::write(&app, "const v = 1;\n").unwrap();
+    tmp.git(&["add", "app.js"]);
+    tmp.git(&["commit", "-q", "-m", "init"]);
+
+    let staged_content = "const v = a == 1;\n";
+    fs::write(&app, staged_content).unwrap();
+    tmp.git(&["add", "app.js"]);
+    // Modify working tree AFTER staging to prove --cached reads the staged blob.
+    let working_content = "const v = 999;\n";
+    fs::write(&app, working_content).unwrap();
+
+    let cmd = strong_check_cmd("a == 1", "app.js");
+    let opts = FaultInjectOptions {
+        cmd: &cmd,
+        base: None,
+        cached: true,
+        files: &[],
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let report = evaluate(&tmp.0, &opts).unwrap();
+    assert!(report.baseline_passed);
+    assert_eq!(report.mutants_tested, 1);
+    assert_eq!(report.killed, 1);
+    assert_eq!(fs::read_to_string(&app).unwrap(), working_content);
+}

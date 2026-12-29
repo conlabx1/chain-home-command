@@ -38,6 +38,20 @@ const TEMPLATES: [(&str, &str); 6] = [
         include_str!("../templates/verification-standard/statechart-and-tla.template.md"),
     ),
 ];
+const JUDGMENT_SKILLS: [(&str, &str); 3] = [
+    (
+        "design-principles",
+        include_str!("../templates/judgment-skills/design-principles.md"),
+    ),
+    (
+        "project-goals",
+        include_str!("../templates/judgment-skills/project-goals.md"),
+    ),
+    (
+        "empirical-research",
+        include_str!("../templates/judgment-skills/empirical-research.md"),
+    ),
+];
 const MULTI_CONFIG: &str = include_str!("../templates/multi-provider/config.multi-provider.toml");
 const MULTI_REPO: &str = include_str!("../templates/multi-provider/repo.chain-home.example.toml");
 const SKILL: &str = include_str!("../skills/orchestrate/SKILL.md");
@@ -172,6 +186,20 @@ pub fn scaffold(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
     for (name, content) in TEMPLATES {
         install(
             &verification.join(name),
+            content.as_bytes(),
+            force,
+            dry,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn scaffold_judgment_skills(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
+    let skills_root = join_rel(dir, ".agents/skills");
+    for (name, content) in JUDGMENT_SKILLS {
+        install(
+            &skills_root.join(name).join("SKILL.md"),
             content.as_bytes(),
             force,
             dry,

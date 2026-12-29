@@ -1,4 +1,4 @@
-# Chain Home Command 3.3.0
+# Chain Home Command 3.4.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -34,8 +34,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.3.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.3.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.4.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.4.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -85,7 +85,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 | Command | Purpose |
 | --- | --- |
-| `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--bug-gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
+| `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
 | `chain-home preflight` | Probe the working directory and engine binaries and print a Turn-0 snapshot. |
 | `chain-home handoff [RUN_ID]` | Inspect a stored evidence-first handoff bundle (latest run if omitted). |
 | `chain-home allocate` | Plan parallel assignments from quota, pace, active workers, and reservations; hold slots with `--reserve --path <dir>`. |
@@ -105,8 +105,8 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home sandbox check` | Check macOS Seatbelt / Linux `bwrap` availability and render profiles (`--print-profile`). |
 | `chain-home receipt key-id` | Print the signing key ID (`keyId`) only without exposing the secret key. |
 | `chain-home receipt verify <FILE>` | Verify HMAC-SHA256 signed receipts and `VerificationAttestation` integrity. |
-| `chain-home pipeline plan` | Compute cross-vendor implement/audit pairs, excluded pools, human gates, and `max_empty_rounds`. |
-| `chain-home pipeline check` | Evaluate deterministic gates, provider diversity, signed attestations, formal verification, and human gates, emitting a signed `MergeReceipt` when ready. |
+| `chain-home pipeline plan` | Compute cross-vendor implement/audit pairs (or `--blinded` up to 2 builder + 2 blinded reviewer slots), excluded pools, human gates, and `max_empty_rounds`. |
+| `chain-home pipeline check` | Evaluate deterministic gates, provider diversity, signed attestations, formal verification, live reproduction (`--require-live-repro`), and human gates, emitting a signed `MergeReceipt` when ready. |
 
 ### Static, dataset, and report-only audits
 
@@ -122,14 +122,19 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
 | `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
 | `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional read-only native tools (`--tools`) with non-developer-friendly Korean guidance (report-only). |
-| `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, and `bug-check` into one read-only gardening report. |
+| `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside an isolated copy to measure test kill rate and surviving mutants. |
+| `chain-home bench-gate` | Measure latency and peak RSS regression using interleaved ABBA trials. |
+| `chain-home bisect [PATH]` | Find the exact first bad commit via fail-closed O(log N) binary search in an isolated temporary clone without touching the live workspace. |
+| `chain-home skill-audit [PATH]` | Run zero-token report-only auditing of skill and rule files for bloat, mechanical rules in prose, and cross-file duplicate directives. |
+| `chain-home skill-eval` | Evaluate skill changes or single-line ablation (`--ablate-line`) with deterministic blinded cross-vendor judging (`--dry-run` supported). |
+| `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, `bug-check`, and `skill-audit` into one read-only gardening report. |
 
 ### Setup and diagnostics
 
 | Command | Purpose |
 | --- | --- |
 | `chain-home init` | Install skills, hooks, verification templates, `--pre-commit`, and `--provider-neutral` templates for Claude, Antigravity, and Codex. |
-| `chain-home scaffold [DIR]` | Generate the five verification standard templates and guide in `docs/verification/`. |
+| `chain-home scaffold [DIR]` | Generate the five verification standard templates in `docs/verification/` or three core judgment skills with `--judgment-skills`. |
 | `chain-home check [PATH]` | Check whether guardrails apply to a path and why. |
 | `chain-home --self-test` | Exercise default, strict, and v3 subsystems in an isolated temporary repository. |
 

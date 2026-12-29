@@ -30,6 +30,7 @@ pub(super) struct WorkflowLoopConfig<'a> {
     pub gate_cmd: Option<&'a str>,
     pub gate_source: Option<GateSource>,
     pub clean_verify: bool,
+    pub allow_zero_work: bool,
     pub max_gate_retries: u32,
     pub escalate_enabled: bool,
     pub preflight_enabled: bool,
@@ -247,7 +248,13 @@ fn evaluate_gate(
     let max_chars = cfg.ctx.cfg.workflow.gate_log_max_chars.clamp(400, 20000);
     let (result, dirty_during_verify) =
         gate::run_gate_with_attestation(cfg, state_dir, run, policy, gate_cmd, timeout, max_chars)?;
-    let gate_passed = result.passed && !dirty_during_verify;
+    let zero_work_reason = (!cfg.allow_zero_work)
+        .then_some(result.zero_work_reason)
+        .flatten();
+    if let Some(reason) = zero_work_reason {
+        eprintln!("[ORCH-GATE-ZERO-WORK] reason={reason}");
+    }
+    let gate_passed = result.passed && !dirty_during_verify && zero_work_reason.is_none();
     eprintln!(
         "[ORCH-GATE] status={} exit_code={} duration={:.2}s",
         if gate_passed { "PASS" } else { "FAIL" },
@@ -269,11 +276,13 @@ fn evaluate_gate(
         }
     }
     let note = if dirty_during_verify {
-        "working tree mutated during gate verification"
+        "working tree mutated during gate verification".to_owned()
+    } else if let Some(reason) = zero_work_reason {
+        format!("deterministic gate executed zero tests ({reason})")
     } else if result.timed_out {
-        "deterministic gate timed out"
+        "deterministic gate timed out".to_owned()
     } else {
-        "deterministic gate failed"
+        "deterministic gate failed".to_owned()
     };
     let bundle = build_handoff_bundle(
         run,
@@ -282,7 +291,7 @@ fn evaluate_gate(
         canonical,
         Some(gate_cmd),
         Some(&result),
-        note,
+        &note,
     )?;
     save_handoff_logged(state_dir, &bundle);
     if retries_used < cfg.max_gate_retries {

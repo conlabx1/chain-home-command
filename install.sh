@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 for name in "$asset" SHA256SUMS.txt; do
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
         --output "$tmp/$name" "$download/$name"
 done
 

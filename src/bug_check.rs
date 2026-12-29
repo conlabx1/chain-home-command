@@ -6,7 +6,10 @@ pub mod scan;
 mod tests;
 pub mod tools;
 
-use crate::{paths::resolve_path, status::print_json};
+use crate::{
+    paths::resolve_path,
+    status::{print_json, write_stdout},
+};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -310,7 +313,7 @@ pub fn run(args: BugCheckArgs) -> io::Result<i32> {
     if args.json {
         print_json(&report)?;
     } else {
-        print!("{}", format_human_report(&report));
+        write_stdout(&format_human_report(&report))?;
     }
     Ok(i32::from(fail))
 }

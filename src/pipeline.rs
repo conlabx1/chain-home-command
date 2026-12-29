@@ -1,3 +1,9 @@
+mod blinded;
+pub use blinded::{
+    build_blinded_plan_from_ranked, select_blinded_plan, BlindedPipelinePlan,
+    BlindedReviewerContext, BlindedSlot,
+};
+
 use crate::{
     automerge::evaluate_automerge,
     config::{load_config, state_dir_path, ChainHomeConfig},
@@ -14,7 +20,7 @@ use crate::{
         guard::resolve_excluded_pools,
     },
     static_audit::{evaluate_static_audit, DiffOptions},
-    status::print_json,
+    status::{print_json, write_stdout},
     verify::{self, VerifyArgs, VerifyTool},
 };
 use clap::{Args, Subcommand};
@@ -73,6 +79,8 @@ pub struct PipelineEvalInput {
     pub approved_human_gates: BTreeSet<String>,
     pub consecutive_empty_rounds: u32,
     pub max_empty_rounds: u32,
+    pub require_live_repro: bool,
+    pub unverified_findings: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -197,6 +205,25 @@ pub fn evaluate_pipeline_readiness(input: &PipelineEvalInput) -> PipelineVerdict
         validate_pools_and_rounds(input, &impl_pool, &audit_pool, &impl_family, &audit_family);
     if !halt_reasons.is_empty() {
         return halted_verdict(impl_family, audit_family, halt_reasons);
+    }
+    if input.require_live_repro {
+        match input.unverified_findings {
+            None => {
+                return halted_verdict(
+                    impl_family,
+                    audit_family,
+                    vec!["unverified_findings_count_required_for_live_repro".into()],
+                );
+            }
+            Some(1..) => {
+                return halted_verdict(
+                    impl_family,
+                    audit_family,
+                    vec!["unverified_review_findings_without_live_repro".into()],
+                );
+            }
+            Some(0) => (),
+        }
     }
     if !input.static_audit_passed {
         return PipelineVerdict {
@@ -466,6 +493,11 @@ enum PipelineCommand {
         tier: String,
         #[arg(long = "exclude-pool", help = "제외할 프로바이더 풀(반복 가능)")]
         exclude_pool: Vec<String>,
+        #[arg(
+            long,
+            help = "최대 2개 구현 슬롯 + 2개 블라인드 리뷰어 슬롯 교차 계획 생성"
+        )]
+        blinded: bool,
         #[arg(long, help = "JSON으로 출력")]
         json: bool,
     },
@@ -494,6 +526,10 @@ enum PipelineCommand {
         require_attestation: bool,
         #[arg(long, help = "형식 검증(chain-home verify --strict) 통과 필수 여부")]
         require_verify: bool,
+        #[arg(long, help = "리뷰 지적 사항의 실행 재현(live repro) 검증 필수 여부")]
+        require_live_repro: bool,
+        #[arg(long, help = "실행 재현이 검증되지 않은 리뷰 지적 건수")]
+        unverified_findings: Option<u32>,
         #[arg(long, help = "SignedMergeReady 시 서명된 영수증을 저장할 JSON 경로")]
         emit_receipt: Option<PathBuf>,
         #[arg(long, help = "JSON으로 출력")]
@@ -505,6 +541,7 @@ fn run_plan(
     workdir: PathBuf,
     tier: String,
     exclude_pool: Vec<String>,
+    blinded: bool,
     json: bool,
 ) -> io::Result<i32> {
     let dir = resolve_path(&workdir.to_string_lossy(), None);
@@ -513,12 +550,21 @@ fn run_plan(
     let project = crate::classifier::registered_match(&dir, None, &cfg)
         .and_then(|(name, _)| cfg.registered_projects.get(name));
     let excluded = resolve_excluded_pools(&cfg, project, &exclude_pool);
+    if blinded {
+        let plan = select_blinded_plan(&cfg, &dir, &tier, &excluded)?;
+        if json {
+            print_json(&plan)?;
+        } else {
+            write_stdout(&blinded::format_blinded_plan(&plan))?;
+        }
+        return Ok(0);
+    }
     let plan = select_cross_vendor_pair(&cfg, &dir, &tier, &excluded)?;
     if json {
         print_json(&plan)?;
     } else {
-        println!(
-            "[PIPELINE-PLAN] tier={} impl={} ({}/{}) audit={} ({}/{}) max_empty_rounds={}",
+        write_stdout(&format!(
+            "[PIPELINE-PLAN] tier={} impl={} ({}/{}) audit={} ({}/{}) max_empty_rounds={}\n",
             plan.tier,
             plan.implement_engine,
             plan.implement_pool,
@@ -527,7 +573,7 @@ fn run_plan(
             plan.audit_pool,
             plan.audit_family,
             plan.max_empty_rounds
-        );
+        ))?;
     }
     Ok(0)
 }
@@ -543,6 +589,8 @@ struct CheckOptions {
     approve_gate: Vec<String>,
     require_attestation: bool,
     require_verify: bool,
+    require_live_repro: bool,
+    unverified_findings: Option<u32>,
     emit_receipt: Option<PathBuf>,
     json: bool,
 }
@@ -659,6 +707,8 @@ fn run_check(opts: CheckOptions) -> io::Result<i32> {
         approved_human_gates: approved_human_gates.clone(),
         consecutive_empty_rounds: opts.empty_rounds,
         max_empty_rounds: cfg.policy.clamped_max_empty_rounds(),
+        require_live_repro: opts.require_live_repro,
+        unverified_findings: opts.unverified_findings,
     });
     maybe_emit_merge_receipt(
         opts.emit_receipt.clone(),
@@ -677,13 +727,14 @@ fn run_check(opts: CheckOptions) -> io::Result<i32> {
     if opts.json {
         print_json(&verdict)?;
     } else {
-        println!(
-            "[PIPELINE-CHECK] stage={:?} ready={} impl_family={} audit_family={}",
+        let mut text = format!(
+            "[PIPELINE-CHECK] stage={:?} ready={} impl_family={} audit_family={}\n",
             verdict.stage, verdict.ready, verdict.implement_family, verdict.audit_family
         );
         for reason in &verdict.reasons {
-            println!("- {reason}");
+            text.push_str(&format!("- {reason}\n"));
         }
+        write_stdout(&text)?;
     }
     Ok(if verdict.ready { 0 } else { 1 })
 }
@@ -694,8 +745,9 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             workdir,
             tier,
             exclude_pool,
+            blinded,
             json,
-        } => run_plan(workdir, tier, exclude_pool, json),
+        } => run_plan(workdir, tier, exclude_pool, blinded, json),
         PipelineCommand::Check {
             workdir,
             tier,
@@ -707,6 +759,8 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             approve_gate,
             require_attestation,
             require_verify,
+            require_live_repro,
+            unverified_findings,
             emit_receipt,
             json,
         } => run_check(CheckOptions {
@@ -720,6 +774,8 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             approve_gate,
             require_attestation,
             require_verify,
+            require_live_repro,
+            unverified_findings,
             emit_receipt,
             json,
         }),
@@ -744,6 +800,8 @@ mod tests {
             approved_human_gates: BTreeSet::new(),
             consecutive_empty_rounds: 0,
             max_empty_rounds: 2,
+            require_live_repro: false,
+            unverified_findings: None,
         }
     }
 
@@ -809,5 +867,70 @@ mod tests {
         assert!(validate_base_ref("origin/main").is_ok());
         assert!(validate_registered_pool("unregistered-fake-pool").is_err());
         assert!(validate_registered_pool("openai").is_ok());
+    }
+
+    #[test]
+    fn blinded_plan_omits_builder_identity_and_forbids_self_review() {
+        let cfg = ChainHomeConfig::default();
+        let make_cand = |engine: &str, pool: &str| quota::TierCandidate {
+            boosted: false,
+            boost_bonus: 0.0,
+            engine: engine.into(),
+            pool: pool.into(),
+            remaining_percent: Some(80.0),
+            in_cooldown: false,
+            pace_status: String::new(),
+            pace_adjustment: 0.0,
+        };
+        let ranked = vec![
+            make_cand("codex", "openai"),
+            make_cand("codex-2", "openai"),
+            make_cand("agy-deep", "agy-gemini"),
+            make_cand("claude-opus", "anthropic"),
+        ];
+        let plan = build_blinded_plan_from_ranked(&cfg, "deep", &ranked, &BTreeSet::new()).unwrap();
+        assert!(plan.blinded);
+        assert!(plan.self_review_forbidden);
+        assert!(plan.require_live_repro);
+        assert_eq!(plan.max_review_rounds, 2);
+        assert_eq!(plan.builders.len(), 2);
+        assert_eq!(plan.reviewers.len(), 2);
+        let b_fams: BTreeSet<&str> = plan.builders.iter().map(|b| b.family.as_str()).collect();
+        for rev in &plan.reviewers {
+            assert!(!b_fams.contains(rev.family.as_str()));
+        }
+        let ctx_json = serde_json::to_string(&plan.blinded_reviewer_context).unwrap();
+        assert!(!ctx_json.contains("implementEngine"));
+        assert!(!ctx_json.contains("implementModel"));
+        assert!(!ctx_json.contains("codex"));
+    }
+
+    #[test]
+    fn require_live_repro_halts_on_unverified_findings() {
+        let mut missing = base_input();
+        missing.require_live_repro = true;
+        missing.unverified_findings = None;
+        let missing_v = evaluate_pipeline_readiness(&missing);
+        assert_eq!(missing_v.stage, PipelineStage::Halted);
+        assert!(missing_v
+            .reasons
+            .iter()
+            .any(|r| r == "unverified_findings_count_required_for_live_repro"));
+
+        let mut unverified = base_input();
+        unverified.require_live_repro = true;
+        unverified.unverified_findings = Some(2);
+        let verdict = evaluate_pipeline_readiness(&unverified);
+        assert_eq!(verdict.stage, PipelineStage::Halted);
+        assert!(!verdict.ready);
+        assert!(verdict
+            .reasons
+            .iter()
+            .any(|r| r == "unverified_review_findings_without_live_repro"));
+
+        unverified.unverified_findings = Some(0);
+        let ok = evaluate_pipeline_readiness(&unverified);
+        assert_eq!(ok.stage, PipelineStage::SignedMergeReady);
+        assert!(ok.ready);
     }
 }

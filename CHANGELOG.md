@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.4.0] - 2026-12-29
+
+### 변경 사항
+
+1. 격리 결함 주입 및 ABBA 성능 회귀 게이트(`chain-home fault-inject`, `chain-home bench-gate`, `src/fault_inject.rs`, `src/bench_gate.rs`): 임시 격리 사본에서 변경 줄에 5종 변이 연산자를 주입해 테스트 방어율과 생존 변이를 측정하고(`--cached` 스테이징 블롭 지원, 기준선 실패·0건 변이 fail-closed), 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정합니다.
+2. Zero-Work 테스트 가드(`src/runner/gate.rs`, `src/runner.rs`, `src/runner/attempts.rs`, `src/fault_inject/runner.rs`): `cargo test`, `pytest`, `swift test`, `go test`, `jest`, `vitest`, `npm test`, `pnpm test`, `unittest`, `gradlew test` 등 인식된 테스트 러너가 0건 테스트를 실행하고 0으로 종료하면 `[ORCH-GATE-ZERO-WORK]`로 게이트를 실패 처리하고 증명을 무효화합니다(`unit=500 + doc-tests=0` 혼합 통과는 오탐하지 않으며 `--allow-zero-work`로 명시 해제 가능).
+3. 블라인드 교차 리뷰 파이프라인 및 fail-closed O(log N) 이분 탐색(`src/pipeline.rs`, `src/pipeline/blinded.rs`, `src/bisect.rs`): `chain-home pipeline plan --blinded`는 구현자 식별자(`implementEngine`, `implementModel`)를 제거한 `blindedReviewerContext`와 함께 이종 벤더 최대 2 구현 슬롯 + 2 블라인드 리뷰어 슬롯을 계획합니다(자가 리뷰 금지, 최대 2라운드). `chain-home pipeline check --require-live-repro --unverified-findings <N>`은 실행 재현 없는 지적 사항이 남으면 `Halted`로 차단합니다. `chain-home bisect`는 라이브 작업트리를 건드리지 않고 격리 클론에서 `--good` 통과·`--bad` 실패를 확인한 뒤 정확한 O(log N) 이분 탐색으로 최초 회귀 커밋을 찾습니다.
+4. 핵심 판단 스킬 3종, `skill-audit`, `skill-eval`(`templates/judgment-skills/`, `src/init.rs`, `src/skill_audit.rs`, `src/skill_eval.rs`, `src/garden.rs`): `chain-home scaffold --judgment-skills`로 `.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md`를 설치합니다. 0토큰 리포트 전용 `chain-home skill-audit`(및 `garden` 통합)은 스킬 비대화(`skill_bloat`), 산문 속 기계 규칙(`mechanical_rule_in_prose`), 파일 간 중복 지침(`duplicate_directive`)을 탐지하며, `chain-home skill-eval`은 시드 기반 블라인드 슬롯 배정과 이종 벤더 심사로 후보 스킬 또는 단일 줄 제거(`--ablate-line`)의 효용성을 평가합니다(`--dry-run` 지원).
+5. 시드 결정론적 동시성 시뮬레이션 테스트 및 자체 점검 확장(`src/bug_check/hook_tests.rs`, `src/selftest.rs`, `tests/cli/v34_guards.rs`): `StdRng`(`CHAIN_HOME_PROP_SEED`)로 `[bug_fix_gate]` 다중 세션 인터리빙 재시도 상한·데드락 방지·정상 수정 초기화를 검증하고, `--self-test`와 CLI 통합 테스트에 v3.4.0 전체 가드를 추가했습니다.
+
+### English
+
+1. Isolated fault injection and ABBA benchmark regression gate (`chain-home fault-inject`, `chain-home bench-gate`, `src/fault_inject.rs`, `src/bench_gate.rs`): mutates changed lines inside an isolated workspace copy with five operators to measure test kill rate and surviving mutants (supporting `--cached` staged blobs and fail-closed baseline/zero-mutant checks), and measures latency and peak RSS regressions via interleaved ABBA trials.
+2. Zero-Work test guard (`src/runner/gate.rs`, `src/runner.rs`, `src/runner/attempts.rs`, `src/fault_inject/runner.rs`): fails closed with `[ORCH-GATE-ZERO-WORK]` and invalidates attestations when recognized test runners (`cargo test`, `pytest`, `swift test`, `go test`, `jest`, `vitest`, `npm test`, `pnpm test`, `unittest`, `gradlew test`) exit 0 after running zero tests (never false-flagging mixed suites like `unit=500 + doc-tests=0`; explicit opt-out via `--allow-zero-work`).
+3. Blinded cross-vendor review pipeline and fail-closed O(log N) bisect (`src/pipeline.rs`, `src/pipeline/blinded.rs`, `src/bisect.rs`): `chain-home pipeline plan --blinded` assigns up to 2 builder slots and 2 blinded reviewer slots across distinct vendor families with `blindedReviewerContext` omitting builder identifiers (`implementEngine`, `implementModel`, self-review forbidden, max 2 rounds); `chain-home pipeline check --require-live-repro --unverified-findings <N>` halts on unverified findings; `chain-home bisect` locates the exact first bad commit in an isolated temporary clone without touching the live workspace.
+4. Three elemental judgment skills, `skill-audit`, and `skill-eval` (`templates/judgment-skills/`, `src/init.rs`, `src/skill_audit.rs`, `src/skill_eval.rs`, `src/garden.rs`): `chain-home scaffold --judgment-skills` installs `.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md`; zero-token report-only `chain-home skill-audit` (integrated into `garden`) flags `skill_bloat`, `mechanical_rule_in_prose`, and `duplicate_directive`; `chain-home skill-eval` runs deterministic blinded cross-vendor judging for candidate skills or single-line ablation (`--ablate-line`, with `--dry-run`).
+5. Seeded deterministic concurrency simulation test and expanded self-test (`src/bug_check/hook_tests.rs`, `src/selftest.rs`, `tests/cli/v34_guards.rs`): verifies `[bug_fix_gate]` multi-session retry caps, deadlock freedom, and clean-fix resets using `StdRng` (`CHAIN_HOME_PROP_SEED`), and adds v3.4.0 guard coverage to `--self-test` and CLI integration tests.
+
 ## [3.3.0] - 2026-12-29
 
 ### 변경 사항

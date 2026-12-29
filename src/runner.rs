@@ -2,7 +2,7 @@ mod active;
 mod attempts;
 pub mod attestation;
 mod codex;
-mod gate;
+pub(crate) mod gate;
 pub(crate) mod guard;
 mod handoff;
 mod history;
@@ -140,6 +140,11 @@ pub struct RunArgs {
     isolated: bool,
     #[arg(long, help = "게이트 검증을 임시 격리 체크아웃에서 실행")]
     clean_verify: bool,
+    #[arg(
+        long,
+        help = "테스트 러너의 0건 실행(Zero-Work) 감지를 이번 실행에서 허용"
+    )]
+    allow_zero_work: bool,
     #[arg(long, value_enum, help = "OS 커널 샌드박스 모드(off, auto, enforce)")]
     sandbox: Option<crate::policy::SandboxMode>,
     #[arg(
@@ -527,6 +532,7 @@ fn build_workflow_loop_config<'a>(
         gate_cmd,
         gate_source,
         clean_verify: args.clean_verify,
+        allow_zero_work: args.allow_zero_work,
         max_gate_retries,
         escalate_enabled: args.escalate || ctx.cfg.workflow.escalate_on_gate_fail,
         preflight_enabled,

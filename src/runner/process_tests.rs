@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 #[test]
 fn keys_are_selected_by_stem_and_explicit_secret() {

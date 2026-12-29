@@ -1,0 +1,316 @@
+use super::PreparedCli;
+use crate::config::EngineConfig;
+use regex::Regex;
+use serde_json::Value;
+use std::{io, path::Path};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeRateLimitEvent {
+    pub rate_limit_type: String,
+    pub status: String,
+    pub utilization: Option<f64>,
+    pub resets_at: Option<i64>,
+}
+
+impl ClaudeRateLimitEvent {
+    pub(crate) fn rejected(&self) -> bool {
+        self.status == "rejected"
+    }
+
+    fn parse(info: &Value) -> Option<Self> {
+        info.as_object()?;
+        Some(Self {
+            rate_limit_type: info["rateLimitType"].as_str().unwrap_or_default().into(),
+            status: info["status"].as_str().unwrap_or_default().into(),
+            utilization: info["utilization"].as_f64(),
+            resets_at: info["resetsAt"].as_i64(),
+        })
+    }
+}
+
+pub(crate) fn claude_error_limits(
+    frame: &Value,
+) -> impl Iterator<Item = ClaudeRateLimitEvent> + '_ {
+    let params = &frame["apiErrorParams"];
+    [
+        &params["rate_limit_info"],
+        &params["rate_limit_info"]["quotaLimits"],
+        &params["quotaLimits"],
+        &frame["quotaLimits"],
+    ]
+    .into_iter()
+    .flat_map(|value| {
+        value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice)
+    })
+    .filter_map(ClaudeRateLimitEvent::parse)
+}
+
+#[derive(Default)]
+pub(in crate::runner) struct Output {
+    pub stalled: bool,
+    pub idle_sec: u64,
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub rate_limit_events: Vec<ClaudeRateLimitEvent>,
+    pub observed_models: Vec<String>,
+    pub total_tokens: Option<u64>,
+}
+
+fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
+    if pattern.is_empty() {
+        return Ok(false);
+    }
+    let regex = Regex::new(pattern).map_err(|_| io::Error::other("invalid fallback pattern"))?;
+    Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
+}
+
+const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
+
+impl Output {
+    pub(in crate::runner) fn print(&self) {
+        print!("{}", self.stdout);
+        eprint!("{}", self.stderr);
+    }
+
+    pub(in crate::runner) fn limit_hit(
+        &self,
+        engine: &EngineConfig,
+        routed: bool,
+    ) -> io::Result<bool> {
+        let pattern = if self.code == 0 {
+            &engine.fallback_on_exit0_pattern
+        } else if routed && engine.limit_pattern.is_empty() {
+            RATE_LIMIT_PATTERN
+        } else {
+            &engine.limit_pattern
+        };
+        Ok(matches_output(pattern, self)?
+            || self
+                .rate_limit_events
+                .iter()
+                .any(ClaudeRateLimitEvent::rejected))
+    }
+
+    pub(in crate::runner) fn reset_time(&self, time: i64) -> Option<i64> {
+        let events = &self.rate_limit_events;
+        let future_reset = |e: &ClaudeRateLimitEvent| e.resets_at.filter(|t| *t > time);
+        events
+            .iter()
+            .filter(|e| e.rejected())
+            .filter_map(future_reset)
+            .max()
+            .or_else(|| events.iter().filter_map(future_reset).min())
+    }
+}
+
+pub(super) fn extract_stream_json_response(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["event"] == "result")
+        .filter_map(|v| {
+            v.pointer("/result/response")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .next_back()
+}
+
+#[derive(Default)]
+pub(super) struct ClaudeStreamOutput {
+    pub(super) response: Option<String>,
+    pub(super) rate_limit_events: Vec<ClaudeRateLimitEvent>,
+    pub(super) observed_models: Vec<String>,
+    pub(super) total_tokens: Option<u64>,
+}
+
+pub(in crate::runner) fn real_model(model: &str) -> Option<&str> {
+    let model = model.trim();
+    (!model.is_empty() && !model.starts_with('<')).then_some(model)
+}
+
+fn is_date_snapshot_suffix(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    match bytes.len() {
+        9 => matches!(bytes[0], b'-' | b'@') && bytes[1..].iter().all(u8::is_ascii_digit),
+        11 => {
+            bytes[0] == b'-'
+                && bytes[5] == b'-'
+                && bytes[8] == b'-'
+                && bytes[1..5].iter().all(u8::is_ascii_digit)
+                && bytes[6..8].iter().all(u8::is_ascii_digit)
+                && bytes[9..].iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn models_match(requested: &str, actual: &str) -> bool {
+    let requested = requested.trim().to_ascii_lowercase();
+    let Some(actual) = real_model(actual) else {
+        return true;
+    };
+    let actual = actual.to_ascii_lowercase();
+    requested.is_empty()
+        || actual == requested
+        || actual
+            .strip_prefix(&requested)
+            .is_some_and(is_date_snapshot_suffix)
+}
+
+pub(crate) fn detect_model_mismatch(requested: &str, observed: &[String]) -> Option<String> {
+    observed
+        .iter()
+        .find(|actual| !models_match(requested, actual))
+        .cloned()
+}
+
+pub(super) fn is_claude_subagent_frame(frame: &Value) -> bool {
+    ["parent_tool_use_id", "parentToolUseId"]
+        .iter()
+        .any(|key| match frame.get(*key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(id)) => !id.trim().is_empty(),
+            Some(_) => true,
+        })
+        || frame["isSidechain"].as_bool() == Some(true)
+        || frame["is_sidechain"].as_bool() == Some(true)
+}
+
+fn extract_usage_tokens(frame: &Value) -> Option<u64> {
+    let usage = frame.get("usage").unwrap_or(frame);
+    let get = |k: &str| {
+        usage
+            .get(k)
+            .or_else(|| frame.get(k))
+            .and_then(Value::as_u64)
+    };
+    if let Some(total) = get("total_tokens") {
+        return Some(total);
+    }
+    [
+        get("input_tokens"),
+        get("output_tokens"),
+        get("cache_creation_input_tokens"),
+        get("cache_read_input_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(u64::saturating_add)
+}
+
+pub(super) fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
+    let mut result = None;
+    let mut blocks = Vec::new();
+    let mut events = Vec::new();
+    let mut observed_models = Vec::new();
+    let mut saw_subagent_frame = false;
+    let mut usage_model = None;
+    let mut total_tokens = None;
+    for frame in stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        match frame["type"].as_str() {
+            Some("rate_limit_event") => {
+                events.extend(ClaudeRateLimitEvent::parse(&frame["rate_limit_info"]))
+            }
+            Some("assistant") => {
+                events.extend(claude_error_limits(&frame));
+                if is_claude_subagent_frame(&frame) {
+                    saw_subagent_frame = true;
+                } else if let Some(model) = frame["message"]["model"].as_str().and_then(real_model)
+                {
+                    if !observed_models.iter().any(|seen| seen == model) {
+                        observed_models.push(model.to_owned());
+                    }
+                }
+                if let Some(content) = frame["message"]["content"].as_array() {
+                    blocks.extend(
+                        content
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str().map(str::to_owned)),
+                    );
+                }
+            }
+            Some("result") => {
+                result = frame["result"].as_str().map(str::to_owned);
+                if let Some(tokens) = extract_usage_tokens(&frame) {
+                    total_tokens = Some(total_tokens.unwrap_or(0u64).saturating_add(tokens));
+                }
+                if observed_models.is_empty() && usage_model.is_none() {
+                    usage_model = frame["modelUsage"].as_object().and_then(|usage| {
+                        let mut models = usage.keys().filter_map(|key| real_model(key));
+                        let only = models.next()?;
+                        models.next().is_none().then(|| only.to_owned())
+                    });
+                }
+            }
+            _ => (),
+        }
+    }
+    if observed_models.is_empty() && !saw_subagent_frame {
+        observed_models.extend(usage_model);
+    }
+    ClaudeStreamOutput {
+        response: result.or_else(|| (!blocks.is_empty()).then(|| blocks.join("\n"))),
+        rate_limit_events: events,
+        observed_models,
+        total_tokens,
+    }
+}
+
+pub(super) fn extract_cli_telemetry(
+    engine_name: &str,
+    engine: &EngineConfig,
+    cmd: &Path,
+    prepared: &PreparedCli,
+    stdout: &str,
+    stderr: &str,
+) -> ClaudeStreamOutput {
+    let pool_lower = engine
+        .effective_pool(engine_name)
+        .trim()
+        .to_ascii_lowercase();
+    let claude_stream = (engine_name.eq_ignore_ascii_case("claude")
+        || pool_lower.starts_with("anthropic")
+        || cmd
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("claude")))
+        && (prepared
+            .argv
+            .windows(2)
+            .any(|w| w == ["--output-format", "stream-json"])
+            || prepared
+                .argv
+                .iter()
+                .any(|arg| arg == "--output-format=stream-json"));
+    if claude_stream {
+        extract_claude_stream_json(stdout)
+    } else if prepared.stream_json {
+        ClaudeStreamOutput {
+            response: extract_stream_json_response(stdout),
+            ..Default::default()
+        }
+    } else {
+        let is_codex = engine_name.eq_ignore_ascii_case("codex")
+            || pool_lower == "openai"
+            || pool_lower.starts_with("openai-")
+            || cmd
+                .file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case("codex"));
+        if is_codex {
+            ClaudeStreamOutput {
+                observed_models: crate::runner::codex::observed_models(stdout, stderr),
+                ..Default::default()
+            }
+        } else {
+            ClaudeStreamOutput::default()
+        }
+    }
+}

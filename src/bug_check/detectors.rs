@@ -680,7 +680,13 @@ fn process_line_state(
             }
         }
     }
-    if matches!(*state, StrState::Quoted(_)) {
+    let keep_quoted = match *state {
+        StrState::Quoted('"') if lang == Language::Rust => true,
+        StrState::Quoted('`') if matches!(lang, Language::JsTs | Language::Go) => true,
+        StrState::Quoted(_) if escaped => true,
+        _ => false,
+    };
+    if matches!(*state, StrState::Quoted(_)) && !keep_quoted {
         *state = StrState::Normal;
     }
     out

@@ -464,6 +464,8 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
             approved_human_gates: Default::default(),
             consecutive_empty_rounds: 0,
             max_empty_rounds: 2,
+            require_live_repro: false,
+            unverified_findings: None,
         });
     verify(
         "v3 pipeline diversity",
@@ -491,10 +493,208 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
             && tests.report_only
             && garden.report_only
             && garden.claude_history_excluded
-            && garden.bug_check.report_only,
+            && garden.bug_check.report_only
+            && garden.skill_audit.report_only,
     )?;
     check_v3_bug_check(tmp)?;
+    check_v34(tmp)?;
     Ok(())
+}
+
+fn check_v34(tmp: &Path) -> io::Result<()> {
+    // 1. Zero-Work guard
+    let zw_hit = crate::runner::gate::detect_zero_work_output(
+        "cargo test",
+        "running 0 tests\ntest result: ok. 0 passed; 0 failed;",
+    )
+    .is_some();
+    let zw_mixed = crate::runner::gate::detect_zero_work_output(
+        "cargo test",
+        "running 500 tests\ntest result: ok. 500 passed; 0 failed;\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;",
+    )
+    .is_none();
+    verify("v34 zero-work guard", zw_hit && zw_mixed)?;
+
+    // 2. Blinded pipeline plan & live-repro halt
+    let cfg = ChainHomeConfig::default();
+    let cand = |engine: &str, pool: &str| crate::quota::TierCandidate {
+        boosted: false,
+        boost_bonus: 0.0,
+        engine: engine.into(),
+        pool: pool.into(),
+        remaining_percent: Some(80.0),
+        in_cooldown: false,
+        pace_status: String::new(),
+        pace_adjustment: 0.0,
+    };
+    let blinded = crate::pipeline::build_blinded_plan_from_ranked(
+        &cfg,
+        "deep",
+        &[
+            cand("codex", "openai"),
+            cand("agy-deep", "agy-gemini"),
+            cand("claude-opus", "anthropic"),
+        ],
+        &Default::default(),
+    )?;
+    let ctx_json = serde_json::to_string(&blinded.blinded_reviewer_context)?;
+    let repro_halt =
+        crate::pipeline::evaluate_pipeline_readiness(&crate::pipeline::PipelineEvalInput {
+            implement_pool: "openai".into(),
+            audit_pool: "agy-gemini".into(),
+            excluded_pools: Default::default(),
+            static_audit_passed: true,
+            require_attestation: false,
+            attestation_fresh: true,
+            require_formal_verify: false,
+            formal_verify_passed: true,
+            required_human_gates: vec![],
+            approved_human_gates: Default::default(),
+            consecutive_empty_rounds: 0,
+            max_empty_rounds: 2,
+            require_live_repro: true,
+            unverified_findings: Some(1),
+        });
+    verify(
+        "v34 blinded review",
+        blinded.blinded
+            && blinded.self_review_forbidden
+            && !ctx_json.contains("implementEngine")
+            && repro_halt.stage == crate::pipeline::PipelineStage::Halted,
+    )?;
+
+    check_v34_empirical(tmp)?;
+    check_v34_skills(tmp)
+}
+
+fn check_v34_empirical(tmp: &Path) -> io::Result<()> {
+    let fi_dir = tmp.join("v34-fi");
+    fs::create_dir_all(&fi_dir)?;
+    fs::write(fi_dir.join("app.js"), "function f(x) { return x == 1; }\n")?;
+    let files = vec!["app.js".to_owned()];
+    #[cfg(unix)]
+    let fi_cmd = "grep -Fq 'x == 1' app.js";
+    #[cfg(windows)]
+    let fi_cmd = "findstr /L /C:\"x == 1\" app.js >NUL";
+    let fi_rep = crate::fault_inject::evaluate(
+        &fi_dir,
+        &crate::fault_inject::FaultInjectOptions {
+            cmd: fi_cmd,
+            base: None,
+            cached: false,
+            files: &files,
+            max_mutants: 4,
+            timeout_sec: 15,
+        },
+    )?;
+    verify(
+        "v34 fault-inject",
+        fi_rep.baseline_passed && fi_rep.killed >= 1,
+    )?;
+
+    let bench_rep = crate::bench_gate::evaluate(&crate::bench_gate::BenchGateOptions {
+        workdir: &fi_dir,
+        mode: crate::bench_gate::BenchMode::Commands {
+            baseline_cmd: "exit 0",
+            candidate_cmd: "exit 0",
+        },
+        pairs: 1,
+        warmup: 0,
+        timeout_sec: 15,
+        max_latency_regression_pct: 500.0,
+        max_rss_regression_pct: 500.0,
+    })?;
+    verify("v34 bench-gate", bench_rep.schedule.len() == 4)?;
+
+    let bs_dir = tmp.join("v34-bisect");
+    fs::create_dir_all(&bs_dir)?;
+    let run_git = |args: &[&str]| -> io::Result<()> {
+        if !Command::new("git")
+            .arg("-C")
+            .arg(&bs_dir)
+            .args(args)
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("selftest bisect git failed"));
+        }
+        Ok(())
+    };
+    run_git(&["init", "-q"])?;
+    let mut shas = Vec::new();
+    for (idx, body) in [(0, "OK 0\n"), (1, "OK 1\n"), (2, "BAD 2\n")] {
+        fs::write(bs_dir.join("v.txt"), body)?;
+        run_git(&["add", "v.txt"])?;
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            &format!("c{idx}"),
+        ])?;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&bs_dir)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        shas.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+    #[cfg(unix)]
+    let bs_cmd = "grep -Fq 'OK' v.txt";
+    #[cfg(windows)]
+    let bs_cmd = "findstr /L /C:\"OK\" v.txt >NUL";
+    let bs_rep = crate::bisect::evaluate(
+        &bs_dir,
+        &crate::bisect::BisectOptions {
+            good: &shas[0],
+            bad: &shas[2],
+            cmd: bs_cmd,
+            timeout_sec: 15,
+            allow_zero_work: false,
+        },
+    )?;
+    verify(
+        "v34 bisect",
+        !bs_rep.already_clean && bs_rep.first_bad_commit.as_deref() == Some(shas[2].as_str()),
+    )
+}
+
+fn check_v34_skills(tmp: &Path) -> io::Result<()> {
+    let sk_dir = tmp.join("v34-skills");
+    fs::create_dir_all(&sk_dir)?;
+    crate::init::scaffold_judgment_skills(&sk_dir, false, false)?;
+    let sa_clean = crate::skill_audit::scan_repo(&sk_dir, 50, 120, 1500);
+    let base_f = sk_dir.join("base.md");
+    let cases_f = sk_dir.join("cases.json");
+    fs::write(&base_f, "line 1\nline 2\n")?;
+    fs::write(
+        &cases_f,
+        r#"[{"id":"c1","prompt":"check","rubric":"clear"}]"#,
+    )?;
+    let se_rep = crate::skill_eval::evaluate(&crate::skill_eval::SkillEvalArgs {
+        baseline: base_f,
+        candidate: None,
+        ablate_line: Some(1),
+        cases: cases_f,
+        engine: Some("codex".into()),
+        tier: None,
+        judge_engine: Some("claude".into()),
+        judge_tier: None,
+        seed: 42,
+        workdir: sk_dir,
+        dry_run: true,
+        json: false,
+    })?;
+    verify(
+        "v34 skill-audit and skill-eval",
+        sa_clean.report_only
+            && sa_clean.files_scanned == 3
+            && sa_clean.findings.is_empty()
+            && se_rep.verdict == "DRY_RUN"
+            && se_rep.subject_family != se_rep.judge_family,
+    )
 }
 
 fn check_v3_bug_check(tmp: &Path) -> io::Result<()> {

@@ -56,12 +56,13 @@ fn existing_prefix(path: &Path) -> PathBuf {
         if let Ok(real) = fs::canonicalize(prefix) {
             #[cfg(windows)]
             let real = ordinary_path(real);
-            let tail = path.strip_prefix(prefix).expect("ancestor of path");
-            return if tail.as_os_str().is_empty() {
-                real
-            } else {
-                real.join(tail)
-            };
+            if let Ok(tail) = path.strip_prefix(prefix) {
+                return if tail.as_os_str().is_empty() {
+                    real
+                } else {
+                    real.join(tail)
+                };
+            }
         }
     }
     path.to_owned()

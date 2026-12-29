@@ -4,13 +4,15 @@ use crate::{
     history_audit::{self, HistoryAuditReport},
     ledger::now,
     paths::resolve_path,
+    skill_audit::{self, SkillAuditReport},
     slop::{self, SlopAuditReport},
-    status::print_json,
+    status::{print_json, write_stdout},
     test_audit::{self, TestAction, TestAuditReport},
 };
 use clap::Args;
 use serde::Serialize;
 use std::{
+    fmt::Write as _,
     io,
     path::{Path, PathBuf},
 };
@@ -59,6 +61,7 @@ pub struct GardenSummary {
     pub bug_p0: usize,
     pub bug_p1: usize,
     pub bug_p2: usize,
+    pub skill_findings: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -71,6 +74,7 @@ pub struct GardenReport {
     pub slop: SlopAuditReport,
     pub tests: TestAuditReport,
     pub bug_check: BugCheckReport,
+    pub skill_audit: SkillAuditReport,
 }
 
 fn aggregate_no_change_rate(history: &HistoryAuditReport) -> f64 {
@@ -124,6 +128,7 @@ pub fn build_report(
             ..Default::default()
         },
     )?;
+    let skill_audit = skill_audit::scan_repo(root, opts.max_files.min(100), 120, 1500);
     let implicit_state_machines = slop
         .findings
         .iter()
@@ -148,6 +153,7 @@ pub fn build_report(
         bug_p0: bug_check.summary.p0,
         bug_p1: bug_check.summary.p1,
         bug_p2: bug_check.summary.p2,
+        skill_findings: skill_audit.findings.len(),
     };
     Ok(GardenReport {
         report_only: true,
@@ -157,13 +163,16 @@ pub fn build_report(
         slop,
         tests,
         bug_check,
+        skill_audit,
     })
 }
 
-fn print_summary(report: &GardenReport) {
+fn print_summary(report: &GardenReport) -> io::Result<()> {
     let s = &report.summary;
-    println!(
-        "[GARDEN] report_only=true claude_history_excluded={} runs={} no_change_rate={:.1}% slop={} (implicit_sm={}, truncated={}) tests={} (protected={}, candidates={}, flaky={}) bugs={} (P0={}, P1={}, P2={})",
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "[GARDEN] report_only=true claude_history_excluded={} runs={} no_change_rate={:.1}% slop={} (implicit_sm={}, truncated={}) tests={} (protected={}, candidates={}, flaky={}) bugs={} (P0={}, P1={}, P2={}) skills={}",
         report.claude_history_excluded,
         s.total_runs,
         s.no_change_rate_pct,
@@ -177,10 +186,12 @@ fn print_summary(report: &GardenReport) {
         s.bug_findings,
         s.bug_p0,
         s.bug_p1,
-        s.bug_p2
+        s.bug_p2,
+        s.skill_findings
     );
     for f in report.history.findings.iter().take(3) {
-        println!(
+        let _ = writeln!(
+            out,
             "- bottleneck [{:?}/{:?}] {} ({})",
             f.win_size, f.risk, f.title, f.baseline_metric
         );
@@ -192,8 +203,9 @@ fn print_summary(report: &GardenReport) {
         .filter(|f| f.kind == "implicit_state_machine")
         .take(5)
     {
-        println!("- implicit_sm {}:{} {}", f.path, f.line, f.detail);
+        let _ = writeln!(out, "- implicit_sm {}:{} {}", f.path, f.line, f.detail);
     }
+    write_stdout(&out)
 }
 
 pub fn run_report(args: GardenArgs) -> io::Result<()> {
@@ -216,7 +228,7 @@ pub fn run_report(args: GardenArgs) -> io::Result<()> {
     if args.json {
         print_json(&report)?;
     } else {
-        print_summary(&report);
+        print_summary(&report)?;
     }
     Ok(())
 }

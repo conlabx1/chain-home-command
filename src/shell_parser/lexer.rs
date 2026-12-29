@@ -324,8 +324,8 @@ impl Lexer {
             if amp {
                 self.pos += 1;
             }
-            if self.peek().is_some_and(|v| v == '<' || v == '>') {
-                let operator = self.take().unwrap();
+            if let Some(operator) = self.peek().filter(|&v| v == '<' || v == '>') {
+                self.pos += 1;
                 let double = self.eat(operator);
                 if operator == '<' && double && !self.eat('<') {
                     let strip = self.eat('-');

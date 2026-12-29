@@ -14,7 +14,7 @@ use std::{
 pub(crate) const CLIS: [&str; 4] = ["codex", "claude", "agy", "gemini"];
 
 pub(crate) struct Engines {
-    pub(super) entries: BTreeMap<String, EngineConfig>,
+    pub(crate) entries: BTreeMap<String, EngineConfig>,
     aliases: BTreeMap<String, String>,
 }
 
@@ -65,7 +65,7 @@ fn merge_builtin(name: &str, cfg: &EngineConfig, builtin: &EngineConfig) -> Engi
 }
 
 impl Engines {
-    pub(super) fn new(cfg: &BTreeMap<String, EngineConfig>) -> io::Result<Self> {
+    pub(crate) fn new(cfg: &BTreeMap<String, EngineConfig>) -> io::Result<Self> {
         let mut entries: BTreeMap<String, _> = CLIS
             .into_iter()
             .map(|name| (name.into(), process::cli(name)))
@@ -103,7 +103,7 @@ impl Engines {
         Ok(Self { entries, aliases })
     }
 
-    pub(super) fn resolve(&self, name: &str) -> io::Result<(&str, &EngineConfig)> {
+    pub(crate) fn resolve(&self, name: &str) -> io::Result<(&str, &EngineConfig)> {
         let key = self.aliases.get(name).map_or(name, String::as_str);
         self.entries
             .get_key_value(key)

@@ -12,7 +12,8 @@ use std::{
 macro_rules! rx {
     ($pattern:expr) => {{
         static RX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new($pattern).expect("embedded checklist expression")
+            regex::Regex::new($pattern)
+                .unwrap_or_else(|e| panic!("embedded checklist expression: {e}"))
         });
         &*RX
     }};
@@ -229,7 +230,9 @@ fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
     lock.push(".lock");
     let lock = PathBuf::from(lock);
     validate_path(&lock)?;
-    fs::create_dir_all(path.parent().unwrap())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let message = with_lock(&lock, || {
         let mut state = load(path)?;
         state.extra.insert("schema_version".into(), json!(1));
@@ -246,7 +249,9 @@ fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
                 args.ttl_days
             )
         } else {
-            let sha = sha.as_deref().unwrap();
+            let sha = sha
+                .as_deref()
+                .ok_or_else(|| io::Error::other("missing verified commit sha"))?;
             for id in &ids {
                 state.items.insert(
                     id.to_string(),
@@ -274,7 +279,10 @@ pub fn run(args: ChecklistArgs) -> io::Result<bool> {
             #[cfg(target_os = "macos")]
             let absolute = match absolute.components().nth(1) {
                 Some(std::path::Component::Normal(name)) if name == "tmp" || name == "var" => {
-                    Path::new("/private").join(absolute.strip_prefix("/").unwrap())
+                    absolute
+                        .strip_prefix("/")
+                        .map(|rel| Path::new("/private").join(rel))
+                        .unwrap_or(absolute)
                 }
                 _ => absolute,
             };

@@ -853,6 +853,8 @@ mod ui;
 #[cfg(unix)]
 #[path = "cli/v211_guards.rs"]
 mod v211_guards;
+#[path = "cli/v34_guards.rs"]
+mod v34_guards;
 #[path = "cli/v3_guards.rs"]
 mod v3_guards;
 #[cfg(unix)]

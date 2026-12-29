@@ -218,7 +218,7 @@ pub(super) struct File {
 }
 impl File {
     pub fn name(&self) -> &str {
-        self.path.rsplit('/').next().unwrap()
+        self.path.rsplit('/').next().unwrap_or(&self.path)
     }
     pub fn seo(&self) -> bool {
         matches!(
@@ -244,7 +244,7 @@ impl File {
     fn load(root: &Path, canonical_root: &Path, path: String) -> Self {
         let lower = path.to_ascii_lowercase();
         let test = test_path(&path);
-        let name = path.rsplit('/').next().unwrap();
+        let name = path.rsplit('/').next().unwrap_or(&path);
         let source = rx!(
             r"\.(rs|swift|tsx?|jsx?|mjs|cjs|py|go|rb|java|kt|html?|vue|svelte|astro|sql|prisma)$"
         )

@@ -345,24 +345,28 @@ fn test_command(cmd: &str, args: &[&str]) -> bool {
     }
 }
 
+fn compile_re(pat: &str) -> Regex {
+    Regex::new(pat).unwrap_or_else(|e| panic!("invalid shell regex: {e}"))
+}
+
 static PY_WRITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    compile_re(concat!(
         r#"(?x)(?:\bopen\s*\(\s*(?:[rbu]*['"][^'"]*['"]|[^,;\n]+)\s*,|\.open\s*\(|\bmode\s*=)"#,
         r#"\s*['"](?:[bt+]*[wax][bt+]*|[rbt]*\+[rbt]*)['"]"#,
         r#"|\b(?:write_text|write_bytes|shutil\.copy\w*|os\.(?:replace|rename|remove|unlink))\s*\("#,
-    )).unwrap()
+    ))
 });
 static PY_TARGET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    compile_re(concat!(
         r#"(?x)(?:\bopen\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*,\s*(?:mode\s*=\s*)?['"][waxrbt+]*[wax+][waxrbt+]*['"]"#,
         r#"|\bPath\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*\)\s*\.\s*write_(?:text|bytes)\s*\("#,
         r#"|\bPath\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*\)\s*\.open\s*\(\s*(?:mode\s*=\s*)?['"][rwaxbt+]*[wax+][rwaxbt+]*['"]"#,
         r#"|os\.(?:remove|unlink)\s*\(\s*[rbu]*['"]([^'"]+)['"]"#,
         r#"|os\.(?:replace|rename)\s*\(\s*[rbu]*['"]([^'"]+)['"]\s*,\s*[rbu]*['"]([^'"]+)['"]"#,
         r#"|(?:shutil\.copy\w*|os\.(?:replace|rename))\s*\([^,]+,\s*[rbu]*['"]([^'"]+)['"])"#
-    )).unwrap()
+    ))
 });
-static PY_ARGV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sys\.argv\[(\d+)\]").unwrap());
+static PY_ARGV: LazyLock<Regex> = LazyLock::new(|| compile_re(r"sys\.argv\[(\d+)\]"));
 
 pub(super) struct Inspector<'a> {
     result: ShellCommandInspection,
