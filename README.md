@@ -1,4 +1,4 @@
-# Chain Home Command 3.4.0
+# Chain Home Command 3.4.1
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -34,8 +34,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.4.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.4.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.4.1 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.4.1` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -122,9 +122,9 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사(내장 Defender 참조 검증, boolean 4개 이상 `implicit_state_machine` 탐지 포함)를 실행합니다. |
 | `chain-home test-audit [PATH]` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출을 리포트 전용으로 수행합니다. |
 | `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 읽기 전용 도구(`--tools`)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
-| `chain-home fault-inject [PATH]` | 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다. |
+| `chain-home fault-inject [PATH]` | 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다(CI 차단은 `--fail-on-survived`). |
 | `chain-home bench-gate` | 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정합니다. |
-| `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 격리 클론에서 fail-closed O(log N) 이분 탐색으로 최초 회귀 커밋을 찾습니다. |
+| `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 격리 클론에서 fail-closed O(log N) 이분 탐색으로 최초 회귀 커밋을 찾습니다(exit 125 스킵·모호 구간 보고, `--timeout-is-bad`, `1..=1800s`). |
 | `chain-home skill-audit [PATH]` | 0토큰 리포트 전용으로 스킬·규칙 파일의 비대화, 산문 속 기계 규칙, 파일 간 중복 지침을 감사한다. |
 | `chain-home skill-eval` | 이종 벤더 블라인드 심사로 스킬 변경 또는 단일 줄 제거(`--ablate-line`)의 품질 효용성을 평가합니다(`--dry-run` 지원). |
 | `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`, `bug-check`, `skill-audit`를 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |

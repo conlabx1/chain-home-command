@@ -605,7 +605,10 @@ fn check_v34_empirical(tmp: &Path) -> io::Result<()> {
         max_rss_regression_pct: 500.0,
     })?;
     verify("v34 bench-gate", bench_rep.schedule.len() == 4)?;
+    check_v34_bisect(tmp)
+}
 
+fn check_v34_bisect(tmp: &Path) -> io::Result<()> {
     let bs_dir = tmp.join("v34-bisect");
     fs::create_dir_all(&bs_dir)?;
     let run_git = |args: &[&str]| -> io::Result<()> {
@@ -653,11 +656,14 @@ fn check_v34_empirical(tmp: &Path) -> io::Result<()> {
             cmd: bs_cmd,
             timeout_sec: 15,
             allow_zero_work: false,
+            timeout_is_bad: false,
         },
     )?;
     verify(
         "v34 bisect",
-        !bs_rep.already_clean && bs_rep.first_bad_commit.as_deref() == Some(shas[2].as_str()),
+        !bs_rep.already_clean
+            && !bs_rep.ambiguous
+            && bs_rep.first_bad_commit.as_deref() == Some(shas[2].as_str()),
     )
 }
 

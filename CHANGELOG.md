@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.4.1] - 2026-12-29
+
+### 변경 사항
+
+1. `chain-home bisect` 이분 탐색 보강(`src/bisect.rs`, `src/selftest.rs`, `tests/cli/v34_guards.rs`): 표준 `git bisect` 관례에 따라 검증 명령의 `exit 125`를 스킵(`BisectOutcome::Skip`)으로 처리하고, 기본 모드에서 시간 초과(`BisectOutcome::Timeout`)를 보류로 다루며 행 회귀 탐색 시 `--timeout-is-bad`로 실패 간주를 선택할 수 있도록 확장했습니다. `--good`/`--bad` 양 끝단의 스킵 및 기본 모드 시간 초과는 fail-closed 오류로 거부하고, 중간 스킵·시간 초과로 단일 커밋 확정이 불가능하면 모호한 회귀 구간(`ambiguous: true`, `suspectCommits`, 종료 코드 `1`)을 보고합니다. `--timeout-sec` 상한을 `300s`에서 `1800s`(`1..=1800`)로 높이고 기존 JSON 필드의 하위 호환을 유지했습니다.
+2. 문서 보완(`README.md`, `skills/orchestrate/SKILL.md`): `bisect`의 `exit 125` 스킵, `--timeout-is-bad`, `1..=1800s` 상한과 `fault-inject`의 기존 종료 코드 호환 및 CI 차단용 `--fail-on-survived` 플래그를 명시했습니다.
+
+### English
+
+1. Hardened `chain-home bisect` (`src/bisect.rs`, `src/selftest.rs`, `tests/cli/v34_guards.rs`): added standard exit-125 skip handling (`BisectOutcome::Skip`), indeterminate timeout handling (`BisectOutcome::Timeout`) with opt-in `--timeout-is-bad` for hang regressions, fail-closed validation on skipped or timed-out endpoints, and ambiguous suspect-range reporting (`ambiguous: true`, `suspectCommits`, exit code `1`) when skipped or timed-out commits block single-commit isolation. Raised `--timeout-sec` ceiling from `300s` to `1800s` (`1..=1800`) while keeping existing JSON fields backwards-compatible.
+2. Documentation updates (`README.md`, `skills/orchestrate/SKILL.md`): documented `bisect` exit-125 skip, `--timeout-is-bad`, `1..=1800s` ceiling, and `fault-inject --fail-on-survived` for CI gating while preserving backwards-compatible default exit-code behavior.
+
 ## [3.4.0] - 2026-12-29
 
 ### 변경 사항

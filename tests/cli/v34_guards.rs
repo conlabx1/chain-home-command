@@ -116,6 +116,39 @@ fn bisect_cli_finds_first_bad_commit_and_rejects_flag_refs() {
 }
 
 #[test]
+fn bisect_cli_skip_125_ambiguous_exit_code_and_help() {
+    let f = Sandbox::new();
+    fs::write(f.repo().join("flag.txt"), "GOOD\n").unwrap();
+    let base = commit_all(&f, "base");
+    fs::write(f.repo().join("flag.txt"), "SKIP\n").unwrap();
+    let skip_sha = commit_all(&f, "skip-mid");
+    fs::write(f.repo().join("flag.txt"), "FAIL\n").unwrap();
+    let fail_sha = commit_all(&f, "fail-bad");
+
+    #[cfg(unix)]
+    let skip_cmd = "if grep -Fq 'SKIP' flag.txt; then exit 125; else grep -Fq 'GOOD' flag.txt; fi";
+    #[cfg(windows)]
+    let skip_cmd =
+        "findstr /L /C:\"SKIP\" flag.txt >NUL && exit 125 || findstr /L /C:\"GOOD\" flag.txt >NUL";
+
+    let out = f.run(&[
+        "bisect", ".", "--good", &base, "--bad", &fail_sha, "--cmd", skip_cmd, "--json",
+    ]);
+    let body: Value = serde_json::from_str(&stdout(&out, 1)).unwrap();
+    assert_eq!(body["ambiguous"], true);
+    assert!(body["firstBadCommit"].is_null());
+    assert_eq!(body["skippedCommits"], 1);
+    let suspects = body["suspectCommits"].as_array().unwrap();
+    assert_eq!(suspects.len(), 2);
+    assert_eq!(suspects[0], skip_sha);
+    assert_eq!(suspects[1], fail_sha);
+
+    let help = stdout(&f.run(&["bisect", "--help"]), 0);
+    assert!(help.contains("--timeout-is-bad"), "{help}");
+    assert!(help.contains("1800"), "{help}");
+}
+
+#[test]
 fn scaffold_judgment_skills_skill_audit_and_skill_eval_dry_run_cli() {
     let f = Sandbox::new();
     let scaf = f.run(&["scaffold", ".", "--judgment-skills"]);

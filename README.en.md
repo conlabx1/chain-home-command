@@ -1,4 +1,4 @@
-# Chain Home Command 3.4.0
+# Chain Home Command 3.4.1
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -34,8 +34,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.4.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.4.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.4.1 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.4.1`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -122,9 +122,9 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
 | `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
 | `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional read-only native tools (`--tools`) with non-developer-friendly Korean guidance (report-only). |
-| `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside an isolated copy to measure test kill rate and surviving mutants. |
+| `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside an isolated copy to measure test kill rate and surviving mutants (`--fail-on-survived` returns exit 1 in CI). |
 | `chain-home bench-gate` | Measure latency and peak RSS regression using interleaved ABBA trials. |
-| `chain-home bisect [PATH]` | Find the exact first bad commit via fail-closed O(log N) binary search in an isolated temporary clone without touching the live workspace. |
+| `chain-home bisect [PATH]` | Find the first bad commit via fail-closed O(log N) binary search in an isolated clone (`exit 125` skip, indeterminate timeouts unless `--timeout-is-bad`, ambiguous exit 1 with suspect range, `--timeout-sec 1..=1800`). |
 | `chain-home skill-audit [PATH]` | Run zero-token report-only auditing of skill and rule files for bloat, mechanical rules in prose, and cross-file duplicate directives. |
 | `chain-home skill-eval` | Evaluate skill changes or single-line ablation (`--ablate-line`) with deterministic blinded cross-vendor judging (`--dry-run` supported). |
 | `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, `bug-check`, and `skill-audit` into one read-only gardening report. |

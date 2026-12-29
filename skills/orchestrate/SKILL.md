@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 3.4.0
+# Chain Home Command 3.4.1
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -121,6 +121,6 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 ## 3.4 실증 게이트·Zero-Work 가드·블라인드 리뷰·스킬 위생
 
 1. Zero-Work 가드: `chain-home run --gate`와 `fault-inject`, `bisect`에서 인식된 테스트 러너(`cargo test`, `pytest`, `swift test`, `go test`, `jest`, `vitest`, `npm test`, `pnpm test`, `unittest`, `gradlew test`)가 0건 테스트로 통과하면 `[ORCH-GATE-ZERO-WORK]`로 실패 처리하고 증명을 무효화한다(`unit=500 + doc-tests=0` 혼합 통과는 오탐하지 않음). 의도적 0건 허용은 `--allow-zero-work`로 명시한다.
-2. 실증 회귀 도구: `chain-home fault-inject --cmd <CMD>`로 격리 사본에서 변경 줄 변이 방어력을 측정하고, `chain-home bench-gate`로 교차 반복 ABBA 지연·최대 메모리 회귀를 점검하며, `chain-home bisect --good <REF> --bad <REF> --cmd <CMD>`로 라이브 작업트리를 건드리지 않고 격리 클론에서 fail-closed O(log N) 이분 탐색을 수행한다.
+2. 실증 회귀 도구: `chain-home fault-inject --cmd <CMD>`(CI 차단은 `--fail-on-survived`)로 격리 사본에서 변경 줄 변이 방어력을 측정하고, `chain-home bench-gate`로 교차 반복 ABBA 지연·최대 메모리 회귀를 점검하며, `chain-home bisect --good <REF> --bad <REF> --cmd <CMD>`로 라이브 작업트리를 건드리지 않고 격리 클론에서 fail-closed O(log N) 이분 탐색을 수행한다(exit 125 스킵, 행 회귀 시 `--timeout-is-bad`, `1..=1800s`).
 3. 블라인드 교차 리뷰: `chain-home pipeline plan --blinded`는 구현자 식별자(`implementEngine`, `implementModel`)를 제외한 `blindedReviewerContext`와 함께 최대 2개 구현 슬롯 및 이종 벤더 블라인드 리뷰어 슬롯을 계획한다(자가 리뷰 금지, 최대 2라운드). `chain-home pipeline check --require-live-repro --unverified-findings <N>`은 실행 재현 없는 지적 사항이 남으면 `Halted`로 차단한다.
 4. 판단 스킬과 스킬 위생: `chain-home scaffold --judgment-skills`로 `.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md`를 생성한다. `chain-home skill-audit .`(0토큰 리포트 전용, `garden` 통합)으로 스킬 비대화·산문 속 기계 규칙·중복 지침을 점검하고, `chain-home skill-eval --baseline <A> (--candidate <B> | --ablate-line <N>) --cases <JSON> [--dry-run]`으로 이종 벤더 블라인드 심사를 실행한다.
