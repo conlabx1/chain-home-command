@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_support::TempDir;
-use std::{collections::BTreeSet, fs, process::Command, time::Duration};
+#[cfg(unix)]
+use std::time::Duration;
+use std::{collections::BTreeSet, fs, process::Command};
 
 fn eval_single(rel: &str, body: &str) -> Vec<BugFinding> {
     let tmp = TempDir::new();
