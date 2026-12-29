@@ -1,6 +1,6 @@
 use super::{
     active::{selected_model, Run},
-    attestation::{self, GateSource, VerificationAttestation, VerifyExecutionMode},
+    attestation::{GateSource, VerificationAttestation},
     gate,
     guard::{AttemptOutcome, AttemptPolicy},
     handoff::{self, HandoffBundle, HandoffReason},
@@ -34,6 +34,15 @@ pub(super) struct WorkflowLoopConfig<'a> {
     pub escalate_enabled: bool,
     pub preflight_enabled: bool,
     pub defer_attestation: Option<std::sync::Mutex<Option<VerificationAttestation>>>,
+    pub has_tx: bool,
+    pub bug_gate_threshold: Option<crate::bug_check::Severity>,
+    pub bug_gate_check_deferred: bool,
+}
+
+impl WorkflowLoopConfig<'_> {
+    fn bug_gate_active(&self) -> bool {
+        self.bug_gate_threshold.is_some() || self.bug_gate_check_deferred
+    }
 }
 
 fn execute_attempt(
@@ -225,118 +234,6 @@ enum GateStep {
     Exhausted,
 }
 
-fn save_or_defer_attestation(
-    cfg: &WorkflowLoopConfig<'_>,
-    state_dir: &Path,
-    att: VerificationAttestation,
-) -> io::Result<VerificationAttestation> {
-    if let Some(slot) = &cfg.defer_attestation {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(att.clone());
-        return Ok(att);
-    }
-    match attestation::save_signed_attestation(state_dir, &crate::receipt::default_key_path(), &att)
-    {
-        Ok(signed) => Ok(signed),
-        Err(e) if cfg.ctx.cfg.policy.require_signed_receipts => Err(e),
-        Err(e) => {
-            eprintln!("chain-home: warning: attestation signing failed ({e}); saving unsigned");
-            attestation::save_attestation(state_dir, &att)?;
-            Ok(att)
-        }
-    }
-}
-
-fn run_gate_with_attestation(
-    cfg: &WorkflowLoopConfig<'_>,
-    state_dir: &Path,
-    run: &Run,
-    policy: &AttemptPolicy<'_>,
-    gate_cmd: &str,
-    timeout: Duration,
-    max_chars: usize,
-) -> io::Result<(gate::GateResult, bool)> {
-    let Some(root) = policy.root else {
-        return Ok((
-            gate::run_gate(policy.dir, gate_cmd, timeout, max_chars)?,
-            false,
-        ));
-    };
-    let source = cfg.gate_source.unwrap_or(GateSource::CliAdvisory);
-    let execution_mode = if cfg.clean_verify {
-        VerifyExecutionMode::CleanCheckout
-    } else {
-        VerifyExecutionMode::InPlace
-    };
-    let (before_fp, result) = if cfg.clean_verify {
-        let (checkout, fp) = attestation::prepare_clean_checkout(root)?;
-        let run_dir = policy
-            .dir
-            .strip_prefix(root)
-            .ok()
-            .map(|rel| checkout.path().join(rel))
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| checkout.path().to_path_buf());
-        let res = gate::run_gate(&run_dir, gate_cmd, timeout, max_chars)?;
-        (fp, res)
-    } else {
-        let fp = attestation::capture_tree_fingerprint(root)?;
-        let res = gate::run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
-        (fp, res)
-    };
-    let after_fp = attestation::capture_tree_fingerprint(root)?;
-    let dirty_during_verify = before_fp != after_fp;
-    let valid = !dirty_during_verify && !result.timed_out && result.exit_code == 0;
-    let official = source == GateSource::TrustedVerifyCmd && valid;
-    let before = policy
-        .before
-        .ok_or_else(|| io::Error::other("missing pre-run tree"))?;
-    let changed_files = Tree::read(root)?.changed_files(root, before)?;
-    let test_files_changed = attestation::any_test_files_changed(&changed_files);
-    let att = save_or_defer_attestation(
-        cfg,
-        state_dir,
-        VerificationAttestation {
-            run_id: run.id(),
-            timestamp: now(),
-            repo_hash: attestation::repo_hash(cfg.ctx.root.as_deref().unwrap_or(root)),
-            source,
-            official,
-            valid,
-            dirty_during_verify,
-            execution_mode,
-            tree_hash: after_fp.tree_hash,
-            exclude_hash: after_fp.exclude_hash,
-            cmd_hash: attestation::compute_cmd_hash(
-                source,
-                gate_cmd,
-                cfg.ctx.verify_cmd.as_deref(),
-            ),
-            exit_code: result.exit_code,
-            timed_out: result.timed_out,
-            test_files_changed,
-            receipt_sig: None,
-            receipt_key_id: None,
-        },
-    )?;
-    let status = if !att.valid {
-        "INVALID"
-    } else if att.official {
-        "OFFICIAL"
-    } else {
-        "ADVISORY"
-    };
-    let tree_short: String = att.tree_hash.chars().take(12).collect();
-    eprintln!(
-        "[ORCH-ATTESTATION] status={status} tree={tree_short} test_files_changed={} mode={}",
-        att.test_files_changed,
-        att.execution_mode.as_str()
-    );
-    let mut active = run.lock();
-    active.worker.attestation_official = Some(att.official);
-    active.worker.test_files_changed = att.test_files_changed;
-    Ok((result, dirty_during_verify))
-}
-
 fn evaluate_gate(
     cfg: &WorkflowLoopConfig<'_>,
     state_dir: &Path,
@@ -349,7 +246,7 @@ fn evaluate_gate(
     let timeout = Duration::from_secs(cfg.ctx.cfg.workflow.gate_timeout_sec);
     let max_chars = cfg.ctx.cfg.workflow.gate_log_max_chars.clamp(400, 20000);
     let (result, dirty_during_verify) =
-        run_gate_with_attestation(cfg, state_dir, run, policy, gate_cmd, timeout, max_chars)?;
+        gate::run_gate_with_attestation(cfg, state_dir, run, policy, gate_cmd, timeout, max_chars)?;
     let gate_passed = result.passed && !dirty_during_verify;
     eprintln!(
         "[ORCH-GATE] status={} exit_code={} duration={:.2}s",
@@ -393,6 +290,108 @@ fn evaluate_gate(
     }
     run.lock().worker.gate_passed = Some(false);
     Ok(GateStep::Exhausted)
+}
+
+fn evaluate_bug_gate(
+    env: &AttemptEnv<'_>,
+    policy: &AttemptPolicy<'_>,
+    canonical: &str,
+    after_tree: &Tree,
+    worker_stdout: &str,
+    retries_used: u32,
+) -> io::Result<GateStep> {
+    let (Some(root), Some(before)) = (policy.root, policy.before) else {
+        return Ok(GateStep::Passed);
+    };
+    let base = (!before.base.is_empty()).then_some(before.base.as_str());
+    let tree_changed = after_tree.hash != before.hash;
+    let res = crate::bug_check::hook::evaluate_worker_bug_gate(
+        root,
+        base,
+        env.wf.bug_gate_threshold,
+        &env.wf.ctx.cfg.bug_fix_gate.exclude_rules,
+        env.wf.bug_gate_check_deferred,
+        worker_stdout,
+        tree_changed,
+    )?;
+    if res.passed {
+        eprintln!("[ORCH-BUG-GATE] status=PASS");
+        return Ok(GateStep::Passed);
+    }
+    eprintln!(
+        "[ORCH-BUG-GATE] status=FAIL findings={} deferred={}",
+        res.findings_count,
+        res.deferred_claim.is_some()
+    );
+    if !env.wf.ctx.untrusted && !res.summary.is_empty() {
+        eprintln!("{}", res.summary);
+    }
+    if let Some(slot) = &env.wf.defer_attestation {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    {
+        let mut active = env.run.lock();
+        active.worker.attestation_official = None;
+        active.worker.test_files_changed = false;
+    }
+    let mut bundle = build_handoff_bundle(
+        env.run,
+        policy,
+        HandoffReason::BugGateFailed,
+        canonical,
+        None,
+        None,
+        &res.note,
+    )?;
+    bundle.gate_output = res.summary;
+    save_handoff_logged(&env.state_dir, &bundle);
+    if retries_used < env.wf.max_gate_retries {
+        return Ok(GateStep::Retry(Box::new(bundle)));
+    }
+    env.run.lock().worker.gate_passed = Some(false);
+    Ok(GateStep::Exhausted)
+}
+
+fn apply_gate_retry(
+    env: &AttemptEnv<'_>,
+    st: &mut LoopState,
+    engine: &EngineConfig,
+    policy: &AttemptPolicy<'_>,
+    bundle: &HandoffBundle,
+    suffix: Option<&str>,
+) -> StepAction {
+    st.gate_ever_failed = true;
+    st.gate_retries_used += 1;
+    {
+        let mut active = env.run.lock();
+        active.worker.gate_retries = st.gate_retries_used;
+        active.worker.gate_passed = None;
+    }
+    if env.wf.escalate_enabled && !st.escalated {
+        let from = st.current_tier.as_deref().unwrap_or(&engine.tier);
+        if let Some((next_eng, next_tier, upper_queue)) = try_escalate(
+            env.registry,
+            env.wf.ctx,
+            from,
+            policy.patch,
+            env.wf.preflight_enabled,
+            &st.seen,
+        ) {
+            st.current_engine = next_eng;
+            st.current_tier = Some(next_tier);
+            st.active_queue = upper_queue;
+            st.escalated = true;
+            env.run.lock().worker.escalated = true;
+        }
+    }
+    let mut prompt = handoff::build_retry_prompt(env.wf.base_prompt, bundle);
+    if let Some(extra) = suffix {
+        prompt.push('\n');
+        prompt.push_str(extra);
+    }
+    st.current_prompt = prompt;
+    st.current_prompt_file = None;
+    StepAction::Continue
 }
 
 fn try_escalate(
@@ -585,6 +584,7 @@ fn handle_completed_attempt(
     policy: &mut AttemptPolicy<'_>,
 ) -> io::Result<StepAction> {
     if env.request.mode == "write" && output.code == 0 {
+        let mut checked_after = None;
         if let (Some(root), Some(before)) = (policy.root, policy.before) {
             let after_tree = Tree::read(root)?;
             if super::review_changes(env.wf.ctx, root, &after_tree, before)?.blocked() {
@@ -593,10 +593,14 @@ fn handle_completed_attempt(
                     Some(after_tree),
                 )));
             }
-            policy.after = env.wf.gate_cmd.is_none().then_some(after_tree);
+            if env.wf.gate_cmd.is_none() && !env.wf.bug_gate_active() {
+                policy.after = Some(after_tree);
+            } else {
+                checked_after = Some(after_tree);
+            }
         }
         if let Some(gate_cmd) = env.wf.gate_cmd {
-            return match evaluate_gate(
+            match evaluate_gate(
                 env.wf,
                 &env.state_dir,
                 env.run,
@@ -605,38 +609,55 @@ fn handle_completed_attempt(
                 gate_cmd,
                 st.gate_retries_used,
             )? {
-                GateStep::Passed => Ok(StepAction::Done(AttemptOutcome::Completed(0, None))),
+                GateStep::Passed => (),
                 GateStep::Exhausted => {
                     st.gate_ever_failed = true;
-                    Ok(StepAction::Done(AttemptOutcome::Completed(1, None)))
+                    gate::flush_deferred_attestation(env.wf, &env.state_dir, env.run)?;
+                    return Ok(StepAction::Done(AttemptOutcome::Completed(1, None)));
                 }
                 GateStep::Retry(bundle) => {
-                    st.gate_ever_failed = true;
-                    st.gate_retries_used += 1;
-                    env.run.lock().worker.gate_retries = st.gate_retries_used;
-                    if env.wf.escalate_enabled && !st.escalated {
-                        let from = st.current_tier.as_deref().unwrap_or(&engine.tier);
-                        if let Some((next_eng, next_tier, upper_queue)) = try_escalate(
-                            env.registry,
-                            env.wf.ctx,
-                            from,
-                            policy.patch,
-                            env.wf.preflight_enabled,
-                            &st.seen,
-                        ) {
-                            st.current_engine = next_eng;
-                            st.current_tier = Some(next_tier);
-                            st.active_queue = upper_queue;
-                            st.escalated = true;
-                            env.run.lock().worker.escalated = true;
+                    return Ok(apply_gate_retry(env, st, engine, policy, &bundle, None));
+                }
+            }
+        }
+        if env.wf.bug_gate_active() && policy.root.is_some() && policy.before.is_some() {
+            if let Some(after_tree) = checked_after.as_ref() {
+                match evaluate_bug_gate(
+                    env,
+                    policy,
+                    canonical,
+                    after_tree,
+                    &output.stdout,
+                    st.gate_retries_used,
+                )? {
+                    GateStep::Passed => {
+                        gate::flush_deferred_attestation(env.wf, &env.state_dir, env.run)?;
+                        if env.wf.gate_cmd.is_none() {
+                            policy.after = checked_after.take();
                         }
                     }
-                    st.current_prompt = handoff::build_retry_prompt(env.wf.base_prompt, &bundle);
-                    st.current_prompt_file = None;
-                    Ok(StepAction::Continue)
+                    GateStep::Exhausted => {
+                        st.gate_ever_failed = true;
+                        env.run.lock().worker.gate_passed = Some(false);
+                        return Ok(StepAction::Done(AttemptOutcome::Completed(1, None)));
+                    }
+                    GateStep::Retry(bundle) => {
+                        return Ok(apply_gate_retry(
+                            env,
+                            st,
+                            engine,
+                            policy,
+                            &bundle,
+                            Some("발견된 버그를 하나도 빠짐없이 모두 수정한 뒤 다시 검증하세요."),
+                        ));
+                    }
                 }
-            };
+            }
         }
+        return Ok(StepAction::Done(AttemptOutcome::Completed(
+            0,
+            policy.after.take(),
+        )));
     } else if output.code != 0 {
         let bundle = build_handoff_bundle(
             env.run,

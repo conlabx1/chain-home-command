@@ -1,7 +1,7 @@
 use chain_home_command::{
     allocate,
     automerge::evaluate_automerge,
-    boost, checklist,
+    boost, bug_check, checklist,
     config::{load_config, load_config_with_repo_toml},
     dataset, deletion_watch, garden, history_audit,
     hooks::{run_hook, HookEvent, Host},
@@ -89,7 +89,11 @@ enum Commands {
     SlopAudit(slop::SlopAuditArgs),
     #[command(about = "30일 회귀 방지 보호 및 N회 플래키 검출 기반 리포트 전용 테스트 감사")]
     TestAudit(test_audit::TestAuditArgs),
-    #[command(about = "장부·슬롭·암묵적 상태 머신·테스트 감사를 묶은 리포트 전용 정원 가꾸기")]
+    #[command(about = "다국어 실측 버그 패턴(42종) 및 언어별 읽기 전용 도구 검사(리포트 전용)")]
+    BugCheck(bug_check::BugCheckArgs),
+    #[command(
+        about = "장부·슬롭·암묵적 상태 머신·테스트·버그 감사를 묶은 리포트 전용 정원 가꾸기"
+    )]
     Garden(garden::GardenArgs),
     #[command(
         about = "세션별 자동 모드(Claude UltraCode, GPT Astra Persistent) 조회 및 ON/OFF 전환"
@@ -487,6 +491,7 @@ fn run() -> io::Result<i32> {
         Commands::AuditHistory(args) => history_audit::run(args)?,
         Commands::SlopAudit(args) => slop::run(args)?,
         Commands::TestAudit(args) => test_audit::run(args)?,
+        Commands::BugCheck(args) => return bug_check::run(args),
         Commands::Garden(args) => garden::run_report(args)?,
         Commands::Quota(args) => args.run()?,
         Commands::Modes(args) => modes::run_modes(args)?,

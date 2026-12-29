@@ -357,6 +357,7 @@ pub struct ChainHomeConfig {
     pub excluded_pools: Vec<String>,
     pub deletion_guard: DeletionGuardConfig,
     pub deletion_watch: DeletionWatchConfig,
+    pub bug_fix_gate: BugFixGateConfig,
     pub bot_home_projects: BTreeMap<String, String>,
     pub workspaces_roots: Vec<String>,
     pub exempt_paths: Vec<String>,
@@ -382,6 +383,7 @@ impl Default for ChainHomeConfig {
             excluded_pools: vec![],
             deletion_guard: Default::default(),
             deletion_watch: Default::default(),
+            bug_fix_gate: Default::default(),
             bot_home_projects: Default::default(),
             workspaces_roots: vec![],
             exempt_paths: strings(&["/tmp", "/private/tmp", "/var/folders"]),
@@ -556,6 +558,7 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
                             | "allowed_cache_segments"
                             | "allowed_mcp_tools"
                             | "extensions"
+                            | "exclude_rules"
                             | "args_readonly"
                             | "args_write"
                             | "secret_cmd"
@@ -819,6 +822,7 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
         return Err(invalid("min_remaining_percent must be between 0 and 100"));
     }
     watch::validate_watch(&cfg.deletion_watch)?;
+    watch::validate_bug_fix_gate(&cfg.bug_fix_gate)?;
     if cfg.allocation.reservation_ttl_sec == 0 {
         return Err(invalid("reservation_ttl_sec must be greater than 0"));
     }

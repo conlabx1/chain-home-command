@@ -107,6 +107,35 @@ fn check_change_risks(
     }
 }
 
+fn check_bug_fix_gate(
+    base: &Path,
+    options: &DiffOptions,
+    config: &ChainHomeConfig,
+    reasons: &mut Vec<String>,
+) -> io::Result<()> {
+    if !config.bug_fix_gate.enabled || !config.bug_fix_gate.block_automerge {
+        return Ok(());
+    }
+    let Some(min_sev) = config.bug_fix_gate.fail_on.threshold() else {
+        return Ok(());
+    };
+    let findings = crate::bug_check::hook::evaluate_filtered_diff(
+        base,
+        options.base_ref.as_deref(),
+        options.cached,
+        min_sev,
+        &config.bug_fix_gate.exclude_rules,
+    )?;
+    if !findings.is_empty() {
+        reasons.push(format!(
+            "unresolved bug-check findings ({} {}+)",
+            findings.len(),
+            min_sev.as_str()
+        ));
+    }
+    Ok(())
+}
+
 pub fn evaluate_automerge(
     dir: &Path,
     options: &DiffOptions,
@@ -168,6 +197,12 @@ pub fn evaluate_automerge(
         &symbols,
         &mut reasons,
     );
+    check_bug_fix_gate(
+        root.as_deref().unwrap_or(&resolved_dir),
+        options,
+        config,
+        &mut reasons,
+    )?;
     let eligible = crate::contracts::automerge_eligible(
         files,
         lines,

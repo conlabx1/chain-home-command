@@ -12,6 +12,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/chain-home hook Stop",
+        "timeout": 10
+      }
     ]
   }
 }

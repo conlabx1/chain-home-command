@@ -1,4 +1,4 @@
-# Chain Home Command 3.2.0
+# Chain Home Command 3.3.0
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -12,6 +12,7 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 
 - 보호 경로 및 셸 가드: `PreToolUse` 훅이 보호 경로 쓰기, 직접 워커 CLI 실행, 파괴적 셸 명령(`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, 상위 디렉터리 재귀 삭제)을 차단합니다. macOS와 Windows에서 유니코드 NFC 및 대소문자 폴딩을 통일해 미생성 변형 경로 우회를 막고, Bash/Zsh ANSI-C 인용(`$'...'`, `$"..."`)을 디코딩해 난독화된 삭제 명령을 감지합니다.
 - 3계층 삭제 및 데이터셋 무결성 감시(`[deletion_watch]`, `[deletion_watch.dataset]`): `PreToolUse`(셸, 스크립트, Git, DB, HTTP, MCP, 대량 덮어쓰기 사전 제어), `PostToolUse`(작업트리와 커밋 간 은밀 삭제, 심볼릭 링크 및 타입 교체, JSON, JSONL, CSV, TSV, SQLite `-wal`/`-shm`/`-journal`, XLSX의 행, 시트, 컬럼, 필드 축소 감지; Unix `inode`+`ctime` 기반 O(1) 스킵 키로 `mtime` 복원 우회 차단), `Stop`(미보고 삭제 및 데이터셋 누락 차단)을 수행합니다.
+- 3계층 버그 수정 완료 게이트(`[bug_fix_gate]`): 신뢰 설정 전용 `[bug_fix_gate]`(비신뢰 `.chain-home.toml` 격리)를 켜면 `Stop` 훅(미수정 diff 버그 패턴 및 일부 수정/보류 응답 차단, `max_retries` 1~3 상한), 쓰기 워커(`chain-home run --bug-gate none|p0|p1|p2` 자동 재시도 및 에스컬레이션), `check-automerge`(미수정 버그 수동 검토 승격) 3계층이 동작합니다.
 - 신뢰 정책, OS 커널 샌드박스, CoW 트랜잭션: 신뢰 설정 전용 `[policy]`는 비신뢰 저장소 `.chain-home.toml`과 완전히 격리됩니다. 기본값은 `sandbox_mode = "off"`, `tx_mode = "off"`이며, `fs_write`, `network`, `max_deletions`, `require_human_gate`는 샌드박스(`--sandbox`), 트랜잭션(`--tx`), `pipeline check`를 켰을 때만 강제됩니다. Windows는 OS 커널 샌드박스를 지원하지 않습니다.
 - HMAC-SHA256 서명 영수증과 신뢰 검증 증명: 외부 암호 크레이트 추가 없이 `sha2`와 `subtle`로 영수증(`receipt.key` `0o600`, `combined_protected_paths` 무조건 차단, `CHAIN_HOME_RECEIPT_KEY` 환경 제거)을 서명합니다. 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate`는 참고(`ADVISORY`)로 구분하며, 하위 `.gitignore`/`.gitattributes` 규칙과 `160000` 서브모듈 상태 검증, `--clean-verify` 격리 체크아웃 검증을 지원합니다.
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
@@ -33,8 +34,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.2.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.2.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.3.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.3.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -84,7 +85,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 | 명령 | 용도 |
 | --- | --- |
-| `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
+| `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--bug-gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
 | `chain-home preflight` | 작업 디렉터리와 엔진 바이너리 상태를 사전 점검하고 Turn-0 스냅샷을 출력합니다. |
 | `chain-home handoff [RUN_ID]` | 저장된 증거 중심 인계 번들을 조회합니다(생략 시 최신 실행). |
 | `chain-home allocate` | 잔여 한도, 페이스, 가동 워커, 예약을 반영해 병렬 작업을 배정하고 `--reserve --path <dir>`로 예약합니다. |
@@ -120,7 +121,8 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home audit-history` | `ledger.jsonl`과 `deletion-audit.jsonl`만 읽어 병목을 순위화합니다(Claude 이력 및 메모리 제외). |
 | `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사(내장 Defender 참조 검증, boolean 4개 이상 `implicit_state_machine` 탐지 포함)를 실행합니다. |
 | `chain-home test-audit [PATH]` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출을 리포트 전용으로 수행합니다. |
-| `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`을 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
+| `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 읽기 전용 도구(`--tools`)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
+| `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`, `bug-check`를 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
 
 ### 설치 및 진단
 
@@ -180,7 +182,7 @@ chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
 ```
 
-`init --mode full`이 Claude에 병합하는 기본 훅은 `PreToolUse`와 `SessionStart`이며 Antigravity에는 `PreToolUse`를 설치합니다. 3계층 삭제 감시나 종료 검증을 쓰려면 호스트 설정에서 `PostToolUse`와 `Stop` 이벤트에 각각 `chain-home hook PostToolUse`, `chain-home hook Stop`을 별도로 연결하세요. `--pre-commit`은 기존 사용자 훅을 보존하므로 기존 훅에 직접 연결할 때는 `chain-home static-audit --cached . || exit $?`를 추가합니다.
+`init --mode full`이 Claude에 병합하는 기본 훅은 `PreToolUse`와 `SessionStart`이며 Antigravity에는 `PreToolUse`와 `Stop`을 설치합니다. 3계층 삭제 감시나 Claude 종료 검증을 쓰려면 호스트 설정에서 필요한 `PostToolUse`와 `Stop` 이벤트에 각각 `chain-home hook PostToolUse`, `chain-home hook Stop`을 연결하세요(Antigravity에서 `PostToolUse` 삭제 감시가 필요한 경우에도 별도 연결). `--pre-commit`은 기존 사용자 훅을 보존하므로 기존 훅에 직접 연결할 때는 `chain-home static-audit --cached . || exit $?`를 추가합니다.
 
 `main` 대상 PR을 검사하는 GitHub Actions 예시입니다.
 
@@ -267,7 +269,7 @@ chain-home receipt verify path/to/receipt.json --json
 </details>
 
 <details>
-<summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 3종</summary>
+<summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 4종</summary>
 
 `pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
 
@@ -284,18 +286,20 @@ chain-home pipeline check --workdir . --tier deep --base origin/main \
 
 휴먼 게이트를 `--approve-gate`로 선언해 통과한 영수증은 `humanApprovalMode: "cli_attested"`로 기록되고, 게이트가 없으면 `"none"`으로 기록됩니다.
 
-리포트 전용 감사 엔진 3종은 대상 저장소 파일을 수정하거나 삭제하지 않습니다.
+리포트 전용 감사 엔진 4종은 대상 저장소 파일을 수정하거나 삭제하지 않습니다.
 
 ```sh
 chain-home audit-history --days 30 --limit 15 --json
 chain-home slop-audit . --max-files 500 --min-dup-lines 8 --json
 chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
+chain-home bug-check . --full --tools --fail-on p0
 ```
 
 - `audit-history`: Chain Home의 `ledger.jsonl`과 `deletion-audit.jsonl`(비심볼릭, 16 MiB 상한, 손상 줄 수 보고)만 분석해 엔진 및 작업트리 병목, `write_runs` 기준 무변경률, p95 지연을 순위화합니다. Claude 세션 이력과 프로젝트 메모리는 조회하지 않습니다.
 - `slop-audit`: 항진 테스트(중첩 괄호 및 3인자 `assert_eq!` 포함), 무동작 래퍼, 비중첩 3중 중복 블록(`truncated` 플래그 노출), 코드 재진술 주석, 경고 억제 및 마커, boolean 필드 4개 이상 `implicit_state_machine` 타입을 0토큰으로 찾고 내장 Defender로 단어 경계 기반 진입점 및 교차 참조를 확인합니다.
 - `test-audit`: 최근 N일 회귀 방지 커밋에 등장한 테스트를 `Keep`으로 보호하고 `--cmd`/`--runs`(1~10회, 격리 환경변수 및 프로세스 그룹 타임아웃 종료) 실측으로 플래키 테스트와 중앙값을 측정해 인간 승인 필수 권고안을 출력합니다.
-- `garden`: 위 3종 리포트를 한 번의 명령으로 묶어 요약하며 자동 수정이나 삭제를 하지 않습니다(`--days`, `--cmd`, `--runs`, `--json`).
+- `bug-check`: Rust, Swift, Kotlin, JS/TS, HTML, Python, Go, Shell에서 10개 카테고리(`error_handling`, `crash_unwrap`, `encoding_locale`, `concurrency`, `bounds_timeout`, `security_web`, `filesystem_integrity`, `memory_ffi_leak`, `logic_numeric`, `debug_hygiene`) 42개 버그 패턴을 기본 `diff` 모드(또는 `--full`)로 0토큰 검사하고, 비개발자도 이해할 수 있는 한국어 `이유:`와 `조치:`를 출력합니다. `--tools`를 붙이면 설치된 언어별 읽기 전용 컴파일러 및 린터를 타임아웃 보호(`--timeout-sec`) 안에서 함께 실행하며, 기본 `--fail-on none`은 항상 종료 코드 0으로 리포트만 출력하고 `--fail-on p0|p1|p2` 지정 시 해당 심각도 이상이나 도구 실패가 있을 때 0이 아닌 코드로 종료합니다.
+- `garden`: 위 4종 리포트(`bug-check`는 0토큰 `tools: false`)를 한 번의 명령으로 묶어 요약하며 자동 수정이나 삭제를 하지 않습니다(`--days`, `--cmd`, `--runs`, `--json`).
 
 </details>
 
@@ -359,7 +363,21 @@ pattern = '\bdbg!\s*\('
 message = "검토 전 디버그 출력을 제거하세요"
 ```
 
-`chain-home check-automerge . --base main`의 기본 조건은 정적 감사 통과, 변경 파일 5개 이하, 추가/삭제 합계 200줄 이하입니다. 위험 경로, 보호 경로, 대량 삭제, 바이너리, 512 KiB 초과 파일, 검증 템플릿 4개 이상 일괄 추가는 `MANUAL_REVIEW_REQUIRED`로 단방향 승격합니다. 통과 0, 위반/수동 검토 1, 오류 2를 반환합니다.
+`chain-home check-automerge . --base main`의 기본 조건은 정적 감사 통과, 변경 파일 5개 이하, 추가/삭제 합계 200줄 이하입니다. 위험 경로, 보호 경로, 대량 삭제, 바이너리, 512 KiB 초과 파일, 검증 템플릿 4개 이상 일괄 추가는 `MANUAL_REVIEW_REQUIRED`로 단방향 승격합니다. 신뢰 설정 `[bug_fix_gate]`(`enabled = true`, `block_automerge = true`)가 켜져 있으면 `fail_on` 심각도 이상의 미수정 `bug-check` 결함도 수동 검토로 승격합니다. 통과 0, 위반/수동 검토 1, 오류 2를 반환합니다.
+
+```toml
+[bug_fix_gate]
+enabled = true
+hosts = ["claude", "antigravity"]
+fail_on = "p1" # none | p0 | p1 | p2
+block_deferred_response = true
+max_retries = 2 # 1..=3
+enforce_on_write_workers = true
+block_automerge = true
+exclude_rules = []
+```
+
+`[bug_fix_gate]`는 사용자 `config.toml`/`local.toml`에서만 읽으며 비신뢰 `.chain-home.toml`로 끌 수 없습니다. `local.toml`의 `exclude_rules`는 기존 목록을 교체합니다. `Stop` 훅은 변경된 작업트리의 미수정 버그와 한국어/영어 일부 수정·보류 문구(부정문, 코드 블록, 인용, 면제 경로 제외)를 차단하며 `max_retries` 상한으로 무한 루프를 막습니다. 쓰기 워커는 `chain-home run --bug-gate p1` 또는 `[bug_fix_gate]` 설정으로 완료 후 자동 검사해 실패 시 `HandoffReason::BugGateFailed` 번들로 재시도합니다.
 
 </details>
 

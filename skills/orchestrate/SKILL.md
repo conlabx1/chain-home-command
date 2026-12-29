@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 3.2.0
+# Chain Home Command 3.3.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -81,10 +81,10 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 ## 결과 검증
 
 1. `[WORKER-CHANGE-VERDICT]`를 `git status --short` 및 `git diff`와 대조한다. 읽기 전용 워커가 변경한 파일도 확인한다.
-2. 변경 후 `chain-home static-audit .`과 프로젝트의 검증 명령을 실행한다. `chain-home init --pre-commit`으로 스테이징 검사도 연결할 수 있다. 기존 사용자 훅은 보존한다.
+2. 변경 후 `chain-home static-audit .`, `chain-home bug-check .`(심층 점검 시 `--tools`), 프로젝트의 검증 명령을 실행한다. `chain-home init --pre-commit`으로 스테이징 검사도 연결할 수 있다. 기존 사용자 훅은 보존한다.
 3. `chain-home status`에서 이력을 확인하고 실제 실행한 워커의 `ORCH-...` ID만 결과 문장에 넣는다. 병합 적격성은 `chain-home check-automerge . --base main`으로 확인한다.
 
-기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 Claude 호스트에 `PreToolUse`와 `SessionStart`를, Antigravity에는 `PreToolUse`를 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 `PostToolUse`와 `Stop`을 별도로 연결한다. 사용자 `config.toml`에 `[deletion_watch]`(`enabled = true`, `mode = "deny" | "ask" | "audit" | "off"`)를 켜면 `PreToolUse`(사전 차단·승인요청·감사), `PostToolUse`(스냅샷 은밀 삭제 및 `[deletion_watch.dataset]` 데이터셋 행·컬럼·필드 축소 감지), `Stop`(미보고 삭제·누락 종료 차단) 3계층 감시가 동작하며 `chain-home deletion-audit [--blocked-only] [--json]`으로 감사 기록을 조회한다. JSON·JSONL·CSV·TSV·SQLite·XLSX 데이터셋 무결성 비교는 `chain-home dataset-diff <BEFORE> <AFTER>` 또는 `chain-home dataset-diff --git <PATH> [--base HEAD] [--json]`(통과 0, 손실 1, 오류·건너뜀 2)을 사용한다. 저장소 `.chain-home.toml`은 `[deletion_watch]`와 `[quota]` 설정을 약화시킬 수 없다.
+기본 설치는 직접 수정과 종료를 허용한다. 전체 설치는 Claude 호스트에 `PreToolUse`와 `SessionStart`를, Antigravity에는 `PreToolUse`와 `Stop`을 등록한다. 엄격한 검사를 원하면 사용자 설정 최상위에 `direct_edit_guard = true`와 `stop_gate_mode = "once"`를 지정하고 호스트에 필요한 `PostToolUse`(및 Claude의 `Stop`)를 별도로 연결한다. 사용자 `config.toml`에 `[deletion_watch]`(`enabled = true`, `mode = "deny" | "ask" | "audit" | "off"`)를 켜면 `PreToolUse`(사전 차단·승인요청·감사), `PostToolUse`(스냅샷 은밀 삭제 및 `[deletion_watch.dataset]` 데이터셋 행·컬럼·필드 축소 감지), `Stop`(미보고 삭제·누락 종료 차단) 3계층 감시가 동작하며 `chain-home deletion-audit [--blocked-only] [--json]`으로 감사 기록을 조회한다. JSON·JSONL·CSV·TSV·SQLite·XLSX 데이터셋 무결성 비교는 `chain-home dataset-diff <BEFORE> <AFTER>` 또는 `chain-home dataset-diff --git <PATH> [--base HEAD] [--json]`(통과 0, 손실 1, 오류·건너뜀 2)을 사용한다. 저장소 `.chain-home.toml`은 `[deletion_watch]`와 `[quota]` 설정을 약화시킬 수 없다.
 
 ## 검증과 공유
 
@@ -109,4 +109,11 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 
 1. 수정 전 3줄 재진술: 4파일 이상이거나 고위험 쓰기 작업 착수 전에 워커는 요구사항, 건드리지 않을 경계, 완료 판정 기준을 자기 말로 3줄 요약한 뒤 편집을 시작한다.
 2. 암묵적 불변식·숨은 상태 머신 점검: TLA+ 명세 작성이나 리팩터링 전 `docs/verification/` 상태 차트 템플릿의 0절 표로 암묵적 불변식을 고정하고, `chain-home slop-audit`의 `implicit_state_machine`(boolean 필드 4개 이상) 탐지를 `enum` 전환 근거로 쓴다.
-3. 통합 정원 가꾸기(`garden`): `chain-home garden [PATH] --days 7 --json`으로 `audit-history`, `slop-audit`, `test-audit` 결과를 한 번에 요약한다(리포트 전용, 자동 수정·삭제 없음, Claude 이력 제외).
+3. 통합 정원 가꾸기(`garden`): `chain-home garden [PATH] --days 7 --json`으로 `audit-history`, `slop-audit`, `test-audit`, `bug-check` 결과를 한 번에 요약한다(리포트 전용, 자동 수정·삭제 없음, Claude 이력 제외).
+
+## 3.3 다국어 리포트 전용 버그 검사기(bug-check)
+
+1. `chain-home bug-check .`은 기본적으로 Git diff 변경 줄과 미추적 파일만 0토큰 리포트 전용(`report_only: true`)으로 검사한다. 저장소 전체를 훑을 때는 `--full`, 설치된 언어별 읽기 전용 컴파일러·린터(`cargo clippy`, `swift build`, `tsc --noEmit`, `python3 -m py_compile`/`pyright`/`ruff`, `go vet`, `bash -n`/`shellcheck`)까지 함께 돌릴 때는 `--tools`를 붙인다.
+2. 10개 카테고리 42개 실측 버그 패턴(오류 삼킴, 강제 unwrap/크래시, UTF-8/로케일, 비동기 블로킹, 타임아웃/읽기 상한, SQL/명령 주입/XSS/TLS, 파일시스템 무결성, FFI/누수, NaN/무의미 조건, 디버거 잔존·테스트 누락)을 비개발자도 이해할 수 있는 한국어 `이유:`·`조치:` 안내로 출력한다.
+3. 기본값 `--fail-on none`은 리포트만 출력하고 종료 코드 0을 반환하며, 게이트로 쓰려면 `--fail-on p0|p1|p2`를 지정한다.
+4. 3계층 버그 수정 완료 게이트(`[bug_fix_gate]`): 신뢰 설정 전용 `[bug_fix_gate]`(`enabled = true`, `fail_on = "p1"`, `max_retries = 2`, `.chain-home.toml` 격리)를 켜면 1계층 `Stop` 훅(미수정 diff 버그 및 일부 수정·보류 문구 차단, `max_retries` 1~3 상한), 2계층 쓰기 워커(`chain-home run --bug-gate p1` 및 자동 재시도, `HandoffReason::BugGateFailed`), 3계층 `check-automerge`(미수정 버그 수동 검토 승격)가 연동된다.

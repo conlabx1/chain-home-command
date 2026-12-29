@@ -286,7 +286,54 @@ fn garden_cli_runs_read_only_and_flags_implicit_state_machine() {
     assert_eq!(body["reportOnly"], true);
     assert_eq!(body["claudeHistoryExcluded"], true);
     assert_eq!(body["summary"]["implicitStateMachines"], 1);
+    assert_eq!(body["bugCheck"]["reportOnly"], true);
+    assert_eq!(body["summary"]["bugFindings"], 0);
     assert!(f.repo().join("src/state.rs").exists());
+}
+
+#[test]
+fn bug_check_cli_reports_and_enforces_fail_on_severities() {
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(
+        f.repo().join("src/clean.rs"),
+        "pub fn safe(x: Option<i32>) -> i32 {\n    x.unwrap_or(0)\n}\n",
+    )
+    .unwrap();
+    git_commit_all(&f, "chore: seed clean file");
+
+    let clean = f.run(&["bug-check", ".", "--full", "--fail-on", "p2", "--json"]);
+    assert_eq!(clean.status.code(), Some(0));
+    let clean_body: Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(clean_body["reportOnly"], true);
+    assert_eq!(clean_body["summary"]["totalFindings"], 0);
+
+    fs::write(
+        f.repo().join("src/p1_only.rs"),
+        "pub fn risky(x: Option<i32>) -> i32 {\n    x.unwrap()\n}\n",
+    )
+    .unwrap();
+    let p1_default = f.run(&["bug-check", ".", "--full", "--json"]);
+    assert_eq!(p1_default.status.code(), Some(0));
+    let p1_body: Value = serde_json::from_slice(&p1_default.stdout).unwrap();
+    assert_eq!(p1_body["summary"]["p0"], 0);
+    assert!(p1_body["summary"]["p1"].as_u64().unwrap() >= 1);
+
+    let p1_fail_p0 = f.run(&["bug-check", ".", "--full", "--fail-on", "p0"]);
+    assert_eq!(p1_fail_p0.status.code(), Some(0));
+    let p1_fail_p1 = f.run(&["bug-check", ".", "--full", "--fail-on", "p1"]);
+    assert_eq!(p1_fail_p1.status.code(), Some(1));
+
+    fs::write(
+        f.repo().join("src/p0_bad.rs"),
+        "pub fn bad(b: Vec<u8>) -> String {\n    // SAFETY: test fixture\n    unsafe { String::from_utf8_unchecked(b) }\n}\n",
+    )
+    .unwrap();
+    let p0_fail = f.run(&["bug-check", ".", "--full", "--fail-on", "p0", "--json"]);
+    assert_eq!(p0_fail.status.code(), Some(1));
+    let p0_body: Value = serde_json::from_slice(&p0_fail.stdout).unwrap();
+    assert!(p0_body["summary"]["p0"].as_u64().unwrap() >= 1);
+    assert!(f.repo().join("src/p0_bad.rs").exists());
 }
 
 fn protected_shell_decision(f: &Sandbox, script: &str) -> Value {
@@ -364,4 +411,76 @@ fn pipeline_check_matches_login_but_not_author() {
         assert_eq!(result["stage"], stage, "{file}");
         assert_eq!(result["missingHumanGates"], missing, "{file}");
     }
+}
+
+#[test]
+fn bug_fix_gate_stop_hook_and_run_help_cli() {
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(
+        f.repo().join("src/lib.rs"),
+        "pub fn safe(x: Option<i32>) -> i32 {\n    x.unwrap_or(0)\n}\n",
+    )
+    .unwrap();
+    git_commit_all(&f, "seed clean");
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "exempt_paths = []\n[bug_fix_gate]\nenabled = true\nfail_on = \"p1\"\n",
+    )
+    .unwrap();
+
+    fs::write(
+        f.repo().join("src/lib.rs"),
+        "pub fn buggy(x: Option<i32>) -> i32 {\n    x.unwrap()\n}\n",
+    )
+    .unwrap();
+    let payload = json!({
+        "cwd": f.repo(),
+        "session_id": "cli-bug-gate",
+        "last_assistant_message": "수정 완료했습니다."
+    });
+    let mut cmd = f.command();
+    cmd.args(["hook", "Stop", "--host", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let blocked: Value = serde_json::from_str(&stdout(&out, 0)).unwrap();
+    assert_eq!(blocked["decision"], "block");
+    assert!(blocked["reason"]
+        .as_str()
+        .unwrap()
+        .contains("crash_rust_unwrap"));
+
+    fs::write(
+        f.repo().join("src/lib.rs"),
+        "pub fn buggy(x: Option<i32>) -> i32 {\n    x.unwrap_or(0)\n}\n",
+    )
+    .unwrap();
+    let mut cmd2 = f.command();
+    cmd2.args(["hook", "Stop", "--host", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child2 = cmd2.spawn().unwrap();
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    let allowed: Value = serde_json::from_str(&stdout(&out2, 0)).unwrap();
+    assert_eq!(allowed, json!({}));
+
+    let help = f.run(&["run", "--help"]);
+    let help_text = stdout(&help, 0);
+    assert!(help_text.contains("--bug-gate"), "{help_text}");
 }

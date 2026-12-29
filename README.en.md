@@ -1,4 +1,4 @@
-# Chain Home Command 3.2.0
+# Chain Home Command 3.3.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -12,6 +12,7 @@ Chain Home Command is a single-binary Rust control and verification layer for mu
 
 - Protected-path and shell guard: the `PreToolUse` hook blocks protected-path writes, direct worker CLI calls inside managed repositories, and destructive shell commands (`rm`, `truncate`, `rsync`, `curl -o/-O`, `find -delete`, and recursive deletion of ancestor directories). Unicode NFC plus case-folding is unified on macOS and Windows to prevent uncreated mixed-case bypasses, and Bash/Zsh ANSI-C quotes (`$'...'`, `$"..."`) are decoded before inspection.
 - 3-layer deletion and dataset surveillance (`[deletion_watch]`, `[deletion_watch.dataset]`): covers `PreToolUse` (shell, script, Git, DB, HTTP, MCP, and destructive overwrite guards), `PostToolUse` (working-tree and commit-range silent deletions, symlink and file-type replacements, and row, sheet, column, and field shrinkage across JSON, JSONL, CSV, TSV, SQLite `-wal`/`-shm`/`-journal`, and XLSX with Unix `inode`+`ctime` O(1) skip keys against `mtime` restore bypasses), and `Stop` (blocks exit on unreported deletions or dataset loss).
+- 3-layer bug-fix completion gate (`[bug_fix_gate]`): trusted-only `[bug_fix_gate]` (isolated from untrusted `.chain-home.toml`) enforces completion across `Stop` hooks (unresolved diff bugs and partial-fix/deferred response claims, capped by `max_retries` 1..=3), write workers (`chain-home run --bug-gate none|p0|p1|p2` with automatic retry/escalation), and `check-automerge` (escalates unresolved diff bugs to manual review).
 - Trusted policy, OS kernel sandbox, and CoW transactions: trusted-only `[policy]` is completely isolated from untrusted repository `.chain-home.toml` files. Defaults ship with `sandbox_mode = "off"` and `tx_mode = "off"`; `fs_write`, `network`, `max_deletions`, and `require_human_gate` are enforced only when sandbox (`--sandbox`), transaction (`--tx`), or `pipeline check` are enabled. Windows does not support OS kernel sandboxing.
 - HMAC-SHA256 signed receipts and trusted attestations: pure-Rust RFC 2104 HMAC-SHA256 using `sha2` and `subtle` signs receipts (`receipt.key` `0o600`, unconditionally protected in `combined_protected_paths`, `CHAIN_HOME_RECEIPT_KEY` scrubbed from child environments) with zero extra crates. Only trusted `verify_cmd` runs produce `OFFICIAL` attestations while ad-hoc `--gate` commands stay `ADVISORY`, binding nested `.gitignore`/`.gitattributes` rules, initialized clean `160000` submodules, and optional `--clean-verify` isolated checkouts.
 - Path ownership and untrusted handoff isolation: `allocate --reserve --path <dir>` rejects overlapping ancestor/descendant reservations, and `run --allowed-path <dir>` blocks out-of-scope edits before running gates while saving the patch under `scope-patches/` with `SCOPE_VIOLATION`. `run --untrusted` fails closed on write/gate runs unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set and replaces raw text and paths with opaque hashed labels in handoffs.
@@ -33,8 +34,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.2.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.2.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.3.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.3.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -84,7 +85,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 | Command | Purpose |
 | --- | --- |
-| `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
+| `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--bug-gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
 | `chain-home preflight` | Probe the working directory and engine binaries and print a Turn-0 snapshot. |
 | `chain-home handoff [RUN_ID]` | Inspect a stored evidence-first handoff bundle (latest run if omitted). |
 | `chain-home allocate` | Plan parallel assignments from quota, pace, active workers, and reservations; hold slots with `--reserve --path <dir>`. |
@@ -120,7 +121,8 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home audit-history` | Rank bottlenecks strictly from `ledger.jsonl` and `deletion-audit.jsonl` (excludes Claude history and memory). |
 | `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
 | `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
-| `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, and `test-audit` into one read-only gardening report. |
+| `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional read-only native tools (`--tools`) with non-developer-friendly Korean guidance (report-only). |
+| `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, and `bug-check` into one read-only gardening report. |
 
 ### Setup and diagnostics
 
@@ -180,7 +182,7 @@ chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
 ```
 
-`init --mode full` registers `PreToolUse` and `SessionStart` for Claude and `PreToolUse` for Antigravity. To enable 3-layer deletion surveillance or the stop gate, separately wire `PostToolUse` and `Stop` to `chain-home hook PostToolUse` and `chain-home hook Stop`. `--pre-commit` preserves custom hooks; to integrate manually, add `chain-home static-audit --cached . || exit $?`.
+`init --mode full` registers `PreToolUse` and `SessionStart` for Claude and `PreToolUse` and `Stop` for Antigravity. To enable 3-layer deletion surveillance or Claude stop verification, wire `PostToolUse` (and `Stop` on Claude) to `chain-home hook PostToolUse` and `chain-home hook Stop`. `--pre-commit` preserves custom hooks; to integrate manually, add `chain-home static-audit --cached . || exit $?`.
 
 Example GitHub Actions workflow checking pull requests against `main`:
 
@@ -267,7 +269,7 @@ chain-home receipt verify path/to/receipt.json --json
 </details>
 
 <details>
-<summary>3. Multi-vendor pipeline and three report-only audit engines</summary>
+<summary>3. Multi-vendor pipeline and four report-only audit engines</summary>
 
 `pipeline plan` respects `--exclude-pool` and global/project/repository `excluded_pools` to pair distinct provider families (including alias and prefix normalization). `pipeline check` enforces `static-audit`, provider diversity, consecutive empty-round halting (`max_empty_rounds = 2`), fresh signed attestations (`--require-attestation`), strict formal verification (`--require-verify`, keeping JSON stdout unpolluted), and human gates derived from porcelain `-z` renames and `--base` commit diffs, emitting a signed `MergeReceipt` when ready.
 
@@ -284,18 +286,20 @@ chain-home pipeline check --workdir . --tier deep --base origin/main \
 
 Receipts approved via `--approve-gate` record `humanApprovalMode: "cli_attested"`; runs with no triggered gates record `"none"`.
 
-All three audit engines are strictly report-only and never edit or delete target files:
+All four audit engines are strictly report-only and never edit or delete target files:
 
 ```sh
 chain-home audit-history --days 30 --limit 15 --json
 chain-home slop-audit . --max-files 500 --min-dup-lines 8 --json
 chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
+chain-home bug-check . --full --tools --fail-on p0
 ```
 
 - `audit-history`: reads strictly `ledger.jsonl` and `deletion-audit.jsonl` (non-symlink, 16 MiB cap, malformed-line count reported) to rank engine and workdir bottlenecks, `write_runs` no-change rate, and p95 latency. Claude session history and project memory are excluded.
 - `slop-audit`: runs zero-token detectors for tautological tests (including nested parens and 3-arg `assert_eq!`), no-op wrappers, non-overlapping 3x duplicate blocks (exposing `truncated`), comment-restating-code, suppressions/markers, and 4+ boolean-field `implicit_state_machine` types, paired with a built-in Defender word-boundary reference check.
 - `test-audit`: protects tests touched by regression-fix commits over the last N days as `Keep`, measures empirical runtime medians and flakiness via `--cmd`/`--runs` (1 to 10 runs in isolated process groups with timeout kill), and requires human approval for every recommendation.
-- `garden`: aggregates all three reports into one read-only command with zero edits or deletions (`--days`, `--cmd`, `--runs`, `--json`).
+- `bug-check`: scans Rust, Swift, Kotlin, JS/TS, HTML, Python, Go, and Shell for 42 empirical bug patterns across 10 categories (`error_handling`, `crash_unwrap`, `encoding_locale`, `concurrency`, `bounds_timeout`, `security_web`, `filesystem_integrity`, `memory_ffi_leak`, `logic_numeric`, `debug_hygiene`) in default `diff` mode or `--full` mode with non-developer-friendly Korean `이유:` and `조치:` explanations. Pass `--tools` to also run auto-detected installed read-only compilers and linters under a process-group timeout (`--timeout-sec`). Defaults to `--fail-on none` (exit 0 report-only); pass `--fail-on p0|p1|p2` to fail on matching severities or tool failures.
+- `garden`: aggregates all four reports (running `bug-check` with `tools: false` to stay zero-token and fast) into one read-only command with zero edits or deletions (`--days`, `--cmd`, `--runs`, `--json`).
 
 </details>
 
@@ -359,7 +363,21 @@ pattern = '\bdbg!\s*\('
 message = "Remove debug output before review"
 ```
 
-`chain-home check-automerge . --base main` defaults to passing static audit, at most 5 changed files, and at most 200 added plus deleted lines. Risky paths, protected paths, mass deletions, binaries, files over 512 KiB, and 4 or more new verification templates escalate one-way to `MANUAL_REVIEW_REQUIRED`. Exit codes: 0 pass, 1 findings/manual review, 2 error.
+`chain-home check-automerge . --base main` defaults to passing static audit, at most 5 changed files, and at most 200 added plus deleted lines. Risky paths, protected paths, mass deletions, binaries, files over 512 KiB, and 4 or more new verification templates escalate one-way to `MANUAL_REVIEW_REQUIRED`. When trusted `[bug_fix_gate]` (`enabled = true`, `block_automerge = true`) is enabled, unresolved `bug-check` findings at or above `fail_on` also escalate to manual review. Exit codes: 0 pass, 1 findings/manual review, 2 error.
+
+```toml
+[bug_fix_gate]
+enabled = true
+hosts = ["claude", "antigravity"]
+fail_on = "p1" # none | p0 | p1 | p2
+block_deferred_response = true
+max_retries = 2 # 1..=3
+enforce_on_write_workers = true
+block_automerge = true
+exclude_rules = []
+```
+
+`[bug_fix_gate]` is loaded strictly from trusted user `config.toml`/`local.toml` and cannot be disabled or weakened by untrusted `.chain-home.toml` (`local.toml` replaces `exclude_rules`). The `Stop` hook blocks dirty diff bugs and Korean/English partial-fix or deferred-bug claims (skipping negations, code fences, inline code, blockquotes, and exempt paths) with a `max_retries` loop cap. Write workers run the same gate via `chain-home run --bug-gate p1` or trusted config and retry with `HandoffReason::BugGateFailed` bundles.
 
 </details>
 

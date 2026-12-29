@@ -139,3 +139,41 @@ pub(super) fn validate_watch(dw: &DeletionWatchConfig) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BugFixGateConfig {
+    pub enabled: bool,
+    pub hosts: Vec<String>,
+    pub fail_on: crate::bug_check::FailOn,
+    pub block_deferred_response: bool,
+    pub max_retries: u8,
+    pub enforce_on_write_workers: bool,
+    pub block_automerge: bool,
+    pub exclude_rules: Vec<String>,
+}
+
+impl Default for BugFixGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hosts: super::strings(&["claude", "antigravity"]),
+            fail_on: crate::bug_check::FailOn::P1,
+            block_deferred_response: true,
+            max_retries: 2,
+            enforce_on_write_workers: true,
+            block_automerge: true,
+            exclude_rules: vec![],
+        }
+    }
+}
+
+pub(super) fn validate_bug_fix_gate(cfg: &BugFixGateConfig) -> io::Result<()> {
+    if cfg.max_retries == 0 || cfg.max_retries > 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bug_fix_gate.max_retries must be between 1 and 3",
+        ));
+    }
+    Ok(())
+}

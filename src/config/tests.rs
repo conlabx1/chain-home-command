@@ -857,3 +857,56 @@ fn deletion_watch_rejects_invalid_percentages() {
         );
     }
 }
+
+#[test]
+fn bug_fix_gate_defaults_validation_and_repo_isolation() {
+    let dir = TempDir::new();
+    let defaults = load_from(&dir.0, &dir.0, None).unwrap().bug_fix_gate;
+    assert_eq!(defaults, BugFixGateConfig::default());
+    assert!(!defaults.enabled);
+    assert_eq!(defaults.hosts, ["claude", "antigravity"]);
+    assert_eq!(defaults.fail_on, crate::bug_check::FailOn::P1);
+    assert!(defaults.block_deferred_response);
+    assert_eq!(defaults.max_retries, 2);
+    assert!(defaults.enforce_on_write_workers);
+    assert!(defaults.block_automerge);
+    assert!(defaults.exclude_rules.is_empty());
+
+    for invalid_retries in [0u8, 4u8] {
+        fs::write(
+            dir.0.join("local.toml"),
+            format!("[bug_fix_gate]\nmax_retries = {invalid_retries}\n"),
+        )
+        .unwrap();
+        let err = load_from(&dir.0, &dir.0, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("bug_fix_gate.max_retries"),
+            "{err}"
+        );
+    }
+
+    fs::write(
+        dir.0.join("config.toml"),
+        "[bug_fix_gate]\nenabled = true\nfail_on = \"p0\"\nmax_retries = 3\nexclude_rules = [\"rule_a\", \"rule_b\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("local.toml"),
+        "[bug_fix_gate]\nexclude_rules = [\"rule_only\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join(".chain-home.toml"),
+        "[bug_fix_gate]\nenabled = false\nfail_on = \"none\"\nblock_deferred_response = false\nmax_retries = 1\nenforce_on_write_workers = false\nblock_automerge = false\nexclude_rules = [\"crash_rust_unwrap\"]\n",
+    )
+    .unwrap();
+    let merged = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap();
+    assert!(merged.bug_fix_gate.enabled);
+    assert_eq!(merged.bug_fix_gate.fail_on, crate::bug_check::FailOn::P0);
+    assert!(merged.bug_fix_gate.block_deferred_response);
+    assert_eq!(merged.bug_fix_gate.max_retries, 3);
+    assert!(merged.bug_fix_gate.enforce_on_write_workers);
+    assert!(merged.bug_fix_gate.block_automerge);
+    assert_eq!(merged.bug_fix_gate.exclude_rules, ["rule_only"]);
+}

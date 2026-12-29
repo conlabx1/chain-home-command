@@ -490,9 +490,107 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
             && slop.report_only
             && tests.report_only
             && garden.report_only
-            && garden.claude_history_excluded,
+            && garden.claude_history_excluded
+            && garden.bug_check.report_only,
     )?;
+    check_v3_bug_check(tmp)?;
     Ok(())
+}
+
+fn check_v3_bug_check(tmp: &Path) -> io::Result<()> {
+    let opts = crate::bug_check::BugCheckOptions {
+        full: true,
+        tools: false,
+        ..Default::default()
+    };
+    let buggy = tmp.join("bug-check-dirty");
+    fs::create_dir_all(buggy.join("src"))?;
+    fs::write(
+        buggy.join("src/bad.rs"),
+        [
+            "pub fn bad(b: Vec<u8>, opt: Option<i32>) -> i32 {",
+            "    let _s = unsafe { String::from_utf8_unchecked(b) };",
+            "    opt.unwrap()",
+            "}",
+        ]
+        .join("\n"),
+    )?;
+    let dirty_rep = crate::bug_check::evaluate(&buggy, &opts)?;
+
+    let clean = tmp.join("bug-check-clean");
+    fs::create_dir_all(clean.join("src"))?;
+    fs::write(
+        clean.join("src/good.rs"),
+        "pub fn good(opt: Option<i32>) -> i32 {\n\
+         opt.unwrap_or(0)\n\
+         }\n",
+    )?;
+    let clean_rep = crate::bug_check::evaluate(&clean, &opts)?;
+
+    let gate_repo = tmp.join("bug-fix-gate-repo");
+    let gate_state = tmp.join("bug-fix-gate-state");
+    fs::create_dir_all(gate_repo.join("src"))?;
+    fs::write(
+        gate_repo.join("src/lib.rs"),
+        "pub fn safe(opt: Option<i32>) -> i32 { opt.unwrap_or(0) }\n",
+    )?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "seed",
+        ][..],
+    ] {
+        if !Command::new("git")
+            .arg("-C")
+            .arg(&gate_repo)
+            .args(args)
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("selftest bug-fix-gate git setup failed"));
+        }
+    }
+    fs::write(
+        gate_repo.join("src/lib.rs"),
+        "pub fn bad(opt: Option<i32>) -> i32 { opt.unwrap() }\n",
+    )?;
+    let mut gate_cfg = ChainHomeConfig::default();
+    gate_cfg.exempt_paths.clear();
+    gate_cfg.bug_fix_gate.enabled = true;
+    let watch_ctx = crate::deletion_watch::WatchContext {
+        state_dir: &gate_state,
+        session_id: "selftest-bug-gate",
+        host: "claude",
+        model: "",
+        base: &gate_repo,
+        cfg: &gate_cfg,
+    };
+    let payload = json!({"cwd": gate_repo, "last_assistant_message": "수정 완료"});
+    let blocked = crate::bug_check::hook::on_stop(&watch_ctx, &payload)?.is_some();
+    fs::write(
+        gate_repo.join("src/lib.rs"),
+        "pub fn bad(opt: Option<i32>) -> i32 { opt.unwrap_or(0) }\n",
+    )?;
+    let allowed = crate::bug_check::hook::on_stop(&watch_ctx, &payload)?.is_none();
+
+    verify(
+        "v3 bug-check",
+        dirty_rep.report_only
+            && dirty_rep.summary.rules_loaded == 42
+            && dirty_rep.summary.p0 >= 1
+            && dirty_rep.summary.p1 >= 1
+            && clean_rep.report_only
+            && clean_rep.summary.total_findings == 0
+            && blocked
+            && allowed,
+    )
 }
 
 pub fn run() -> io::Result<()> {

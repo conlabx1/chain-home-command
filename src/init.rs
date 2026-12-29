@@ -856,12 +856,13 @@ mod tests {
         } else {
             "./bin/chain-home hook "
         };
-        assert_eq!(guard.as_object().unwrap().len(), 2);
+        assert_eq!(guard.as_object().unwrap().len(), 3);
         assert_eq!(guard["enabled"], true);
         assert_eq!(
             guard["PreToolUse"][0]["hooks"][0]["command"],
             format!("{prefix}PreToolUse")
         );
+        assert_eq!(guard["Stop"][0]["command"], format!("{prefix}Stop"));
     }
 
     #[test]

@@ -103,6 +103,12 @@ pub struct RunArgs {
     gate: Option<String>,
     #[arg(
         long,
+        value_enum,
+        help = "쓰기 워커 완료 후 남은 버그 검사 차단 심각도(none, p0, p1, p2)"
+    )]
+    bug_gate: Option<crate::bug_check::FailOn>,
+    #[arg(
+        long,
         value_name = "N",
         help = "게이트 실패 시 최대 재시도 횟수 (최대 3)"
     )]
@@ -469,6 +475,68 @@ fn resolve_gate_cmd<'a>(
         .map(|cmd| (cmd, attestation::GateSource::TrustedVerifyCmd))
 }
 
+fn resolve_bug_gate_threshold(
+    ctx: &RunContext,
+    cli: Option<crate::bug_check::FailOn>,
+) -> Option<crate::bug_check::Severity> {
+    if ctx.mode == "readonly" {
+        return None;
+    }
+    if let Some(cli_val) = cli {
+        return cli_val.threshold();
+    }
+    if ctx.cfg.bug_fix_gate.enabled && ctx.cfg.bug_fix_gate.enforce_on_write_workers {
+        ctx.cfg.bug_fix_gate.fail_on.threshold()
+    } else {
+        None
+    }
+}
+
+fn build_workflow_loop_config<'a>(
+    ctx: &'a RunContext,
+    args: &'a RunArgs,
+    prompt: &'a str,
+    preflight_enabled: bool,
+    has_tx: bool,
+) -> WorkflowLoopConfig<'a> {
+    let (gate_cmd, gate_source) = match resolve_gate_cmd(ctx, args.gate.as_deref()) {
+        Some((cmd, src)) => (Some(cmd), Some(src)),
+        None => (None, None),
+    };
+    let bug_gate_threshold = resolve_bug_gate_threshold(ctx, args.bug_gate);
+    let bug_gate_check_deferred = ctx.mode == "write"
+        && args.bug_gate != Some(crate::bug_check::FailOn::None)
+        && ctx.cfg.bug_fix_gate.enabled
+        && ctx.cfg.bug_fix_gate.enforce_on_write_workers
+        && ctx.cfg.bug_fix_gate.block_deferred_response;
+    let bug_gate_active = bug_gate_threshold.is_some() || bug_gate_check_deferred;
+    let max_gate_retries = match args.gate_retries {
+        Some(n) => n.min(3),
+        None if bug_gate_active && ctx.cfg.bug_fix_gate.enabled => ctx
+            .cfg
+            .workflow
+            .max_gate_retries
+            .max(u32::from(ctx.cfg.bug_fix_gate.max_retries))
+            .min(3),
+        None => ctx.cfg.workflow.max_gate_retries.min(3),
+    };
+    WorkflowLoopConfig {
+        ctx,
+        base_prompt: prompt,
+        initial_tier: args.tier.as_deref(),
+        gate_cmd,
+        gate_source,
+        clean_verify: args.clean_verify,
+        max_gate_retries,
+        escalate_enabled: args.escalate || ctx.cfg.workflow.escalate_on_gate_fail,
+        preflight_enabled,
+        defer_attestation: (has_tx || bug_gate_active).then(|| std::sync::Mutex::new(None)),
+        has_tx,
+        bug_gate_threshold,
+        bug_gate_check_deferred,
+    }
+}
+
 fn new_worker_summary(
     args: &RunArgs,
     ctx: &RunContext,
@@ -537,25 +605,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         sandbox: (sandbox_mode != crate::policy::SandboxMode::Off)
             .then_some((&sandbox_spec, sandbox_mode)),
     };
-    let (gate_cmd, gate_source) = match resolve_gate_cmd(&ctx, args.gate.as_deref()) {
-        Some((cmd, src)) => (Some(cmd), Some(src)),
-        None => (None, None),
-    };
-    let wf = WorkflowLoopConfig {
-        ctx: &ctx,
-        base_prompt: &prompt,
-        initial_tier: args.tier.as_deref(),
-        gate_cmd,
-        gate_source,
-        clean_verify: args.clean_verify,
-        max_gate_retries: args
-            .gate_retries
-            .unwrap_or(ctx.cfg.workflow.max_gate_retries)
-            .min(3),
-        escalate_enabled: args.escalate || ctx.cfg.workflow.escalate_on_gate_fail,
-        preflight_enabled,
-        defer_attestation: tx.is_some().then(|| std::sync::Mutex::new(None)),
-    };
+    let wf = build_workflow_loop_config(&ctx, &args, &prompt, preflight_enabled, tx.is_some());
     let outcome = attempts(
         &registry,
         &tier_queue,

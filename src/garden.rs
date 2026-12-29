@@ -1,4 +1,5 @@
 use crate::{
+    bug_check::{self, BugCheckOptions, BugCheckReport},
     config::state_dir_path,
     history_audit::{self, HistoryAuditReport},
     ledger::now,
@@ -54,6 +55,10 @@ pub struct GardenSummary {
     pub regression_protected_tests: usize,
     pub trim_or_delete_candidates: usize,
     pub flaky_detected: bool,
+    pub bug_findings: usize,
+    pub bug_p0: usize,
+    pub bug_p1: usize,
+    pub bug_p2: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -65,6 +70,7 @@ pub struct GardenReport {
     pub history: HistoryAuditReport,
     pub slop: SlopAuditReport,
     pub tests: TestAuditReport,
+    pub bug_check: BugCheckReport,
 }
 
 fn aggregate_no_change_rate(history: &HistoryAuditReport) -> f64 {
@@ -109,6 +115,15 @@ pub fn build_report(
     let history = history_audit::analyze_history(state_dir, opts.days, opts.limit, now_ts)?;
     let slop = slop::scan_repo(root, opts.max_files, opts.min_dup_lines);
     let tests = test_audit::audit_tests(root, opts.days, opts.cmd, opts.runs, opts.timeout_sec)?;
+    let bug_check = bug_check::evaluate(
+        root,
+        &BugCheckOptions {
+            full: true,
+            tools: false,
+            max_files: opts.max_files,
+            ..Default::default()
+        },
+    )?;
     let implicit_state_machines = slop
         .findings
         .iter()
@@ -129,6 +144,10 @@ pub fn build_report(
         regression_protected_tests: tests.regression_catchers,
         trim_or_delete_candidates,
         flaky_detected: tests.empirical.as_ref().is_some_and(|e| e.flaky),
+        bug_findings: bug_check.summary.total_findings,
+        bug_p0: bug_check.summary.p0,
+        bug_p1: bug_check.summary.p1,
+        bug_p2: bug_check.summary.p2,
     };
     Ok(GardenReport {
         report_only: true,
@@ -137,13 +156,14 @@ pub fn build_report(
         history,
         slop,
         tests,
+        bug_check,
     })
 }
 
 fn print_summary(report: &GardenReport) {
     let s = &report.summary;
     println!(
-        "[GARDEN] report_only=true claude_history_excluded={} runs={} no_change_rate={:.1}% slop={} (implicit_sm={}, truncated={}) tests={} (protected={}, candidates={}, flaky={})",
+        "[GARDEN] report_only=true claude_history_excluded={} runs={} no_change_rate={:.1}% slop={} (implicit_sm={}, truncated={}) tests={} (protected={}, candidates={}, flaky={}) bugs={} (P0={}, P1={}, P2={})",
         report.claude_history_excluded,
         s.total_runs,
         s.no_change_rate_pct,
@@ -153,7 +173,11 @@ fn print_summary(report: &GardenReport) {
         s.test_files,
         s.regression_protected_tests,
         s.trim_or_delete_candidates,
-        s.flaky_detected
+        s.flaky_detected,
+        s.bug_findings,
+        s.bug_p0,
+        s.bug_p1,
+        s.bug_p2
     );
     for f in report.history.findings.iter().take(3) {
         println!(
@@ -204,7 +228,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn garden_aggregates_all_three_audits_read_only() {
+    fn garden_aggregates_all_four_audits_read_only() {
         let temp = TempDir::new();
         let repo = temp.0.join("repo");
         let state = temp.0.join("state");
@@ -235,6 +259,8 @@ mod tests {
         assert!(report.claude_history_excluded);
         assert_eq!(report.summary.implicit_state_machines, 1);
         assert!(report.summary.slop_findings >= 1);
+        assert!(report.bug_check.report_only);
+        assert_eq!(report.summary.bug_findings, 0);
         assert!(repo.join("flags.rs").exists());
     }
 

@@ -1,6 +1,7 @@
 pub mod allocate;
 pub mod automerge;
 pub mod boost;
+pub mod bug_check;
 pub mod checklist;
 mod child_env;
 pub mod classifier;

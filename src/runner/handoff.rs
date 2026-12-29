@@ -30,6 +30,7 @@ pub struct FileHashEntry {
 #[serde(rename_all = "snake_case")]
 pub enum HandoffReason {
     GateFailed,
+    BugGateFailed,
     ModelDowngrade,
     DeletionGuard,
     WorkerStall,
@@ -41,6 +42,7 @@ impl HandoffReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GateFailed => "gate_failed",
+            Self::BugGateFailed => "bug_gate_failed",
             Self::ModelDowngrade => "model_downgrade",
             Self::DeletionGuard => "deletion_guard",
             Self::WorkerStall => "worker_stall",

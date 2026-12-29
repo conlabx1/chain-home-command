@@ -162,7 +162,7 @@ fn assistant_text(v: &Value) -> Option<String> {
     field(v, &["text", "content"]).map(str::to_owned)
 }
 
-fn response_text(payload: &Value) -> io::Result<String> {
+pub(crate) fn response_text(payload: &Value) -> io::Result<String> {
     for k in [
         "last_assistant_message",
         "lastAssistantMessage",
@@ -905,7 +905,13 @@ fn handle_hook_with_modes(
         if let Some(decision) = check_stop_watch(host, payload, &watch_ctx)? {
             return Ok(decision);
         }
-        if cfg.stop_gate_mode == "off" || is_verified_leaf_worker(dir, Some(&base)) {
+        let is_leaf = is_verified_leaf_worker(dir, Some(&base));
+        if !is_leaf {
+            if let Some(reason) = crate::bug_check::hook::on_stop(&watch_ctx, payload)? {
+                return Ok(host.decision(HookEvent::Stop, Some(&reason)));
+            }
+        }
+        if cfg.stop_gate_mode == "off" || is_leaf {
             return Ok(host.decision(event, None));
         }
     }

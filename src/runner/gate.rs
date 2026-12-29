@@ -1,5 +1,12 @@
-use super::process;
-use crate::child_env::clean_with_credentials;
+use super::{
+    active::Run,
+    attempts::WorkflowLoopConfig,
+    attestation::{self, GateSource, VerificationAttestation, VerifyExecutionMode},
+    guard::AttemptPolicy,
+    process,
+    tree::Tree,
+};
+use crate::{child_env::clean_with_credentials, ledger::now};
 use std::{
     io,
     path::Path,
@@ -132,6 +139,148 @@ pub(crate) fn run_gate(
         duration_sec: started.elapsed().as_secs_f64(),
         output_summary,
     })
+}
+
+fn persist_attestation(
+    cfg: &WorkflowLoopConfig<'_>,
+    state_dir: &Path,
+    att: &VerificationAttestation,
+) -> io::Result<VerificationAttestation> {
+    match attestation::save_signed_attestation(state_dir, &crate::receipt::default_key_path(), att)
+    {
+        Ok(signed) => Ok(signed),
+        Err(e) if cfg.ctx.cfg.policy.require_signed_receipts => Err(e),
+        Err(e) => {
+            eprintln!("chain-home: warning: attestation signing failed ({e}); saving unsigned");
+            attestation::save_attestation(state_dir, att)?;
+            Ok(att.clone())
+        }
+    }
+}
+
+fn log_and_record_attestation(run: &Run, att: &VerificationAttestation) {
+    let status = if !att.valid {
+        "INVALID"
+    } else if att.official {
+        "OFFICIAL"
+    } else {
+        "ADVISORY"
+    };
+    let tree_short: String = att.tree_hash.chars().take(12).collect();
+    eprintln!(
+        "[ORCH-ATTESTATION] status={status} tree={tree_short} test_files_changed={} mode={}",
+        att.test_files_changed,
+        att.execution_mode.as_str()
+    );
+    let mut active = run.lock();
+    active.worker.attestation_official = Some(att.official);
+    active.worker.test_files_changed = att.test_files_changed;
+}
+
+pub(super) fn flush_deferred_attestation(
+    cfg: &WorkflowLoopConfig<'_>,
+    state_dir: &Path,
+    run: &Run,
+) -> io::Result<()> {
+    if cfg.has_tx {
+        return Ok(());
+    }
+    let Some(slot) = &cfg.defer_attestation else {
+        return Ok(());
+    };
+    let pending = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(att) = pending {
+        let saved = persist_attestation(cfg, state_dir, &att)?;
+        log_and_record_attestation(run, &saved);
+    }
+    Ok(())
+}
+
+fn save_or_defer_attestation(
+    cfg: &WorkflowLoopConfig<'_>,
+    state_dir: &Path,
+    att: VerificationAttestation,
+) -> io::Result<(VerificationAttestation, bool)> {
+    if let Some(slot) = &cfg.defer_attestation {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(att.clone());
+        return Ok((att, true));
+    }
+    Ok((persist_attestation(cfg, state_dir, &att)?, false))
+}
+
+pub(super) fn run_gate_with_attestation(
+    cfg: &WorkflowLoopConfig<'_>,
+    state_dir: &Path,
+    run: &Run,
+    policy: &AttemptPolicy<'_>,
+    gate_cmd: &str,
+    timeout: Duration,
+    max_chars: usize,
+) -> io::Result<(GateResult, bool)> {
+    let Some(root) = policy.root else {
+        return Ok((run_gate(policy.dir, gate_cmd, timeout, max_chars)?, false));
+    };
+    let source = cfg.gate_source.unwrap_or(GateSource::CliAdvisory);
+    let execution_mode = if cfg.clean_verify {
+        VerifyExecutionMode::CleanCheckout
+    } else {
+        VerifyExecutionMode::InPlace
+    };
+    let (before_fp, result) = if cfg.clean_verify {
+        let (checkout, fp) = attestation::prepare_clean_checkout(root)?;
+        let run_dir = policy
+            .dir
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| checkout.path().join(rel))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| checkout.path().to_path_buf());
+        let res = run_gate(&run_dir, gate_cmd, timeout, max_chars)?;
+        (fp, res)
+    } else {
+        let fp = attestation::capture_tree_fingerprint(root)?;
+        let res = run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
+        (fp, res)
+    };
+    let after_fp = attestation::capture_tree_fingerprint(root)?;
+    let dirty_during_verify = before_fp != after_fp;
+    let valid = !dirty_during_verify && !result.timed_out && result.exit_code == 0;
+    let official = source == GateSource::TrustedVerifyCmd && valid;
+    let before = policy
+        .before
+        .ok_or_else(|| io::Error::other("missing pre-run tree"))?;
+    let changed_files = Tree::read(root)?.changed_files(root, before)?;
+    let test_files_changed = attestation::any_test_files_changed(&changed_files);
+    let (att, deferred) = save_or_defer_attestation(
+        cfg,
+        state_dir,
+        VerificationAttestation {
+            run_id: run.id(),
+            timestamp: now(),
+            repo_hash: attestation::repo_hash(cfg.ctx.root.as_deref().unwrap_or(root)),
+            source,
+            official,
+            valid,
+            dirty_during_verify,
+            execution_mode,
+            tree_hash: after_fp.tree_hash,
+            exclude_hash: after_fp.exclude_hash,
+            cmd_hash: attestation::compute_cmd_hash(
+                source,
+                gate_cmd,
+                cfg.ctx.verify_cmd.as_deref(),
+            ),
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
+            test_files_changed,
+            receipt_sig: None,
+            receipt_key_id: None,
+        },
+    )?;
+    if !deferred || cfg.has_tx {
+        log_and_record_attestation(run, &att);
+    }
+    Ok((result, dirty_during_verify))
 }
 
 #[cfg(test)]
