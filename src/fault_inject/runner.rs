@@ -31,12 +31,15 @@ pub(crate) struct TempWorkDir {
 impl TempWorkDir {
     pub(crate) fn new(prefix: &str) -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("{prefix}-{:032x}", rand::random::<u128>()));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         builder.create(&path)?;
         Ok(Self { path })
     }
