@@ -1,4 +1,4 @@
-# Chain Home Command 3.4.1
+# Chain Home Command 3.4.2
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -34,8 +34,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.4.1 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.4.1`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.4.2 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.4.2`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -124,7 +124,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional read-only native tools (`--tools`) with non-developer-friendly Korean guidance (report-only). |
 | `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside an isolated copy to measure test kill rate and surviving mutants (`--fail-on-survived` returns exit 1 in CI). |
 | `chain-home bench-gate` | Measure latency and peak RSS regression using interleaved ABBA trials. |
-| `chain-home bisect [PATH]` | Find the first bad commit via fail-closed O(log N) binary search in an isolated clone (`exit 125` skip, indeterminate timeouts unless `--timeout-is-bad`, ambiguous exit 1 with suspect range, `--timeout-sec 1..=1800`). |
+| `chain-home bisect [PATH]` | Find the first bad commit via fail-closed O(log N) binary search using a bare clone with a standalone local clone per probe (scrubbed Git/`CARGO_TARGET_DIR`/temp env, `refs/replace` and ambiguous short-ref rejection, linear first-parent checks, `exit 125` skip, `--timeout-is-bad`, exit code `1` preserved on `BrokenPipe`, `--timeout-sec 1..=1800`). |
 | `chain-home skill-audit [PATH]` | Run zero-token report-only auditing of skill and rule files for bloat, mechanical rules in prose, and cross-file duplicate directives. |
 | `chain-home skill-eval` | Evaluate skill changes or single-line ablation (`--ablate-line`) with deterministic blinded cross-vendor judging (`--dry-run` supported). |
 | `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, `bug-check`, and `skill-audit` into one read-only gardening report. |
@@ -147,6 +147,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 - Static shell guard boundary: the `PreToolUse` shell guard is a mistake-prevention guardrail, not an OS sandbox. Dynamic scripts (`node -e`, `eval`, indirect subprocesses) can still bypass static inspection; pair it with `--sandbox enforce` and OS permissions on macOS/Linux when hard isolation is required.
 - Zero-token and report-only audit scope: `static-audit` performs regex and string first-pass checks rather than full AST parsing, skipping binaries, files over 512 KiB, submodules, unmerged entries, and unreadable files (reported via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`). `audit-history`, `slop-audit`, and `test-audit` never edit or delete target files; `audit-history` reads only `ledger.jsonl` and `deletion-audit.jsonl`, excluding Claude session history and project memory.
 - Formal verification scope: TLA+ specs (`RunnerGuard`, `TxPipelineGuard`) model protocol state machines and Kani checks pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS runtime or subprocess behavior.
+- `chain-home bisect` assumptions and limits: each probe uses a standalone local clone (isolating `.git/config`, refs, index, and `.gitignore` files) with scrubbed Git/`CARGO_TARGET_DIR`/temp env, rejecting `refs/replace` and ambiguous short refs fail-closed. O(log N) bisection assumes monotonic pass-to-fail history along the linear first-parent range, `alreadyClean` checks only the `--good`/`--bad` endpoints, and probe stdout/stderr are capped at 16 MiB per stream (the Zero-Work guard handles Gradle `10 tests completed` without false positives and strips Windows `.exe`/`.cmd`/`.bat` suffixes).
 - Heuristic estimates and non-proof disclaimers: `checklist` token-saving numbers are heuristic estimates against a fixed `22,500`-token baseline rather than measured runtime savings. `check-automerge` returning `ELIGIBLE` confirms only static size and risk rules, not test success or safety proof.
 
 ## Detailed reference

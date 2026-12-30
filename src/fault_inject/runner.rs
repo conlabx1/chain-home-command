@@ -31,7 +31,13 @@ pub(crate) struct TempWorkDir {
 impl TempWorkDir {
     pub(crate) fn new(prefix: &str) -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("{prefix}-{:032x}", rand::random::<u128>()));
-        fs::create_dir_all(&path)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
         Ok(Self { path })
     }
 
@@ -214,20 +220,13 @@ pub(crate) fn build_shell_command(cmd: &str) -> Command {
 pub(crate) struct ShellRun {
     pub exit_code: i32,
     pub timed_out: bool,
+    pub pipe_open_error: bool,
     pub duration_sec: f64,
     pub combined_output: String,
 }
 
-pub(crate) fn run_shell_command(dir: &Path, cmd: &str, timeout: Duration) -> io::Result<ShellRun> {
+fn spawn_and_collect_shell(mut command: Command, timeout: Duration) -> io::Result<ShellRun> {
     let started = Instant::now();
-    let mut command = build_shell_command(cmd);
-    command
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    clean_with_credentials(&mut command, &[], &[]);
-    process::process_group(&mut command);
     let mut child = command.spawn()?;
     let collected = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)?;
     let mut combined = String::from_utf8_lossy(&collected.stdout).into_owned();
@@ -241,9 +240,56 @@ pub(crate) fn run_shell_command(dir: &Path, cmd: &str, timeout: Duration) -> io:
     Ok(ShellRun {
         exit_code: collected.code,
         timed_out: collected.timed_out,
+        pipe_open_error: collected.pipe_open_error,
         duration_sec: started.elapsed().as_secs_f64(),
         combined_output: combined,
     })
+}
+
+pub(crate) fn run_shell_command(dir: &Path, cmd: &str, timeout: Duration) -> io::Result<ShellRun> {
+    let mut command = build_shell_command(cmd);
+    command
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    clean_with_credentials(&mut command, &[], &[]);
+    crate::bisect::git::scrub_git_env(&mut command);
+    command
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR");
+    process::process_group(&mut command);
+    spawn_and_collect_shell(command, timeout)
+}
+
+pub(crate) fn build_isolated_probe_command(dir: &Path, probe_tmp: &Path, cmd: &str) -> Command {
+    let mut command = build_shell_command(cmd);
+    command
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    clean_with_credentials(&mut command, &[], &[]);
+    crate::bisect::git::scrub_git_env(&mut command);
+    command
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env("TMPDIR", probe_tmp)
+        .env("TEMP", probe_tmp)
+        .env("TMP", probe_tmp);
+    process::process_group(&mut command);
+    command
+}
+
+pub(crate) fn run_isolated_probe_command(
+    dir: &Path,
+    probe_tmp: &Path,
+    cmd: &str,
+    timeout: Duration,
+) -> io::Result<ShellRun> {
+    fs::create_dir_all(probe_tmp)?;
+    let command = build_isolated_probe_command(dir, probe_tmp, cmd);
+    spawn_and_collect_shell(command, timeout)
 }
 
 fn round_one_decimal(v: f64) -> f64 {
@@ -272,6 +318,12 @@ fn run_single_mutant(
     let run_res = run_shell_command(temp_root, cmd, timeout);
     guard.restore()?;
     let run = run_res?;
+    if run.pipe_open_error {
+        return Err(io::Error::other(format!(
+            "변이 테스트 출력 파이프 수집 실패(하위 프로세스 잔류): {}:{}",
+            candidate.file, candidate.line
+        )));
+    }
     let status = if run.timed_out {
         MutantStatus::Timeout
     } else if run.exit_code != 0 {
@@ -314,7 +366,9 @@ pub(crate) fn execute_fault_injection(
     }
     let timeout = Duration::from_secs(timeout_sec);
     let baseline = run_shell_command(temp.path(), cmd, timeout)?;
-    let baseline_failure = if baseline.timed_out {
+    let baseline_failure = if baseline.pipe_open_error {
+        Some("기준선 출력 파이프 수집 실패(하위 프로세스 잔류)".to_owned())
+    } else if baseline.timed_out {
         Some(format!("기준선 테스트 시간 초과 ({timeout_sec}s)"))
     } else if baseline.exit_code != 0 {
         Some(format!("기준선 테스트 실패 (exit {})", baseline.exit_code))

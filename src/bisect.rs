@@ -1,17 +1,22 @@
+pub(crate) mod git;
+
 use crate::{
-    fault_inject::runner::{run_shell_command, TempWorkDir},
+    fault_inject::runner::{run_isolated_probe_command, TempWorkDir},
     paths::{find_git_root, resolve_path},
     runner::gate::detect_zero_work_output,
     status::{print_json, write_stdout},
 };
 use clap::Args;
+use git::{
+    clone_bare_isolated, commit_subject, invalid_input, list_commit_range, resolve_commit_sha,
+    verify_linear_range, ProbeRepo,
+};
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     io,
     path::{Path, PathBuf},
-    process::{Command, Output},
     time::Duration,
 };
 
@@ -88,130 +93,41 @@ pub(crate) fn validate_bisect_ref(flag: &str, raw: &str) -> io::Result<()> {
         || raw.contains(['\0', '\r', '\n'])
         || raw.chars().any(char::is_whitespace)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid {flag} ref: {raw}"),
-        ));
-    }
-    Ok(())
-}
-
-fn git_safe(dir: &Path, args: &[&str]) -> io::Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .output()
-}
-
-fn resolve_commit_sha(root: &Path, git_ref: &str) -> io::Result<String> {
-    let spec = format!("{git_ref}^{{commit}}");
-    let out = git_safe(root, &["rev-parse", "--verify", "--end-of-options", &spec])?;
-    if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Git 커밋 참조를 찾을 수 없습니다: {git_ref}"),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-fn commit_subject(repo: &Path, sha: &str) -> String {
-    git_safe(
-        repo,
-        &["show", "-s", "--format=%s", "--end-of-options", sha],
-    )
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    .unwrap_or_default()
-}
-
-fn list_commit_range(root: &Path, good_sha: &str, bad_sha: &str) -> io::Result<Vec<String>> {
-    let range = format!("{good_sha}..{bad_sha}");
-    let out = git_safe(
-        root,
-        &[
-            "rev-list",
-            "--topo-order",
-            "--first-parent",
-            "--reverse",
-            "--end-of-options",
-            &range,
-        ],
-    )?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.lines().next().unwrap_or("git rev-list failed");
-        return Err(io::Error::other(format!("커밋 범위 조회 실패: {msg}")));
-    }
-    let commits: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if commits.is_empty() {
-        return Err(io::Error::other(format!(
-            "{good_sha}..{bad_sha} 범위에 검사할 커밋이 없습니다."
-        )));
-    }
-    Ok(commits)
-}
-
-fn clone_isolated(root: &Path, dst: &Path) -> io::Result<()> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "clone",
-            "--quiet",
-            "--no-checkout",
-            "--",
-        ])
-        .arg(root)
-        .arg(dst)
-        .output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.lines().next().unwrap_or("git clone failed");
-        return Err(io::Error::other(format!("격리 클론 생성 실패: {msg}")));
+        return Err(invalid_input(format!("invalid {flag} ref: {raw}")));
     }
     Ok(())
 }
 
 fn probe_commit(
-    clone_dir: &Path,
+    bare_dir: &Path,
+    temp_root: &Path,
+    probe_seq: &mut usize,
     sha: &str,
     cmd: &str,
     timeout: Duration,
     allow_zero_work: bool,
 ) -> io::Result<BisectProbe> {
-    let checkout = git_safe(
-        clone_dir,
-        &[
-            "checkout",
-            "--quiet",
-            "--force",
-            "--detach",
-            "--end-of-options",
-            sha,
-        ],
-    )?;
-    if !checkout.status.success() {
-        return Err(io::Error::other(format!("커밋 체크아웃 실패: {sha}")));
+    *probe_seq += 1;
+    let repo = ProbeRepo::create(bare_dir, temp_root, *probe_seq, sha)?;
+    let subject = commit_subject(bare_dir, sha);
+    let run_res = run_isolated_probe_command(&repo.probe_dir, &repo.probe_tmp, cmd, timeout);
+    let clean_res = repo.cleanup();
+    let run = match (run_res, clean_res) {
+        (Ok(run), Ok(())) => run,
+        (Ok(_), Err(clean_err)) => return Err(clean_err),
+        (Err(run_err), Ok(())) => return Err(run_err),
+        (Err(run_err), Err(clean_err)) => {
+            return Err(io::Error::new(
+                run_err.kind(),
+                format!("{run_err}; cleanup also failed: {clean_err}"),
+            ));
+        }
+    };
+    if run.pipe_open_error {
+        return Err(io::Error::other(format!(
+            "프로브 출력 파이프 수집 실패(하위 프로세스 잔류): {sha}"
+        )));
     }
-    let _ = git_safe(clone_dir, &["clean", "-fdq"]);
-    let subject = commit_subject(clone_dir, sha);
-    let run = run_shell_command(clone_dir, cmd, timeout)?;
     let (outcome, zero_work_reason) = if run.timed_out {
         (BisectOutcome::Timeout, None)
     } else if run.exit_code == 125 {
@@ -226,11 +142,10 @@ fn probe_commit(
     } else {
         (BisectOutcome::Fail, None)
     };
-    let passed = outcome == BisectOutcome::Pass;
     Ok(BisectProbe {
         sha: sha.to_owned(),
         subject,
-        passed,
+        passed: outcome == BisectOutcome::Pass,
         outcome,
         exit_code: run.exit_code,
         timed_out: run.timed_out,
@@ -303,21 +218,24 @@ fn pick_untried_near_mid(lo: usize, hi: usize, skipped: &BTreeSet<usize>) -> Opt
 }
 
 fn run_binary_search(
-    clone_dir: &Path,
+    bare_dir: &Path,
+    temp_root: &Path,
+    probe_seq: &mut usize,
     commits: &[String],
     opts: &BisectOptions<'_>,
     timeout: Duration,
     probes: &mut Vec<BisectProbe>,
 ) -> io::Result<(usize, usize)> {
-    let mut lo = 0usize;
-    let mut hi = commits.len() - 1;
+    let (mut lo, mut hi) = (0usize, commits.len() - 1);
     let mut skipped = BTreeSet::new();
     while lo < hi {
         let Some(idx) = pick_untried_near_mid(lo, hi, &skipped) else {
             break;
         };
         let probe = probe_commit(
-            clone_dir,
+            bare_dir,
+            temp_root,
+            probe_seq,
             &commits[idx],
             opts.cmd,
             timeout,
@@ -338,7 +256,7 @@ fn run_binary_search(
 }
 
 fn build_report(
-    clone_dir: &Path,
+    bare_dir: &Path,
     commits: &[String],
     lo: usize,
     hi: usize,
@@ -352,38 +270,28 @@ fn build_report(
         .iter()
         .filter(|p| p.outcome == BisectOutcome::Timeout)
         .count();
-    if lo == hi {
-        let first_sha = commits[hi].clone();
-        let first_subject = probes
+    let (first_bad_commit, first_bad_subject, ambiguous, suspect_commits) = if lo == hi {
+        let sha = commits[hi].clone();
+        let subj = probes
             .iter()
-            .find(|p| p.sha == first_sha)
+            .find(|p| p.sha == sha)
             .map(|p| p.subject.clone())
-            .unwrap_or_else(|| commit_subject(clone_dir, &first_sha));
-        BisectReport {
-            first_bad_commit: Some(first_sha.clone()),
-            first_bad_subject: Some(first_subject),
-            clean_commits: lo,
-            steps_run: probes.len(),
-            already_clean: false,
-            ambiguous: false,
-            skipped_commits,
-            timed_out_commits,
-            suspect_commits: vec![first_sha],
-            probes,
-        }
+            .unwrap_or_else(|| commit_subject(bare_dir, &sha));
+        (Some(sha.clone()), Some(subj), false, vec![sha])
     } else {
-        BisectReport {
-            first_bad_commit: None,
-            first_bad_subject: None,
-            clean_commits: lo,
-            steps_run: probes.len(),
-            already_clean: false,
-            ambiguous: true,
-            skipped_commits,
-            timed_out_commits,
-            suspect_commits: commits[lo..=hi].to_vec(),
-            probes,
-        }
+        (None, None, true, commits[lo..=hi].to_vec())
+    };
+    BisectReport {
+        first_bad_commit,
+        first_bad_subject,
+        clean_commits: lo,
+        steps_run: probes.len(),
+        already_clean: false,
+        ambiguous,
+        skipped_commits,
+        timed_out_commits,
+        suspect_commits,
+        probes,
     }
 }
 
@@ -391,37 +299,26 @@ pub fn evaluate(path: &Path, opts: &BisectOptions<'_>) -> io::Result<BisectRepor
     validate_bisect_ref("--good", opts.good)?;
     validate_bisect_ref("--bad", opts.bad)?;
     if opts.cmd.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--cmd cannot be empty",
-        ));
+        return Err(invalid_input("--cmd cannot be empty"));
     }
     let resolved = resolve_path(&path.to_string_lossy(), None);
-    let root = find_git_root(&resolved).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bisect는 Git 저장소 안에서만 실행할 수 있습니다",
-        )
-    })?;
+    let root = find_git_root(&resolved)
+        .ok_or_else(|| invalid_input("bisect는 Git 저장소 안에서만 실행할 수 있습니다"))?;
     let good_sha = resolve_commit_sha(&root, opts.good)?;
     let bad_sha = resolve_commit_sha(&root, opts.bad)?;
     let commits = list_commit_range(&root, &good_sha, &bad_sha)?;
-    if commits.last().map(String::as_str) != Some(bad_sha.as_str()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "--good({good_sha})와 --bad({bad_sha})가 선형 first-parent 범위로 이어지지 않습니다"
-            ),
-        ));
-    }
-    let temp = TempWorkDir::new("chain-home-bisect")?;
-    let clone_dir = temp.path().join("repo");
-    clone_isolated(&root, &clone_dir)?;
-    let timeout = Duration::from_secs(opts.timeout_sec.clamp(1, 1800));
+    verify_linear_range(&root, &good_sha, &bad_sha, &commits)?;
 
-    let mut probes = Vec::new();
+    let temp = TempWorkDir::new("chain-home-bisect")?;
+    let bare_dir = temp.path().join("bare.git");
+    clone_bare_isolated(&root, &bare_dir, &good_sha, &bad_sha)?;
+    let timeout = Duration::from_secs(opts.timeout_sec.clamp(1, 1800));
+    let (mut probe_seq, mut probes) = (0usize, Vec::new());
+
     let good_probe = probe_commit(
-        &clone_dir,
+        &bare_dir,
+        temp.path(),
+        &mut probe_seq,
         &good_sha,
         opts.cmd,
         timeout,
@@ -430,10 +327,11 @@ pub fn evaluate(path: &Path, opts: &BisectOptions<'_>) -> io::Result<BisectRepor
     validate_good_probe(&good_sha, &good_probe)?;
     probes.push(good_probe);
 
-    let last_idx = commits.len() - 1;
     let bad_probe = probe_commit(
-        &clone_dir,
-        &commits[last_idx],
+        &bare_dir,
+        temp.path(),
+        &mut probe_seq,
+        &bad_sha,
         opts.cmd,
         timeout,
         opts.allow_zero_work,
@@ -455,8 +353,16 @@ pub fn evaluate(path: &Path, opts: &BisectOptions<'_>) -> io::Result<BisectRepor
         });
     }
 
-    let (lo, hi) = run_binary_search(&clone_dir, &commits, opts, timeout, &mut probes)?;
-    Ok(build_report(&clone_dir, &commits, lo, hi, probes))
+    let (lo, hi) = run_binary_search(
+        &bare_dir,
+        temp.path(),
+        &mut probe_seq,
+        &commits,
+        opts,
+        timeout,
+        &mut probes,
+    )?;
+    Ok(build_report(&bare_dir, &commits, lo, hi, probes))
 }
 
 pub fn format_human_report(report: &BisectReport) -> String {
@@ -521,367 +427,18 @@ pub fn run(args: BisectArgs) -> io::Result<i32> {
         timeout_is_bad: args.timeout_is_bad,
     };
     let report = evaluate(&args.path, &opts)?;
-    if args.json {
-        print_json(&report)?;
+    let exit_code = if report.ambiguous { 1 } else { 0 };
+    let write_res = if args.json {
+        print_json(&report)
     } else {
-        write_stdout(&format_human_report(&report))?;
+        write_stdout(&format_human_report(&report))
+    };
+    match write_res {
+        Ok(()) => Ok(exit_code),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(exit_code),
+        Err(e) => Err(e),
     }
-    Ok(if report.ambiguous { 1 } else { 0 })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::TempDir;
-    use std::fs;
-
-    fn commit_step(repo: &TempDir, val: &str, msg: &str) -> String {
-        fs::write(repo.0.join("state.txt"), val).unwrap();
-        repo.git(&["add", "state.txt"]);
-        repo.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            msg,
-        ]);
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&repo.0)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    fn check_ok_cmd() -> &'static str {
-        #[cfg(unix)]
-        {
-            "grep -Fq 'OK' state.txt"
-        }
-        #[cfg(windows)]
-        {
-            "findstr /L /C:\"OK\" state.txt >NUL"
-        }
-    }
-
-    #[test]
-    fn bisect_finds_exact_first_bad_commit_in_log_n_without_touching_live_tree() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let mut shas = Vec::new();
-        for i in 0..8 {
-            let content = if i < 5 {
-                format!("OK step-{i}\n")
-            } else {
-                format!("FAIL step-{i}\n")
-            };
-            shas.push(commit_step(&tmp, &content, &format!("step-{i}")));
-        }
-        // Dirty live working tree must remain untouched.
-        fs::write(tmp.0.join("live-dirty.txt"), "keep-me\n").unwrap();
-
-        let report = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &shas[0],
-                bad: &shas[7],
-                cmd: check_ok_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap();
-        assert!(!report.already_clean);
-        assert!(!report.ambiguous);
-        assert_eq!(report.first_bad_commit.as_deref(), Some(shas[5].as_str()));
-        assert_eq!(report.first_bad_subject.as_deref(), Some("step-5"));
-        assert_eq!(report.clean_commits, 4);
-        assert_eq!(report.suspect_commits, vec![shas[5].clone()]);
-        // Endpoint checks (2) + ceil(log2(7)) = 3 => 5 probes total.
-        assert!(report.steps_run <= 6, "steps={}", report.steps_run);
-        assert_eq!(
-            fs::read_to_string(tmp.0.join("live-dirty.txt")).unwrap(),
-            "keep-me\n"
-        );
-    }
-
-    #[test]
-    fn bisect_handles_already_clean_bad_good_and_invalid_refs() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let c0 = commit_step(&tmp, "OK 0\n", "c0");
-        let c1 = commit_step(&tmp, "OK 1\n", "c1");
-        let c2 = commit_step(&tmp, "OK 2\n", "c2");
-
-        let clean = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &c0,
-                bad: &c2,
-                cmd: check_ok_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap();
-        assert!(clean.already_clean);
-        assert!(!clean.ambiguous);
-        assert!(clean.first_bad_commit.is_none());
-        assert!(clean.suspect_commits.is_empty());
-
-        // --good failing fails closed.
-        let c3 = commit_step(&tmp, "FAIL 3\n", "c3");
-        let c4 = commit_step(&tmp, "FAIL 4\n", "c4");
-        let err = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &c3,
-                bad: &c4,
-                cmd: check_ok_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("--good"));
-
-        // Invalid leading '-' ref rejected.
-        assert!(validate_bisect_ref("--good", "--all").is_err());
-        assert!(validate_bisect_ref("--bad", "").is_err());
-        let _ = c1;
-    }
-
-    fn check_skip_cmd() -> &'static str {
-        #[cfg(unix)]
-        {
-            "if grep -Fq 'SKIP' state.txt; then exit 125; else grep -Fq 'OK' state.txt; fi"
-        }
-        #[cfg(windows)]
-        {
-            "findstr /L /C:\"SKIP\" state.txt >NUL && exit 125 || findstr /L /C:\"OK\" state.txt >NUL"
-        }
-    }
-
-    fn check_hang_cmd() -> &'static str {
-        #[cfg(unix)]
-        {
-            "if grep -Fq 'HANG' state.txt; then sleep 5; else grep -Fq 'OK' state.txt; fi"
-        }
-        #[cfg(windows)]
-        {
-            "findstr /L /C:\"HANG\" state.txt >NUL && ping -n 7 127.0.0.1 >NUL || findstr /L /C:\"OK\" state.txt >NUL"
-        }
-    }
-
-    #[test]
-    fn bisect_skip_125_does_not_block_exact_identification() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let base = commit_step(&tmp, "OK base\n", "base");
-        let c0 = commit_step(&tmp, "OK 0\n", "c0");
-        let c1 = commit_step(&tmp, "SKIP 1\n", "c1");
-        let c2 = commit_step(&tmp, "OK 2\n", "c2");
-        let c3 = commit_step(&tmp, "FAIL 3\n", "c3");
-
-        let report = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &base,
-                bad: &c3,
-                cmd: check_skip_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap();
-        assert!(!report.ambiguous);
-        assert_eq!(report.first_bad_commit.as_deref(), Some(c3.as_str()));
-        assert_eq!(report.skipped_commits, 1);
-        assert_eq!(report.timed_out_commits, 0);
-        assert_eq!(report.suspect_commits, vec![c3]);
-        assert!(report
-            .probes
-            .iter()
-            .any(|p| p.sha == c1 && p.outcome == BisectOutcome::Skip && p.exit_code == 125));
-        let _ = (c0, c2);
-    }
-
-    #[test]
-    fn bisect_skip_125_before_first_bad_reports_ambiguous_range() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let base = commit_step(&tmp, "OK base\n", "base");
-        let skip_sha = commit_step(&tmp, "SKIP 1\n", "c1");
-        let fail_sha = commit_step(&tmp, "FAIL 2\n", "c2");
-
-        let report = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &base,
-                bad: &fail_sha,
-                cmd: check_skip_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap();
-        assert!(report.ambiguous);
-        assert!(report.first_bad_commit.is_none());
-        assert_eq!(report.skipped_commits, 1);
-        assert_eq!(
-            report.suspect_commits,
-            vec![skip_sha.clone(), fail_sha.clone()]
-        );
-        let human = format_human_report(&report);
-        assert!(human.contains("모호한 회귀 구간"), "{human}");
-        assert!(human.contains("[스킵(125)]"), "{human}");
-    }
-
-    #[test]
-    fn bisect_pick_untried_expands_left_and_right_without_hitting_hi() {
-        let mut skipped = BTreeSet::new();
-        assert_eq!(pick_untried_near_mid(0, 5, &skipped), Some(2));
-        skipped.insert(2);
-        assert_eq!(pick_untried_near_mid(0, 5, &skipped), Some(3));
-        skipped.insert(3);
-        assert_eq!(pick_untried_near_mid(0, 5, &skipped), Some(1));
-        skipped.insert(1);
-        assert_eq!(pick_untried_near_mid(0, 5, &skipped), Some(4));
-        skipped.insert(4);
-        assert_eq!(pick_untried_near_mid(0, 5, &skipped), Some(0));
-        skipped.insert(0);
-        // hi (5) is already confirmed bad and must never be probed.
-        assert_eq!(pick_untried_near_mid(0, 5, &skipped), None);
-    }
-
-    #[test]
-    fn bisect_endpoints_returning_125_fail_closed() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let good_skip = commit_step(&tmp, "SKIP good\n", "g-skip");
-        let good_ok = commit_step(&tmp, "OK good\n", "g-ok");
-        let bad_skip = commit_step(&tmp, "SKIP bad\n", "b-skip");
-        let bad_fail = commit_step(&tmp, "FAIL bad\n", "b-fail");
-
-        let err_good = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &good_skip,
-                bad: &bad_fail,
-                cmd: check_skip_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap_err();
-        assert!(err_good.to_string().contains("125"), "{err_good}");
-
-        let err_bad = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &good_ok,
-                bad: &bad_skip,
-                cmd: check_skip_cmd(),
-                timeout_sec: 15,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap_err();
-        assert!(err_bad.to_string().contains("125"), "{err_bad}");
-    }
-
-    #[test]
-    fn bisect_timeout_indeterminate_by_default_and_bad_when_opted_in() {
-        let tmp = TempDir::new();
-        tmp.git(&["init", "-q"]);
-        let c0 = commit_step(&tmp, "OK 0\n", "c0");
-        let c1 = commit_step(&tmp, "HANG 1\n", "c1");
-        let c2 = commit_step(&tmp, "FAIL 2\n", "c2");
-
-        let amb = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &c0,
-                bad: &c2,
-                cmd: check_hang_cmd(),
-                timeout_sec: 2,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap();
-        assert!(amb.ambiguous);
-        assert!(amb.first_bad_commit.is_none());
-        assert!(amb.timed_out_commits >= 1);
-        assert_eq!(amb.suspect_commits, vec![c1.clone(), c2.clone()]);
-        assert!(format_human_report(&amb).contains("[시간초과]"));
-
-        // --good timing out fails closed.
-        let err_good = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &c1,
-                bad: &c2,
-                cmd: check_hang_cmd(),
-                timeout_sec: 2,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap_err();
-        assert!(err_good.to_string().contains("--good"), "{err_good}");
-
-        // --bad timing out fails closed by default.
-        let err_bad = evaluate(
-            &tmp.0,
-            &BisectOptions {
-                good: &c0,
-                bad: &c1,
-                cmd: check_hang_cmd(),
-                timeout_sec: 2,
-                allow_zero_work: false,
-                timeout_is_bad: false,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err_bad.to_string().contains("--timeout-is-bad"),
-            "{err_bad}"
-        );
-        assert!(err_bad.to_string().contains(&c1), "{err_bad}");
-
-        // With timeout_is_bad=true, pinpoints first hanging commit across multiple commits.
-        let tmp2 = TempDir::new();
-        tmp2.git(&["init", "-q"]);
-        let h0 = commit_step(&tmp2, "OK 0\n", "h0");
-        let h1 = commit_step(&tmp2, "OK 1\n", "h1");
-        let h2 = commit_step(&tmp2, "HANG 2\n", "h2");
-        let h3 = commit_step(&tmp2, "HANG 3\n", "h3");
-        let hang = evaluate(
-            &tmp2.0,
-            &BisectOptions {
-                good: &h0,
-                bad: &h3,
-                cmd: check_hang_cmd(),
-                timeout_sec: 2,
-                allow_zero_work: false,
-                timeout_is_bad: true,
-            },
-        )
-        .unwrap();
-        assert!(!hang.ambiguous);
-        assert_eq!(hang.first_bad_commit.as_deref(), Some(h2.as_str()));
-        assert!(hang.timed_out_commits >= 2);
-        let _ = h1;
-    }
-}
+mod tests;

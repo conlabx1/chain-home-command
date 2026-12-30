@@ -1,4 +1,4 @@
-# Chain Home Command 3.4.1
+# Chain Home Command 3.4.2
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -34,8 +34,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.4.1 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.4.1` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.4.2 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.4.2` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -124,7 +124,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 읽기 전용 도구(`--tools`)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
 | `chain-home fault-inject [PATH]` | 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다(CI 차단은 `--fail-on-survived`). |
 | `chain-home bench-gate` | 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정합니다. |
-| `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 격리 클론에서 fail-closed O(log N) 이분 탐색으로 최초 회귀 커밋을 찾습니다(exit 125 스킵·모호 구간 보고, `--timeout-is-bad`, `1..=1800s`). |
+| `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 베어 클론과 프로브별 독립 로컬 클론(Git·`CARGO_TARGET_DIR`·임시 디렉터리 격리, `refs/replace` 및 모호한 짧은 참조 거부, 선형 first-parent 검증)으로 fail-closed O(log N) 이분 탐색을 수행합니다(exit 125 스킵·모호 구간 `BrokenPipe` 시에도 종료 코드 1 보존, `--timeout-is-bad`, `1..=1800s`). |
 | `chain-home skill-audit [PATH]` | 0토큰 리포트 전용으로 스킬·규칙 파일의 비대화, 산문 속 기계 규칙, 파일 간 중복 지침을 감사한다. |
 | `chain-home skill-eval` | 이종 벤더 블라인드 심사로 스킬 변경 또는 단일 줄 제거(`--ablate-line`)의 품질 효용성을 평가합니다(`--dry-run` 지원). |
 | `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`, `bug-check`, `skill-audit`를 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
@@ -147,6 +147,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 - 정적 셸 가드의 경계: `PreToolUse` 보호 경로 셸 가드는 일상적 실수를 줄이는 정적 검사기이며 `node -e`, 동적 `eval`, 임의 스크립트 간접 실행까지 완전히 막는 OS 샌드박스가 아닙니다. 강한 격리가 필요하면 macOS/Linux에서 `--sandbox enforce`와 OS 권한 분리를 함께 사용하세요.
 - 0토큰 및 리포트 전용 감사 범위: `static-audit`은 전체 AST 파싱이 아닌 정규식 및 문자열 기반 1차 검사이며 바이너리, 512 KiB 초과 파일, 서브모듈, 병합 충돌, 읽기 불가 파일은 건너뛰고 `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`로 노출합니다. `audit-history`, `slop-audit`, `test-audit`은 대상 파일을 수정하거나 삭제하지 않는 리포트 전용이며, `audit-history`는 `ledger.jsonl`과 `deletion-audit.jsonl`만 조회해 Claude 세션 이력과 프로젝트 메모리를 제외합니다.
 - 형식 검증 범위: TLA+ 모델(`RunnerGuard`, `TxPipelineGuard`)은 프로토콜 상태 머신을, Kani는 `src/contracts.rs`의 순수 결정 함수를 검증합니다. 임의의 운영체제 런타임이나 하위 프로세스 동작 전체를 자동 증명하지는 않습니다.
+- `chain-home bisect` 전제와 한계: 프로브마다 독립 로컬 클론(`.git/config`, 참조, 인덱스, `.gitignore` 파일 분리)과 정화된 Git/`CARGO_TARGET_DIR`/임시 디렉터리 환경을 사용하며 `refs/replace`와 모호한 짧은 참조를 거부합니다. O(log N) 이분 탐색은 선형 first-parent 구간에서 단조 통과->실패 이력을 가정하고, `alreadyClean`은 `--good`/`--bad` 양 끝단만 확인하며, 프로브 stdout/stderr는 스트림당 16 MiB로 제한됩니다(Zero-Work 가드는 Gradle `10 tests completed` 오탐 방지와 Windows `.exe`/`.cmd`/`.bat` 러너명을 지원).
 - 휴리스틱 추정치와 비안전 증명: `checklist`의 토큰 절감 수치는 고정 기준선 `22,500`토큰 대비 휴리스틱 추정치이며 실측 절감값이 아닙니다. `check-automerge`의 `ELIGIBLE`도 정적 규모 및 위험 규칙 통과만 뜻하며 테스트 통과나 안전 증명이 아닙니다.
 
 ## 상세 레퍼런스

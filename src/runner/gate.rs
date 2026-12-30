@@ -39,7 +39,14 @@ enum TestRunnerKind {
 
 fn token_basename(tok: &str) -> &str {
     let stripped = tok.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
-    stripped.rsplit(['/', '\\']).next().unwrap_or(stripped)
+    let base = stripped.rsplit(['/', '\\']).next().unwrap_or(stripped);
+    let bytes = base.as_bytes();
+    for ext in [b".exe".as_slice(), b".cmd".as_slice(), b".bat".as_slice()] {
+        if bytes.len() > ext.len() && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return &base[..bytes.len() - ext.len()];
+        }
+    }
+    base
 }
 
 fn detect_test_runners(cmd: &str) -> Vec<TestRunnerKind> {
@@ -69,7 +76,7 @@ fn detect_test_runners(cmd: &str) -> Vec<TestRunnerKind> {
                 push_unique(TestRunnerKind::Go);
             } else if matches!(base, "npm" | "pnpm") && has_test {
                 push_unique(TestRunnerKind::Js);
-            } else if matches!(base, "gradlew" | "gradlew.bat") && has_test {
+            } else if base == "gradlew" && has_test {
                 push_unique(TestRunnerKind::Gradle);
             } else if base == "pytest"
                 || (tok == "-m" && rest.first().is_some_and(|t| t == "pytest"))
@@ -93,6 +100,10 @@ fn sum_regex_counts(re: &Regex, text: &str) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+fn count_matches(re: &LazyLock<Option<Regex>>, output: &str) -> usize {
+    re.as_ref().map_or(0, |r| sum_regex_counts(r, output))
+}
+
 fn check_runner_zero_work(kind: TestRunnerKind, output: &str) -> Option<&'static str> {
     static CARGO_PASSED: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"\b(\d+)\s+passed;").ok());
@@ -104,26 +115,20 @@ fn check_runner_zero_work(kind: TestRunnerKind, output: &str) -> Option<&'static
         LazyLock::new(|| Regex::new(r"\bExecuted\s+(\d+)\s+tests?\b").ok());
     static JS_ZERO_TOTAL: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?i)Tests:\s*0\s+total\b").ok());
+    static GRADLE_ZERO_COMPLETED: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?i)\b0\s+tests?\s+completed\b").ok());
 
     match kind {
         TestRunnerKind::Cargo => {
-            let total_passed = CARGO_PASSED
-                .as_ref()
-                .map_or(0, |re| sum_regex_counts(re, output));
-            if total_passed == 0
+            if count_matches(&CARGO_PASSED, output) == 0
                 && (output.contains("running 0 tests") || output.contains("0 passed; 0 failed"))
             {
                 return Some("cargo_test_zero_tests");
             }
         }
         TestRunnerKind::Pytest | TestRunnerKind::Unittest => {
-            let passed = ANY_PASSED
-                .as_ref()
-                .map_or(0, |re| sum_regex_counts(re, output));
-            let ran = UNITTEST_RAN
-                .as_ref()
-                .map_or(0, |re| sum_regex_counts(re, output));
-            if passed == 0 && ran == 0 {
+            if count_matches(&ANY_PASSED, output) == 0 && count_matches(&UNITTEST_RAN, output) == 0
+            {
                 let lower = output.to_ascii_lowercase();
                 if lower.contains("collected 0 items") || lower.contains("no tests ran") {
                     return Some("pytest_zero_tests");
@@ -134,10 +139,7 @@ fn check_runner_zero_work(kind: TestRunnerKind, output: &str) -> Option<&'static
             }
         }
         TestRunnerKind::Swift => {
-            let executed = SWIFT_EXEC
-                .as_ref()
-                .map_or(0, |re| sum_regex_counts(re, output));
-            if executed == 0 && output.contains("Executed 0 tests") {
+            if count_matches(&SWIFT_EXEC, output) == 0 && output.contains("Executed 0 tests") {
                 return Some("swift_test_zero_tests");
             }
         }
@@ -155,22 +157,19 @@ fn check_runner_zero_work(kind: TestRunnerKind, output: &str) -> Option<&'static
             }
         }
         TestRunnerKind::Js => {
-            let passed = ANY_PASSED
-                .as_ref()
-                .map_or(0, |re| sum_regex_counts(re, output));
             let zero_total = JS_ZERO_TOTAL.as_ref().is_some_and(|re| re.is_match(output));
-            if passed == 0 && (zero_total || output.to_ascii_lowercase().contains("no tests found"))
+            if count_matches(&ANY_PASSED, output) == 0
+                && (zero_total || output.to_ascii_lowercase().contains("no tests found"))
             {
                 return Some("js_test_zero_tests");
             }
         }
         TestRunnerKind::Gradle => {
-            let passed = ANY_PASSED
+            let zero_completed = GRADLE_ZERO_COMPLETED
                 .as_ref()
-                .map_or(0, |re| sum_regex_counts(re, output));
-            let lower = output.to_ascii_lowercase();
-            if passed == 0
-                && (lower.contains("0 tests completed") || lower.contains("no tests found"))
+                .is_some_and(|re| re.is_match(output));
+            if count_matches(&ANY_PASSED, output) == 0
+                && (zero_completed || output.to_ascii_lowercase().contains("no tests found"))
             {
                 return Some("gradle_test_zero_tests");
             }
@@ -615,6 +614,53 @@ mod tests {
         assert_eq!(
             detect_zero_work_output("./gradlew test", "0 tests completed"),
             Some("gradle_test_zero_tests")
+        );
+    }
+
+    #[test]
+    fn detect_zero_work_handles_gradle_boundaries_and_windows_extensions() {
+        assert_eq!(
+            detect_zero_work_output("./gradlew test", "10 tests completed"),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output("./gradlew test", "20 tests completed"),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output("./gradlew test", "100 tests completed"),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output("gradlew.bat test", "0 tests completed"),
+            Some("gradle_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("gradlew.bat test", "10 tests completed"),
+            None
+        );
+        assert_eq!(
+            detect_zero_work_output(
+                "cargo.exe test --lib",
+                "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;"
+            ),
+            Some("cargo_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("go.exe test ./...", "?   pkg/a   [no test files]\n"),
+            Some("go_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("C:\\Tools\\PYTEST.EXE -q", "collected 0 items"),
+            Some("pytest_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("npm.cmd test", "Tests: 0 total\n"),
+            Some("js_test_zero_tests")
+        );
+        assert_eq!(
+            detect_zero_work_output("pnpm.cmd test", "Tests: 0 total\n"),
+            Some("js_test_zero_tests")
         );
     }
 }

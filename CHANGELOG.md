@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.4.2] - 2026-12-30
+
+### 변경 사항
+
+1. `chain-home bisect` 프로브 격리 및 환경 정화 보강(`src/bisect.rs`, `src/bisect/git.rs`, `src/fault_inject/runner.rs`, `src/bisect/tests.rs`): 기존 공유 체크아웃/`git worktree` 대신 격리 베어 클론(`--bare`, 필요 시 대상 SHA 명시 fetch)에서 프로브마다 독립 로컬 클론(`ProbeRepo`, `--local --no-checkout` + `--force --detach`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.attributesFile=/dev/null`, `--no-replace-objects`)을 생성해 `.git/config`, 인덱스, 참조, `.gitignore` 파일의 교차 오염을 차단했습니다. 모든 `git` 및 프로브 셸 실행에서 상속된 Git 환경 변수 15종(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*` 등)과 `CARGO_TARGET_DIR`을 제거하고 프로브 전용 `TMPDIR`/`TEMP`/`TMP`를 분리하며, 명시적 `ProbeRepo::cleanup()`과 읽기 전용 파일/디렉터리 권한 복구 삭제를 추가했습니다.
+2. 계보·참조·실행 판정 fail-closed 보강(`src/bisect/git.rs`, `src/bisect.rs`, `src/runner/process.rs`, `src/runner/gate.rs`): 선형 first-parent 계보 검증(`commits[0]^1 == good_sha` 및 `commits.last() == bad_sha`)에 더해 `refs/replace/` 존재 저장소 거부, 다중 일치하거나 모호한 짧은 Git 참조명 거부(`show-ref` 및 `rev-parse` stderr 검증), 출력 파이프 잔류 오류(`pipe_open_error`)와 일반 테스트 실패 분리, 기한 경과 후 종료 프로세스의 엄격한 `timed_out` 분류, `BrokenPipe` 발생 시 모호 구간 종료 코드 `1` 보존을 적용했습니다. 또한 Zero-Work 테스트 가드에서 Gradle의 `\b0\s+tests?\s+completed\b` 단어 경계 매칭(`10 tests completed` 등 오탐 제거)과 Windows `.exe`/`.cmd`/`.bat` 확장자 정규화를 수정했습니다.
+3. 버전 및 문서 갱신(`Cargo.toml`, `Cargo.lock`, `plugin.json`, `.claude-plugin/plugin.json`, `README.md`, `README.en.md`, `skills/orchestrate/SKILL.md`): 매니페스트와 한국어·영문 문서를 `3.4.2`로 갱신하고 `bisect` 전제와 한계(단조 통과->실패 이력 가정, `alreadyClean` 양 끝단만 검사, 스트림당 16 MiB 출력 상한)를 명시했습니다.
+
+### English
+
+1. Hardened `chain-home bisect` probe and environment isolation (`src/bisect.rs`, `src/bisect/git.rs`, `src/fault_inject/runner.rs`, `src/bisect/tests.rs`): replaced shared checkouts and `git worktree` with an isolated bare clone (`--bare`, with fail-closed explicit fetch when endpoints are missing) plus a standalone local clone per probe (`ProbeRepo`, `--local --no-checkout` and `--force --detach`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.attributesFile=/dev/null`, `--no-replace-objects`), preventing cross-probe leakage of `.git/config`, refs, index, and `.gitignore` files. Scrubbed 15 inherited Git environment variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*`, etc.) and `CARGO_TARGET_DIR`, isolated per-probe `TMPDIR`/`TEMP`/`TMP`, and added explicit `ProbeRepo::cleanup()` with read-only permission recovery.
+2. Hardened fail-closed ref, process, and Zero-Work checks (`src/bisect/git.rs`, `src/bisect.rs`, `src/runner/process.rs`, `src/runner/gate.rs`): alongside linear first-parent ancestry checks (`commits[0]^1 == good_sha` and `commits.last() == bad_sha`), rejected repositories with `refs/replace/`, rejected ambiguous short ref names (`show-ref` and `rev-parse` stderr guards), separated lingering pipe-open errors (`pipe_open_error`) from commit failures, enforced strict deadline timeout classification on late-exiting children, and preserved exit code `1` on `BrokenPipe` when ambiguous. Fixed Zero-Work Gradle matching (`\b0\s+tests?\s+completed\b` so `"10 tests completed"` never false-triggers) and stripped Windows `.exe`/`.cmd`/`.bat` runner suffixes.
+3. Version and documentation updates (`Cargo.toml`, `Cargo.lock`, `plugin.json`, `.claude-plugin/plugin.json`, `README.md`, `README.en.md`, `skills/orchestrate/SKILL.md`): bumped manifests and Korean/English docs to `3.4.2`, documenting explicit `bisect` assumptions and limits (monotonic pass-to-fail history, `alreadyClean` endpoint-only check, and 16 MiB per-stream output cap).
+
 ## [3.4.1] - 2026-12-29
 
 ### 변경 사항

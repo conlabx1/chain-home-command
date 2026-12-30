@@ -485,6 +485,7 @@ pub(crate) struct CollectOutcome {
     pub stderr: Vec<u8>,
     pub stalled: bool,
     pub timed_out: bool,
+    pub pipe_open_error: bool,
     pub idle_sec: u64,
 }
 
@@ -592,6 +593,56 @@ fn finish_input(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
     }
 }
 
+fn wait_for_pipes_drained(
+    finished: &impl Fn() -> bool,
+    expired: &impl Fn() -> bool,
+    respect_timeout: bool,
+) -> bool {
+    let start = Instant::now();
+    while !finished()
+        && start.elapsed() < Duration::from_millis(300)
+        && !(respect_timeout && expired())
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    finished()
+}
+
+fn finalize_collected_output(
+    exit: std::process::ExitStatus,
+    timed_out: bool,
+    outcome: CollectOutcome,
+    pipes_drained: bool,
+    output: thread::JoinHandle<io::Result<Vec<u8>>>,
+    errors: thread::JoinHandle<io::Result<Vec<u8>>>,
+    input: Option<thread::JoinHandle<io::Result<()>>>,
+) -> io::Result<CollectOutcome> {
+    // A detached descendant can keep a pipe open even after the process group exits.
+    if !pipes_drained {
+        return Ok(CollectOutcome {
+            code: if timed_out { 124 } else { 2 },
+            stdout: vec![],
+            stderr: b"worker pipes remained open\n".to_vec(),
+            pipe_open_error: true,
+            ..outcome
+        });
+    }
+    let code = if timed_out {
+        124
+    } else {
+        exit.code().unwrap_or(130)
+    };
+    if let Some(input) = input {
+        finish_input(input)?;
+    }
+    Ok(CollectOutcome {
+        code,
+        stdout: join_pipe(output)?,
+        stderr: join_pipe(errors)?,
+        ..outcome
+    })
+}
+
 pub(crate) fn collect_output_with_idle(
     child: &mut std::process::Child,
     stdin: Option<Vec<u8>>,
@@ -619,22 +670,14 @@ pub(crate) fn collect_output_with_idle(
             && errors.is_finished()
             && input.as_ref().is_none_or(thread::JoinHandle::is_finished)
     };
-    let drain = |respect_timeout: bool| {
-        let start = Instant::now();
-        while !finished()
-            && start.elapsed() < Duration::from_millis(300)
-            && !(respect_timeout && expired())
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        finished()
-    };
     let mut timed_out = false;
     let exit = loop {
         if let Some(status) = child.try_wait()? {
-            if !drain(true) {
-                timed_out = expired();
+            if !wait_for_pipes_drained(&finished, &expired, true) {
                 kill_tree(child.id());
+            }
+            if expired() {
+                timed_out = true;
             }
             break status;
         }
@@ -653,7 +696,7 @@ pub(crate) fn collect_output_with_idle(
             timed_out = true;
             outcome.idle_sec = idle_elapsed.as_secs();
             let status = stop_worker(child, outcome.stalled)?;
-            if outcome.stalled && !drain(false) {
+            if outcome.stalled && !wait_for_pipes_drained(&finished, &expired, false) {
                 kill_tree(child.id());
             }
             break status;
@@ -661,29 +704,8 @@ pub(crate) fn collect_output_with_idle(
         thread::sleep(Duration::from_millis(20));
     };
     outcome.timed_out = timed_out && !outcome.stalled;
-    // A detached descendant can keep a pipe open even after the process group exits.
-    if !drain(false) {
-        return Ok(CollectOutcome {
-            code: if timed_out { 124 } else { 2 },
-            stdout: vec![],
-            stderr: b"worker pipes remained open\n".to_vec(),
-            ..outcome
-        });
-    }
-    let code = if timed_out {
-        124
-    } else {
-        exit.code().unwrap_or(130)
-    };
-    if let Some(input) = input {
-        finish_input(input)?;
-    }
-    Ok(CollectOutcome {
-        code,
-        stdout: join_pipe(output)?,
-        stderr: join_pipe(errors)?,
-        ..outcome
-    })
+    let drained = wait_for_pipes_drained(&finished, &expired, false);
+    finalize_collected_output(exit, timed_out, outcome, drained, output, errors, input)
 }
 
 #[cfg(test)]
