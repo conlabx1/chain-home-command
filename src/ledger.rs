@@ -355,12 +355,112 @@ pub(crate) fn private_options() -> OpenOptions {
     options
 }
 
+#[cfg(unix)]
+pub(crate) fn apply_no_follow(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    const O_NOFOLLOW: i32 = 0;
+
+    if O_NOFOLLOW != 0 {
+        options.custom_flags(O_NOFOLLOW);
+    }
+}
+
+pub(crate) fn check_regular_pre(
+    path: &Path,
+    allow_missing: bool,
+) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink or non-regular file: {}", path.display()),
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn verify_opened_regular(
+    path: &Path,
+    file: &File,
+    pre: Option<&fs::Metadata>,
+) -> io::Result<fs::Metadata> {
+    let post = file.metadata()?;
+    if !post.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(pre_meta) = pre {
+        use std::os::unix::fs::MetadataExt;
+        if pre_meta.dev() != post.dev() || pre_meta.ino() != post.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "file replaced concurrently while opening: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre;
+    Ok(post)
+}
+
 pub(crate) fn with_lock<T>(lock: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let file = private_options()
-        .read(true)
-        .create(true)
-        .truncate(false)
-        .open(lock)?;
+    let pre = check_regular_pre(lock, true)?;
+    let mut opts = private_options();
+    opts.read(true).create(true).truncate(false);
+    #[cfg(unix)]
+    apply_no_follow(&mut opts);
+    let file = opts.open(lock)?;
+    verify_opened_regular(lock, &file, pre.as_ref())?;
     file.lock()?;
     action()
 }
@@ -866,5 +966,30 @@ mod tests {
         }
         revoke_leaf_token(&tmp.0, "run").unwrap();
         assert!(!verify(&tmp.0, "run", &write, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_lock_rejects_symlink_and_nofollow_blocks_race() {
+        let tmp = TempDir::new();
+        let real = tmp.0.join("real.lock");
+        fs::write(&real, "").unwrap();
+        let link = tmp.0.join("link.lock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = with_lock(&link, || Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let mut opts = private_options();
+        opts.read(true).create(true).truncate(false);
+        apply_no_follow(&mut opts);
+        assert!(opts.open(&link).is_err());
+
+        let other = tmp.0.join("other.lock");
+        fs::write(&other, "").unwrap();
+        let pre = fs::symlink_metadata(&real).unwrap();
+        let f = File::open(&other).unwrap();
+        let mismatch = verify_opened_regular(&other, &f, Some(&pre)).unwrap_err();
+        assert_eq!(mismatch.kind(), io::ErrorKind::PermissionDenied);
     }
 }

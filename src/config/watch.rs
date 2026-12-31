@@ -202,15 +202,14 @@ pub(super) fn validate_prompt_guard(cfg: &PromptGuardConfig) -> io::Result<()> {
         ));
     }
     for (idx, pattern) in cfg.extra_patterns.iter().enumerate() {
-        let one_based = idx + 1;
         if pattern.is_empty() || pattern.len() > 256 {
             return Err(invalid(format!(
-                "prompt_guard.extra_patterns[{one_based}] length must be between 1 and 256"
+                "prompt_guard.extra_patterns[{idx}] length must be between 1 and 256"
             )));
         }
-        if let Err(err) = regex::Regex::new(pattern) {
+        if regex::Regex::new(pattern).is_err() {
             return Err(invalid(format!(
-                "prompt_guard.extra_patterns[{one_based}] is not a valid regex: {err}"
+                "prompt_guard.extra_patterns[{idx}] is invalid regex"
             )));
         }
     }

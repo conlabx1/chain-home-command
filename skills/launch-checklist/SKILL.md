@@ -29,4 +29,4 @@ description: 출시 전 50개 항목을 로컬에서 판정하고 변경 파일�
 1. 현재 HEAD에서 검토가 끝난 항목만 `chain-home checklist --record-pass 20,27 --evidence "테스트 결과 확인"`으로 저장한다. 관련 파일이 바뀌면 다시 검토한다.
 2. 담당자가 확인한 운영 항목만 `chain-home checklist --attest 39 --by owner --ttl-days 90 --evidence "복원 시험 기록 확인"`으로 저장한다. 기한이 지나거나 관련 파일이 바뀌면 다시 확인한다.
 
-기본 상태 파일은 `docs/verification/launch-checklist-state.json`이다. 별도 경로를 쓰면 조회와 기록에 같은 `--state`를 지정한다. 조회 명령은 파일을 쓰거나 모델을 호출하지 않는다.
+기본 상태 파일은 Chain Home 상태 디렉터리 아래에 HMAC 서명으로 저장된다. 별도 경로를 쓰면 조회와 기록에 같은 `--state`를 지정한다. 조회 명령은 파일을 쓰거나 모델을 호출하지 않는다.

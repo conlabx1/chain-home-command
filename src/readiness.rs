@@ -1,9 +1,12 @@
 mod checks;
 
 use crate::{
+    bug_check::BugCheckReport,
+    child_env::scrub_git_env,
     ledger::now,
     paths::resolve_path,
     receipt::{default_key_path, ensure_or_load_key, sign_canonical_json, verify_canonical_json},
+    skill_audit::SkillAuditReport,
     status::{print_json, write_stdout},
 };
 use clap::{Args, ValueEnum};
@@ -12,6 +15,7 @@ use std::{
     fmt::Write as _,
     io,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const READINESS_SEAL_VERSION: u32 = 1;
@@ -118,6 +122,13 @@ pub struct ReadinessSeal {
 pub struct ReadinessReport {
     pub report_only: bool,
     pub mode: ReadinessMode,
+    pub repo_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_tree_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_cmd: Option<String>,
     pub proven_level: u8,
     pub static_ready: bool,
     pub formal_artifacts_present: bool,
@@ -196,7 +207,6 @@ fn compute_level(
     bug_p0: usize,
     bug_p1: usize,
     formal_artifacts_present: bool,
-    sealed: bool,
 ) -> (u8, bool) {
     let lockfile = find_verdict(checks, "bootstrap.lockfile_pinned");
     let instructions = find_verdict(checks, "context.instructions_verified");
@@ -236,11 +246,44 @@ fn compute_level(
         return (1, static_ready);
     }
 
-    if sealed && bug_p0 == 0 && bug_p1 == 0 && formal_artifacts_present {
+    if static_hygiene == CheckVerdict::Met && bug_p0 == 0 && bug_p1 == 0 && formal_artifacts_present
+    {
         (3, static_ready)
     } else {
         (2, static_ready)
     }
+}
+
+fn repo_name_from_path(root: &Path) -> String {
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
+    let mut cmd = Command::new("git");
+    scrub_git_env(&mut cmd);
+    let out = cmd
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "rev-parse",
+            "--verify",
+            rev,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!val.is_empty()).then_some(val)
 }
 
 fn seal_envelope(
@@ -289,38 +332,46 @@ pub fn verify_report_seal(report: &ReadinessReport, key: &[u8; 32]) -> io::Resul
     verify_canonical_json(&seal.domain, &envelope, &seal.signature, &seal.key_id, key)
 }
 
-pub fn evaluate_with_key(
+fn evaluate_core(
     root: &Path,
     mode: ReadinessMode,
     cmd: Option<&str>,
     key: Option<&[u8; 32]>,
+    precomputed: Option<(&BugCheckReport, &SkillAuditReport)>,
 ) -> io::Result<ReadinessReport> {
+    if matches!(mode, ReadinessMode::Fast) && cmd.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "isolated replay requires --mode full",
+        ));
+    }
     let resolved = resolve_path(&root.to_string_lossy(), None);
     let c_lock = checks::check_lockfile_pinned(&resolved);
     let c_instr = checks::check_instructions_verified(&resolved);
     let c_surface = checks::check_test_and_lint_surface(&resolved);
     let c_blast = checks::check_blast_radius(&resolved);
-    let hygiene = checks::check_static_hygiene(&resolved)?;
-    let replay_cmd = match (mode, cmd) {
-        (_, Some(c)) => Some(c),
-        (ReadinessMode::Fast | ReadinessMode::Full, None) => None,
+    let hygiene = match precomputed {
+        Some((bugs, skills)) => checks::static_hygiene_from(bugs, skills),
+        None => checks::check_static_hygiene(&resolved)?,
     };
-    let c_replay = checks::check_isolated_replay(&resolved, replay_cmd)?;
+    let c_replay = checks::check_isolated_replay(&resolved, cmd)?;
     let formal_artifacts_present = checks::has_formal_or_verification_artifacts(&resolved);
 
     let all_checks = vec![c_lock, c_instr, c_surface, c_blast, hygiene.check, c_replay];
-    let sealed = key.is_some();
     let (proven_level, static_ready) = compute_level(
         &all_checks,
         hygiene.bug_p0,
         hygiene.bug_p1,
         formal_artifacts_present,
-        sealed,
     );
     let top_blockers = build_top_blockers(&all_checks);
     let mut report = ReadinessReport {
-        report_only: !sealed && replay_cmd.is_none(),
+        report_only: key.is_none() && cmd.is_none(),
         mode,
+        repo_name: repo_name_from_path(&resolved),
+        git_head_sha: git_rev_parse(&resolved, "HEAD"),
+        git_tree_hash: git_rev_parse(&resolved, "HEAD^{tree}"),
+        executed_cmd: cmd.map(str::to_owned),
         proven_level,
         static_ready,
         formal_artifacts_present,
@@ -334,12 +385,27 @@ pub fn evaluate_with_key(
     Ok(report)
 }
 
+pub fn evaluate_with_key(
+    root: &Path,
+    mode: ReadinessMode,
+    cmd: Option<&str>,
+    key: Option<&[u8; 32]>,
+) -> io::Result<ReadinessReport> {
+    evaluate_core(root, mode, cmd, key, None)
+}
+
 pub fn evaluate(
     root: &Path,
     mode: ReadinessMode,
     cmd: Option<&str>,
     seal: bool,
 ) -> io::Result<ReadinessReport> {
+    if matches!(mode, ReadinessMode::Fast) && cmd.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "isolated replay requires --mode full",
+        ));
+    }
     if seal {
         let key = ensure_or_load_key(&default_key_path())?;
         evaluate_with_key(root, mode, cmd, Some(&key))
@@ -373,6 +439,31 @@ pub fn summarize_report(report: &ReadinessReport) -> ReadinessSummary {
         not_proven,
         exempt,
         top_blocker,
+    }
+}
+
+pub fn compact_summary_from(
+    root: &Path,
+    bug_check: &BugCheckReport,
+    skill_audit: &SkillAuditReport,
+) -> ReadinessSummary {
+    match evaluate_core(
+        root,
+        ReadinessMode::Fast,
+        None,
+        None,
+        Some((bug_check, skill_audit)),
+    ) {
+        Ok(report) => summarize_report(&report),
+        Err(err) => ReadinessSummary {
+            proven_level: 0,
+            static_ready: false,
+            met: 0,
+            not_met: 1,
+            not_proven: 0,
+            exempt: 0,
+            top_blocker: Some(format!("readiness evaluation error: {err}")),
+        },
     }
 }
 
@@ -452,6 +543,8 @@ mod tests {
     use crate::test_support::TempDir;
     use std::fs;
 
+    const PASSING_REPLAY_CMD: &str = "echo \"test result: ok. 2 passed; 0 failed;\"";
+
     fn seed_clean_minimal_repo(root: &Path) {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("tests")).unwrap();
@@ -488,29 +581,103 @@ mod tests {
     }
 
     #[test]
-    fn clean_repo_reaches_level_2_with_replay_and_level_3_with_seal() {
+    fn clean_repo_reaches_level_2_without_formal_and_level_3_with_tla_pair_and_bound_seal() {
         let tmp = TempDir::new();
         seed_clean_minimal_repo(&tmp.0);
+        tmp.git(&["init", "-q"]);
+        tmp.git(&["config", "user.email", "test@example.com"]);
+        tmp.git(&["config", "user.name", "Test"]);
+        tmp.git(&["add", "."]);
+        tmp.git(&["commit", "-q", "-m", "init"]);
 
-        let unsealed =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some("exit 0"), None).unwrap();
-        assert!(!unsealed.report_only);
-        assert!(unsealed.static_ready);
-        assert!(unsealed.formal_artifacts_present);
-        assert_eq!(unsealed.proven_level, 2);
-        assert!(unsealed.seal.is_none());
-        assert!(unsealed.top_blockers.is_empty());
+        // Placeholder docs/verification/README.md does NOT count as a formal artifact,
+        // and --seal alone does NOT inflate Level 2 to Level 3.
+        let unsealed_l2 =
+            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
+        assert!(!unsealed_l2.report_only);
+        assert!(unsealed_l2.static_ready);
+        assert!(!unsealed_l2.formal_artifacts_present);
+        assert_eq!(unsealed_l2.proven_level, 2);
+        assert_eq!(
+            unsealed_l2.executed_cmd.as_deref(),
+            Some(PASSING_REPLAY_CMD)
+        );
+        assert!(unsealed_l2.seal.is_none());
+        assert!(unsealed_l2.top_blockers.is_empty());
 
         let key = [0x5Au8; 32];
-        let sealed =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some("exit 0"), Some(&key)).unwrap();
+        let sealed_l2 = evaluate_with_key(
+            &tmp.0,
+            ReadinessMode::Full,
+            Some(PASSING_REPLAY_CMD),
+            Some(&key),
+        )
+        .unwrap();
+        assert_eq!(sealed_l2.proven_level, 2);
+        assert!(sealed_l2.seal.is_some());
+        assert!(verify_report_seal(&sealed_l2, &key).unwrap());
+
+        // Lone .tla without matching .cfg is not enough for L3.
+        fs::create_dir_all(tmp.0.join("tla")).unwrap();
+        fs::write(tmp.0.join("tla/Spec.tla"), "---- MODULE Spec ----\n====\n").unwrap();
+        let lone_tla =
+            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
+        assert!(!lone_tla.formal_artifacts_present);
+        assert_eq!(lone_tla.proven_level, 2);
+
+        // Matching .tla + .cfg pair unlocks honest L3 even without --seal.
+        fs::write(tmp.0.join("tla/Spec.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        let unsealed_l3 =
+            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
+        assert!(unsealed_l3.formal_artifacts_present);
+        assert_eq!(unsealed_l3.proven_level, 3);
+
+        // Sealed L3 binds repo_name, git_head_sha, git_tree_hash, and executed_cmd.
+        let sealed = evaluate_with_key(
+            &tmp.0,
+            ReadinessMode::Full,
+            Some(PASSING_REPLAY_CMD),
+            Some(&key),
+        )
+        .unwrap();
         assert_eq!(sealed.proven_level, 3);
-        assert!(sealed.seal.is_some());
+        assert!(!sealed.repo_name.is_empty());
+        assert!(sealed.git_head_sha.is_some());
+        assert!(sealed.git_tree_hash.is_some());
+        assert_eq!(sealed.executed_cmd.as_deref(), Some(PASSING_REPLAY_CMD));
         assert!(verify_report_seal(&sealed, &key).unwrap());
 
-        let mut tampered = sealed.clone();
-        tampered.proven_level = 2;
-        assert!(!verify_report_seal(&tampered, &key).unwrap());
+        for mut tampered in [
+            {
+                let mut r = sealed.clone();
+                r.proven_level = 2;
+                r
+            },
+            {
+                let mut r = sealed.clone();
+                r.repo_name = "other-repo".into();
+                r
+            },
+            {
+                let mut r = sealed.clone();
+                r.git_head_sha = Some("0000000000000000000000000000000000000000".into());
+                r
+            },
+            {
+                let mut r = sealed.clone();
+                r.git_tree_hash = Some("1111111111111111111111111111111111111111".into());
+                r
+            },
+            {
+                let mut r = sealed.clone();
+                r.executed_cmd = Some("cargo test --other".into());
+                r
+            },
+        ] {
+            assert!(!verify_report_seal(&tampered, &key).unwrap());
+            tampered.seal = None;
+            assert!(!verify_report_seal(&tampered, &key).unwrap());
+        }
 
         let mut sig_tampered = sealed.clone();
         if let Some(s) = sig_tampered.seal.as_mut() {
@@ -525,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_mode_without_cmd_reports_static_ready_and_honest_level_0() {
+    fn fast_mode_without_cmd_reports_static_ready_and_rejects_fast_with_cmd() {
         let tmp = TempDir::new();
         seed_clean_minimal_repo(&tmp.0);
 
@@ -544,6 +711,13 @@ mod tests {
             .top_blockers
             .iter()
             .any(|b| b.check_id == "verify.isolated_replay"));
+
+        let err = evaluate_with_key(&tmp.0, ReadinessMode::Fast, Some(PASSING_REPLAY_CMD), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("isolated replay requires --mode full"));
     }
 
     #[test]
@@ -552,7 +726,8 @@ mod tests {
         seed_clean_minimal_repo(&tmp.0);
         fs::remove_file(tmp.0.join("Cargo.lock")).unwrap();
 
-        let report = evaluate_with_key(&tmp.0, ReadinessMode::Full, Some("exit 0"), None).unwrap();
+        let report =
+            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
         assert!(!report.static_ready);
         assert_eq!(report.proven_level, 0);
         let lock = report
@@ -589,46 +764,122 @@ mod tests {
     }
 
     #[test]
-    fn workflow_missing_permissions_fails_blast_radius() {
+    fn workflow_missing_or_write_all_permissions_and_weak_gitignore_fail_blast_radius() {
         let tmp = TempDir::new();
         seed_clean_minimal_repo(&tmp.0);
+
+        for bad_wf in [
+            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            "name: CI\non: [push]\npermissions: write-all\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            "name: CI\non: [push]\npermissions: WRITE-ALL\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+        ] {
+            fs::write(tmp.0.join(".github/workflows/ci.yml"), bad_wf).unwrap();
+            let report =
+                evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None)
+                    .unwrap();
+            assert!(!report.static_ready);
+            assert_eq!(report.proven_level, 0);
+            let blast = report
+                .checks
+                .iter()
+                .find(|c| c.id == "safety.blast_radius")
+                .unwrap();
+            assert_eq!(blast.verdict, CheckVerdict::NotMet);
+            assert!(blast.detail.contains(".github/workflows/ci.yml"));
+        }
+
+        // Restore valid workflow and verify strict .gitignore .env matching.
         fs::write(
             tmp.0.join(".github/workflows/ci.yml"),
-            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
         )
         .unwrap();
-
-        let report = evaluate_with_key(&tmp.0, ReadinessMode::Full, Some("exit 0"), None).unwrap();
-        assert!(!report.static_ready);
-        assert_eq!(report.proven_level, 0);
-        let blast = report
-            .checks
-            .iter()
-            .find(|c| c.id == "safety.blast_radius")
-            .unwrap();
-        assert_eq!(blast.verdict, CheckVerdict::NotMet);
-        assert!(blast.detail.contains(".github/workflows/ci.yml"));
+        for bad_ignore in [
+            ".env.example\n",
+            "my.env.txt\n",
+            "# .env\n",
+            "!.env\n",
+            ".env\n!.env\n",
+        ] {
+            fs::write(tmp.0.join(".gitignore"), bad_ignore).unwrap();
+            let rep = evaluate_with_key(&tmp.0, ReadinessMode::Fast, None, None).unwrap();
+            let blast = rep
+                .checks
+                .iter()
+                .find(|c| c.id == "safety.blast_radius")
+                .unwrap();
+            assert_eq!(
+                blast.verdict,
+                CheckVerdict::NotMet,
+                "gitignore should fail for: {bad_ignore:?}"
+            );
+        }
+        for good_ignore in [
+            ".env\n",
+            "/.env\n",
+            "**/.env\n",
+            ".env*\n",
+            ".env.*\n",
+            "*.env\n",
+            ".env\n!.env.example\n",
+        ] {
+            fs::write(tmp.0.join(".gitignore"), good_ignore).unwrap();
+            let rep = evaluate_with_key(&tmp.0, ReadinessMode::Fast, None, None).unwrap();
+            let blast = rep
+                .checks
+                .iter()
+                .find(|c| c.id == "safety.blast_radius")
+                .unwrap();
+            assert_eq!(
+                blast.verdict,
+                CheckVerdict::Met,
+                "gitignore should pass for: {good_ignore:?}"
+            );
+        }
     }
 
     #[test]
-    fn zero_work_replay_command_marks_isolated_replay_not_met() {
+    fn trivial_noop_unverified_and_zero_work_replay_commands_mark_not_met() {
         let tmp = TempDir::new();
         seed_clean_minimal_repo(&tmp.0);
 
-        let report = evaluate_with_key(
-            &tmp.0,
-            ReadinessMode::Full,
-            Some("echo \"running 0 tests\""),
-            None,
-        )
-        .unwrap();
-        assert_eq!(report.proven_level, 0);
-        let replay = report
+        for bad_cmd in ["true", ":", "exit 0", "echo ok", "echo \"running 0 tests\""] {
+            let report =
+                evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(bad_cmd), None).unwrap();
+            assert_eq!(report.proven_level, 0, "cmd={bad_cmd}");
+            let replay = report
+                .checks
+                .iter()
+                .find(|c| c.id == "verify.isolated_replay")
+                .unwrap();
+            assert_eq!(replay.verdict, CheckVerdict::NotMet, "cmd={bad_cmd}");
+        }
+    }
+
+    #[test]
+    fn truncated_scan_returns_not_proven_instead_of_met() {
+        let tmp = TempDir::new();
+        seed_clean_minimal_repo(&tmp.0);
+        fs::create_dir_all(tmp.0.join("tla")).unwrap();
+        fs::write(tmp.0.join("tla/Spec.tla"), "---- MODULE Spec ----\n====\n").unwrap();
+        fs::write(tmp.0.join("tla/Spec.cfg"), "INIT Init\n").unwrap();
+        for idx in 0..305 {
+            fs::write(
+                tmp.0.join(format!("src/mod_{idx:03}.rs")),
+                format!("pub fn f_{idx}() -> i32 {{ {idx} }}\n"),
+            )
+            .unwrap();
+        }
+        let report =
+            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
+        let hygiene = report
             .checks
             .iter()
-            .find(|c| c.id == "verify.isolated_replay")
+            .find(|c| c.id == "verify.static_hygiene")
             .unwrap();
-        assert_eq!(replay.verdict, CheckVerdict::NotMet);
-        assert!(replay.detail.contains("zero-work"));
+        assert_eq!(hygiene.verdict, CheckVerdict::NotProven);
+        assert!(hygiene.detail.contains("scan truncated at limit"));
+        assert!(!report.static_ready);
+        assert!(report.proven_level < 2);
     }
 }

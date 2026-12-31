@@ -448,13 +448,20 @@ fn compile_error_detection_across_languages_and_denominator_exclusion() {
         "error: could not compile `demo`",
         "error: aborting due to 2 previous errors",
         "src/app.ts(10,5): error TS2322: Type 'string' is not assignable",
-        "# demo/pkg\nbuild failed",
-        "cannot use x (variable of type int) as string value",
-        "main.go:4:2: undefined: missingSym",
-        "SyntaxError: invalid syntax",
-        "IndentationError: unexpected indent",
+        "src/app.ts(1,1): error TS10005: parser error",
+        "# demo/pkg\n./main.go:4:2: undefined: missingSym",
+        "# demo/pkg\nmain.go:4:2: cannot use x (variable of type int) as string value",
+        "build failed\nmain.go:10:3: syntax error",
+        "  File \"/example/app.py\", line 3\n    def broken(:\nSyntaxError: invalid syntax",
+        "  File \"/example/app.py\", line 4\n    return True\nIndentationError: unexpected indent",
         "[ERROR] Compilation failure",
         "Main.java:8: error: cannot find symbol",
+        "> Task :compileKotlin FAILED\nMain.kt:12:5: unresolved reference\nBUILD FAILED",
+        "> Task :app:compileJava FAILED\nFAILURE: Build failed with an exception.",
+        "/example/Sources/App/main.swift:14:9: error: cannot find 'foo' in scope",
+        "/example/src/main.c:10:5: error: use of undeclared identifier",
+        "/example/include/foo.h:3:10: fatal error: missing.h: No such file",
+        "/example/src/app.cpp:22:1: error: expected ';'",
         "Program.cs(12,9): error CS1002: ; expected",
     ];
     for sample in positive_samples {
@@ -463,9 +470,23 @@ fn compile_error_detection_across_languages_and_denominator_exclusion() {
             "expected compile error match for: {sample}"
         );
     }
-    assert!(!is_compile_or_syntax_error(
-        "test auth::rejects_invalid ... FAILED\nassertion left == right failed"
-    ));
+    let negative_samples = [
+        "test auth::rejects_invalid ... FAILED\nassertion left == right failed",
+        "assertion failed: undefined: expected > got >=",
+        "JSON.parse SyntaxError: unexpected token",
+        "SyntaxError: Unexpected token } in JSON at position 1\n    at JSON.parse (<anonymous>)",
+        "cannot use admin role without session",
+        "BUILD FAILED\n> Task :test FAILED\nAssertionError: expected true",
+        "error[E12]: short code",
+        "error TS12: short code",
+        "error CS12: short code",
+    ];
+    for sample in negative_samples {
+        assert!(
+            !is_compile_or_syntax_error(sample),
+            "unexpected compile error match for: {sample}"
+        );
+    }
 
     #[cfg(unix)]
     {
@@ -510,7 +531,7 @@ fn compile_error_detection_across_languages_and_denominator_exclusion() {
         assert!(human.contains("컴파일오류 1"));
         assert!(human.contains("[컴파일오류]"));
 
-        // All compile errors -> decided == 0, score must be 0.0% (never 100%) with human note.
+        // All compile errors -> decided == 0, score must be 0.0% (never 100%) and exit 2 unless allow_zero.
         let all_ce_cmd =
             "if grep -Fq 'a == 1' app.rs && grep -Fq 'return true' app.rs && grep -Fq 'b == 2' app.rs; then exit 0; \
              else echo 'error: could not compile `demo`' >&2; exit 101; fi";
@@ -531,6 +552,8 @@ fn compile_error_detection_across_languages_and_denominator_exclusion() {
         assert_eq!(all_ce.compile_errors, 3);
         assert_eq!(all_ce.killed, 0);
         assert_eq!(all_ce.mutation_score_pct, 0.0);
+        assert_eq!(exit_code_for_report(&all_ce, false, false), 2);
+        assert_eq!(exit_code_for_report(&all_ce, false, true), 0);
         assert!(format_human_report(&all_ce).contains("유효 판정(decided)이 0건"));
     }
 }
@@ -679,4 +702,114 @@ fn canary_cmd_passes_on_nonzero_and_fails_closed_on_zero() {
     assert_eq!(exit_code_for_report(&failed, false, true), 2);
     assert!(format_human_report(&failed).contains("FAIL-CLOSED"));
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn canary_probe_fails_closed_on_baseline_failure_exec_errors_timeout_and_markdown_targets() {
+    let tmp = TempDir::new();
+    fs::create_dir_all(tmp.0.join("src")).unwrap();
+    fs::write(tmp.0.join("CHANGELOG.md"), "# Notes\nif a == b then true\n").unwrap();
+    fs::write(
+        tmp.0.join("src/lib.rs"),
+        "pub fn ok(x: i32) -> bool {\n    x == 1\n}\n",
+    )
+    .unwrap();
+    let files = vec!["CHANGELOG.md".to_owned(), "src/lib.rs".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: "grep -Fq 'x == 1' src/lib.rs",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 4,
+        timeout_sec: 1,
+    };
+
+    // Baseline failure: canary_cmd fails on unmodified snapshot -> fail-closed with baseline reason.
+    let bad_base = evaluate_calibrated(
+        &tmp.0,
+        &opts,
+        &FaultInjectCalibration {
+            canary_cmd: Some("exit 1"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bad_base.canary_passed, Some(false));
+    assert_eq!(exit_code_for_report(&bad_base, false, true), 2);
+    assert!(bad_base
+        .failure_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("카나리 명령이 정상 기준선에서 실패했습니다")));
+
+    // Exit 126 / 127 on mutated snapshot must NEVER count as canary_passed = Some(true).
+    for code in [126, 127] {
+        let cmd = format!(
+            "if grep -Fq '__chain_home_canary_invalid_' src/lib.rs; then exit {code}; else exit 0; fi"
+        );
+        let rep = evaluate_calibrated(
+            &tmp.0,
+            &opts,
+            &FaultInjectCalibration {
+                canary_cmd: Some(&cmd),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rep.canary_passed,
+            Some(false),
+            "exit {code} must fail closed"
+        );
+        assert_eq!(exit_code_for_report(&rep, false, true), 2);
+    }
+
+    // Timeout on mutated snapshot must fail closed.
+    let timed_out = evaluate_calibrated(
+        &tmp.0,
+        &opts,
+        &FaultInjectCalibration {
+            canary_cmd: Some(
+                "if grep -Fq '__chain_home_canary_invalid_' src/lib.rs; then sleep 3; else exit 0; fi",
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(timed_out.canary_passed, Some(false));
+    assert_eq!(exit_code_for_report(&timed_out, false, true), 2);
+
+    // Code file target selection skips CHANGELOG.md even though it sorts first alphabetically.
+    let code_target = evaluate_calibrated(
+        &tmp.0,
+        &opts,
+        &FaultInjectCalibration {
+            canary_cmd: Some("! grep -Fq '__chain_home_canary_invalid_' src/lib.rs"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(code_target.canary_passed, Some(true));
+
+    // Only markdown files -> no code canary target -> fail closed.
+    let md_only_files = vec!["CHANGELOG.md".to_owned()];
+    let md_opts = FaultInjectOptions {
+        cmd: "exit 0",
+        base: None,
+        cached: false,
+        files: &md_only_files,
+        max_mutants: 4,
+        timeout_sec: 5,
+    };
+    let no_code_target = evaluate_calibrated(
+        &tmp.0,
+        &md_opts,
+        &FaultInjectCalibration {
+            canary_cmd: Some("exit 0"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(no_code_target.canary_passed, Some(false));
+    assert_eq!(exit_code_for_report(&no_code_target, false, true), 2);
 }

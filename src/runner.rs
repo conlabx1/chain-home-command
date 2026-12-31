@@ -356,18 +356,31 @@ pub(super) fn filter_queue_preflight(
     Err(io::Error::other("all candidate engines failed preflight"))
 }
 
-fn effective_engine_model<'a>(args: &'a RunArgs, engine: &'a EngineConfig) -> Option<&'a str> {
-    args.model
-        .as_deref()
+fn effective_engine_model<'a>(
+    model_override: Option<&'a str>,
+    engine: &'a EngineConfig,
+) -> Option<&'a str> {
+    model_override
         .filter(|s| !s.trim().is_empty())
         .or(engine.model.as_deref())
 }
 
-fn filter_queue_repo_policy(
+fn repo_denial(ctx: &RunContext, name: &str, pool: &str, model: Option<&str>) -> Option<String> {
+    crate::policy::repo_rule_denies_engine(
+        &ctx.dir,
+        &ctx.cfg.policy.repo_model_rules,
+        name,
+        pool,
+        model,
+        &ctx.mode,
+    )
+}
+
+pub(super) fn filter_queue_repo_policy(
     ctx: &RunContext,
     registry: &Engines,
     queue: Vec<TierCandidate>,
-    args: &RunArgs,
+    model_override: Option<&str>,
 ) -> io::Result<Vec<TierCandidate>> {
     if ctx.cfg.policy.repo_model_rules.is_empty() || queue.is_empty() {
         return Ok(queue);
@@ -378,28 +391,86 @@ fn filter_queue_repo_policy(
         let model = registry
             .entries
             .get(&cand.engine)
-            .and_then(|e| effective_engine_model(args, e));
-        if let Some(reason) = crate::policy::repo_rule_denies_engine(
-            &ctx.dir,
-            &ctx.cfg.policy.repo_model_rules,
-            &cand.engine,
-            &cand.pool,
-            model,
-            &ctx.mode,
-        ) {
-            if first_denial.is_none() {
-                first_denial = Some(reason);
-            }
+            .and_then(|e| effective_engine_model(model_override, e));
+        if let Some(reason) = repo_denial(ctx, &cand.engine, &cand.pool, model) {
+            first_denial.get_or_insert(reason);
             continue;
         }
         allowed.push(cand);
     }
     if allowed.is_empty() {
-        return Err(io::Error::other(first_denial.unwrap_or_else(|| {
-            "all candidate engines are denied by repo policy".into()
-        })));
+        let msg = first_denial
+            .unwrap_or_else(|| "all candidate engines are denied by repo policy".into());
+        return Err(io::Error::other(msg));
     }
     Ok(allowed)
+}
+
+fn select_auto_engine<'a>(
+    ctx: &RunContext,
+    registry: &'a Engines,
+    model_override: Option<&str>,
+    untiered_only: bool,
+    health: Option<&EngineHealthStore>,
+    now_ts: i64,
+) -> io::Result<&'a str> {
+    let mut skipped_unhealthy = Vec::new();
+    let mut first_denial: Option<String> = None;
+    for (kind, defaults) in [
+        ("cli", CLIS.as_slice()),
+        ("http", crate::http_api::BUILTINS.as_slice()),
+    ] {
+        if kind == "http" && ctx.mode == "write" {
+            break;
+        }
+        let custom = registry
+            .entries
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !defaults.contains(name));
+        for name in defaults.iter().copied().chain(custom) {
+            let e = &registry.entries[name];
+            let pool = e.effective_pool(name);
+            if e.kind != kind
+                || e.tier == "security"
+                || (untiered_only && !e.tier.is_empty())
+                || ctx.excluded.contains(&pool.trim().to_ascii_lowercase())
+                || !Engines::ready(e, &ctx.dir)
+            {
+                continue;
+            }
+            if let Some(r) =
+                repo_denial(ctx, name, &pool, effective_engine_model(model_override, e))
+            {
+                first_denial.get_or_insert(r);
+                continue;
+            }
+            if health.is_some_and(|store| store.is_unhealthy(name, now_ts).is_some()) {
+                skipped_unhealthy.push(name);
+                continue;
+            }
+            return Ok(name);
+        }
+    }
+    if !skipped_unhealthy.is_empty() {
+        return Err(io::Error::other(format!(
+            "all ready worker engines are temporarily unhealthy: {}",
+            skipped_unhealthy.join(", ")
+        )));
+    }
+    if let Some(reason) = first_denial {
+        return Err(io::Error::other(reason));
+    }
+    let msg = if ctx.excluded.is_empty() {
+        "no available worker engine".to_owned()
+    } else {
+        let pools: Vec<_> = ctx.excluded.iter().map(String::as_str).collect();
+        format!(
+            "no available worker engine (excluded pools: {})",
+            pools.join(", ")
+        )
+    };
+    Err(io::Error::other(msg))
 }
 
 fn select_engine<'a>(
@@ -434,11 +505,11 @@ fn select_engine<'a>(
         } else {
             None
         };
-        registry.auto(
-            &ctx.mode,
-            &ctx.dir,
+        select_auto_engine(
+            ctx,
+            registry,
+            args.model.as_deref(),
             false,
-            &ctx.excluded,
             health.as_ref(),
             current,
         )?
@@ -457,13 +528,11 @@ fn select_engine<'a>(
             "engine '{name}' uses excluded pool '{pool}'"
         )));
     }
-    if let Some(reason) = crate::policy::repo_rule_denies_engine(
-        &ctx.dir,
-        &ctx.cfg.policy.repo_model_rules,
+    if let Some(reason) = repo_denial(
+        ctx,
         name,
         &pool,
-        effective_engine_model(args, engine),
-        &ctx.mode,
+        effective_engine_model(args.model.as_deref(), engine),
     ) {
         return Err(io::Error::other(reason));
     }
@@ -651,7 +720,27 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         .transpose()?
         .unwrap_or_default();
     if !tier_queue.is_empty() {
-        tier_queue = filter_queue_repo_policy(&ctx, &registry, tier_queue, &args)?;
+        let untiered = args
+            .tier
+            .as_deref()
+            .is_some_and(|t| !registry.entries.values().any(|e| e.tier == t));
+        let model_ovr = args.model.as_deref();
+        tier_queue = match filter_queue_repo_policy(&ctx, &registry, tier_queue, model_ovr) {
+            Ok(q) => q,
+            Err(_) if untiered => {
+                let current = now();
+                let health = (ctx.cfg.workflow.broken_engine_cooldown_sec > 0)
+                    .then(|| EngineHealthStore::load(&state_dir_path(), current))
+                    .transpose()?;
+                let name =
+                    select_auto_engine(&ctx, &registry, model_ovr, true, health.as_ref(), current)?;
+                let mut cand =
+                    TierCandidate::from_engine(name, &registry.entries[name], &BTreeMap::new());
+                cand.pace_adjustment = 0.0;
+                vec![cand]
+            }
+            Err(e) => return Err(e),
+        };
     }
     if !tier_queue.is_empty() && preflight_enabled {
         tier_queue = filter_queue_preflight(&ctx, &registry, tier_queue)?;
@@ -700,6 +789,10 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             untrusted: ctx.untrusted,
             deletion_guard: &ctx.cfg.deletion_guard,
             dir: &exec_dir,
+            repo_dir: &ctx.dir,
+            repo_model_rules: &ctx.cfg.policy.repo_model_rules,
+            mode: &ctx.mode,
+            requested_model: model,
             protected_paths: &ctx.protected_paths,
             excluded: &ctx.excluded,
             root: exec_root.as_deref(),

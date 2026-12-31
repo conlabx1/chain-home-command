@@ -89,7 +89,7 @@ enum Commands {
     Sandbox(sandbox::SandboxArgs),
     #[command(
         about = "멀티벤더 교차 감사 파이프라인 계획과 서명된 MergeReceipt 판정",
-        after_help = "예시:\n  chain-home pipeline plan --tier deep --blinded --json\n  chain-home pipeline check --implement-pool openai --audit-pool agy-gemini --json"
+        after_help = "예시:\n  chain-home pipeline plan --tier deep --blinded --json\n  chain-home pipeline check --impl-pool openai --audit-pool agy-gemini --json"
     )]
     Pipeline(pipeline::PipelineArgs),
     #[command(
@@ -709,6 +709,67 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("chain-home: {e}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::{Command, CommandFactory, Parser};
+
+    fn split_example_tokens(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                c if c.is_whitespace() && !in_quotes => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    fn collect_examples(cmd: &Command, examples: &mut Vec<String>) {
+        if let Some(after) = cmd.get_after_help() {
+            for line in after.to_string().lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("chain-home ") {
+                    examples.push(trimmed.to_owned());
+                }
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            collect_examples(sub, examples);
+        }
+    }
+
+    #[test]
+    fn all_help_examples_parse_via_clap() {
+        let cmd = Cli::command();
+        let mut examples = Vec::new();
+        collect_examples(&cmd, &mut examples);
+        assert!(
+            examples.len() >= 20,
+            "expected >=20 examples, got {}",
+            examples.len()
+        );
+        for line in &examples {
+            let tokens = split_example_tokens(line);
+            assert!(
+                Cli::try_parse_from(&tokens).is_ok(),
+                "help example failed clap parsing: `{line}` -> {:?}",
+                Cli::try_parse_from(&tokens).err()
+            );
         }
     }
 }

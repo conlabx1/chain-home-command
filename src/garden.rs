@@ -133,7 +133,7 @@ pub fn build_report(
         },
     )?;
     let skill_audit = skill_audit::scan_repo(root, opts.max_files.min(100), 120, 1500);
-    let readiness = readiness::compact_summary(root);
+    let readiness = readiness::compact_summary_from(root, &bug_check, &skill_audit);
     let implicit_state_machines = slop
         .findings
         .iter()
@@ -318,5 +318,36 @@ mod tests {
         assert_eq!(report.history.by_engine.len(), 1);
         assert_eq!(report.summary.total_runs, 3);
         assert!((report.summary.no_change_rate_pct - 66.7).abs() < 0.2);
+    }
+
+    #[test]
+    fn garden_reuses_precomputed_bug_check_truncation_in_readiness_summary() {
+        let temp = TempDir::new();
+        let repo = temp.0.join("repo");
+        let state = temp.0.join("state");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        for idx in 0..3 {
+            fs::write(
+                repo.join(format!("src/f{idx}.rs")),
+                format!("pub fn f{idx}() -> i32 {{ {idx} }}\n"),
+            )
+            .unwrap();
+        }
+        let report = build_report(
+            &repo,
+            &state,
+            &GardenOptions {
+                max_files: 1,
+                timeout_sec: 10,
+                ..Default::default()
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(report.bug_check.truncated);
+        assert!(!report.readiness.static_ready);
+        // Both verify.static_hygiene (truncated) and verify.isolated_replay (fast mode) are NotProven.
+        assert!(report.readiness.not_proven >= 2);
     }
 }

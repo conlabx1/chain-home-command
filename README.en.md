@@ -18,7 +18,7 @@ Chain Home Command is a single-binary Rust control and verification layer for mu
 - Path ownership and untrusted handoff isolation: `allocate --reserve --path <dir>` rejects overlapping ancestor/descendant reservations, and `run --allowed-path <dir>` blocks out-of-scope edits before running gates while saving the patch under `scope-patches/` with `SCOPE_VIOLATION`. `run --untrusted` fails closed on write/gate runs unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set and replaces raw text and paths with opaque hashed labels in handoffs.
 - Quota- and pace-aware routing and workflow harness: selects engines across four core pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) plus `anthropic-mythos` (displayed as Fable/Mythos) using remaining quota, burn rate, live workers, and reservations. Combines `preflight`, Turn-0 snapshots, `--gate`/`--gate-retries`/`--escalate`, evidence-first `handoff`, Claude main-session and Codex rollout downgrade checks, and stall monitoring (`watch` with Claude `subagents/workflows/` tracking).
 - Multi-vendor pipeline and zero-token audits: `pipeline plan|check|approve` enforces HMAC-signed `ledger.jsonl` completion events (rejecting unsigned `record-worker` events) with `tree_hash`/`mode`/`model-family` binding for cross-vendor audit verification (`--impl-run-id`, `--audit-run-id`), HMAC-signed human gate approvals (`pipeline approve`), automatic merge-base discovery with fail-closed clean-tree checks, `max_empty_rounds = 2` halting, and signed `MergeReceipt` emission. `static-audit` fails closed on skipped or binary files by default (`--allow-skipped` to opt out) and preserves `GIT_INDEX_FILE` under `--cached` for partial-commit hooks, and `checklist` stores HMAC-signed state outside the repository. Installing `--pre-commit` runs `static-audit --cached .` on every commit with zero model tokens. `cargo test` includes seed-reproducible property-based and mutation fuzz tests (`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`).
-- Prompt guard, per-repo model rules, Cursor host, and v3.6.0 workflow commands: trusted-only `prompt_guard` blocks prompt-injection and untrusted input instructions, and `policy.repo_model_rules` enforces per-repository model allow/deny rules. `init --host cursor` installs Cursor rules, skills, and hook integrations, alongside `readiness`, `advise`, `arena`, and `trail`, calibrated `fault-inject` (`compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3-way verdicts (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), and runnable CLI `--help` examples.
+- Prompt guard, per-repo model rules, Cursor host, and v3.6.0 workflow commands: trusted-only `prompt_guard` scans prompts for secret regexes, IIN/BIN-gated Luhn credit cards, and `extra_patterns` (secret/card leak guard rather than general prompt-injection defense), and `policy.repo_model_rules` enforces per-repository model allow/deny rules. `init --host cursor` explicitly installs Cursor hooks and skills (`Mode::Lite` / `--mode lite` skips hooks), alongside `readiness`, `advise`, `arena`, and `trail`, calibrated `fault-inject` (`compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3-way verdicts (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), and runnable CLI `--help` examples.
 
 ### Web UI controls and Unix socket IPC
 
@@ -89,9 +89,9 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
 | `chain-home preflight` | Probe the working directory and engine binaries and print a Turn-0 snapshot. |
 | `chain-home readiness` | Check repository, host integration, and verification-tool readiness before starting work. |
-| `chain-home advise` | Recommend execution strategy and tier based on task scope and local ledger history. |
+| `chain-home advise` | Run cross-vendor read-only diff consultation (`--checkpoint`, `--caller-pool`, `--error-log`, `--dry-run`). |
 | `chain-home arena` | Compare and evaluate multiple candidate implementations in isolated runs. |
-| `chain-home trail` | Inspect the chronological chain of execution, audit, and approval evidence. |
+| `chain-home trail` | Manage an append-only TSV decision log with integrity and reference verification (`log`, `verify`). |
 | `chain-home handoff [RUN_ID]` | Inspect a stored evidence-first handoff bundle (latest run if omitted). |
 | `chain-home allocate` | Plan parallel assignments from quota, pace, active workers, and reservations; hold slots with `--reserve --path <dir>`. |
 | `chain-home ui` (alias `dashboard`) | Run the loopback dashboard and Unix socket (`ch.sock`) control channel, or export via `--json`/`--snapshot <FILE>`. |
@@ -139,7 +139,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 | Command | Purpose |
 | --- | --- |
-| `chain-home init` | Install skills, hooks, verification templates, `--pre-commit`, and `--provider-neutral` templates for Claude, Antigravity, Codex, and Cursor (`--host cursor`). Major subcommands include runnable examples in `--help`. |
+| `chain-home init` | Install skills, hooks, verification templates, `--pre-commit`, and `--provider-neutral` templates for Claude, Antigravity, Codex, and Cursor (`--host cursor` explicitly installs Cursor hooks and skills; `Mode::Lite` / `--mode lite` skips hooks). Major subcommands include runnable examples in `--help`. |
 | `chain-home scaffold [DIR]` | Generate the five verification standard templates in `docs/verification/` or three core judgment skills with `--judgment-skills`. |
 | `chain-home check [PATH]` | Check whether guardrails apply to a path and why. |
 | `chain-home --self-test` | Exercise default, strict, and v3 subsystems in an isolated temporary repository. |
@@ -196,7 +196,7 @@ chain-home init --mode full --host codex
 chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
 
-# E. Cursor (installs rules, skills, and hook integrations)
+# E. Cursor (explicitly installs Cursor hooks and skills; --mode lite skips hooks)
 chain-home init --mode full --host cursor
 chain-home readiness
 ```
@@ -231,7 +231,7 @@ jobs:
 <details>
 <summary>2. Declarative policy ([policy]), OS sandbox, CoW transactions, and signed receipts</summary>
 
-`[policy]` is read strictly from trusted user `config.toml` or `local.toml`. Untrusted repository `.chain-home.toml` files cannot relax or expand it. `readonly` and `untrusted` ceilings always combine by fail-closed intersection, and per-repository model rules (`policy.repo_model_rules`) plus `prompt_guard` follow the same trusted-only boundary.
+`[policy]` is read strictly from trusted user `config.toml` or `local.toml`. Untrusted repository `.chain-home.toml` files cannot relax or expand it. `readonly` and `untrusted` ceilings always combine by fail-closed intersection, and per-repository model rules (`policy.repo_model_rules`) plus `prompt_guard` (secret regexes, IIN/BIN-gated Luhn cards, and `extra_patterns`; not general prompt-injection defense) follow the same trusted-only boundary.
 
 ```toml
 [policy]
@@ -294,7 +294,7 @@ chain-home receipt verify path/to/receipt.json --json
 
 `pipeline plan` respects `--exclude-pool` and global/project/repository `excluded_pools` to pair distinct provider families (including alias and prefix normalization). `pipeline check` enforces `static-audit`, provider diversity verified against HMAC-signed `ledger.jsonl` completion events (rejecting unsigned `record-worker` entries) bound by `tree_hash`, `mode`, and `model-family`, consecutive empty-round halting (`max_empty_rounds = 2`), fresh signed attestations (`--require-attestation`), strict formal verification (`--require-verify`, keeping JSON stdout unpolluted), and human gates derived from porcelain `-z` renames and `--base` commit diffs, emitting a signed `MergeReceipt` when ready.
 
-`pipeline check` splits path identifiers at separators, punctuation, camelCase and PascalCase boundaries. It also checks stems with trailing digits removed. `src/login.rs`, `userAuth.ts` and `oauth2.rs` trigger `auth`. `author.rs` and `tokenize.rs` do not. `accountClose.ts` triggers `close` while `disclose.rs` does not. Custom rules containing a slash require consecutive complete path segments. Path-name human gates alone cannot defend against adversarial file renaming.
+`pipeline check` splits path identifiers at separators, punctuation, camelCase and PascalCase boundaries. It also checks stems with trailing digits removed. `login.rs`, `userAuth.ts` and `oauth2.rs` trigger `auth`. `author.rs` and `tokenize.rs` do not. `accountClose.ts` triggers `close` while `disclose.rs` does not. Custom rules containing a slash require consecutive complete path segments. Path-name human gates alone cannot defend against adversarial file renaming.
 
 ```sh
 chain-home pipeline plan --tier deep --workdir . --json

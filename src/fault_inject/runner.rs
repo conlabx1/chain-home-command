@@ -7,10 +7,12 @@ use crate::{
     child_env::{clean_with_credentials, sanitize_path_env, scrub_git_env},
     runner::{gate::detect_zero_work_output, process},
 };
+use regex::Regex;
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -352,21 +354,77 @@ fn round_one_decimal(v: f64) -> f64 {
 }
 
 pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "error[E",
-        "could not compile",
-        "aborting due to",
-        "error TS",
-        "build failed",
-        "cannot use ",
-        "undefined:",
-        "SyntaxError:",
-        "IndentationError:",
-        "Compilation failure",
-        "error: cannot find symbol",
-        "error CS",
-    ];
-    MARKERS.iter().any(|marker| output.contains(marker))
+    static RUST_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"error\[E[0-9]{4}\]|could not compile `|aborting due to [0-9]+ previous error")
+            .ok()
+    });
+    static TS_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"error TS[0-9]{4,5}:").ok());
+    static GO_LOC_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\.go:[0-9]+:[0-9]+:").ok());
+    static SWIFT_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\.swift:[0-9]+:[0-9]+: error:").ok());
+    static C_CPP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?:\.c|\.cc|\.cpp|\.h):[0-9]+:[0-9]+: (?:fatal )?error:").ok()
+    });
+    static CSHARP_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"error CS[0-9]{4}:").ok());
+    static GRADLE_COMPILE_TASK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:>\s*task\s+[^\n]*compile|execution failed for task\s+'[^']*compile|:\s*compile[a-z0-9_-]*\s+failed)")
+            .ok()
+    });
+
+    let matches = |re: &LazyLock<Option<Regex>>| re.as_ref().is_some_and(|r| r.is_match(output));
+
+    if matches(&RUST_RE)
+        || matches(&TS_RE)
+        || matches(&SWIFT_RE)
+        || matches(&C_CPP_RE)
+        || matches(&CSHARP_RE)
+    {
+        return true;
+    }
+
+    let mut saw_go_pkg = false;
+    for line in output.lines() {
+        if saw_go_pkg && GO_LOC_RE.as_ref().is_some_and(|r| r.is_match(line)) {
+            return true;
+        }
+        if line.starts_with("# ") {
+            saw_go_pkg = true;
+        }
+    }
+    let lower = output.to_ascii_lowercase();
+    if let Some(pos) = lower.find("build failed") {
+        if lower[pos..].contains(".go:") {
+            return true;
+        }
+    }
+
+    if output
+        .lines()
+        .any(|l| l.trim_start().starts_with("File \""))
+    {
+        let has_py_syntax = output.lines().any(|l| {
+            let t = l.trim_start();
+            let body = t.strip_prefix("E ").map(str::trim_start).unwrap_or(t);
+            body.starts_with("SyntaxError:") || body.starts_with("IndentationError:")
+        });
+        if has_py_syntax {
+            return true;
+        }
+    }
+
+    if lower.contains("compilation fail") || lower.contains("error: cannot find symbol") {
+        return true;
+    }
+    if lower.contains("build failed")
+        && (lower.contains(".kt:") || lower.contains(".java:") || matches(&GRADLE_COMPILE_TASK_RE))
+    {
+        return true;
+    }
+
+    false
 }
 
 fn canary_syntax_snippet(rel: Option<&str>) -> &'static str {
@@ -381,6 +439,9 @@ fn canary_syntax_snippet(rel: Option<&str>) -> &'static str {
             "\nfunction __chain_home_canary_invalid_( {\n"
         }
         Some("go") => "\nfunc __chain_home_canary_invalid_( {\n",
+        Some("java" | "kt" | "kts" | "cs" | "swift" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp") => {
+            "\nvoid __chain_home_canary_invalid_( {\n"
+        }
         _ => "\nCHAIN_HOME_CANARY_INVALID_SYNTAX {{{{\n",
     }
 }
@@ -391,20 +452,37 @@ fn run_canary_probe(
     canary_target: Option<&str>,
     timeout: Duration,
 ) -> io::Result<Result<(), String>> {
+    let Some(rel) = canary_target else {
+        return Ok(Err("카나리 대상 코드 파일을 찾을 수 없습니다".to_owned()));
+    };
+
+    let base_dir = TempWorkDir::new("chain-home-fault-canary-base")?;
+    copy_workspace_isolated(snapshot_root, base_dir.path())?;
+    let base_env = TempWorkDir::new("chain-home-fault-env")?;
+    let base_run =
+        run_isolated_probe_command(base_dir.path(), base_env.path(), canary_cmd, timeout)?;
+    drop(base_env);
+    drop(base_dir);
+    if base_run.pipe_open_error || base_run.timed_out || base_run.exit_code != 0 {
+        let detail = if base_run.pipe_open_error {
+            "출력 파이프 수집 실패".to_owned()
+        } else if base_run.timed_out {
+            "시간 초과".to_owned()
+        } else {
+            format!("exit {}", base_run.exit_code)
+        };
+        return Ok(Err(format!(
+            "카나리 명령이 정상 기준선에서 실패했습니다 ({detail})"
+        )));
+    }
+
     let canary_dir = TempWorkDir::new("chain-home-fault-canary")?;
     copy_workspace_isolated(snapshot_root, canary_dir.path())?;
-    let snippet = canary_syntax_snippet(canary_target);
-    if let Some(rel) = canary_target {
-        let target_path = verify_regular_target_no_symlinks(canary_dir.path(), rel)?;
-        let mut bytes = fs::read(&target_path)?;
-        bytes.extend_from_slice(snippet.as_bytes());
-        fs::write(&target_path, bytes)?;
-    } else {
-        fs::write(
-            canary_dir.path().join("__chain_home_canary_probe.txt"),
-            snippet.as_bytes(),
-        )?;
-    }
+    let snippet = canary_syntax_snippet(Some(rel));
+    let target_path = verify_regular_target_no_symlinks(canary_dir.path(), rel)?;
+    let mut bytes = fs::read(&target_path)?;
+    bytes.extend_from_slice(snippet.as_bytes());
+    fs::write(&target_path, bytes)?;
     let env_tmp = TempWorkDir::new("chain-home-fault-env")?;
     let run = run_isolated_probe_command(canary_dir.path(), env_tmp.path(), canary_cmd, timeout)?;
     drop(env_tmp);
@@ -414,7 +492,18 @@ fn run_canary_probe(
             "카나리 검사 출력 파이프 수집 실패(하위 프로세스 잔류)".to_owned()
         ));
     }
-    if run.exit_code == 0 && !run.timed_out {
+    if run.timed_out {
+        return Ok(Err(
+            "카나리 검사가 결함 입력에서 시간 초과했습니다".to_owned()
+        ));
+    }
+    if matches!(run.exit_code, 126 | 127) {
+        return Ok(Err(format!(
+            "카나리 명령 실행 오류 (exit {})",
+            run.exit_code
+        )));
+    }
+    if run.exit_code == 0 {
         return Ok(Err(
             "카나리 검사가 결함 입력에서 통과(exit 0)했습니다".to_owned()
         ));

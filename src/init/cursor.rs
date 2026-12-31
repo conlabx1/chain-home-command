@@ -1,4 +1,7 @@
-use super::{command_path, install, join_rel, read, CHECKLIST, SKILL};
+use super::{
+    install_binary, install_under, join_rel, read, reject_symlink_ancestors, sh_quote, CHECKLIST,
+    SKILL,
+};
 use serde_json::{json, Value};
 use std::{io, path::Path};
 
@@ -31,27 +34,106 @@ const CURSOR_HOOK_SPECS: [CursorHookSpec; 4] = [
     },
 ];
 
+fn format_cursor_command_path(raw: &str, windows: bool) -> String {
+    if windows {
+        format!("\"{}\"", raw.replace('"', r#"\""#))
+    } else {
+        sh_quote(raw)
+    }
+}
+
+fn cursor_command_path(path: &Path) -> String {
+    format_cursor_command_path(&path.to_string_lossy(), cfg!(windows))
+}
+
 fn cursor_hooks(executable: &Path) -> Vec<(&'static str, &'static str, String, bool)> {
-    let bin = command_path(executable);
+    let bin = cursor_command_path(executable);
     CURSOR_HOOK_SPECS
         .iter()
         .map(|spec| {
             (
                 spec.cursor_event,
                 spec.hook_event,
-                format!("{bin} hook {} --host claude", spec.hook_event),
+                format!("{bin} hook {} --host cursor", spec.hook_event),
                 spec.fail_closed,
             )
         })
         .collect()
 }
 
+fn split_leading_command_token(cmd: &str) -> Option<(String, &str)> {
+    let mut s = cmd.trim();
+    if let Some(after_amp) = s.strip_prefix('&') {
+        if after_amp.starts_with(char::is_whitespace) {
+            s = after_amp.trim_start();
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(mut rest) = s.strip_prefix('\'') {
+        let mut token = String::new();
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix(r"'\''") {
+                token.push('\'');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix("''") {
+                token.push('\'');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('\'') {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    return Some((token, after));
+                }
+                return None;
+            } else if let Some(ch) = rest.chars().next() {
+                token.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        return None;
+    }
+    if let Some(mut rest) = s.strip_prefix('"') {
+        let mut token = String::new();
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix(r#"\""#) {
+                token.push('"');
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix('"') {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    return Some((token, after));
+                }
+                return None;
+            } else if let Some(ch) = rest.chars().next() {
+                token.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((s[..idx].to_owned(), &s[idx..])),
+        None => Some((s.to_owned(), "")),
+    }
+}
+
 fn is_chain_home_cursor_entry(entry: &Value, hook_event: &str) -> bool {
-    let suffix = format!(" hook {hook_event} --host claude");
-    entry
-        .get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| cmd.contains(&suffix))
+    let Some(cmd) = entry.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some((bin, rest)) = split_leading_command_token(cmd) else {
+        return false;
+    };
+    let basename = bin.rsplit(['/', '\\']).next().unwrap_or("");
+    if !matches!(
+        basename.to_ascii_lowercase().as_str(),
+        "chain-home" | "chain-home.exe"
+    ) {
+        return false;
+    }
+    let args = rest.trim();
+    args == format!("hook {hook_event} --host cursor")
+        || args == format!("hook {hook_event} --host claude")
+        || args == format!("hook {hook_event}")
 }
 
 pub(super) fn cursor_hooks_json(
@@ -94,6 +176,10 @@ pub(super) fn cursor_hooks_json(
         {
             if force {
                 *existing_entry = desired;
+            } else if fail_closed && existing_entry.get("failClosed") != Some(&json!(true)) {
+                if let Some(map) = existing_entry.as_object_mut() {
+                    map.insert("failClosed".into(), json!(true));
+                }
             }
         } else {
             entries.push(desired);
@@ -107,14 +193,17 @@ pub(super) fn cursor_hooks_json(
 
 pub(super) fn install_cursor(
     home: &Path,
+    config: &Path,
     target: &Path,
     executable: &Path,
+    full: bool,
     force: bool,
     dry: bool,
 ) -> io::Result<()> {
     let skills = join_rel(home, ".cursor/skills");
     for (name, body) in [("orchestrate", SKILL), ("launch-checklist", CHECKLIST)] {
-        install(
+        install_under(
+            home,
             &skills.join(name).join("SKILL.md"),
             body.as_bytes(),
             force,
@@ -122,12 +211,20 @@ pub(super) fn install_cursor(
             false,
         )?;
     }
+    if !full {
+        return Ok(());
+    }
 
     let hooks_path = join_rel(target, ".cursor/hooks.json");
-    let data = cursor_hooks_json(read(&hooks_path)?, executable, force)?;
-    if install(&hooks_path, &data, true, dry, false)? && dry {
+    reject_symlink_ancestors(target, &hooks_path)?;
+    let stable_bin = config
+        .join("bin")
+        .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
+    let data = cursor_hooks_json(read(&hooks_path)?, &stable_bin, force)?;
+    install_binary(config, &stable_bin, executable, dry)?;
+    if install_under(target, &hooks_path, &data, true, dry, false)? && dry {
         println!("Cursor 훅 설정 병합 미리 보기");
-        for (cursor_event, _, cmd, fail_closed) in cursor_hooks(executable) {
+        for (cursor_event, _, cmd, fail_closed) in cursor_hooks(&stable_bin) {
             if fail_closed {
                 println!("  {cursor_event}: {cmd} (failClosed: true)");
             } else {
@@ -142,16 +239,70 @@ pub(super) fn install_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{
+        init::{Layout, Mode, TargetHost},
+        test_support::TempDir,
+    };
     use std::fs;
 
     #[test]
-    fn cursor_hooks_json_preserves_custom_entries_and_respects_force() {
-        let exe = Path::new("/opt/chain-home/bin/chain-home");
+    fn cursor_command_path_quotes_unix_and_windows_safely() {
+        assert_eq!(
+            format_cursor_command_path("/Users/example/bin's/chain-home", false),
+            r"'/Users/example/bin'\''s/chain-home'"
+        );
+        assert_eq!(
+            format_cursor_command_path(r"C:\Users\example\chain-home\bin\chain-home.exe", true),
+            r#""C:\Users\example\chain-home\bin\chain-home.exe""#
+        );
+    }
+
+    #[test]
+    fn is_chain_home_cursor_entry_anchors_strictly_at_command_start() {
+        assert!(is_chain_home_cursor_entry(
+            &json!({"command": "'/opt/example/chain-home' hook PreInvocation --host cursor"}),
+            "PreInvocation"
+        ));
+        assert!(is_chain_home_cursor_entry(
+            &json!({"command": "'/opt/example/chain-home' hook PreInvocation --host claude"}),
+            "PreInvocation"
+        ));
+        assert!(is_chain_home_cursor_entry(
+            &json!({"command": r#""C:\Users\example\bin\chain-home.exe" hook PreToolUse --host cursor"#}),
+            "PreToolUse"
+        ));
+        assert!(is_chain_home_cursor_entry(
+            &json!({"command": r"& 'C:\Users\example\bin\chain-home.exe' hook PreToolUse --host cursor"}),
+            "PreToolUse"
+        ));
+        assert!(!is_chain_home_cursor_entry(
+            &json!({"command": "echo '/opt/example/chain-home' hook PreInvocation --host cursor"}),
+            "PreInvocation"
+        ));
+        assert!(!is_chain_home_cursor_entry(
+            &json!({"command": "custom-guard && '/opt/example/chain-home' hook PreToolUse --host cursor"}),
+            "PreToolUse"
+        ));
+        assert!(!is_chain_home_cursor_entry(
+            &json!({"command": "'/opt/example/other-tool' hook PreInvocation --host cursor"}),
+            "PreInvocation"
+        ));
+        assert!(!is_chain_home_cursor_entry(
+            &json!({"command": "'/opt/example/chain-home' hook PreInvocation --host cursor && evil"}),
+            "PreInvocation"
+        ));
+    }
+
+    #[test]
+    fn cursor_hooks_json_preserves_custom_entries_upgrades_fail_closed_and_respects_force() {
+        let exe = Path::new("/opt/example/bin/chain-home");
         let existing = br#"{
             "version": 1,
             "hooks": {
-                "beforeShellExecution": [{"command": "custom-guard"}],
+                "beforeShellExecution": [
+                    {"command": "custom-guard"},
+                    {"command": "echo '/old/chain-home' hook PreToolUse --host cursor"}
+                ],
                 "beforeSubmitPrompt": [{"command": "'/old/chain-home' hook PreInvocation --host claude"}]
             }
         }"#
@@ -165,13 +316,21 @@ mod tests {
             "custom-guard"
         );
         assert_eq!(
-            kept_val["hooks"]["beforeShellExecution"][1]["failClosed"],
+            kept_val["hooks"]["beforeShellExecution"][2]["failClosed"],
             true
         );
+        assert!(kept_val["hooks"]["beforeShellExecution"][2]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook PreToolUse --host cursor"));
         assert!(kept_val["hooks"]["beforeSubmitPrompt"][0]["command"]
             .as_str()
             .unwrap()
             .contains("/old/chain-home"));
+        assert_eq!(
+            kept_val["hooks"]["beforeSubmitPrompt"][0]["failClosed"],
+            true
+        );
 
         let forced = cursor_hooks_json(Some(existing), exe, true).unwrap();
         let forced_val: Value = serde_json::from_slice(&forced).unwrap();
@@ -182,11 +341,11 @@ mod tests {
         assert!(forced_val["hooks"]["beforeSubmitPrompt"][0]["command"]
             .as_str()
             .unwrap()
-            .contains("/opt/chain-home/bin/chain-home"));
-        assert_eq!(
-            forced_val["hooks"]["beforeShellExecution"][0]["command"],
-            "custom-guard"
-        );
+            .ends_with(" hook PreInvocation --host cursor"));
+        assert!(forced_val["hooks"]["beforeSubmitPrompt"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("/opt/example/bin/chain-home"));
         assert_eq!(
             forced_val["hooks"]["afterFileEdit"][0]["failClosed"],
             Value::Null
@@ -195,31 +354,98 @@ mod tests {
     }
 
     #[test]
-    fn install_cursor_supports_dry_run_and_converges() {
+    fn install_cursor_copies_stable_binary_respects_lite_mode_and_converges() {
         let tmp = TempDir::new();
         let home = tmp.0.join("home");
+        let config = tmp.0.join("config");
         let target = tmp.0.join("repo");
         let exe = tmp.0.join("chain-home");
         fs::write(&exe, "bin").unwrap();
 
-        install_cursor(&home, &target, &exe, false, true).unwrap();
-        assert!(!home.exists());
-        assert!(!target.exists());
-
-        install_cursor(&home, &target, &exe, false, false).unwrap();
+        let layout = Layout {
+            home: home.clone(),
+            config: config.clone(),
+            executable: exe.clone(),
+        };
+        // Mode::Lite installs Cursor skills only and skips hooks and stable binary.
+        layout
+            .init(Mode::Lite, TargetHost::Cursor, &target, false, false)
+            .unwrap();
         assert!(join_rel(&home, ".cursor/skills/orchestrate/SKILL.md").is_file());
         assert!(join_rel(&home, ".cursor/skills/launch-checklist/SKILL.md").is_file());
+        assert!(!target.join(".cursor").exists());
+        assert!(!config.join("bin").exists());
+
+        // Dry run in Mode::Full writes no hooks or binary.
+        layout
+            .init(Mode::Full, TargetHost::Cursor, &target, false, true)
+            .unwrap();
+        assert!(!target.join(".cursor").exists());
+        assert!(!config.join("bin").exists());
+
+        // Real Mode::Full installs stable binary first and wires hooks to it with --host cursor.
+        layout
+            .init(Mode::Full, TargetHost::Cursor, &target, false, false)
+            .unwrap();
+        let stable_bin = config
+            .join("bin")
+            .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(fs::read_to_string(&stable_bin).unwrap(), "bin");
         let hooks_file = join_rel(&target, ".cursor/hooks.json");
         let first = fs::read(&hooks_file).unwrap();
         let parsed: Value = serde_json::from_slice(&first).unwrap();
         assert_eq!(parsed["version"], 1);
         assert_eq!(parsed["hooks"]["beforeSubmitPrompt"][0]["failClosed"], true);
+        let cmd = parsed["hooks"]["beforeSubmitPrompt"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.contains(&stable_bin.to_string_lossy().into_owned()));
+        assert!(cmd.ends_with(" hook PreInvocation --host cursor"));
         assert_eq!(
             parsed["hooks"]["beforeShellExecution"][0]["failClosed"],
             true
         );
 
-        install_cursor(&home, &target, &exe, false, false).unwrap();
+        layout
+            .init(Mode::Full, TargetHost::Cursor, &target, false, false)
+            .unwrap();
         assert_eq!(fs::read(&hooks_file).unwrap(), first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_cursor_and_scaffold_reject_symlink_ancestors() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new();
+        let outside = tmp.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let home = tmp.0.join("home");
+        let config = tmp.0.join("config");
+        let target = tmp.0.join("repo");
+        fs::create_dir_all(&target).unwrap();
+        let exe = tmp.0.join("chain-home");
+        fs::write(&exe, "bin").unwrap();
+
+        // Symlinked .cursor directory escaping repo must fail closed.
+        symlink(&outside, target.join(".cursor")).unwrap();
+        let err = install_cursor(&home, &config, &target, &exe, true, false, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("hooks.json").exists());
+
+        // Symlinked target_dir itself must fail closed.
+        let link_target = tmp.0.join("repo-link");
+        symlink(&outside, &link_target).unwrap();
+        let err =
+            install_cursor(&home, &config, &link_target, &exe, true, false, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Symlinked docs directory under target_dir must fail closed in scaffold.
+        let target2 = tmp.0.join("repo2");
+        fs::create_dir_all(&target2).unwrap();
+        symlink(&outside, target2.join("docs")).unwrap();
+        let err = crate::init::scaffold(&target2, false, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("verification").exists());
     }
 }

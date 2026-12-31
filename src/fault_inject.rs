@@ -384,6 +384,51 @@ pub(crate) fn path_risk_score(rel: &str) -> usize {
     score
 }
 
+fn is_canary_code_file(rel: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "rs" | "py"
+                | "pyi"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "go"
+                | "java"
+                | "kt"
+                | "kts"
+                | "swift"
+                | "c"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "h"
+                | "hpp"
+                | "cs"
+                | "rb"
+                | "php"
+                | "scala"
+                | "sh"
+                | "bash"
+                | "zsh"
+        )
+    )
+}
+
+fn select_canary_target(candidates: &[MutantCandidate]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|c| is_canary_code_file(&c.file))
+        .map(|c| c.file.clone())
+}
+
 struct SelectedCandidates {
     candidates: Vec<MutantCandidate>,
     canary_target: Option<String>,
@@ -484,7 +529,6 @@ fn collect_candidates(
         max_mutants
     };
 
-    let mut canary_target: Option<String> = None;
     let mut buckets: Vec<(String, usize, Vec<MutantCandidate>)> = Vec::new();
     let mut total_collected = 0usize;
 
@@ -500,9 +544,6 @@ fn collect_candidates(
         let Some(source) = text else {
             continue;
         };
-        if canary_target.is_none() {
-            canary_target = Some(rel.clone());
-        }
         if total_collected >= pool_cap {
             continue;
         }
@@ -517,7 +558,9 @@ fn collect_candidates(
     }
 
     if !calibrated {
-        let candidates = buckets.into_iter().flat_map(|(_, _, list)| list).collect();
+        let candidates: Vec<MutantCandidate> =
+            buckets.into_iter().flat_map(|(_, _, list)| list).collect();
+        let canary_target = select_canary_target(&candidates);
         return Ok(SelectedCandidates {
             candidates,
             canary_target,
@@ -572,6 +615,7 @@ fn collect_candidates(
 
     let seed_used = cal.seed.or(salt_seed_used);
     let fresh_salt_count = (effective_salt_pct > 0).then_some(actual_salt_count);
+    let canary_target = select_canary_target(&selected);
     Ok(SelectedCandidates {
         candidates: selected,
         canary_target,
@@ -688,7 +732,8 @@ pub fn exit_code_for_report(
     if !report.baseline_passed || report.canary_passed == Some(false) {
         return 2;
     }
-    if report.mutants_tested == 0 && !allow_zero {
+    let decided = report.killed + report.timed_out + report.survived;
+    if (report.mutants_tested == 0 || decided == 0) && !allow_zero {
         return 2;
     }
     if fail_on_survived && report.survived > 0 {

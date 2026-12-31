@@ -1,6 +1,13 @@
 {
   "chain-home-guard": {
     "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/chain-home hook PreInvocation --host antigravity",
+        "timeout": 10
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": ".*",

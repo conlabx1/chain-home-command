@@ -1,8 +1,14 @@
+#[cfg(unix)]
+use crate::ledger::apply_no_follow;
 use crate::{
     child_env::scrub_git_env,
-    config::state_dir_path,
-    ledger::{read_events, with_lock},
-    paths::is_path_equal_or_inside,
+    config::{load_config, state_dir_path},
+    ledger::{
+        check_regular_pre, read_events, verify_opened_regular, verify_worker_summary, with_lock,
+        LedgerEvent,
+    },
+    paths::{find_git_root, is_path_equal_or_inside, resolve_path, same_path},
+    receipt::{default_key_path, load_key_strict},
     status::{print_json, write_stdout},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -10,9 +16,9 @@ use clap::{Args, Subcommand};
 use regex::Regex;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::Command,
@@ -117,38 +123,36 @@ pub struct TrailVerifyReport {
     pub weak_evidence_rows: Vec<usize>,
 }
 
+fn is_stripped_cell_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{FEFF}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+    )
+}
+
 pub fn sanitize_cell(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     for c in raw.chars() {
         if matches!(c, '\t' | '\r' | '\n') {
             cleaned.push(' ');
-        } else if !c.is_ascii_control() {
+        } else if !is_stripped_cell_char(c) {
             cleaned.push(c);
         }
     }
-    if cleaned.trim_start().starts_with(['=', '+', '-', '@']) {
+    if cleaned.trim_start().starts_with([
+        '=', '+', '-', '@', '\u{FF1D}', '\u{FF0B}', '\u{FF0D}', '\u{FF20}',
+    ]) {
         let mut guarded = String::with_capacity(cleaned.len() + 1);
         guarded.push('\'');
         guarded.push_str(&cleaned);
         guarded
     } else {
         cleaned
-    }
-}
-
-fn reject_non_regular(path: &Path, allow_missing: bool) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing symlink or non-regular file: {}", path.display()),
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
     }
 }
 
@@ -169,12 +173,12 @@ fn lock_path_for(path: &Path) -> io::Result<PathBuf> {
 
 pub fn log_decision(args: &TrailLogArgs) -> io::Result<()> {
     let path = &args.file;
-    reject_non_regular(path, true)?;
+    check_regular_pre(path, true)?;
     let lock_path = lock_path_for(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    reject_non_regular(&lock_path, true)?;
+    check_regular_pre(&lock_path, true)?;
     let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let row = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -186,19 +190,13 @@ pub fn log_decision(args: &TrailLogArgs) -> io::Result<()> {
         sanitize_cell(&args.result),
     );
     with_lock(&lock_path, || {
-        reject_non_regular(path, true)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing non-regular file: {}", path.display()),
-            ));
-        }
+        let pre = check_regular_pre(path, true)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).append(true).create(true);
+        #[cfg(unix)]
+        apply_no_follow(&mut opts);
+        let mut file = opts.open(path)?;
+        let meta = verify_opened_regular(path, &file, pre.as_ref())?;
         if meta.len() == 0 {
             file.write_all(TRAIL_HEADER.as_bytes())?;
             file.write_all(b"\n")?;
@@ -216,15 +214,13 @@ pub fn log_decision(args: &TrailLogArgs) -> io::Result<()> {
 }
 
 fn read_regular_text(path: &Path) -> io::Result<String> {
-    reject_non_regular(path, false)?;
-    let file = File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing non-regular file: {}", path.display()),
-        ));
-    }
+    let pre = check_regular_pre(path, false)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    apply_no_follow(&mut opts);
+    let file = opts.open(path)?;
+    let meta = verify_opened_regular(path, &file, pre.as_ref())?;
     if meta.len() > MAX_TRAIL_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -247,7 +243,8 @@ fn read_regular_text(path: &Path) -> io::Result<String> {
 }
 
 fn is_weak_evidence(ev_clean: &str) -> bool {
-    let lower = ev_clean.to_ascii_lowercase();
+    let normalized = ev_clean.trim().trim_start_matches('\'').trim();
+    let lower = normalized.to_ascii_lowercase();
     lower.is_empty() || matches!(lower.as_str(), "-" | "n/a" | "none" | "ok" | "pass" | "tbd")
 }
 
@@ -307,17 +304,41 @@ fn verify_relative_file(workdir_real: &Path, rel: &str) -> Result<(), &'static s
     if !is_path_equal_or_inside(&canon, workdir_real) {
         return Err("symlink escapes workdir");
     }
+    let canon_meta = fs::metadata(&canon).map_err(|_| "referenced file cannot be resolved")?;
+    if !canon_meta.file_type().is_file() {
+        return Err("referenced path is not a regular file");
+    }
     Ok(())
 }
 
 enum LedgerIndex {
     Unloaded,
     Missing,
-    Loaded(BTreeSet<String>),
+    Loaded {
+        by_run_id: BTreeMap<String, Vec<LedgerEvent>>,
+        key: Option<[u8; 32]>,
+    },
+}
+
+fn workdir_matches(ev_workdir: &str, target_root: &Path) -> bool {
+    let trimmed = ev_workdir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ev_dir = resolve_path(trimmed, None);
+    let ev_root = find_git_root(&ev_dir).unwrap_or(ev_dir);
+    same_path(&ev_root, target_root)
 }
 
 impl LedgerIndex {
-    fn contains(&mut self, state_dir: &Path, run_id: &str) -> (bool, bool) {
+    fn verify_run_id(
+        &mut self,
+        state_dir: &Path,
+        target_root: &Path,
+        run_id: &str,
+        require_signed: bool,
+        key_path: &Path,
+    ) -> Result<(), &'static str> {
         if matches!(self, Self::Unloaded) {
             let ledger_file = state_dir.join("ledger.jsonl");
             if !ledger_file.is_file() {
@@ -325,25 +346,78 @@ impl LedgerIndex {
             } else {
                 match read_events(state_dir) {
                     Ok(events) => {
-                        let ids = events
-                            .into_iter()
-                            .map(|e| e.worker.run_id)
-                            .filter(|id| !id.is_empty())
-                            .collect();
-                        *self = Self::Loaded(ids);
+                        let mut by_run_id: BTreeMap<String, Vec<LedgerEvent>> = BTreeMap::new();
+                        for ev in events {
+                            let id = ev.worker.run_id.trim();
+                            if !id.is_empty() {
+                                by_run_id.entry(id.to_owned()).or_default().push(ev);
+                            }
+                        }
+                        *self = Self::Loaded {
+                            by_run_id,
+                            key: load_key_strict(key_path).ok(),
+                        };
                     }
                     Err(_) => *self = Self::Missing,
                 }
             }
         }
-        match self {
-            Self::Loaded(ids) => (ids.contains(run_id), false),
-            Self::Missing | Self::Unloaded => (false, true),
+        let Self::Loaded { by_run_id, key } = self else {
+            return Err("ledger missing");
+        };
+        let Some(events) = by_run_id.get(run_id) else {
+            return Err("not found in ledger");
+        };
+        let mut best_err = "not a completed worker run";
+        for ev in events {
+            if !ev.is_completion() {
+                continue;
+            }
+            if ev.worker.exit_code.is_some_and(|c| c != 0) {
+                best_err = "worker run failed with non-zero exit";
+                continue;
+            }
+            if !workdir_matches(&ev.worker.workdir, target_root) {
+                best_err = "workdir does not match repository";
+                continue;
+            }
+            let has_sig = !ev.worker.event_sig.is_empty() || !ev.worker.event_key_id.is_empty();
+            if has_sig {
+                if !key
+                    .as_ref()
+                    .is_some_and(|k| verify_worker_summary(&ev.worker, k))
+                {
+                    best_err = "invalid event signature";
+                    continue;
+                }
+            } else if require_signed {
+                best_err = "unsigned ledger event";
+                continue;
+            }
+            return Ok(());
         }
+        Err(best_err)
     }
 }
 
 pub fn verify_trail(args: &TrailVerifyArgs) -> io::Result<TrailVerifyReport> {
+    let workdir_real = fs::canonicalize(&args.workdir).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid workdir {}: {e}", args.workdir.display()),
+        )
+    })?;
+    let require_signed = load_config(find_git_root(&workdir_real).as_deref())
+        .ok()
+        .is_some_and(|c| c.policy.require_signed_receipts);
+    verify_trail_with_policy(args, require_signed, &default_key_path())
+}
+
+fn verify_trail_with_policy(
+    args: &TrailVerifyArgs,
+    require_signed: bool,
+    key_path: &Path,
+) -> io::Result<TrailVerifyReport> {
     let text = read_regular_text(&args.file)?;
     let workdir_real = fs::canonicalize(&args.workdir).map_err(|e| {
         io::Error::new(
@@ -357,14 +431,16 @@ pub fn verify_trail(args: &TrailVerifyArgs) -> io::Result<TrailVerifyReport> {
             format!("workdir is not a directory: {}", args.workdir.display()),
         ));
     }
+    let target_root = find_git_root(&workdir_real)
+        .unwrap_or_else(|| resolve_path(&workdir_real.to_string_lossy(), None));
     let state_dir = args.state_dir.clone().unwrap_or_else(state_dir_path);
 
     let orch_re = Regex::new(r"\bORCH-[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
         .map_err(|e| io::Error::other(e.to_string()))?;
     let commit_re = Regex::new(r"(?i)\bcommit\s+([0-9a-f]{7,40})\b")
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let file_re =
-        Regex::new(r#"\bfile:([^\s,;)\]>\"'`]+)"#).map_err(|e| io::Error::other(e.to_string()))?;
+    let file_re = Regex::new(r#"\bfile:(?:"([^"\r\n]*)"|([^\s,;)\]>\"'`]+))"#)
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     let mut issues = Vec::new();
     let mut unverified_refs = Vec::new();
@@ -439,15 +515,13 @@ pub fn verify_trail(args: &TrailVerifyArgs) -> io::Result<TrailVerifyReport> {
 
         for m in orch_re.find_iter(ev_clean) {
             let id = m.as_str();
-            let (found, ledger_missing) = ledger.contains(&state_dir, id);
-            if !found {
+            if let Err(reason) =
+                ledger.verify_run_id(&state_dir, &target_root, id, require_signed, key_path)
+            {
                 unverified_refs.push(format!("line {line_no}: {id}"));
-                let detail = if ledger_missing {
-                    format!("line {line_no}: unverified run ID `{id}` (ledger missing)")
-                } else {
-                    format!("line {line_no}: unverified run ID `{id}` (not found in ledger)")
-                };
-                issues.push(detail);
+                issues.push(format!(
+                    "line {line_no}: unverified run ID `{id}` ({reason})"
+                ));
             }
         }
 
@@ -468,10 +542,13 @@ pub fn verify_trail(args: &TrailVerifyArgs) -> io::Result<TrailVerifyReport> {
         }
 
         for cap in file_re.captures_iter(ev_clean) {
-            let Some(path_match) = cap.get(1) else {
+            let rel = if let Some(quoted) = cap.get(1) {
+                quoted.as_str()
+            } else if let Some(unquoted) = cap.get(2) {
+                normalize_file_token(unquoted.as_str())
+            } else {
                 continue;
             };
-            let rel = normalize_file_token(path_match.as_str());
             if let Err(reason) = verify_relative_file(&workdir_real, rel) {
                 unverified_refs.push(format!("line {line_no}: file:{rel}"));
                 issues.push(format!(
@@ -479,6 +556,10 @@ pub fn verify_trail(args: &TrailVerifyArgs) -> io::Result<TrailVerifyReport> {
                 ));
             }
         }
+    }
+
+    if rows_checked == 0 {
+        issues.push("trail file contains no data rows".into());
     }
 
     let passed = issues.is_empty() && unverified_refs.is_empty() && weak_evidence_rows.is_empty();
@@ -536,6 +617,44 @@ mod tests {
         test_support::TempDir,
     };
 
+    fn mk_log(file: PathBuf, [phase, decision, why, evidence, result]: [&str; 5]) -> TrailLogArgs {
+        TrailLogArgs {
+            file,
+            phase: phase.into(),
+            decision: decision.into(),
+            why: why.into(),
+            evidence: evidence.into(),
+            result: result.into(),
+        }
+    }
+
+    fn mk_verify(file: PathBuf, workdir: &Path, state: &Path) -> TrailVerifyArgs {
+        TrailVerifyArgs {
+            file,
+            workdir: workdir.to_path_buf(),
+            state_dir: Some(state.to_path_buf()),
+            json: false,
+        }
+    }
+
+    fn mk_event(event: &str, run_id: &str, workdir: &Path, exit_code: Option<i32>) -> LedgerEvent {
+        LedgerEvent {
+            event: event.into(),
+            worker: WorkerRunSummary {
+                run_id: run_id.into(),
+                workdir: workdir.to_string_lossy().into_owned(),
+                exit_code,
+                change_verdict: if event == "worker_start" {
+                    String::new()
+                } else {
+                    "CHANGES_DETECTED".into()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn init_git_repo_with_file(tmp: &TempDir, rel: &str, body: &str) -> String {
         tmp.git(&["init", "-q"]);
         tmp.git(&["config", "user.email", "test@example.com"]);
@@ -559,148 +678,141 @@ mod tests {
 
     #[test]
     fn sanitize_cell_neutralizes_formulas_and_strips_controls() {
-        assert_eq!(sanitize_cell("=cmd()"), "'=cmd()");
-        assert_eq!(sanitize_cell("+1"), "'+1");
-        assert_eq!(sanitize_cell("-2"), "'-2");
-        assert_eq!(sanitize_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
-        assert_eq!(sanitize_cell("a\tb\rc\nd"), "a b c d");
-        assert_eq!(sanitize_cell("\x00\x07hello\x1fworld\x7f"), "helloworld");
-        assert_eq!(sanitize_cell("\x01=EVIL()"), "'=EVIL()");
-        assert_eq!(sanitize_cell("  +42"), "'  +42");
-        assert_eq!(sanitize_cell("normal value"), "normal value");
+        for (raw, expected) in [
+            ("=cmd()", "'=cmd()"),
+            ("+1", "'+1"),
+            ("-2", "'-2"),
+            ("@SUM(A1:A2)", "'@SUM(A1:A2)"),
+            ("a\tb\rc\nd", "a b c d"),
+            ("\x00\x07hello\x1fworld\x7f", "helloworld"),
+            ("\x01=EVIL()", "'=EVIL()"),
+            ("  +42", "'  +42"),
+            ("\u{FEFF}=cmd()", "'=cmd()"),
+            ("\u{200B}\u{202E}\u{0085}+1", "'+1"),
+            ("\u{FF1D}SUM(A1)", "'\u{FF1D}SUM(A1)"),
+            ("\u{FF0B}1", "'\u{FF0B}1"),
+            ("\u{FF0D}2", "'\u{FF0D}2"),
+            ("\u{FF20}SUM", "'\u{FF20}SUM"),
+            ("normal value", "normal value"),
+        ] {
+            assert_eq!(sanitize_cell(raw), expected, "raw={raw:?}");
+        }
+        assert!(is_weak_evidence("''-") && is_weak_evidence("'''n/a"));
     }
 
     #[test]
     fn log_creates_header_appends_rows_and_sanitizes_fields() {
         let tmp = TempDir::new();
         let trail = tmp.0.join("nested/decisions.tsv");
-        log_decision(&TrailLogArgs {
-            file: trail.clone(),
-            phase: "plan".into(),
-            decision: "=cmd()".into(),
-            why: "+1\treason\nline".into(),
-            evidence: "-2\x00\x1f@SUM".into(),
-            result: "@SUM(A1)".into(),
-        })
+        log_decision(&mk_log(
+            trail.clone(),
+            [
+                "plan",
+                "=cmd()",
+                "+1\treason\nline",
+                "-2\x00\x1f@SUM",
+                "@SUM(A1)",
+            ],
+        ))
         .unwrap();
-        log_decision(&TrailLogArgs {
-            file: trail.clone(),
-            phase: "verify".into(),
-            decision: "ship".into(),
-            why: "tests green".into(),
-            evidence: "file:src/lib.rs".into(),
-            result: "done".into(),
-        })
+        log_decision(&mk_log(
+            trail.clone(),
+            ["verify", "ship", "tests green", "file:src/lib.rs", "done"],
+        ))
         .unwrap();
-
         let text = fs::read_to_string(&trail).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], TRAIL_HEADER);
-
+        assert_eq!((lines.len(), lines[0]), (3, TRAIL_HEADER));
         let first: Vec<&str> = lines[1].split('\t').collect();
-        assert_eq!(first.len(), 6);
-        assert!(DateTime::parse_from_rfc3339(first[0]).is_ok());
-        assert_eq!(first[1], "plan");
-        assert_eq!(first[2], "'=cmd()");
-        assert_eq!(first[3], "'+1 reason line");
-        assert_eq!(first[4], "'-2@SUM");
-        assert_eq!(first[5], "'@SUM(A1)");
-
+        assert!(first.len() == 6 && DateTime::parse_from_rfc3339(first[0]).is_ok());
+        assert_eq!(
+            &first[1..],
+            ["plan", "'=cmd()", "'+1 reason line", "'-2@SUM", "'@SUM(A1)"]
+        );
         let second: Vec<&str> = lines[2].split('\t').collect();
-        assert_eq!(second.len(), 6);
-        assert_eq!(second[1], "verify");
-        assert_eq!(second[4], "file:src/lib.rs");
+        assert_eq!(
+            (second.len(), second[1], second[4]),
+            (6, "verify", "file:src/lib.rs")
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn log_and_verify_reject_symlink_targets() {
+    fn log_and_verify_reject_symlinks_and_toctou() {
         let tmp = TempDir::new();
         let real = tmp.0.join("real.tsv");
         fs::write(&real, format!("{TRAIL_HEADER}\n")).unwrap();
         let link = tmp.0.join("decisions.tsv");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        let log_err = log_decision(&TrailLogArgs {
-            file: link.clone(),
-            phase: "p".into(),
-            decision: "d".into(),
-            why: "w".into(),
-            evidence: "file:src/lib.rs".into(),
-            result: "r".into(),
-        })
-        .unwrap_err();
-        assert_eq!(log_err.kind(), io::ErrorKind::InvalidInput);
-
-        let verify_err = verify_trail(&TrailVerifyArgs {
-            file: link,
-            workdir: tmp.0.clone(),
-            state_dir: Some(tmp.0.clone()),
-            json: false,
-        })
-        .unwrap_err();
-        assert_eq!(verify_err.kind(), io::ErrorKind::InvalidInput);
+        let row = ["p", "d", "w", "file:src/lib.rs", "r"];
+        assert_eq!(
+            log_decision(&mk_log(link.clone(), row)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            verify_trail(&mk_verify(link.clone(), &tmp.0, &tmp.0))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let lock_target = tmp.0.join("other.tsv");
+        std::os::unix::fs::symlink(&real, tmp.0.join("other.tsv.lock")).unwrap();
+        assert_eq!(
+            log_decision(&mk_log(lock_target, row)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        apply_no_follow(&mut opts);
+        assert!(opts.open(&link).is_err());
     }
 
     #[test]
     fn verify_passes_for_valid_orch_commit_and_file_references() {
         let tmp = TempDir::new();
         let sha = init_git_repo_with_file(&tmp, "src/lib.rs", "pub fn ok() {}\n");
-        let state_dir = TempDir::new();
+        let state = TempDir::new();
         append_event(
-            &state_dir.0,
-            &LedgerEvent {
-                event: "worker_end".into(),
-                worker: WorkerRunSummary {
-                    run_id: "ORCH-20260101-0001".into(),
-                    change_verdict: "CHANGES_DETECTED".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            &state.0,
+            &mk_event("worker_end", "ORCH-20260101-0001", &tmp.0, Some(0)),
         )
         .unwrap();
-
         let trail = tmp.0.join("decisions.tsv");
         let short_sha = &sha[..10];
-        log_decision(&TrailLogArgs {
-            file: trail.clone(),
-            phase: "implement".into(),
-            decision: "add trail".into(),
-            why: "auditability".into(),
-            evidence: format!("ORCH-20260101-0001 commit {short_sha} file:src/lib.rs"),
-            result: "verified".into(),
-        })
+        let ev = format!("ORCH-20260101-0001 commit {short_sha} file:src/lib.rs");
+        log_decision(&mk_log(
+            trail.clone(),
+            ["implement", "add trail", "auditability", &ev, "verified"],
+        ))
         .unwrap();
-
-        let report = verify_trail(&TrailVerifyArgs {
-            file: trail.clone(),
-            workdir: tmp.0.clone(),
-            state_dir: Some(state_dir.0.clone()),
-            json: false,
-        })
+        let report = verify_trail_with_policy(
+            &mk_verify(trail, &tmp.0, &state.0),
+            false,
+            &state.0.join("k"),
+        )
         .unwrap();
-        assert!(report.passed, "unexpected issues: {:?}", report.issues);
-        assert_eq!(report.rows_checked, 1);
-        assert!(report.issues.is_empty());
-        assert!(report.unverified_refs.is_empty());
-        assert!(report.weak_evidence_rows.is_empty());
-
+        assert!(
+            report.passed && report.rows_checked == 1,
+            "issues: {:?}",
+            report.issues
+        );
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["passed"], true);
-        assert_eq!(json["rowsChecked"], 1);
-        assert_eq!(json["issues"], serde_json::json!([]));
-        assert_eq!(json["unverifiedRefs"], serde_json::json!([]));
-        assert_eq!(json["weakEvidenceRows"], serde_json::json!([]));
-
+        assert_eq!(
+            (json["passed"].as_bool(), json["rowsChecked"].as_u64()),
+            (Some(true), Some(1))
+        );
+        let cli_trail = tmp.0.join("cli.tsv");
+        let cli_ev = format!("commit {short_sha} file:src/lib.rs");
+        log_decision(&mk_log(
+            cli_trail.clone(),
+            ["verify", "ship", "refs ok", &cli_ev, "ok"],
+        ))
+        .unwrap();
         assert_eq!(
             run(TrailArgs {
                 command: TrailCommand::Verify(TrailVerifyArgs {
-                    file: trail,
-                    workdir: tmp.0.clone(),
-                    state_dir: Some(state_dir.0.clone()),
                     json: true,
+                    ..mk_verify(cli_trail, &tmp.0, &state.0)
                 }),
             })
             .unwrap(),
@@ -711,19 +823,11 @@ mod tests {
     #[test]
     fn verify_flags_bad_header_columns_and_timestamp_regression() {
         let tmp = TempDir::new();
-        let state_dir = TempDir::new();
-
+        let state = TempDir::new();
         let bad_header = tmp.0.join("bad_header.tsv");
         fs::write(&bad_header, "wrong\theader\n").unwrap();
-        let rep = verify_trail(&TrailVerifyArgs {
-            file: bad_header,
-            workdir: tmp.0.clone(),
-            state_dir: Some(state_dir.0.clone()),
-            json: false,
-        })
-        .unwrap();
-        assert!(!rep.passed);
-        assert!(rep.issues.iter().any(|i| i.contains("invalid header")));
+        let rep = verify_trail(&mk_verify(bad_header, &tmp.0, &state.0)).unwrap();
+        assert!(!rep.passed && rep.issues.iter().any(|i| i.contains("invalid header")));
 
         let bad_rows = tmp.0.join("bad_rows.tsv");
         fs::write(
@@ -736,15 +840,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let rep = verify_trail(&TrailVerifyArgs {
-            file: bad_rows,
-            workdir: tmp.0.clone(),
-            state_dir: Some(state_dir.0.clone()),
-            json: false,
-        })
-        .unwrap();
-        assert!(!rep.passed);
-        assert_eq!(rep.rows_checked, 3);
+        let rep = verify_trail(&mk_verify(bad_rows, &tmp.0, &state.0)).unwrap();
+        assert!(!rep.passed && rep.rows_checked == 3);
         assert!(rep
             .issues
             .iter()
@@ -759,7 +856,7 @@ mod tests {
     fn verify_flags_weak_evidence_missing_refs_and_path_traversal() {
         let tmp = TempDir::new();
         let _sha = init_git_repo_with_file(&tmp, "src/lib.rs", "pub fn ok() {}\n");
-        let state_dir = TempDir::new();
+        let state = TempDir::new();
         let trail = tmp.0.join("issues.tsv");
         fs::write(
             &trail,
@@ -773,72 +870,30 @@ mod tests {
         )
         .unwrap();
 
-        let rep = verify_trail(&TrailVerifyArgs {
-            file: trail.clone(),
-            workdir: tmp.0.clone(),
-            state_dir: Some(state_dir.0.clone()),
-            json: false,
-        })
-        .unwrap();
-        assert!(!rep.passed);
-        assert_eq!(rep.rows_checked, 4);
-        assert_eq!(rep.weak_evidence_rows, vec![2, 3, 4]);
-        assert!(rep
-            .unverified_refs
-            .iter()
-            .any(|r| r.contains("ORCH-MISSING-99")));
-        assert!(rep
-            .unverified_refs
-            .iter()
-            .any(|r| r.contains("commit deadbeef1234")));
-        assert!(rep
-            .unverified_refs
-            .iter()
-            .any(|r| r.contains("file:../secret")));
-        assert!(rep
-            .unverified_refs
-            .iter()
-            .any(|r| r.contains("file:/etc/hosts")));
-        assert!(rep
-            .unverified_refs
-            .iter()
-            .any(|r| r.contains("file:missing.rs")));
-
-        // Also verify when ledger exists but does not contain the cited ORCH ID.
+        let rep = verify_trail(&mk_verify(trail.clone(), &tmp.0, &state.0)).unwrap();
+        assert!(!rep.passed && rep.rows_checked == 4 && rep.weak_evidence_rows == vec![2, 3, 4]);
+        for needle in [
+            "ORCH-MISSING-99",
+            "commit deadbeef1234",
+            "file:../secret",
+            "file:/etc/hosts",
+            "file:missing.rs",
+        ] {
+            assert!(rep.unverified_refs.iter().any(|r| r.contains(needle)));
+        }
         append_event(
-            &state_dir.0,
-            &LedgerEvent {
-                event: "worker_end".into(),
-                worker: WorkerRunSummary {
-                    run_id: "ORCH-OTHER-1".into(),
-                    change_verdict: "NO_CHANGES_DETECTED".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            &state.0,
+            &mk_event("worker_end", "ORCH-OTHER-1", &tmp.0, Some(0)),
         )
         .unwrap();
-        let rep_with_ledger = verify_trail(&TrailVerifyArgs {
-            file: trail.clone(),
-            workdir: tmp.0.clone(),
-            state_dir: Some(state_dir.0.clone()),
-            json: false,
-        })
-        .unwrap();
-        assert!(!rep_with_ledger.passed);
-        assert!(rep_with_ledger
+        let rep_ledger = verify_trail(&mk_verify(trail.clone(), &tmp.0, &state.0)).unwrap();
+        assert!(rep_ledger
             .issues
             .iter()
             .any(|i| i.contains("ORCH-MISSING-99") && i.contains("not found in ledger")));
-
         assert_eq!(
             run(TrailArgs {
-                command: TrailCommand::Verify(TrailVerifyArgs {
-                    file: trail,
-                    workdir: tmp.0.clone(),
-                    state_dir: Some(state_dir.0.clone()),
-                    json: false,
-                }),
+                command: TrailCommand::Verify(mk_verify(trail, &tmp.0, &state.0)),
             })
             .unwrap(),
             1
@@ -851,27 +906,15 @@ mod tests {
         let outside = TempDir::new();
         let secret = outside.0.join("secret.txt");
         fs::write(&secret, "top-secret\n").unwrap();
-
         let repo = TempDir::new();
         std::os::unix::fs::symlink(&secret, repo.0.join("escape.txt")).unwrap();
-
         let trail = repo.0.join("decisions.tsv");
         fs::write(
             &trail,
-            format!(
-                "{TRAIL_HEADER}\n\
-                 2026-01-02T10:00:00Z\tp1\td1\tw1\tfile:escape.txt\tr1\n"
-            ),
+            format!("{TRAIL_HEADER}\n2026-01-02T10:00:00Z\tp1\td1\tw1\tfile:escape.txt\tr1\n"),
         )
         .unwrap();
-
-        let rep = verify_trail(&TrailVerifyArgs {
-            file: trail,
-            workdir: repo.0.clone(),
-            state_dir: Some(repo.0.clone()),
-            json: false,
-        })
-        .unwrap();
+        let rep = verify_trail(&mk_verify(trail, &repo.0, &repo.0)).unwrap();
         assert!(!rep.passed);
         assert!(rep
             .unverified_refs
@@ -881,5 +924,74 @@ mod tests {
             .issues
             .iter()
             .any(|i| i.contains("symlink escapes workdir")));
+    }
+
+    #[test]
+    fn verify_rejects_header_only_dir_double_quote_weak_and_invalid_orch() {
+        let (repo, other, state) = (TempDir::new(), TempDir::new(), TempDir::new());
+        fs::create_dir_all(repo.0.join("src")).unwrap();
+        fs::create_dir_all(repo.0.join("dir with space")).unwrap();
+        fs::write(repo.0.join("dir with space/a.txt"), "ok\n").unwrap();
+
+        let header_only = repo.0.join("empty.tsv");
+        fs::write(&header_only, format!("{TRAIL_HEADER}\n")).unwrap();
+        let empty_rep = verify_trail(&mk_verify(header_only, &repo.0, &state.0)).unwrap();
+        assert!(!empty_rep.passed && empty_rep.rows_checked == 0);
+
+        let key_path = state.0.join("receipt.key");
+        let key = crate::receipt::ensure_or_load_key(&key_path).unwrap();
+        let mut signed_ev = mk_event("worker_end", "ORCH-SIGNED-1", &repo.0, Some(0));
+        crate::ledger::sign_worker_summary(&mut signed_ev.worker, &key).unwrap();
+        let mut bad_sig = signed_ev.clone();
+        bad_sig.worker.run_id = "ORCH-BADSIG-1".into();
+        for ev in [
+            mk_event("worker_start", "ORCH-START-1", &repo.0, None),
+            mk_event("worker_end", "ORCH-FAIL-1", &repo.0, Some(1)),
+            mk_event("worker_end", "ORCH-OTHER-REPO", &other.0, Some(0)),
+            mk_event("worker_end", "ORCH-UNSIGNED-1", &repo.0, Some(0)),
+            signed_ev,
+            bad_sig,
+        ] {
+            append_event(&state.0, &ev).unwrap();
+        }
+
+        let good_quoted = repo.0.join("quoted.tsv");
+        fs::write(
+            &good_quoted,
+            format!("{TRAIL_HEADER}\n2026-01-02T10:00:00Z\tp\td\tw\tORCH-SIGNED-1 file:\"dir with space/a.txt\"\tr\n"),
+        )
+        .unwrap();
+        let ok_rep =
+            verify_trail_with_policy(&mk_verify(good_quoted, &repo.0, &state.0), true, &key_path)
+                .unwrap();
+        assert!(ok_rep.passed, "unexpected: {:?}", ok_rep.issues);
+
+        let bad = repo.0.join("bad.tsv");
+        fs::write(
+            &bad,
+            format!(
+                "{TRAIL_HEADER}\n\
+                 2026-01-02T10:00:00Z\tp\td\tw\t''-\tr\n\
+                 2026-01-02T10:01:00Z\tp\td\tw\tfile:src ORCH-START-1 ORCH-FAIL-1 ORCH-OTHER-REPO ORCH-BADSIG-1 ORCH-UNSIGNED-1\tr\n"
+            ),
+        )
+        .unwrap();
+        let bad_rep =
+            verify_trail_with_policy(&mk_verify(bad, &repo.0, &state.0), true, &key_path).unwrap();
+        assert!(!bad_rep.passed && bad_rep.weak_evidence_rows == vec![2]);
+        for needle in [
+            "file:src",
+            "ORCH-START-1",
+            "ORCH-FAIL-1",
+            "ORCH-OTHER-REPO",
+            "ORCH-BADSIG-1",
+            "ORCH-UNSIGNED-1",
+        ] {
+            assert!(
+                bad_rep.unverified_refs.iter().any(|r| r.contains(needle)),
+                "missing {needle}: {:?}",
+                bad_rep.unverified_refs
+            );
+        }
     }
 }

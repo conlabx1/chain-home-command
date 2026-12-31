@@ -1,10 +1,11 @@
 use super::{
-    build_abba_schedule, delta_pct, evaluate, finalize_report, format_human_report, median,
-    parse_linux_time_v_rss_kib, parse_macos_time_l_rss_kib, run, Arm, BenchGateArgs,
-    BenchGateOptions, BenchMode, BenchVerdict, MeasuredSamples,
+    build_abba_schedule, classify_collect_outcome, delta_pct, evaluate, finalize_report,
+    format_human_report, median, parse_linux_time_v_rss_kib, parse_macos_time_l_rss_kib, run,
+    run_samples, Arm, BenchGateArgs, BenchGateOptions, BenchMode, BenchVerdict, MeasureOutcome,
+    MeasuredSamples, TimeWrapper,
 };
-use crate::test_support::TempDir;
-use std::fs;
+use crate::{runner::process::CollectOutcome, test_support::TempDir};
+use std::{fs, time::Duration};
 
 fn slow_cmd() -> &'static str {
     #[cfg(unix)]
@@ -308,4 +309,133 @@ fn verdicts_classify_verified_not_verified_and_inconclusive() {
     let empty = finalize_report(base_samples(vec![], vec![100.0], 0), 15.0, 20.0).unwrap();
     assert_eq!(empty.verdict, BenchVerdict::Inconclusive);
     assert!(!empty.passed);
+}
+
+#[test]
+fn trimmed_spread_rss_precedence_unsupported_reason_and_probe_errors() {
+    // Single baseline outlier must NOT mask a deterministic latency regression.
+    let trimmed = finalize_report(
+        MeasuredSamples {
+            mode: "commands".into(),
+            pairs: 2,
+            warmup: 0,
+            schedule: build_abba_schedule(2),
+            baseline_latency_ms: vec![100.0, 100.0, 100.0, 200.0],
+            candidate_latency_ms: vec![180.0, 180.0, 180.0, 180.0],
+            rss_ok: false,
+            baseline_rss_kib: Vec::new(),
+            candidate_rss_kib: Vec::new(),
+            probe_errors: 0,
+        },
+        15.0,
+        20.0,
+    )
+    .unwrap();
+    assert_eq!(trimmed.verdict, BenchVerdict::NotVerified);
+    assert!(trimmed.latency_regressed);
+
+    // Even with noisy overlapping latency AND single outlier, rss_regressed MUST yield NotVerified.
+    for (base_lat, cand_lat) in [
+        (
+            vec![100.0, 100.0, 100.0, 200.0],
+            vec![180.0, 180.0, 180.0, 180.0],
+        ),
+        (
+            vec![50.0, 150.0, 90.0, 110.0],
+            vec![60.0, 180.0, 110.0, 130.0],
+        ),
+    ] {
+        let rss_fail = finalize_report(
+            MeasuredSamples {
+                mode: "commands".into(),
+                pairs: 2,
+                warmup: 0,
+                schedule: build_abba_schedule(2),
+                baseline_latency_ms: base_lat,
+                candidate_latency_ms: cand_lat,
+                rss_ok: true,
+                baseline_rss_kib: vec![1024.0, 1024.0, 1024.0, 1024.0],
+                candidate_rss_kib: vec![6144.0, 6144.0, 6144.0, 6144.0],
+                probe_errors: 0,
+            },
+            15.0,
+            20.0,
+        )
+        .unwrap();
+        assert_eq!(rss_fail.verdict, BenchVerdict::NotVerified);
+        assert!(rss_fail.rss_regressed);
+        assert!(rss_fail.verdict_reason.contains("rss"));
+    }
+
+    // rss_supported == false must state RSS unsupported in verdict_reason.
+    let no_rss = finalize_report(
+        MeasuredSamples {
+            mode: "commands".into(),
+            pairs: 2,
+            warmup: 0,
+            schedule: build_abba_schedule(2),
+            baseline_latency_ms: vec![100.0, 101.0, 100.0, 101.0],
+            candidate_latency_ms: vec![100.0, 101.0, 100.0, 101.0],
+            rss_ok: false,
+            baseline_rss_kib: Vec::new(),
+            candidate_rss_kib: Vec::new(),
+            probe_errors: 0,
+        },
+        15.0,
+        20.0,
+    )
+    .unwrap();
+    assert_eq!(no_rss.verdict, BenchVerdict::Verified);
+    assert!(!no_rss.rss_supported);
+    assert!(no_rss
+        .verdict_reason
+        .contains("latency within thresholds (RSS unsupported)"));
+    assert!(!no_rss.verdict_reason.contains("RSS within thresholds"));
+
+    // Structured probe errors: pipe_open_error (even with code=2) maps to PipeOpenError -> Inconclusive.
+    let pipe_outcome = CollectOutcome {
+        code: 2,
+        pipe_open_error: true,
+        stderr: b"worker pipes remained open\n".to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_collect_outcome(
+            &pipe_outcome,
+            12.0,
+            Duration::from_secs(10),
+            TimeWrapper::None
+        )
+        .unwrap(),
+        MeasureOutcome::PipeOpenError
+    );
+    let cmd_fail = CollectOutcome {
+        code: 1,
+        pipe_open_error: false,
+        stderr: b"boom\n".to_vec(),
+        ..Default::default()
+    };
+    assert!(
+        classify_collect_outcome(&cmd_fail, 12.0, Duration::from_secs(10), TimeWrapper::None)
+            .is_err()
+    );
+
+    let mut idx = 0usize;
+    let sampled = run_samples("commands".into(), 1, 0, false, |_| {
+        idx += 1;
+        if idx == 2 {
+            Ok(MeasureOutcome::PipeOpenError)
+        } else {
+            Ok(MeasureOutcome::Sample {
+                latency_ms: 100.0,
+                peak_rss_kib: None,
+            })
+        }
+    })
+    .unwrap();
+    assert_eq!(sampled.probe_errors, 1);
+    let rep = finalize_report(sampled, 15.0, 20.0).unwrap();
+    assert_eq!(rep.verdict, BenchVerdict::Inconclusive);
+    assert_eq!(rep.probe_errors, 1);
+    assert!(!rep.passed);
 }

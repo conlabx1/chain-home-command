@@ -181,6 +181,10 @@ pub(super) struct AttemptPolicy<'a> {
     pub untrusted: bool,
     pub deletion_guard: &'a DeletionGuardConfig,
     pub dir: &'a Path,
+    pub repo_dir: &'a Path,
+    pub repo_model_rules: &'a [crate::policy::RepoModelRule],
+    pub mode: &'a str,
+    pub requested_model: &'a str,
     pub protected_paths: &'a [ProtectedPathConfig],
     pub excluded: &'a BTreeSet<String>,
     pub root: Option<&'a Path>,
@@ -261,6 +265,19 @@ impl AttemptPolicy<'_> {
         })
     }
 
+    pub(super) fn repo_policy_denial(&self, name: &str, engine: &EngineConfig) -> Option<String> {
+        let pool = engine.effective_pool(name);
+        let model = super::active::selected_model(engine, self.requested_model);
+        crate::policy::repo_rule_denies_engine(
+            self.repo_dir,
+            self.repo_model_rules,
+            name,
+            &pool,
+            (!model.is_empty()).then_some(model),
+            self.mode,
+        )
+    }
+
     pub(super) fn limit_fallback<'a>(
         &self,
         registry: &'a Engines,
@@ -284,6 +301,8 @@ impl AttemptPolicy<'_> {
                 eprintln!(
                     "[ORCH-FALLBACK-SKIP] {canonical} -> {target} (excluded pool: {target_pool})"
                 );
+            } else if let Some(reason) = self.repo_policy_denial(target, e) {
+                eprintln!("[ORCH-FALLBACK-SKIP] {canonical} -> {target} ({reason})");
             } else if is_unhealthy(target) {
                 eprintln!("[ORCH-FALLBACK-SKIP] {canonical} -> {target} (temporarily unhealthy)");
             } else if seen.contains(target) {
@@ -301,7 +320,14 @@ impl AttemptPolicy<'_> {
         }
         Ok(tier_queue
             .iter()
-            .find(|c| !seen.contains(&c.engine) && !is_unhealthy(&c.engine))
+            .find(|c| {
+                !seen.contains(&c.engine)
+                    && !is_unhealthy(&c.engine)
+                    && registry
+                        .resolve(&c.engine)
+                        .ok()
+                        .is_none_or(|(n, e)| self.repo_policy_denial(n, e).is_none())
+            })
             .map(|c| c.engine.as_str()))
     }
 
@@ -443,6 +469,10 @@ mod tests {
                 excluded: &self.excluded,
                 deletion_guard: &self.guard,
                 dir: &self.dir.0,
+                repo_dir: &self.dir.0,
+                repo_model_rules: &[],
+                mode: "write",
+                requested_model: "",
                 root: Some(&self.dir.0),
                 before: Some(before),
                 after: None,
@@ -778,6 +808,114 @@ mod tests {
         assert_eq!(trip.restored_files, ["-file", "a[1]", "binary"]);
         assert!(!trip.clean_rollback);
         assert_eq!(fs::read_to_string(repo.dir.0.join("a1")).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn limit_fallback_enforces_repo_model_rules_on_fallback_and_queue() {
+        let tmp = TempDir::new();
+        let repo_dir = tmp.0.join("secret-vault");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let rules = [crate::policy::RepoModelRule {
+            repo_pattern: "*secret-vault*".into(),
+            deny_pools: vec!["anthropic".into()],
+            deny_models: vec!["claude-*".into()],
+            allow_engines: vec!["claude-audit".into()],
+            allow_modes: vec!["readonly".into()],
+        }];
+        let mut engines_cfg = std::collections::BTreeMap::new();
+        engines_cfg.insert(
+            "primary".into(),
+            EngineConfig {
+                tier: "deep".into(),
+                provider_pool: "openai".into(),
+                model: Some("gpt-5.4".into()),
+                fallback_engine: "agy-claude".into(),
+                ..Default::default()
+            },
+        );
+        engines_cfg.insert(
+            "agy-claude".into(),
+            EngineConfig {
+                tier: "deep".into(),
+                provider_pool: "agy-3p".into(),
+                model: Some("claude-opus-4-6".into()),
+                ..Default::default()
+            },
+        );
+        engines_cfg.insert(
+            "claude-audit".into(),
+            EngineConfig {
+                tier: "deep".into(),
+                provider_pool: "anthropic".into(),
+                model: Some("claude-opus-4-6".into()),
+                ..Default::default()
+            },
+        );
+        engines_cfg.insert(
+            "gemini-deep".into(),
+            EngineConfig {
+                tier: "deep".into(),
+                provider_pool: "agy-gemini".into(),
+                model: Some("gemini-3-pro".into()),
+                ..Default::default()
+            },
+        );
+        let registry = Engines::new(&engines_cfg).unwrap();
+        let queue: Vec<_> = ["agy-claude", "claude-audit", "gemini-deep"]
+            .into_iter()
+            .map(|name| {
+                TierCandidate::from_engine(name, &registry.entries[name], &Default::default())
+            })
+            .collect();
+        let excluded = BTreeSet::new();
+        let guard = DeletionGuardConfig::default();
+        let make_policy = |mode: &'static str| AttemptPolicy {
+            max_stall_retries: 1,
+            default_idle_timeout: None,
+            patch: false,
+            allow_deletions: false,
+            untrusted: false,
+            protected_paths: &[],
+            excluded: &excluded,
+            deletion_guard: &guard,
+            dir: &repo_dir,
+            repo_dir: &repo_dir,
+            repo_model_rules: &rules,
+            mode,
+            requested_model: "",
+            root: None,
+            before: None,
+            after: None,
+        };
+        let seen = BTreeSet::from(["primary".to_owned()]);
+        // In write mode: agy-claude (anthropic family) and claude-audit (readonly only) are skipped -> gemini-deep chosen.
+        assert_eq!(
+            make_policy("write")
+                .limit_fallback(
+                    &registry,
+                    "primary",
+                    &registry.entries["primary"],
+                    &queue,
+                    &seen,
+                    None
+                )
+                .unwrap(),
+            Some("gemini-deep")
+        );
+        // In readonly mode: agy-claude is skipped, claude-audit is explicitly allowed -> claude-audit chosen.
+        assert_eq!(
+            make_policy("readonly")
+                .limit_fallback(
+                    &registry,
+                    "primary",
+                    &registry.entries["primary"],
+                    &queue,
+                    &seen,
+                    None
+                )
+                .unwrap(),
+            Some("claude-audit")
+        );
     }
 
     #[test]

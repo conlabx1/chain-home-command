@@ -58,9 +58,13 @@ fn full_init_with_an_isolated_home_preserves_existing_host_settings() {
     let session_cmd = value["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
+    let prompt_cmd = value["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
     assert!(cmd.contains("hook PreToolUse --host claude"));
     assert!(session_cmd.ends_with(" hook SessionStart --host claude"));
-    assert_eq!(value["hooks"].as_object().unwrap().len(), 2);
+    assert!(prompt_cmd.ends_with(" hook PreInvocation --host claude"));
+    assert_eq!(value["hooks"].as_object().unwrap().len(), 3);
     assert!(cmd.ends_with(" hook PreToolUse --host claude"));
     assert!(plan
         .lines()
@@ -842,6 +846,8 @@ fn init_cursor_host_dry_run_and_real_install() {
     let dry_out = stdout(
         &f.run(&[
             "init",
+            "--mode",
+            "full",
             "--host",
             "cursor",
             "--no-scaffold",
@@ -871,6 +877,8 @@ fn init_cursor_host_dry_run_and_real_install() {
     stdout(
         &f.run(&[
             "init",
+            "--mode",
+            "full",
             "--host",
             "cursor",
             "--no-scaffold",
@@ -897,7 +905,7 @@ fn init_cursor_host_dry_run_and_real_install() {
     assert!(hooks["hooks"]["beforeSubmitPrompt"][0]["command"]
         .as_str()
         .unwrap()
-        .ends_with(" hook PreInvocation --host claude"));
+        .ends_with(" hook PreInvocation --host cursor"));
     assert_eq!(
         hooks["hooks"]["beforeShellExecution"][0]["command"],
         "echo custom"
@@ -909,15 +917,15 @@ fn init_cursor_host_dry_run_and_real_install() {
     assert!(hooks["hooks"]["beforeShellExecution"][1]["command"]
         .as_str()
         .unwrap()
-        .ends_with(" hook PreToolUse --host claude"));
+        .ends_with(" hook PreToolUse --host cursor"));
     assert!(hooks["hooks"]["afterFileEdit"][0]["command"]
         .as_str()
         .unwrap()
-        .ends_with(" hook PostToolUse --host claude"));
+        .ends_with(" hook PostToolUse --host cursor"));
     assert!(hooks["hooks"]["stop"][0]["command"]
         .as_str()
         .unwrap()
-        .ends_with(" hook Stop --host claude"));
+        .ends_with(" hook Stop --host cursor"));
 }
 
 #[test]
@@ -986,7 +994,7 @@ fn fault_inject_cli_supports_stratified_seed_salt_and_canary_fail_closed() {
         "--fresh-salt-pct",
         "25",
         "--canary-cmd",
-        "exit 1",
+        "grep -q __chain_home_canary_invalid_ auth.rs && exit 1 || exit 0",
         "--json",
     ]);
     let ok_json: Value = serde_json::from_str(&stdout(&ok_out, 0)).unwrap();
@@ -1081,6 +1089,14 @@ tier = "deep"
 provider_pool = "agy-gemini"
 command = "agy"
 priority = 1
+
+[engines.claude-judge]
+kind = "cli"
+tier = "deep"
+provider_pool = "anthropic"
+command = "claude"
+args = ["-p", "--no-session-persistence"]
+priority = 2
 "#,
     )
     .unwrap();
@@ -1158,4 +1174,114 @@ priority = 1
     // 5. readiness --help and advise --help contain 예시:
     assert!(stdout(&f.run(&["readiness", "--help"]), 0).contains("예시:"));
     assert!(stdout(&f.run(&["advise", "--help"]), 0).contains("예시:"));
+}
+
+fn split_cli_example(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[test]
+fn help_examples_use_valid_flags_and_pipeline_uses_impl_pool() {
+    let f = Sandbox::new();
+    let pipe_help = stdout(&f.run(&["pipeline", "--help"]), 0);
+    assert!(pipe_help.contains("--impl-pool"));
+    assert!(!pipe_help.contains("--implement-pool"));
+
+    let subcommands: &[&[&str]] = &[
+        &["--help"],
+        &["run", "--help"],
+        &["allocate", "--help"],
+        &["pipeline", "--help"],
+        &["readiness", "--help"],
+        &["advise", "--help"],
+        &["arena", "--help"],
+        &["trail", "--help"],
+        &["bug-check", "--help"],
+        &["fault-inject", "--help"],
+        &["bisect", "--help"],
+        &["verify", "--help"],
+        &["static-audit", "--help"],
+    ];
+
+    let mut checked = 0usize;
+    for args in subcommands {
+        let help = stdout(&f.run(args), 0);
+        for line in help.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("chain-home ") {
+                continue;
+            }
+            let tokens = split_cli_example(trimmed);
+            assert!(tokens.len() >= 2, "malformed example: {trimmed}");
+            let sub = tokens[1].as_str();
+            let sub_help = stdout(&f.run(&[sub, "--help"]), 0);
+            let leaf_help = if tokens.len() >= 3
+                && !tokens[2].starts_with('-')
+                && tokens[2] != "."
+                && sub_help.contains(&format!("  {}", tokens[2]))
+            {
+                stdout(&f.run(&[sub, tokens[2].as_str(), "--help"]), 0)
+            } else {
+                sub_help
+            };
+            for tok in &tokens[2..] {
+                if let Some(flag) = tok.strip_prefix("--") {
+                    let flag_name = format!("--{}", flag.split('=').next().unwrap_or(flag));
+                    assert!(
+                        leaf_help.contains(&flag_name),
+                        "help example `{trimmed}` uses unknown flag `{flag_name}`"
+                    );
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 20,
+        "expected >=20 help examples, checked {checked}"
+    );
+
+    // Verify the concrete corrected `pipeline check --impl-pool` example is accepted by clap
+    // while the old `--implement-pool` typo is rejected with exit code 2.
+    let bad = f.run(&[
+        "pipeline",
+        "check",
+        "--implement-pool",
+        "openai",
+        "--audit-pool",
+        "agy-gemini",
+        "--json",
+    ]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unexpected argument"));
+
+    let ok = f.run(&[
+        "pipeline",
+        "check",
+        "--impl-pool",
+        "openai",
+        "--audit-pool",
+        "agy-gemini",
+        "--json",
+    ]);
+    assert_ne!(ok.status.code(), Some(2));
+    let parsed: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert!(parsed.get("stage").is_some());
 }

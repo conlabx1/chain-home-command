@@ -113,6 +113,36 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+fn check_not_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink path: {}", path.display()),
+        )),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn reject_symlink_ancestors(root: &Path, path: &Path) -> io::Result<()> {
+    check_not_symlink(root)?;
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path escapes target root"))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                check_not_symlink(&cur)?;
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe path")),
+        }
+    }
+    Ok(())
+}
+
 fn install(
     path: &Path,
     content: &[u8],
@@ -120,6 +150,7 @@ fn install(
     dry: bool,
     executable: bool,
 ) -> io::Result<bool> {
+    check_not_symlink(path)?;
     if let Some(existing) = read(path)? {
         #[cfg(unix)]
         let needs_exec = {
@@ -179,35 +210,40 @@ fn install(
     result.map(|()| true)
 }
 
+pub(super) fn install_under(
+    root: &Path,
+    path: &Path,
+    content: &[u8],
+    replace: bool,
+    dry: bool,
+    executable: bool,
+) -> io::Result<bool> {
+    reject_symlink_ancestors(root, path)?;
+    install(path, content, replace, dry, executable)
+}
+
+pub(super) fn install_binary(root: &Path, dest: &Path, exe: &Path, dry: bool) -> io::Result<bool> {
+    install_under(root, dest, &fs::read(exe)?, true, dry, true)
+}
+
 fn join_rel(base: &Path, rel: &str) -> PathBuf {
     rel.split('/')
         .fold(base.to_path_buf(), |path, part| path.join(part))
 }
 
 pub fn scaffold(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
-    let verification = join_rel(dir, "docs/verification");
-    for (name, content) in TEMPLATES {
-        install(
-            &verification.join(name),
-            content.as_bytes(),
-            force,
-            dry,
-            false,
-        )?;
+    let v = join_rel(dir, "docs/verification");
+    for (name, body) in TEMPLATES {
+        install_under(dir, &v.join(name), body.as_bytes(), force, dry, false)?;
     }
     Ok(())
 }
 
 pub fn scaffold_judgment_skills(dir: &Path, force: bool, dry: bool) -> io::Result<()> {
-    let skills_root = join_rel(dir, ".agents/skills");
-    for (name, content) in JUDGMENT_SKILLS {
-        install(
-            &skills_root.join(name).join("SKILL.md"),
-            content.as_bytes(),
-            force,
-            dry,
-            false,
-        )?;
+    let root = join_rel(dir, ".agents/skills");
+    for (name, body) in JUDGMENT_SKILLS {
+        let path = root.join(name).join("SKILL.md");
+        install_under(dir, &path, body.as_bytes(), force, dry, false)?;
     }
     Ok(())
 }
@@ -228,13 +264,17 @@ fn command_path(path: &Path) -> String {
     }
 }
 
-fn claude_hooks(executable: &Path) -> [(&'static str, String); 2] {
+fn claude_hooks(executable: &Path) -> [(&'static str, String); 3] {
     let bin = command_path(executable);
     [
         ("PreToolUse", format!("{bin} hook PreToolUse --host claude")),
         (
             "SessionStart",
             format!("{bin} hook SessionStart --host claude"),
+        ),
+        (
+            "UserPromptSubmit",
+            format!("{bin} hook PreInvocation --host claude"),
         ),
     ]
 }
@@ -421,53 +461,52 @@ impl Layout {
         options: InitOptions,
     ) -> io::Result<()> {
         let apply = || self.install_hosts(mode, host, target, options);
-        if options.dry
-            || (mode == Mode::Lite && !options.provider_neutral && host != TargetHost::Cursor)
-        {
-            return apply();
-        }
-        fs::create_dir_all(&self.config)?;
-        if host == TargetHost::Cursor {
-            let cursor_lock = self.config.join("init-cursor.lock");
-            return with_lock(&cursor_lock, apply);
-        }
-        let claude = self.config.join("init-claude.lock");
-        let agents = self.config.join("init-agents.lock");
+        let lock_cursor = mode == Mode::Full && host == TargetHost::Cursor;
         let lock_claude =
             mode == Mode::Full && matches!(host, TargetHost::All | TargetHost::Claude);
         let lock_agents =
             options.provider_neutral || matches!(host, TargetHost::All | TargetHost::Codex);
-        match (lock_claude, lock_agents) {
-            (true, true) => with_lock(&claude, || with_lock(&agents, apply)),
-            (true, false) => with_lock(&claude, apply),
-            (false, true) => with_lock(&agents, apply),
-            (false, false) => apply(),
+        if options.dry || (!lock_cursor && !lock_claude && !lock_agents) {
+            return apply();
+        }
+        fs::create_dir_all(&self.config)?;
+        let claude = self.config.join("init-claude.lock");
+        let agents = self.config.join("init-agents.lock");
+        let cursor = self.config.join("init-cursor.lock");
+        match (lock_cursor, lock_claude, lock_agents) {
+            (true, _, true) => with_lock(&cursor, || with_lock(&agents, apply)),
+            (true, _, false) => with_lock(&cursor, apply),
+            (false, true, true) => with_lock(&claude, || with_lock(&agents, apply)),
+            (false, true, false) => with_lock(&claude, apply),
+            (false, false, true) => with_lock(&agents, apply),
+            (false, false, false) => apply(),
         }
     }
 
     fn install_templates(&self, target: &Path, options: InitOptions) -> io::Result<()> {
         let InitOptions { force, dry, .. } = options;
-        install(
-            &self.config.join("config.toml"),
-            if options.opt_in {
-                b"[auto_detect]\nenabled = false\n".as_slice()
-            } else {
-                b"[auto_detect]\nenabled = true\n"
-            },
-            false,
-            dry,
-            false,
-        )?;
+        let default_cfg = if options.opt_in {
+            b"[auto_detect]\nenabled = false\n".as_slice()
+        } else {
+            b"[auto_detect]\nenabled = true\n"
+        };
+        let cfg_path = self.config.join("config.toml");
+        install_under(&self.config, &cfg_path, default_cfg, false, dry, false)?;
         if !options.no_scaffold {
             scaffold(target, force, dry)?;
         }
         if options.provider_neutral {
-            for (path, text) in [
-                (self.config.join("config.multi-provider.toml"), MULTI_CONFIG),
-                (target.join(".chain-home.example.toml"), MULTI_REPO),
-            ] {
-                install(&path, text.as_bytes(), force, dry, false)?;
-            }
+            let mc = self.config.join("config.multi-provider.toml");
+            install_under(
+                &self.config,
+                &mc,
+                MULTI_CONFIG.as_bytes(),
+                force,
+                dry,
+                false,
+            )?;
+            let mr = target.join(".chain-home.example.toml");
+            install_under(target, &mr, MULTI_REPO.as_bytes(), force, dry, false)?;
         }
         Ok(())
     }
@@ -482,13 +521,8 @@ impl Layout {
             if host == TargetHost::All || host == h {
                 let skills = join_rel(&self.home, dir);
                 for (name, body) in [("orchestrate", SKILL), ("launch-checklist", CHECKLIST)] {
-                    install(
-                        &skills.join(name).join("SKILL.md"),
-                        body.as_bytes(),
-                        force,
-                        dry,
-                        false,
-                    )?;
+                    let p = skills.join(name).join("SKILL.md");
+                    install_under(&self.home, &p, body.as_bytes(), force, dry, false)?;
                 }
             }
         }
@@ -508,16 +542,20 @@ impl Layout {
         let settings_rel = ".claude/settings.json";
         let settings = join_rel(&self.home, settings_rel);
         let agents = target.join("AGENTS.md");
-        let claude_bin = self
-            .config
-            .join("bin")
-            .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
+        let bin_name = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
+        let claude_bin = self.config.join("bin").join(&bin_name);
         let settings_data = (full && selected(TargetHost::Claude))
-            .then(|| claude_settings(read(&settings)?, &claude_bin))
+            .then(|| {
+                reject_symlink_ancestors(&self.home, &settings)?;
+                claude_settings(read(&settings)?, &claude_bin)
+            })
             .transpose()?;
         let codex_full = full && selected(TargetHost::Codex);
         let agents_data = (options.provider_neutral || codex_full)
-            .then(|| agents_section(read(&agents)?, dry))
+            .then(|| {
+                reject_symlink_ancestors(target, &agents)?;
+                agents_section(read(&agents)?, dry)
+            })
             .transpose()?;
         if options.pre_commit {
             install_pre_commit(target, &self.executable, force, dry)?;
@@ -525,11 +563,19 @@ impl Layout {
         self.install_templates(target, options)?;
         self.install_skills(host, force, dry)?;
         if host == TargetHost::Cursor {
-            cursor::install_cursor(&self.home, target, &self.executable, force, dry)?;
+            cursor::install_cursor(
+                &self.home,
+                &self.config,
+                target,
+                &self.executable,
+                full,
+                force,
+                dry,
+            )?;
         }
         if let Some(data) = settings_data {
-            install(&claude_bin, &fs::read(&self.executable)?, true, dry, true)?;
-            if install(&settings, &data, true, dry, false)? && dry {
+            install_binary(&self.config, &claude_bin, &self.executable, dry)?;
+            if install_under(&self.home, &settings, &data, true, dry, false)? && dry {
                 println!("Claude 설정 병합 미리 보기");
                 for (name, cmd) in claude_hooks(&claude_bin) {
                     println!("  {name}: {cmd}");
@@ -541,31 +587,30 @@ impl Layout {
             }
         }
         if codex_full {
-            install(
-                &target.join(".chain-home.toml"),
-                b"[auto_detect]\nmarker_files = ['.chain-home', '.chain-home.toml']\n",
-                force,
-                dry,
-                false,
-            )?;
+            let repo_cfg = target.join(".chain-home.toml");
+            let marker = b"[auto_detect]\nmarker_files = ['.chain-home', '.chain-home.toml']\n";
+            install_under(target, &repo_cfg, marker, force, dry, false)?;
         }
         if let Some(data) = agents_data {
-            install(&agents, data.as_bytes(), true, dry, false)?;
+            install_under(target, &agents, data.as_bytes(), true, dry, false)?;
         }
         let plugin = join_rel(&self.home, ".gemini/config/plugins/chain-home");
         if full && selected(TargetHost::Antigravity) {
             for (name, data) in PLUGIN {
-                let data = if name == "hooks.json" {
+                let text = if name == "hooks.json" {
                     antigravity_hooks(data)
                 } else {
                     data.to_owned()
                 };
-                install(&join_rel(&plugin, name), data.as_bytes(), force, dry, false)?;
+                let dest = join_rel(&plugin, name);
+                install_under(&self.home, &dest, text.as_bytes(), force, dry, false)?;
             }
-            let bin = plugin
-                .join("bin")
-                .join(format!("chain-home{}", std::env::consts::EXE_SUFFIX));
-            install(&bin, &fs::read(&self.executable)?, true, dry, true)?;
+            install_binary(
+                &self.home,
+                &plugin.join("bin").join(&bin_name),
+                &self.executable,
+                dry,
+            )?;
         }
         if full && !codex_full {
             if let Some(root) = find_git_root(target) {
@@ -805,8 +850,12 @@ mod tests {
             v["hooks"]["Stop"],
             json!([{"hooks":[{"type":"command","command":"other"}]}])
         );
-        assert_eq!(v["hooks"].as_object().unwrap().len(), 3);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 4);
         assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook PreInvocation --host claude"));
         let session_hooks = v["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(session_hooks.len(), 2);
         assert_eq!(session_hooks[0]["hooks"][0]["command"], "orca-hook");
@@ -896,8 +945,12 @@ mod tests {
         } else {
             "./bin/chain-home hook "
         };
-        assert_eq!(guard.as_object().unwrap().len(), 3);
+        assert_eq!(guard.as_object().unwrap().len(), 4);
         assert_eq!(guard["enabled"], true);
+        assert_eq!(
+            guard["PreInvocation"][0]["command"],
+            format!("{prefix}PreInvocation --host antigravity")
+        );
         assert_eq!(
             guard["PreToolUse"][0]["hooks"][0]["command"],
             format!("{prefix}PreToolUse")

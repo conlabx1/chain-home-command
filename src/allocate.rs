@@ -887,3 +887,82 @@ pub fn run(args: AllocateArgs) -> io::Result<()> {
     print_plan(&plan);
     Ok(())
 }
+
+#[cfg(test)]
+mod repo_policy_tests {
+    use super::*;
+    use crate::{policy::RepoModelRule, test_support::TempDir};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cmd {
+        #[command(flatten)]
+        args: AllocateArgs,
+    }
+
+    #[test]
+    fn conditional_repo_rule_preserves_allowed_engine_and_blocks_agy_3p_family() -> io::Result<()> {
+        let tmp = TempDir::new();
+        let repo = tmp.0.join("secret-billing");
+        fs::create_dir_all(&repo)?;
+        let command = std::env::current_exe()?.to_string_lossy().into_owned();
+        let mut pools = Pools::new();
+        let mut engines = BTreeMap::new();
+        for (name, pool, model) in [
+            ("claude-audit", "anthropic", "claude-opus-4-6"),
+            ("agy-claude", "agy-3p", "claude-sonnet-4-6"),
+            ("codex", "openai", "gpt-5.4"),
+        ] {
+            pools.insert(
+                pool.into(),
+                PoolStatus {
+                    pool: pool.into(),
+                    remaining_percent: Some(90.0),
+                    ..Default::default()
+                },
+            );
+            engines.insert(
+                name.into(),
+                EngineConfig {
+                    tier: "deep".into(),
+                    provider_pool: pool.into(),
+                    command: command.clone(),
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cfg = ChainHomeConfig::default();
+        cfg.policy.repo_model_rules.push(RepoModelRule {
+            repo_pattern: "*secret-billing*".into(),
+            deny_pools: vec!["anthropic".into()],
+            deny_models: vec!["claude-*".into()],
+            allow_engines: vec!["claude-audit".into()],
+            allow_modes: vec!["readonly".into()],
+        });
+        let modes = SessionModes::default();
+        let ctx = PlanContext {
+            cfg: &cfg,
+            workdir: &repo,
+            dir: &tmp.0,
+            modes: &modes,
+        };
+        let ro_cmd = Cmd::try_parse_from(["allocate", "--mode", "readonly", "--tasks", "4"])
+            .map_err(io::Error::other)?;
+        let ro_plan = plan_allocations(&ro_cmd.args, &ctx, pools.clone(), &engines, Counts::new())?;
+        let ro_names: BTreeSet<_> = ro_plan
+            .assignments
+            .iter()
+            .map(|a| a.engine.as_str())
+            .collect();
+        assert!(ro_names.contains("claude-audit"));
+        assert!(ro_names.contains("codex"));
+        assert!(!ro_names.contains("agy-claude"));
+
+        let wr_cmd = Cmd::try_parse_from(["allocate", "--mode", "write", "--tasks", "4"])
+            .map_err(io::Error::other)?;
+        let wr_plan = plan_allocations(&wr_cmd.args, &ctx, pools, &engines, Counts::new())?;
+        assert!(wr_plan.assignments.iter().all(|a| a.engine == "codex"));
+        Ok(())
+    }
+}

@@ -1,11 +1,17 @@
 use crate::{
     child_env::scrub_git_env,
-    config::{load_config, state_dir_path, ChainHomeConfig, EngineConfig},
+    config::{
+        config_dir_path, load_config, state_dir_path, ChainHomeConfig, EngineConfig,
+        PromptGuardConfig,
+    },
+    hooks::prompt_guard::scan_prompt_text,
     modes::is_claude_cli,
-    paths::{find_git_root, resolve_path},
+    paths::{find_git_root, is_path_equal_or_inside, resolve_path, strip_path_prefix},
     pipeline::effective_model_family,
     quota::{self, PoolStatus},
-    runner::{self, Engines, RunArgs},
+    receipt,
+    runner::{self, guard::is_protected_change, is_protected_path, tree::Tree, Engines, RunArgs},
+    static_audit::os_path,
     status::{print_json, write_stdout},
 };
 use clap::{Args, Parser, ValueEnum};
@@ -15,8 +21,8 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-    process::Command,
+    path::{Component, Path, PathBuf},
+    process::{Command, Output},
 };
 
 pub const MAX_DIFF_BYTES: usize = 16 * 1024;
@@ -43,76 +49,44 @@ impl AdviseCheckpoint {
 
     fn framing(self) -> &'static str {
         match self {
-            Self::Decision => {
-                "Checkpoint: decision. Evaluate design tradeoffs, edge cases, and simpler alternatives before committing to this direction."
-            }
-            Self::Stuck => {
-                "Checkpoint: stuck. Diagnose the root cause of the blocker or loop and recommend the smallest concrete next step."
-            }
-            Self::PreDone => {
-                "Checkpoint: pre-done. Perform a final cross-vendor sanity check for missed regressions, boundary bugs, and verification gaps."
-            }
+            Self::Decision => "Checkpoint: decision. Evaluate design tradeoffs, edge cases, and simpler alternatives before committing to this direction.",
+            Self::Stuck => "Checkpoint: stuck. Diagnose the root cause of the blocker or loop and recommend the smallest concrete next step.",
+            Self::PreDone => "Checkpoint: pre-done. Perform a final cross-vendor sanity check for missed regressions, boundary bugs, and verification gaps.",
         }
     }
 }
 
 #[derive(Clone, Debug, Args)]
 pub struct AdviseArgs {
-    #[arg(
-        long,
-        default_value = ".",
-        value_name = "DIR",
-        help = "대상 작업 디렉터리"
-    )]
+    /// 대상 작업 디렉터리
+    #[arg(long, default_value = ".", value_name = "DIR")]
     pub workdir: PathBuf,
-    #[arg(
-        long,
-        value_name = "TEXT",
-        help = "교차 벤더 조언자에게 물을 핵심 질문"
-    )]
+    /// 교차 벤더 조언자에게 물을 핵심 질문
+    #[arg(long, value_name = "TEXT")]
     pub question: String,
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = AdviseCheckpoint::Decision,
-        help = "상담 시점(decision|stuck|pre-done)"
-    )]
+    /// 상담 시점(decision|stuck|pre-done)
+    #[arg(long, value_enum, default_value_t = AdviseCheckpoint::Decision)]
     pub checkpoint: AdviseCheckpoint,
-    #[arg(
-        long,
-        value_name = "POOL",
-        help = "호출자 프로바이더 풀(예: agy-gemini, openai, anthropic). 동일 벤더 계열은 후보에서 제외"
-    )]
+    /// 호출자 프로바이더 풀(동일 벤더 계열 제외)
+    #[arg(long, value_name = "POOL")]
     pub caller_pool: Option<String>,
-    #[arg(
-        long,
-        default_value = "HEAD",
-        value_name = "REF",
-        help = "git diff 비교 기준 ref"
-    )]
+    /// git diff 비교 기준 ref
+    #[arg(long, default_value = "HEAD", value_name = "REF")]
     pub diff_base: String,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "첨부할 오류 로그 파일 경로(심볼릭 링크 차단, 최대 4 KiB tail)"
-    )]
+    /// 첨부할 오류 로그 파일 경로(심볼릭 링크 차단, 최대 4 KiB tail)
+    #[arg(long, value_name = "PATH")]
     pub error_log: Option<PathBuf>,
-    #[arg(
-        long,
-        default_value = "deep",
-        value_parser = ["deep", "fast", "security"],
-        help = "조언자 등급(deep|fast|security)"
-    )]
+    /// 조언자 등급(deep|fast|security)
+    #[arg(long, default_value = "deep", value_parser = ["deep", "fast", "security"])]
     pub tier: String,
-    #[arg(
-        long = "exclude-pool",
-        value_name = "POOL",
-        help = "제외할 프로바이더 풀(반복 지정 가능)"
-    )]
+    /// 제외할 프로바이더 풀(반복 지정 가능)
+    #[arg(long = "exclude-pool", value_name = "POOL")]
     pub exclude_pool: Vec<String>,
-    #[arg(long, help = "워커를 호출하지 않고 상담 계획과 브리핑만 출력")]
+    /// 워커를 호출하지 않고 상담 계획과 브리핑만 출력
+    #[arg(long)]
     pub dry_run: bool,
-    #[arg(long, help = "JSON으로 출력")]
+    /// JSON으로 출력
+    #[arg(long)]
     pub json: bool,
 }
 
@@ -136,6 +110,13 @@ struct RunnerCliShim {
     run: RunArgs,
 }
 
+fn perm_err(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
+}
+fn invalid_err(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
 pub(crate) fn is_pool_excluded(pool: &str, family: &str, excluded: &BTreeSet<String>) -> bool {
     let pool_low = pool.trim().to_ascii_lowercase();
     let fam_low = family.trim().to_ascii_lowercase();
@@ -152,9 +133,8 @@ pub(crate) fn is_pool_excluded(pool: &str, family: &str, excluded: &BTreeSet<Str
 
 pub(crate) fn engine_vendor_family(name: &str, engine: &EngineConfig) -> (String, String) {
     let pool = engine.effective_pool(name).trim().to_ascii_lowercase();
-    let model = engine.model.as_deref().unwrap_or("");
-    let family = effective_model_family(&pool, model);
-    (pool, family)
+    let fam = effective_model_family(&pool, engine.model.as_deref().unwrap_or(""));
+    (pool, fam)
 }
 
 pub(crate) fn resolve_caller_family(
@@ -165,25 +145,73 @@ pub(crate) fn resolve_caller_family(
     if raw.is_empty() {
         return None;
     }
-    if let Ok((canonical, engine)) = registry.resolve(raw) {
-        let (_, family) = engine_vendor_family(canonical, engine);
-        return Some(family);
+    let lower = raw.to_ascii_lowercase();
+    if lower == "agy-3p" || lower.starts_with("agy-3p-") {
+        return Some("anthropic".into());
     }
-    Some(effective_model_family(raw, ""))
+    if let Ok((canonical, engine)) = registry.resolve(raw) {
+        return Some(engine_vendor_family(canonical, engine).1);
+    }
+    Some(effective_model_family(&lower, ""))
+}
+
+fn stem_is_claude_binary(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')'));
+    !t.is_empty()
+        && (t.to_ascii_lowercase().contains("@anthropic-ai/claude-code")
+            || Path::new(t)
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .is_some_and(|s| {
+                    let low = s.to_ascii_lowercase();
+                    low == "claude" || low.starts_with("claude-") || low.starts_with("claude_")
+                }))
+}
+
+fn is_claude_invocation(engine: &EngineConfig) -> bool {
+    if engine.kind != "cli" {
+        return false;
+    }
+    if is_claude_cli(engine) || stem_is_claude_binary(&engine.command) {
+        return true;
+    }
+    let cmd = Path::new(&engine.command)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(cmd.as_str(), "agy" | "codex" | "gemini") {
+        return false;
+    }
+    let shell = matches!(
+        cmd.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "cmd" | "pwsh" | "powershell"
+    );
+    let mut skip = false;
+    for arg in engine.args_for("readonly") {
+        if std::mem::take(&mut skip) || arg.starts_with("--model=") || arg.starts_with("-m=") {
+            continue;
+        }
+        if matches!(arg, "--model" | "-m") {
+            skip = true;
+        } else if stem_is_claude_binary(arg)
+            || (shell && arg.split_whitespace().any(stem_is_claude_binary))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn ensure_claude_stateless(name: &str, engine: &EngineConfig) -> io::Result<()> {
-    if is_claude_cli(engine)
+    if is_claude_invocation(engine)
         && !engine
             .args_for("readonly")
-            .any(|arg| arg == "--no-session-persistence")
+            .any(|a| a == "--no-session-persistence")
     {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Claude engine '{name}' requires --no-session-persistence in args or args_readonly"
-            ),
-        ));
+        return Err(perm_err(format!(
+            "Claude engine '{name}' requires --no-session-persistence"
+        )));
     }
     Ok(())
 }
@@ -191,30 +219,57 @@ pub(crate) fn ensure_claude_stateless(name: &str, engine: &EngineConfig) -> io::
 pub(crate) fn build_readonly_run_args(
     engine: &str,
     workdir: &Path,
-    prompt: &str,
+    prompt_flag: &str,
+    prompt_val: &OsStr,
     excluded: &BTreeSet<String>,
 ) -> io::Result<RunArgs> {
-    let mut workdir_arg = OsString::from("--workdir=");
-    workdir_arg.push(workdir.as_os_str());
-    let mut argv = vec![
-        OsString::from("chain-home"),
-        OsString::from(format!("--engine={engine}")),
-        OsString::from("--mode=readonly"),
-        workdir_arg,
-        OsString::from(format!("--prompt={prompt}")),
-        OsString::from("--no-turn0"),
+    let (mut wd, mut pf) = (OsString::from("--workdir="), OsString::from(prompt_flag));
+    wd.push(workdir.as_os_str());
+    pf.push(prompt_val);
+    let mut argv: Vec<OsString> = vec![
+        "chain-home".into(),
+        format!("--engine={engine}").into(),
+        "--mode=readonly".into(),
+        wd,
+        pf,
+        "--no-turn0".into(),
     ];
-    for pool in excluded {
-        argv.push(OsString::from(format!("--exclude-pool={pool}")));
-    }
+    argv.extend(
+        excluded
+            .iter()
+            .map(|p| format!("--exclude-pool={p}").into()),
+    );
     RunnerCliShim::try_parse_from(argv)
-        .map(|shim| shim.run)
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("failed to prepare readonly runner arguments: {e}"),
-            )
-        })
+        .map(|s| s.run)
+        .map_err(|e| invalid_err(format!("readonly args: {e}")))
+}
+
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = match std::env::consts::OS {
+            "macos" | "ios" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => 0x0100,
+            "linux" if matches!(std::env::consts::ARCH, "aarch64" | "arm") => 0x10000,
+            "linux" => 0x20000,
+            _ => 0,
+        };
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    opts.open(path).map_err(|e| {
+        if matches!(e.raw_os_error(), Some(62 | 40)) {
+            perm_err(format!(
+                "symlink rejected by O_NOFOLLOW: {}",
+                path.display()
+            ))
+        } else {
+            e
+        }
+    })
 }
 
 pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
@@ -222,22 +277,21 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
         return input.to_owned();
     }
     const MARKER: &str = "\n[truncated]";
-    if max_bytes <= MARKER.len() {
-        let mut end = max_bytes;
-        while end > 0 && !input.is_char_boundary(end) {
-            end -= 1;
-        }
-        return input.get(..end).unwrap_or_default().to_owned();
-    }
-    let limit = max_bytes - MARKER.len();
-    let mut end = limit;
+    let short = max_bytes <= MARKER.len();
+    let mut end = if short {
+        max_bytes
+    } else {
+        max_bytes - MARKER.len()
+    };
     while end > 0 && !input.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = String::with_capacity(end + MARKER.len());
-    out.push_str(input.get(..end).unwrap_or_default());
-    out.push_str(MARKER);
-    out
+    let head = input.get(..end).unwrap_or_default();
+    if short {
+        head.to_owned()
+    } else {
+        format!("{head}{MARKER}")
+    }
 }
 
 pub(crate) fn truncate_tail_utf8_bytes(input: &str, max_bytes: usize) -> String {
@@ -257,145 +311,274 @@ pub fn validate_diff_base(diff_base: &str) -> io::Result<()> {
         || diff_base.contains(['\0', '\r', '\n', '='])
         || diff_base.chars().any(char::is_whitespace)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid --diff-base reference: '{diff_base}'"),
-        ));
+        return Err(invalid_err(format!(
+            "invalid --diff-base reference: '{diff_base}'"
+        )));
     }
     Ok(())
+}
+
+fn is_chain_home_internal_path(path: &Path) -> bool {
+    [
+        config_dir_path(),
+        state_dir_path(),
+        receipt::default_key_path(),
+    ]
+    .iter()
+    .any(|p| {
+        let resolved = resolve_path(&p.to_string_lossy(), None);
+        is_path_equal_or_inside(path, p) || is_path_equal_or_inside(path, &resolved)
+    }) || path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case("receipt.key"))
+}
+
+fn is_sensitive_diff_filename(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(seg) => {
+            let low = seg.to_string_lossy().to_ascii_lowercase();
+            low == ".env"
+                || low.starts_with(".env.")
+                || matches!(
+                    low.as_str(),
+                    "receipt.key" | "id_rsa" | "id_ed25519" | "credentials.json"
+                )
+                || low.ends_with(".pem")
+                || low.ends_with(".p12")
+                || low.ends_with(".pfx")
+        }
+        _ => false,
+    })
+}
+
+fn resolve_confined_error_log(
+    raw_path: &Path,
+    raw_workdir: &Path,
+    resolved_workdir: &Path,
+    git_root: Option<&Path>,
+    cfg: &ChainHomeConfig,
+) -> io::Result<PathBuf> {
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || is_chain_home_internal_path(raw_path)
+    {
+        return Err(perm_err("--error-log path is disallowed or protected"));
+    }
+    let canon_work = fs::canonicalize(resolved_workdir)?;
+    let rel = if raw_path.is_absolute() {
+        strip_path_prefix(raw_path, &canon_work)
+            .or_else(|| strip_path_prefix(raw_path, resolved_workdir))
+            .or_else(|| strip_path_prefix(raw_path, raw_workdir))
+            .ok_or_else(|| perm_err("--error-log must reside strictly inside workdir"))?
+    } else {
+        raw_path.to_path_buf()
+    };
+    let (mut cursor, mut saw_normal) = (canon_work.clone(), false);
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                saw_normal = true;
+                cursor.push(seg);
+                if fs::symlink_metadata(&cursor)?.file_type().is_symlink() {
+                    return Err(perm_err(format!(
+                        "symlink rejected in --error-log: {}",
+                        cursor.display()
+                    )));
+                }
+            }
+            _ => return Err(perm_err("--error-log contains disallowed component")),
+        }
+    }
+    let canon_target = if saw_normal {
+        fs::canonicalize(&cursor)?
+    } else {
+        return Err(perm_err("--error-log must point to a regular file"));
+    };
+    if !is_path_equal_or_inside(&canon_target, &canon_work)
+        || is_chain_home_internal_path(&canon_target)
+        || is_protected_path(&canon_target, &canon_work, git_root, &cfg.protected_paths)
+        || is_protected_path(&cursor, resolved_workdir, git_root, &cfg.protected_paths)
+    {
+        return Err(perm_err(
+            "--error-log escapes workdir or targets a protected path",
+        ));
+    }
+    Ok(cursor)
 }
 
 pub fn read_error_log_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
     let pre = fs::symlink_metadata(path)?;
     if pre.file_type().is_symlink() || !pre.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "--error-log must point to a regular non-symlink file: {}",
-                path.display()
-            ),
-        ));
+        return Err(perm_err(format!(
+            "--error-log must be a regular non-symlink file: {}",
+            path.display()
+        )));
     }
-    let mut file = fs::File::open(path)?;
+    let mut file = open_regular_nofollow(path)?;
     let post = file.metadata()?;
     if !post.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "opened --error-log failed regular-file verification",
-        ));
+        return Err(perm_err("opened --error-log failed regular-file check"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if pre.dev() != post.dev() || pre.ino() != post.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "--error-log was replaced concurrently while opening",
-            ));
+            return Err(perm_err("--error-log was replaced concurrently"));
         }
     }
-    let len = post.len();
-    let max_u64 = max_bytes as u64;
-    if len > max_u64 {
-        file.seek(SeekFrom::Start(len - max_u64))?;
+    let (len, cap) = (post.len(), max_bytes as u64);
+    if len > cap {
+        file.seek(SeekFrom::Start(len - cap))?;
     }
-    let mut buf = Vec::with_capacity((len.min(max_u64)) as usize);
-    file.take(max_u64).read_to_end(&mut buf)?;
-    let mut skip = 0usize;
-    while skip < buf.len() && skip < 4 && (buf[skip] & 0b1100_0000) == 0b1000_0000 {
-        skip += 1;
-    }
-    let lossy = String::from_utf8_lossy(&buf[skip..]);
-    Ok(truncate_tail_utf8_bytes(&lossy, max_bytes))
+    let mut buf = Vec::with_capacity(len.min(cap) as usize);
+    file.take(cap).read_to_end(&mut buf)?;
+    let skip = (0..buf.len().min(4))
+        .take_while(|&i| (buf[i] & 0b1100_0000) == 0b1000_0000)
+        .count();
+    Ok(truncate_tail_utf8_bytes(
+        &String::from_utf8_lossy(&buf[skip..]),
+        max_bytes,
+    ))
 }
 
-fn run_git_diff(root: &Path, args: &[&OsStr]) -> io::Result<std::process::Output> {
+fn check_briefing_secrets(briefing: &str, cfg: &PromptGuardConfig) -> io::Result<()> {
+    if !cfg.enabled || briefing.is_empty() {
+        return Ok(());
+    }
+    let cats = scan_prompt_text(briefing, cfg);
+    if !cats.is_empty() {
+        let joined = cats.join(", ");
+        return Err(perm_err(format!(
+            "advise briefing blocked by prompt_guard (detected categories: {joined})"
+        )));
+    }
+    Ok(())
+}
+
+fn run_git(root: &Path, args: &[&str], extra: &[PathBuf]) -> io::Result<Output> {
     let mut cmd = Command::new("git");
     scrub_git_env(&mut cmd);
-    cmd.arg("--literal-pathspecs")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .output()
+    cmd.args([
+        "--literal-pathspecs",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .arg("-C")
+    .arg(root)
+    .args(args)
+    .args(extra)
+    .output()
 }
 
-fn collect_git_diff(dir: &Path, diff_base: &str) -> io::Result<(String, String)> {
+fn run_chunked_diff(
+    root: &Path,
+    base: &str,
+    stat: bool,
+    paths: &[PathBuf],
+    cap: usize,
+) -> io::Result<String> {
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+    if stat {
+        args.push("--stat");
+    }
+    args.extend([base, "--"]);
+    let mut out = String::new();
+    for chunk in paths.chunks(100) {
+        if out.len() > cap {
+            break;
+        }
+        let res = run_git(root, &args, chunk)?;
+        if !res.status.success() {
+            return Err(invalid_err(format!(
+                "git diff failed for base '{base}': {}",
+                String::from_utf8_lossy(&res.stderr).trim()
+            )));
+        }
+        out.push_str(&String::from_utf8_lossy(&res.stdout));
+    }
+    Ok(out)
+}
+
+fn collect_git_diff(
+    dir: &Path,
+    diff_base: &str,
+    cfg: &ChainHomeConfig,
+) -> io::Result<(String, String)> {
     let Some(root) = find_git_root(dir) else {
         return Ok((
             "(not a git repository)".into(),
             "(not a git repository)".into(),
         ));
     };
-    let stat_out = run_git_diff(
+    let names = run_git(
         &root,
         &[
-            OsStr::new("diff"),
-            OsStr::new("--stat"),
-            OsStr::new("--no-ext-diff"),
-            OsStr::new("--no-textconv"),
-            OsStr::new("--no-color"),
-            OsStr::new(diff_base),
-            OsStr::new("--"),
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            diff_base,
+            "--",
         ],
+        &[],
     )?;
-    if !stat_out.status.success() {
-        let stderr = String::from_utf8_lossy(&stat_out.stderr).trim().to_owned();
-        if diff_base == "HEAD" {
-            let head_check = run_git_diff(
-                &root,
-                &[
-                    OsStr::new("rev-parse"),
-                    OsStr::new("--verify"),
-                    OsStr::new("HEAD"),
-                ],
-            )?;
-            if !head_check.status.success() {
-                return Ok(("(no commits yet)".into(), "(no commits yet)".into()));
-            }
+    if !names.status.success() {
+        if diff_base == "HEAD"
+            && !run_git(&root, &["rev-parse", "--verify", "HEAD"], &[])?
+                .status
+                .success()
+        {
+            return Ok(("(no commits yet)".into(), "(no commits yet)".into()));
         }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("git diff failed for base '{diff_base}': {stderr}"),
-        ));
+        return Err(invalid_err(format!(
+            "git diff failed for base '{diff_base}': {}",
+            String::from_utf8_lossy(&names.stderr).trim()
+        )));
     }
-    let patch_out = run_git_diff(
-        &root,
-        &[
-            OsStr::new("diff"),
-            OsStr::new("--no-ext-diff"),
-            OsStr::new("--no-textconv"),
-            OsStr::new("--no-color"),
-            OsStr::new(diff_base),
-            OsStr::new("--"),
-        ],
-    )?;
-    if !patch_out.status.success() {
-        let stderr = String::from_utf8_lossy(&patch_out.stderr).trim().to_owned();
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("git diff patch failed for base '{diff_base}': {stderr}"),
-        ));
+    let (mut safe, mut excl) = (Vec::new(), 0usize);
+    for raw in names.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let rel = os_path(raw)?;
+        let full = root.join(&rel);
+        let blocked = is_sensitive_diff_filename(&rel)
+            || is_chain_home_internal_path(&full)
+            || is_protected_change(&rel, dir, &root, &cfg.protected_paths)
+            || is_protected_path(&full, dir, Some(&root), &cfg.protected_paths);
+        if blocked {
+            excl += 1;
+        } else {
+            safe.push(rel);
+        }
     }
-    let raw_stat = String::from_utf8_lossy(&stat_out.stdout);
-    let trimmed_stat = raw_stat.trim();
-    let diff_stat = if trimmed_stat.is_empty() {
-        "(no diff)".into()
-    } else {
-        truncate_utf8_bytes(trimmed_stat, MAX_DIFF_STAT_BYTES)
+    if safe.is_empty() {
+        let msg = if excl > 0 {
+            format!("({excl} protected/sensitive file(s) excluded from diff)")
+        } else {
+            "(no diff)".into()
+        };
+        return Ok((msg.clone(), msg));
+    }
+    let bound = |s: &str, max| {
+        if s.trim().is_empty() {
+            "(no diff)".into()
+        } else {
+            truncate_utf8_bytes(s, max)
+        }
     };
-    let raw_patch = String::from_utf8_lossy(&patch_out.stdout);
-    let diff_patch = if raw_patch.trim().is_empty() {
-        "(no diff)".into()
-    } else {
-        truncate_utf8_bytes(&raw_patch, MAX_DIFF_BYTES)
-    };
-    Ok((diff_stat, diff_patch))
+    let stat = bound(
+        run_chunked_diff(&root, diff_base, true, &safe, MAX_DIFF_STAT_BYTES)?.trim(),
+        MAX_DIFF_STAT_BYTES,
+    );
+    let patch = bound(
+        &run_chunked_diff(&root, diff_base, false, &safe, MAX_DIFF_BYTES)?,
+        MAX_DIFF_BYTES,
+    );
+    Ok((stat, patch))
 }
 
 fn format_briefing(
@@ -404,29 +587,13 @@ fn format_briefing(
     diff_patch: &str,
     error_tail: Option<&str>,
 ) -> String {
-    let mut out = String::new();
-    out.push_str("# Cross-Vendor Advisor Consultation (Strict Readonly)\n\n");
-    out.push_str(args.checkpoint.framing());
-    out.push_str("\nDo not edit files or run destructive commands.\n\n");
-    out.push_str("## Question\n");
-    out.push_str(args.question.trim());
-    out.push_str("\n\n## Git Diff Stat (base: ");
-    out.push_str(&args.diff_base);
-    out.push_str(")\n");
-    out.push_str(diff_stat);
-    out.push_str("\n\n## Git Diff Patch (bounded <= 16 KiB)\n");
-    out.push_str(diff_patch);
-    if let Some(tail) = error_tail {
-        out.push_str("\n\n## Error Log Tail (bounded <= 4 KiB)\n");
-        out.push_str(tail);
-    }
-    out.push_str("\n\n## Required Response Template\n");
-    out.push_str("Verdict: PROCEED | PROCEED_WITH_CHANGES | STOP\n");
-    out.push_str("Why:\n- <concise root justification grounded in the diff/log>\n");
-    out.push_str("Recommendations:\n- <ordered concrete actions>\n");
-    out.push_str("Risks:\n- <remaining failure modes or blind spots>\n");
-    out.push_str("Confidence: HIGH | MEDIUM | LOW\n");
-    out
+    let err_sec = error_tail.map_or_else(String::new, |t| {
+        format!("\n\n## Error Log Tail (bounded <= 4 KiB)\n{t}")
+    });
+    format!(
+        "# Cross-Vendor Advisor Consultation (Strict Readonly)\n\n{}\nDo not edit files or run destructive commands.\n\n## Question\n{}\n\n## Git Diff Stat (base: {})\n{}\n\n## Git Diff Patch (bounded <= 16 KiB)\n{}{}\n\n## Required Response Template\nVerdict: PROCEED | PROCEED_WITH_CHANGES | STOP\nWhy:\n- <concise root justification grounded in the diff/log>\nRecommendations:\n- <ordered concrete actions>\nRisks:\n- <remaining failure modes or blind spots>\nConfidence: HIGH | MEDIUM | LOW\n",
+        args.checkpoint.framing(), args.question.trim(), args.diff_base, diff_stat, diff_patch, err_sec
+    )
 }
 
 fn select_advisor_candidate<'a>(
@@ -446,51 +613,39 @@ fn select_advisor_candidate<'a>(
                 return false;
             }
             let (pool, fam) = engine_vendor_family(name, cfg);
-            if is_pool_excluded(&pool, &fam, excluded) {
-                return false;
-            }
-            if crate::policy::repo_rule_denies_engine(
-                workdir,
-                repo_rules,
-                name,
-                &pool,
-                cfg.model.as_deref(),
-                "readonly",
-            )
-            .is_some()
-            {
-                return false;
-            }
-            if let Some(cf) = caller_family {
-                if fam == cf {
-                    return false;
-                }
-            }
-            true
+            !is_pool_excluded(&pool, &fam, excluded)
+                && caller_family != Some(fam.as_str())
+                && crate::policy::repo_rule_denies_engine(
+                    workdir,
+                    repo_rules,
+                    name,
+                    &pool,
+                    cfg.model.as_deref(),
+                    "readonly",
+                )
+                .is_none()
         })
-        .map(|(name, cfg)| (name.as_str(), cfg))
+        .map(|(n, c)| (n.as_str(), c))
         .collect();
     let ranked = quota::select_tier_candidates(tier, "readonly", false, &allowed, pools)?;
     let chosen = ranked.first().ok_or_else(|| {
-        let excl_note = if excluded.is_empty() {
-            "none".to_owned()
+        let excl = if excluded.is_empty() {
+            "none".into()
         } else {
             excluded.iter().cloned().collect::<Vec<_>>().join(", ")
         };
-        let diversity_note = match caller_family {
-            Some(cf) => format!("distinct from caller vendor family '{cf}'"),
-            None => "for advisor routing".to_owned(),
-        };
+        let div = caller_family.map_or_else(
+            || "for advisor routing".into(),
+            |cf| format!("distinct from caller vendor family '{cf}'"),
+        );
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!(
-                "no eligible '{tier}' cross-vendor advisor engine found ({diversity_note}; excluded pools: {excl_note})"
-            ),
+            format!("no eligible '{tier}' advisor engine ({div}; excluded: {excl})"),
         )
     })?;
     let (canonical, engine_cfg) = registry.resolve(&chosen.engine)?;
-    let (pool, vendor_family) = engine_vendor_family(canonical, engine_cfg);
-    Ok((canonical.to_owned(), pool, vendor_family, engine_cfg))
+    let (pool, fam) = engine_vendor_family(canonical, engine_cfg);
+    Ok((canonical.to_owned(), pool, fam, engine_cfg))
 }
 
 fn build_plan_with_pools(
@@ -499,23 +654,13 @@ fn build_plan_with_pools(
     pools: &BTreeMap<String, PoolStatus>,
 ) -> io::Result<(AdvisePlan, EngineConfig, BTreeSet<String>, PathBuf)> {
     if args.question.trim().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--question must not be empty",
-        ));
+        return Err(invalid_err("--question must not be empty"));
     }
     if !matches!(args.tier.as_str(), "deep" | "fast" | "security") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "invalid advisor tier '{}': expected deep, fast, or security",
-                args.tier
-            ),
-        ));
+        return Err(invalid_err(format!("invalid advisor tier '{}'", args.tier)));
     }
     quota::validate_tier(&args.tier)?;
     validate_diff_base(&args.diff_base)?;
-
     let dir = resolve_path(&args.workdir.to_string_lossy(), None);
     if !dir.is_dir() {
         return Err(io::Error::new(
@@ -523,7 +668,7 @@ fn build_plan_with_pools(
             format!("workdir is not a directory: {}", dir.display()),
         ));
     }
-
+    let root = find_git_root(&dir);
     let registry = Engines::new(&cfg.engines)?;
     let excluded = runner::excluded_pools(cfg, &dir, &args.exclude_pool);
     let caller_family = resolve_caller_family(&registry, args.caller_pool.as_deref());
@@ -536,25 +681,20 @@ fn build_plan_with_pools(
         caller_family.as_deref(),
         pools,
     )?;
-
-    let error_tail = match &args.error_log {
-        Some(raw_path) => {
-            let log_path = if raw_path.is_absolute() {
-                raw_path.clone()
-            } else {
-                dir.join(raw_path)
-            };
-            Some(read_error_log_tail(&log_path, MAX_ERROR_LOG_BYTES)?)
-        }
-        None => None,
-    };
-
-    let (diff_stat, diff_patch) = collect_git_diff(&dir, &args.diff_base)?;
+    let error_tail = args
+        .error_log
+        .as_ref()
+        .map(|raw| {
+            let p = resolve_confined_error_log(raw, &args.workdir, &dir, root.as_deref(), cfg)?;
+            read_error_log_tail(&p, MAX_ERROR_LOG_BYTES)
+        })
+        .transpose()?;
+    let (diff_stat, diff_patch) = collect_git_diff(&dir, &args.diff_base, cfg)?;
     let briefing = format_briefing(args, &diff_stat, &diff_patch, error_tail.as_deref());
+    check_briefing_secrets(&briefing, &cfg.prompt_guard)?;
     let vendor_diverse = caller_family
         .as_deref()
         .is_some_and(|cf| cf != vendor_family);
-
     let plan = AdvisePlan {
         engine,
         pool,
@@ -570,22 +710,32 @@ fn build_plan_with_pools(
 }
 
 pub fn build_plan(args: &AdviseArgs, cfg: &ChainHomeConfig) -> io::Result<AdvisePlan> {
-    let (plan, _, _, _) = build_plan_with_pools(args, cfg, &BTreeMap::new())?;
-    Ok(plan)
+    build_plan_with_pools(args, cfg, &BTreeMap::new()).map(|(plan, _, _, _)| plan)
 }
 
 fn format_human_plan(plan: &AdvisePlan) -> String {
+    let caller = plan
+        .caller_family
+        .as_deref()
+        .unwrap_or("unspecified(diversity_unchecked)");
     format!(
         "[ADVISE-PLAN] engine={} pool={} family={} caller_family={} vendor_diverse={} checkpoint={} tier={}\n[DIFF-STAT]\n{}\n",
-        plan.engine,
-        plan.pool,
-        plan.vendor_family,
-        plan.caller_family.as_deref().unwrap_or("none"),
-        plan.vendor_diverse,
-        plan.checkpoint.as_str(),
-        plan.tier,
-        plan.diff_stat
+        plan.engine, plan.pool, plan.vendor_family, caller, plan.vendor_diverse, plan.checkpoint.as_str(), plan.tier, plan.diff_stat
     )
+}
+
+fn verify_readonly_unchanged(
+    before: Option<&Tree>,
+    root: Option<&Path>,
+) -> io::Result<&'static str> {
+    let (Some(prior), Some(repo_root)) = (before, root) else {
+        return Ok("NOT_GIT_REPO");
+    };
+    Ok(if Tree::read(repo_root)?.hash == prior.hash {
+        "NO_CHANGES_DETECTED"
+    } else {
+        "UNEXPECTED_CHANGES_IN_READONLY"
+    })
 }
 
 pub fn run(args: AdviseArgs) -> io::Result<i32> {
@@ -597,7 +747,6 @@ pub fn run(args: AdviseArgs) -> io::Result<i32> {
         quota::inspect_pools_with_orca(&state_dir_path(), &dir, &registry.entries, false, false)
             .unwrap_or_default();
     let (plan, engine_cfg, excluded, resolved_dir) = build_plan_with_pools(&args, &cfg, &pools)?;
-
     if args.dry_run {
         if args.json {
             print_json(&plan)?;
@@ -606,268 +755,25 @@ pub fn run(args: AdviseArgs) -> io::Result<i32> {
         }
         return Ok(0);
     }
-
     ensure_claude_stateless(&plan.engine, &engine_cfg)?;
-    let run_args = build_readonly_run_args(&plan.engine, &resolved_dir, &plan.briefing, &excluded)?;
-    runner::run(run_args)
+    let before = root.as_deref().map(Tree::read).transpose()?;
+    let run_args = build_readonly_run_args(
+        &plan.engine,
+        &resolved_dir,
+        "--prompt=",
+        OsStr::new(&plan.briefing),
+        &excluded,
+    )?;
+    let code = runner::run(run_args)?;
+    let verdict = verify_readonly_unchanged(before.as_ref(), root.as_deref())?;
+    if !matches!(verdict, "NO_CHANGES_DETECTED" | "NOT_GIT_REPO") {
+        eprintln!(
+            "[ADVISE-FAIL-CLOSED] readonly advisor modified workspace (change_verdict={verdict})"
+        );
+        return Ok(1);
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::TempDir;
-
-    fn test_cfg_with_engines(specs: &[(&str, &str, &str, &str, i32)]) -> ChainHomeConfig {
-        let mut cfg = ChainHomeConfig::default();
-        for &(name, pool, tier, command, priority) in specs {
-            cfg.engines.insert(
-                name.into(),
-                EngineConfig {
-                    kind: "cli".into(),
-                    tier: tier.into(),
-                    provider_pool: pool.into(),
-                    command: command.into(),
-                    priority,
-                    args: if command == "claude" {
-                        vec!["-p".into(), "--no-session-persistence".into()]
-                    } else {
-                        vec![]
-                    },
-                    ..Default::default()
-                },
-            );
-        }
-        cfg
-    }
-
-    fn base_args(workdir: &Path) -> AdviseArgs {
-        AdviseArgs {
-            workdir: workdir.to_path_buf(),
-            question: "Should we keep this interface bounded?".into(),
-            checkpoint: AdviseCheckpoint::Decision,
-            caller_pool: Some("openai".into()),
-            diff_base: "HEAD".into(),
-            error_log: None,
-            tier: "deep".into(),
-            exclude_pool: vec![],
-            dry_run: true,
-            json: true,
-        }
-    }
-
-    #[test]
-    fn vendor_diversity_excludes_caller_family() {
-        let dir = TempDir::new();
-        let cfg = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("agy-deep", "agy-gemini", "deep", "agy", 1),
-            ("claude-deep", "anthropic", "deep", "claude", 2),
-        ]);
-
-        let openai_caller = base_args(&dir.0);
-        let plan = build_plan(&openai_caller, &cfg).expect("openai caller plan");
-        assert_ne!(plan.vendor_family, "openai");
-        assert_eq!(plan.caller_family.as_deref(), Some("openai"));
-        assert!(plan.vendor_diverse);
-        assert_eq!(plan.engine, "agy-deep");
-
-        let mut gemini_caller = base_args(&dir.0);
-        gemini_caller.caller_pool = Some("agy-gemini".into());
-        let plan = build_plan(&gemini_caller, &cfg).expect("gemini caller plan");
-        assert_ne!(plan.vendor_family, "google");
-        assert_eq!(plan.caller_family.as_deref(), Some("google"));
-        assert!(plan.vendor_diverse);
-        assert_eq!(plan.engine, "codex-deep");
-    }
-
-    #[test]
-    fn bounded_diff_truncation_preserves_utf8_korean_within_16kib() {
-        let dir = TempDir::new();
-        dir.git(&["init"]);
-        dir.git(&["config", "user.email", "example@example.com"]);
-        dir.git(&["config", "user.name", "Example User"]);
-        let file = dir.0.join("notes.txt");
-        fs::write(&file, "초기 내용\n").expect("write initial");
-        dir.git(&["add", "notes.txt"]);
-        dir.git(&["commit", "-m", "initial"]);
-
-        let korean_line = "한글 멀티바이트 테스트 문장입니다 안전하게 잘려야 합니다\n";
-        let big = korean_line.repeat(600);
-        assert!(big.len() > MAX_DIFF_BYTES);
-        fs::write(&file, big).expect("write big korean diff");
-
-        let cfg = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("claude-deep", "anthropic", "deep", "claude", 1),
-        ]);
-        let args = base_args(&dir.0);
-        let plan = build_plan(&args, &cfg).expect("korean diff plan");
-
-        let (_, patch) = collect_git_diff(&dir.0, "HEAD").expect("collect git diff");
-        assert!(patch.len() <= MAX_DIFF_BYTES);
-        assert!(patch.ends_with("[truncated]"));
-        assert!(patch.contains("한글"));
-        assert!(plan.briefing.contains("[truncated]"));
-
-        let direct = truncate_utf8_bytes(&"가나다라".repeat(5000), MAX_DIFF_BYTES);
-        assert!(direct.len() <= MAX_DIFF_BYTES);
-        assert!(std::str::from_utf8(direct.as_bytes()).is_ok());
-    }
-
-    #[test]
-    fn error_log_rejects_symlink_and_bounds_tail_to_4kib() {
-        let dir = TempDir::new();
-        let cfg = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("claude-deep", "anthropic", "deep", "claude", 1),
-        ]);
-
-        let log_file = dir.0.join("error.log");
-        let mut content = "이전 로그 줄\n".repeat(500);
-        content.push_str("TAIL_SENTINEL_MARKER_END\n");
-        assert!(content.len() > MAX_ERROR_LOG_BYTES);
-        fs::write(&log_file, &content).expect("write log");
-
-        let tail = read_error_log_tail(&log_file, MAX_ERROR_LOG_BYTES).expect("read tail");
-        assert!(tail.len() <= MAX_ERROR_LOG_BYTES);
-        assert!(tail.contains("TAIL_SENTINEL_MARKER_END"));
-
-        let mut ok_args = base_args(&dir.0);
-        ok_args.error_log = Some(log_file.clone());
-        let plan = build_plan(&ok_args, &cfg).expect("plan with log");
-        assert!(plan.briefing.contains("TAIL_SENTINEL_MARKER_END"));
-
-        #[cfg(unix)]
-        {
-            let link = dir.0.join("symlink.log");
-            std::os::unix::fs::symlink(&log_file, &link).expect("create symlink");
-            let mut bad_args = base_args(&dir.0);
-            bad_args.error_log = Some(link);
-            let err = build_plan(&bad_args, &cfg).expect_err("symlink must fail");
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        }
-    }
-
-    #[test]
-    fn dry_run_plan_json_has_vendor_diverse_and_verdict_sections() {
-        let dir = TempDir::new();
-        let cfg = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("claude-deep", "anthropic", "deep", "claude", 1),
-        ]);
-        let mut args = base_args(&dir.0);
-        args.checkpoint = AdviseCheckpoint::PreDone;
-        let plan = build_plan(&args, &cfg).expect("dry-run plan");
-        let value = serde_json::to_value(&plan).expect("serialize plan");
-        assert_eq!(value["vendorDiverse"], serde_json::json!(true));
-        assert_eq!(value["checkpoint"], serde_json::json!("pre-done"));
-        let briefing = value["briefing"].as_str().expect("briefing str");
-        for section in [
-            "Verdict: PROCEED | PROCEED_WITH_CHANGES | STOP",
-            "Why:",
-            "Recommendations:",
-            "Risks:",
-            "Confidence:",
-        ] {
-            assert!(briefing.contains(section), "missing section: {section}");
-        }
-    }
-
-    #[test]
-    fn missing_cross_vendor_candidate_fails_closed() {
-        let dir = TempDir::new();
-        let cfg = test_cfg_with_engines(&[("codex-deep", "openai", "deep", "codex", 0)]);
-        let args = base_args(&dir.0);
-        let err = build_plan(&args, &cfg).expect_err("must fail without cross-vendor engine");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert!(err.to_string().contains("openai"));
-
-        let cfg2 = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("claude-deep", "anthropic", "deep", "claude", 1),
-        ]);
-        let mut excluded_args = base_args(&dir.0);
-        excluded_args.exclude_pool = vec!["anthropic".into()];
-        let err2 = build_plan(&excluded_args, &cfg2).expect_err("excluded pool must fail closed");
-        assert_eq!(err2.kind(), io::ErrorKind::NotFound);
-        assert!(err2.to_string().contains("anthropic"));
-    }
-
-    #[test]
-    fn rejects_flag_injection_on_diff_base() {
-        let dir = TempDir::new();
-        let cfg = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("claude-deep", "anthropic", "deep", "claude", 1),
-        ]);
-        for bad in [
-            "--output=/Users/example/out",
-            "-p",
-            "HEAD --ext-diff",
-            "HEAD=1",
-            "",
-        ] {
-            let mut args = base_args(&dir.0);
-            args.diff_base = bad.into();
-            let err = build_plan(&args, &cfg).expect_err("flag injection must fail");
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        }
-    }
-
-    #[test]
-    fn readonly_run_args_and_claude_stateless_guard() {
-        let dir = TempDir::new();
-        let excluded = BTreeSet::from(["openai".to_owned()]);
-        let prompt = "- leading dash\nVerdict: PROCEED\n한글";
-        let run_args =
-            build_readonly_run_args("claude-deep", &dir.0, prompt, &excluded).expect("parse args");
-        drop(run_args);
-
-        let stateful_claude = EngineConfig {
-            kind: "cli".into(),
-            command: "claude".into(),
-            args: vec!["-p".into()],
-            ..Default::default()
-        };
-        let err = ensure_claude_stateless("claude-deep", &stateful_claude)
-            .expect_err("claude without --no-session-persistence must fail");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-
-        let stateless_claude = EngineConfig {
-            kind: "cli".into(),
-            command: "claude".into(),
-            args: vec!["-p".into(), "--no-session-persistence".into()],
-            ..Default::default()
-        };
-        assert!(ensure_claude_stateless("claude-deep", &stateless_claude).is_ok());
-    }
-
-    #[test]
-    fn repo_model_rule_denies_matching_advisor_engine() {
-        let dir = TempDir::new();
-        let secret = dir.0.join("acme-secret-repo");
-        fs::create_dir_all(&secret).expect("mkdir secret");
-        let mut cfg = test_cfg_with_engines(&[
-            ("codex-deep", "openai", "deep", "codex", 0),
-            ("claude-deep", "anthropic", "deep", "claude", 1),
-            ("agy-deep", "agy-gemini", "deep", "agy", 2),
-        ]);
-        if let Some(claude) = cfg.engines.get_mut("claude-deep") {
-            claude.model = Some("claude-opus-4".into());
-        }
-        cfg.policy
-            .repo_model_rules
-            .push(crate::policy::RepoModelRule {
-                repo_pattern: "*secret*".into(),
-                deny_models: vec!["claude-*".into()],
-                ..Default::default()
-            });
-        let plan = build_plan(&base_args(&secret), &cfg).expect("fallback to agy-deep");
-        assert_eq!(plan.engine, "agy-deep");
-        assert!(plan.vendor_diverse);
-
-        cfg.engines.remove("agy-deep");
-        let err = build_plan(&base_args(&secret), &cfg).expect_err("denied model must fail closed");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-}
+mod tests;

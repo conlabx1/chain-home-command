@@ -1863,3 +1863,316 @@ fn pre_invocation_blocks_denied_repo_model_policy() {
     .unwrap();
     assert_ne!(allowed["decision"], "block");
 }
+
+#[test]
+fn cursor_host_detection_parsing_and_exact_hook_responses() {
+    let mut f = Fixture::new();
+    f.cfg.protected_paths.push(ProtectedPathConfig {
+        path: "vault".into(),
+        allow_exceptions: vec![],
+    });
+    f.cfg.deletion_watch.enabled = true;
+    f.cfg.deletion_watch.mode = DeletionWatchMode::Ask;
+    f.cfg.deletion_watch.hosts = vec!["cursor".into()];
+
+    // Auto-detect via workspace_roots & beforeSubmitPrompt.
+    let gh_tok = format!("{}_{}", "ghp", "z".repeat(36));
+    let submit_block = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Auto,
+        &json!({
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "cursor-conv-1",
+            "workspace_roots": [f.tmp.0],
+            "prompt": format!("check {gh_tok}")
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(submit_block["continue"], false);
+    assert!(submit_block["user_message"].is_string());
+    assert!(!submit_block.to_string().contains(&gh_tok));
+
+    let submit_allow = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Auto,
+        &json!({
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "cursor-conv-1",
+            "workspace_roots": [f.tmp.0],
+            "prompt": "clean prompt"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(submit_allow, json!({"continue": true}));
+
+    // Auto-detect via top-level command without tool_name/toolCall.
+    let shell_deny = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Auto,
+        &json!({
+            "conversation_id": "cursor-conv-1",
+            "workspace_roots": [f.tmp.0],
+            "command": "echo secret > vault/key"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(shell_deny["permission"], "deny");
+    assert!(shell_deny["user_message"].is_string());
+    assert_eq!(shell_deny["user_message"], shell_deny["agent_message"]);
+
+    // Allowed shell command returns exact Cursor allow JSON.
+    let shell_allow = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Auto,
+        &json!({
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "cursor-conv-1",
+            "workspace_roots": [f.tmp.0],
+            "command": "git status"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(shell_allow, json!({"permission": "allow"}));
+
+    // DeletionWatch Ask mode on Cursor returns exact Cursor ask JSON.
+    f.cfg.direct_edit_guard = false;
+    let victim = f.tmp.0.join("important.txt");
+    std::fs::write(&victim, "keep me\n").unwrap();
+    let shell_ask = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Cursor,
+        &json!({
+            "hook_event_name": "beforeShellExecution",
+            "conversation_id": "cursor-conv-1",
+            "workspace_roots": [f.tmp.0],
+            "command": "rm important.txt"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(shell_ask["permission"], "ask");
+    assert!(shell_ask["user_message"].is_string());
+    f.cfg.direct_edit_guard = true;
+
+    // afterFileEdit parses top-level file_path and conversation_id, triggering Stop followup_message.
+    f.cfg.deletion_watch.enabled = false;
+    handle_hook(
+        HookEvent::PostToolUse,
+        Host::Auto,
+        &json!({
+            "hook_event_name": "afterFileEdit",
+            "conversation_id": "cursor-conv-2",
+            "workspace_roots": [f.tmp.0],
+            "file_path": f.tmp.0.join("src/lib.rs")
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    let stop_block = handle_hook(
+        HookEvent::Stop,
+        Host::Auto,
+        &json!({
+            "hook_event_name": "stop",
+            "conversation_id": "cursor-conv-2",
+            "workspace_roots": [f.tmp.0],
+            "last_assistant_message": "Done"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert!(stop_block["followup_message"].is_string());
+
+    let stop_allow = handle_hook(
+        HookEvent::Stop,
+        Host::Auto,
+        &json!({
+            "hook_event_name": "stop",
+            "conversation_id": "cursor-conv-clean",
+            "workspace_roots": [f.tmp.0],
+            "last_assistant_message": "Clean"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(stop_allow, json!({}));
+}
+
+#[test]
+fn prompt_guard_nested_stripe_iin_timestamps_and_invalid_regex_fail_closed() {
+    let cfg = crate::config::PromptGuardConfig::default();
+
+    // Direct scan_prompt_text helper and Stripe keys (sk_live_, rk_test_).
+    let stripe_live = format!("{}_{}_{}", "sk", "live", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4");
+    let stripe_rk = format!("{}_{}_{}", "rk", "test", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6");
+    for tok in [&stripe_live, &stripe_rk] {
+        let cats = prompt_guard::scan_prompt_text(&format!("use {tok}"), &cfg);
+        assert!(cats.contains(&"Stripe secret key".to_owned()), "{cats:?}");
+    }
+
+    // Timestamps that pass Luhn must NOT be blocked as credit cards.
+    for ts in [
+        "1735689600005",
+        "1700000000004",
+        "1767225600009",
+        "20261231185608",
+    ] {
+        let cats = prompt_guard::scan_prompt_text(&format!("ts={ts}"), &cfg);
+        assert!(cats.is_empty(), "timestamp {ts} falsely blocked: {cats:?}");
+    }
+
+    // Valid synthetic Visa/MC/Amex/Discover/JCB/Diners Luhn cards (including _ and double spaces).
+    let cards = [
+        format!("{}_{}_{}_{}", "4111", "1111", "1111", "1111"),
+        format!("{}  {}  {}  {}", "4111", "1111", "1111", "1111"),
+        format!("{}-{}-{}-{}", "5500", "0000", "0000", "0004"),
+        format!("{}_{}_{}_{}", "2221", "0000", "0000", "0009"),
+        format!("{}  {}  {}", "3782", "822463", "10005"),
+        format!("{}-{}-{}-{}", "6011", "0009", "9013", "9424"),
+        format!("{}-{}-{}-{}", "3530", "1113", "3330", "0000"),
+        format!("{} {} {}", "3056", "930902", "5904"),
+    ];
+    for card in &cards {
+        let cats = prompt_guard::scan_prompt_text(&format!("pay {card}"), &cfg);
+        assert!(
+            cats.contains(&"Credit card number".to_owned()),
+            "card {card} not blocked: {cats:?}"
+        );
+    }
+
+    // Recursive nested prompt leaves are scanned, while metadata keys are skipped.
+    let nested = json!({
+        "cwd": format!("/Users/example/{stripe_live}"),
+        "conversation_id": stripe_live,
+        "workspace_roots": [format!("/Users/example/{stripe_live}")],
+        "messages": [
+            {
+                "role": "user",
+                "cwd": format!("/Users/example/{stripe_live}"),
+                "content": [
+                    {"type": "text", "parts": [{"text": format!("key={stripe_rk}")}]}
+                ]
+            }
+        ]
+    });
+    let nested_cats = prompt_guard::scan_prompt(&nested, &cfg);
+    assert!(nested_cats.contains(&"Stripe secret key".to_owned()));
+
+    let metadata_only = json!({
+        "cwd": format!("/Users/example/{stripe_live}"),
+        "session_id": stripe_live,
+        "conversation_id": stripe_live,
+        "conversationId": stripe_live,
+        "workspace_roots": [format!("/Users/example/{stripe_live}")],
+        "workspacePaths": [format!("/Users/example/{stripe_live}")],
+        "model": stripe_live,
+        "hook_event_name": stripe_live,
+        "transcript_path": format!("/Users/example/{stripe_live}"),
+        "transcriptPath": format!("/Users/example/{stripe_live}"),
+        "prompt": {
+            "cwd": format!("/Users/example/{stripe_live}"),
+            "text": "totally clean"
+        }
+    });
+    assert!(prompt_guard::scan_prompt(&metadata_only, &cfg).is_empty());
+
+    // Invalid regex in extra_patterns fails closed at runtime.
+    let bad_cfg = crate::config::PromptGuardConfig {
+        enabled: true,
+        extra_patterns: vec!["[unclosed".into()],
+    };
+    let bad_cats = prompt_guard::scan_prompt(&json!({"prompt": "hello"}), &bad_cfg);
+    assert!(bad_cats.contains(&"Invalid secret pattern config".to_owned()));
+}
+
+#[test]
+fn pre_invocation_enforces_deny_pools_allow_engines_modes_and_missing_model() {
+    let mut f = Fixture::new();
+    let repo_dir = f.tmp.0.join("secret-vault-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    f.cfg
+        .policy
+        .repo_model_rules
+        .push(crate::policy::RepoModelRule {
+            repo_pattern: "*secret-vault*".into(),
+            deny_pools: vec!["anthropic".into()],
+            deny_models: vec!["claude-*".into()],
+            allow_engines: vec!["claude-audit".into()],
+            allow_modes: vec!["readonly".into()],
+        });
+
+    // Missing model on Cursor fails closed when rule has deny_models.
+    let missing_model = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Cursor,
+        &json!({"workspace_roots": [repo_dir], "conversation_id": "c1", "prompt": "hi"}),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(missing_model["continue"], false);
+
+    // agy-3p running Claude resolves to anthropic family -> denied.
+    let agy_claude = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Cursor,
+        &json!({
+            "workspace_roots": [repo_dir],
+            "conversation_id": "c2",
+            "pool": "agy-3p",
+            "model": "claude-sonnet-4-6",
+            "prompt": "hi"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(agy_claude["continue"], false);
+
+    // Explicitly allowed engine in readonly mode -> allowed.
+    let allowed_ro = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Claude,
+        &json!({
+            "cwd": repo_dir,
+            "session_id": "c3",
+            "engine": "claude-audit",
+            "mode": "readonly",
+            "model": "claude-opus-4-6",
+            "prompt": "audit"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_ne!(allowed_ro["decision"], "block");
+
+    // Same engine in write mode -> blocked.
+    let denied_wr = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Claude,
+        &json!({
+            "cwd": repo_dir,
+            "session_id": "c4",
+            "engine": "claude-audit",
+            "mode": "write",
+            "model": "claude-opus-4-6",
+            "prompt": "edit"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(denied_wr["decision"], "block");
+}

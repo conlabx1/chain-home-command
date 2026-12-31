@@ -5,3 +5,6 @@
 state/
 local.toml
 .chain-home-local.toml
+.env
+.env.*
+!.env.example

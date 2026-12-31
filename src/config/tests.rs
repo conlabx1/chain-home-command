@@ -936,6 +936,23 @@ fn prompt_guard_defaults_validation_and_repo_isolation() {
             io::ErrorKind::InvalidData
         );
     }
+    let secret_marker = concat!("SYNTH_", "PATTERN_MARKER");
+    fs::write(
+        dir.0.join("local.toml"),
+        format!("[prompt_guard]\nextra_patterns = [\"[{secret_marker}\"]\n"),
+    )
+    .unwrap();
+    let regex_err = load_from(&dir.0, &dir.0, None).unwrap_err();
+    assert_eq!(regex_err.kind(), io::ErrorKind::InvalidData);
+    let err_text = regex_err.to_string();
+    assert!(
+        err_text.contains("prompt_guard.extra_patterns[0] is invalid regex"),
+        "{err_text}"
+    );
+    assert!(
+        !err_text.contains(secret_marker),
+        "regex validation error leaked raw pattern: {err_text}"
+    );
     fs::remove_file(dir.0.join("local.toml")).unwrap();
 
     fs::write(

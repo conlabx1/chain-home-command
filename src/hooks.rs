@@ -1,5 +1,5 @@
 mod parse;
-mod prompt_guard;
+pub(crate) mod prompt_guard;
 
 use crate::{
     classifier::classify_path,
@@ -14,7 +14,7 @@ use crate::{
 };
 use clap::ValueEnum;
 pub(crate) use parse::response_text;
-use parse::{failed, field, workspace, Call};
+use parse::{failed, field, session_id, workspace, Call};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
@@ -28,6 +28,7 @@ pub enum Host {
     Auto,
     Antigravity,
     Claude,
+    Cursor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -41,6 +42,27 @@ pub enum HookEvent {
     Stop,
 }
 
+fn is_cursor_payload(payload: &Value) -> bool {
+    if payload.get("workspace_roots").is_some() {
+        return true;
+    }
+    if payload
+        .get("hook_event_name")
+        .and_then(Value::as_str)
+        .is_some_and(|e| {
+            matches!(
+                e,
+                "beforeSubmitPrompt" | "beforeShellExecution" | "afterFileEdit" | "stop"
+            )
+        })
+    {
+        return true;
+    }
+    payload.get("command").is_some()
+        && payload.get("tool_name").is_none()
+        && payload.get("toolCall").is_none()
+}
+
 impl Host {
     fn detect(self, payload: &Value) -> Self {
         match self {
@@ -49,6 +71,7 @@ impl Host {
             {
                 Self::Antigravity
             }
+            Self::Auto if is_cursor_payload(payload) => Self::Cursor,
             Self::Auto
                 if ["hook_event_name", "tool_name", "session_id"]
                     .iter()
@@ -61,16 +84,19 @@ impl Host {
         }
     }
     fn context(self, event: HookEvent, text: &str) -> Value {
-        if self == Self::Claude {
-            json!({"hookSpecificOutput":{"hookEventName": if event==HookEvent::SessionStart {"SessionStart"} else {"UserPromptSubmit"}, "additionalContext":text}})
-        } else {
-            json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]})
+        match self {
+            Self::Claude => {
+                json!({"hookSpecificOutput":{"hookEventName": if event==HookEvent::SessionStart {"SessionStart"} else {"UserPromptSubmit"}, "additionalContext":text}})
+            }
+            Self::Cursor => self.decision(event, None),
+            _ => json!({"injectSteps":[{"systemMessage":{"systemMessage":text}}]}),
         }
     }
     fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
             Self::Auto => "auto",
         }
     }
@@ -78,6 +104,9 @@ impl Host {
         match (self, mode) {
             (Self::Claude, DeletionWatchMode::Ask) => {
                 json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":reason}})
+            }
+            (Self::Cursor, DeletionWatchMode::Ask) => {
+                json!({"permission":"ask","user_message":reason})
             }
             _ => self.decision(HookEvent::PreToolUse, Some(reason)),
         }
@@ -90,10 +119,20 @@ impl Host {
             (Self::Antigravity, HookEvent::PreInvocation, Some(r)) => {
                 json!({"decision":"deny","reason":r})
             }
+            (Self::Cursor, HookEvent::PreInvocation, Some(r)) => {
+                json!({"continue":false,"user_message":r})
+            }
+            (Self::Cursor, HookEvent::PreInvocation, None) => json!({"continue":true}),
             (Self::Claude, HookEvent::PreToolUse, Some(r)) => {
                 json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":r}})
             }
+            (Self::Cursor, HookEvent::PreToolUse, Some(r)) => {
+                json!({"permission":"deny","user_message":r,"agent_message":r})
+            }
+            (Self::Cursor, HookEvent::PreToolUse, None) => json!({"permission":"allow"}),
             (Self::Claude, HookEvent::Stop, Some(r)) => json!({"decision":"block","reason":r}),
+            (Self::Cursor, HookEvent::Stop, Some(r)) => json!({"followup_message":r}),
+            (Self::Cursor, HookEvent::Stop, None) => json!({}),
             (Self::Antigravity, HookEvent::Stop, Some(r)) => {
                 json!({"decision":"continue","reason":r})
             }
@@ -378,7 +417,7 @@ fn handle_session_context(
     }
     if event == HookEvent::PreInvocation && payload["invocationNum"].as_u64().is_some_and(|n| n > 0)
     {
-        return json!({});
+        return host.decision(event, None);
     }
     host.context(event, &with_turn0(MANAGED_CONTEXT.to_owned()))
 }
@@ -571,12 +610,16 @@ fn handle_pre_tool_with_watch(
     enforced: bool,
 ) -> io::Result<Value> {
     let decision = handle_pre_tool_use(host, ctx, base, enforced)?;
-    if !decision.is_null() && decision != json!({}) {
+    if decision != host.decision(HookEvent::PreToolUse, None) {
         return Ok(decision);
     }
     let tool_input = ctx.payload["toolCall"]
         .get("args")
         .or_else(|| ctx.payload.get("tool_input"))
+        .or_else(|| {
+            (ctx.payload.get("command").is_some() || ctx.payload.get("file_path").is_some())
+                .then_some(ctx.payload)
+        })
         .unwrap_or(&Value::Null);
     if let Some((mode, reason)) = deletion_watch::on_pre_tool_use(
         watch_ctx,
@@ -683,10 +726,32 @@ fn check_pre_invocation_guards(
             return Some(host.decision(HookEvent::PreInvocation, Some(&reason)));
         }
     }
-    if !model.is_empty() {
-        if let Some(reason) =
-            crate::policy::repo_rule_denies_model(base, &cfg.policy.repo_model_rules, model)
-        {
+    if !cfg.policy.repo_model_rules.is_empty() {
+        let engine = field(payload, &["engine", "agent"]).unwrap_or(match host {
+            Host::Claude => "claude",
+            Host::Antigravity => "agy",
+            _ => "",
+        });
+        let pool =
+            field(payload, &["pool", "provider_pool", "providerPool"]).unwrap_or(match host {
+                Host::Claude => "anthropic",
+                _ => "",
+            });
+        let mode = field(payload, &["mode"])
+            .or_else(|| {
+                field(payload, &["permission_mode", "permissionMode"])
+                    .filter(|m| m.trim().eq_ignore_ascii_case("plan"))
+                    .map(|_| "readonly")
+            })
+            .unwrap_or("");
+        if let Some(reason) = crate::policy::repo_rule_denies_engine(
+            base,
+            &cfg.policy.repo_model_rules,
+            engine,
+            pool,
+            (!model.is_empty()).then_some(model),
+            mode,
+        ) {
             if let Err(e) = append_event(
                 dir,
                 &LedgerEvent {
@@ -697,7 +762,13 @@ fn check_pre_invocation_guards(
                         timestamp: now(),
                         ..Default::default()
                     },
-                    detail: json!({"model": model, "reason": reason}),
+                    detail: json!({
+                        "model": model,
+                        "pool": pool,
+                        "engine": engine,
+                        "mode": mode,
+                        "reason": reason
+                    }),
                 },
             ) {
                 eprintln!("chain-home: warning: hook audit/state write failed: {e}");
@@ -765,7 +836,7 @@ fn handle_hook_with_modes(
         }
     }
     let cfg = guarded.as_ref();
-    let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
+    let id = session_id(payload);
     let model = field(payload, &["model"]).unwrap_or("");
     if event == HookEvent::PreInvocation {
         if let Some(decision) =

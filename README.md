@@ -18,7 +18,7 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 - 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
 - 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하고 `--cached` 실행 시 부분 스테이징 커밋을 위해 `GIT_INDEX_FILE`을 보존하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
-- 프롬프트 가드, 저장소별 모델 규칙, Cursor 호스트 및 v3.6.0 워크플로 명령: 신뢰 설정의 `prompt_guard`가 프롬프트 인젝션 및 비신뢰 입력 지시를 사전 차단하고, `policy.repo_model_rules`가 저장소별 모델 허용·제한 규칙을 강제합니다. `init --host cursor`로 Cursor 호스트 규칙·스킬·훅을 설치하며, `readiness`, `advise`, `arena`, `trail` 명령, 보정된 `fault-inject`(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), 주요 CLI `--help` 사용 예시를 제공합니다.
+- 프롬프트 가드, 저장소별 모델 규칙, Cursor 호스트 및 v3.6.0 워크플로 명령: 신뢰 설정의 `prompt_guard`가 프롬프트의 비밀값 정규식, IIN/BIN 검증 Luhn 카드 번호, 사용자 `extra_patterns`를 검사해 사전 차단하고(일반 프롬프트 인젝션 방어가 아닌 비밀·카드 유출 차단), `policy.repo_model_rules`가 저장소별 모델 허용·제한 규칙을 강제합니다. `init --host cursor`로 Cursor 호스트 훅과 스킬을 명시적으로 설치하며(`Mode::Lite`/`--mode lite`는 훅을 건너뜁니다), `readiness`, `advise`, `arena`, `trail` 명령, 보정된 `fault-inject`(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), 주요 CLI `--help` 사용 예시를 제공합니다.
 
 ### Web UI 버튼과 Unix 소켓 제어 채널
 
@@ -89,9 +89,9 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
 | `chain-home preflight` | 작업 디렉터리와 엔진 바이너리 상태를 사전 점검하고 Turn-0 스냅샷을 출력합니다. |
 | `chain-home readiness` | 저장소, 호스트 연동, 검증 도구의 작업 준비 상태를 점검합니다. |
-| `chain-home advise` | 작업 범위와 장부 이력을 바탕으로 실행 전략과 적정 등급을 권고합니다. |
+| `chain-home advise` | 호출자 벤더와 분리된 읽기 전용 교차 벤더 diff 상담(`--checkpoint`, `--caller-pool`, `--error-log`, `--dry-run`)을 수행합니다. |
 | `chain-home arena` | 복수 워커 후보 구현을 격리 환경에서 비교하고 결과를 평가합니다. |
-| `chain-home trail` | 실행, 감사, 승인 증거 사슬을 시계열로 조회합니다. |
+| `chain-home trail` | 추가 전용 TSV 의사결정 로그 기록과 무결성·참조 검증(`log`, `verify`)을 수행합니다. |
 | `chain-home handoff [RUN_ID]` | 저장된 증거 중심 인계 번들을 조회합니다(생략 시 최신 실행). |
 | `chain-home allocate` | 잔여 한도, 페이스, 가동 워커, 예약을 반영해 병렬 작업을 배정하고 `--reserve --path <dir>`로 예약합니다. |
 | `chain-home ui` (별칭 `dashboard`) | 로컬 Web UI와 Unix 소켓(`ch.sock`) 제어 채널을 열거나 `--json`/`--snapshot <FILE>`로 내보냅니다. |
@@ -139,7 +139,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 | 명령 | 용도 |
 | --- | --- |
-| `chain-home init` | 저장소와 호스트(Claude, Antigravity, Codex, Cursor `--host cursor`)에 스킬, 훅, 검증 템플릿, `--pre-commit`, `--provider-neutral`을 설치합니다. 주요 명령의 `--help`에는 바로 실행할 수 있는 사용 예시가 포함됩니다. |
+| `chain-home init` | 저장소와 호스트(Claude, Antigravity, Codex, Cursor `--host cursor`)에 스킬, 훅, 검증 템플릿, `--pre-commit`, `--provider-neutral`을 설치합니다(`init --host cursor`는 Cursor 훅과 스킬을 명시적으로 설치하며 `Mode::Lite`/`--mode lite`는 훅을 건너뜁니다). 주요 명령의 `--help`에는 바로 실행할 수 있는 사용 예시가 포함됩니다. |
 | `chain-home scaffold [DIR]` | `docs/verification/` 검증 표준 템플릿 5종 또는 `--judgment-skills` 핵심 판단 스킬 3종을 생성합니다. |
 | `chain-home check [PATH]` | 지정한 경로에 가드가 적용되는지와 판정 이유를 확인합니다. |
 | `chain-home --self-test` | 임시 저장소에서 기본/엄격 모드, 감사, 라우팅, v3 정책/서명/IPC/샌드박스/파이프라인/감사를 자체 점검합니다. |
@@ -196,7 +196,7 @@ chain-home init --mode full --host codex
 chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
 
-# E. Cursor (규칙·스킬·훅 연동 설치)
+# E. Cursor (Cursor 훅·스킬 명시 설치; --mode lite는 훅 생략)
 chain-home init --mode full --host cursor
 chain-home readiness
 ```
@@ -231,7 +231,7 @@ jobs:
 <details>
 <summary>2. 선언적 정책([policy]), OS 샌드박스, CoW 트랜잭션, 서명 영수증</summary>
 
-`[policy]`는 사용자 `config.toml` 또는 `local.toml`에서만 읽는 신뢰 전용 설정입니다. 비신뢰 저장소의 `.chain-home.toml`로는 완화하거나 확장할 수 없습니다. `readonly`와 `untrusted` 상한은 항상 fail-closed 교집합으로 계산하며, 저장소별 모델 허용·제한 규칙(`policy.repo_model_rules`)과 프롬프트 인젝션 가드(`prompt_guard`)도 신뢰 설정 경계 안에서 적용됩니다.
+`[policy]`는 사용자 `config.toml` 또는 `local.toml`에서만 읽는 신뢰 전용 설정입니다. 비신뢰 저장소의 `.chain-home.toml`로는 완화하거나 확장할 수 없습니다. `readonly`와 `untrusted` 상한은 항상 fail-closed 교집합으로 계산하며, 저장소별 모델 허용·제한 규칙(`policy.repo_model_rules`)과 프롬프트 비밀·카드 유출 가드(`prompt_guard`: 비밀값 정규식, IIN/BIN 검증 Luhn 카드 번호, `extra_patterns` 검사; 일반 프롬프트 인젝션 방어 아님)도 신뢰 설정 경계 안에서 적용됩니다.
 
 ```toml
 [policy]
@@ -294,7 +294,7 @@ chain-home receipt verify path/to/receipt.json --json
 
 `pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
 
-`pipeline check`는 경로 구분자, 기호, camelCase와 PascalCase의 단어 경계에서 식별자를 나눕니다. 숫자 접미사를 뺀 단어도 검사합니다. `src/login.rs`, `userAuth.ts`, `oauth2.rs`는 `auth` 승인을 요구하며 `author.rs`와 `tokenize.rs`는 통과합니다. `accountClose.ts`에는 `close`가 적용되고 `disclose.rs`에는 적용되지 않습니다. 슬래시가 포함된 사용자 지정 규칙은 연속된 경로 구성 요소와 일치해야 합니다. 경로명 기반 휴먼 게이트만으로는 악의적인 파일 이름 변경을 막을 수 없습니다.
+`pipeline check`는 경로 구분자, 기호, camelCase와 PascalCase의 단어 경계에서 식별자를 나눕니다. 숫자 접미사를 뺀 단어도 검사합니다. `login.rs`, `userAuth.ts`, `oauth2.rs`는 `auth` 승인을 요구하며 `author.rs`와 `tokenize.rs`는 통과합니다. `accountClose.ts`에는 `close`가 적용되고 `disclose.rs`에는 적용되지 않습니다. 슬래시가 포함된 사용자 지정 규칙은 연속된 경로 구성 요소와 일치해야 합니다. 경로명 기반 휴먼 게이트만으로는 악의적인 파일 이름 변경을 막을 수 없습니다.
 
 ```sh
 chain-home pipeline plan --tier deep --workdir . --json

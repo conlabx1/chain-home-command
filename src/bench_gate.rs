@@ -223,7 +223,7 @@ fn has_usr_bin_time() -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum TimeWrapper {
+pub(crate) enum TimeWrapper {
     MacosL,
     LinuxV,
     None,
@@ -242,10 +242,48 @@ fn detect_time_wrapper() -> TimeWrapper {
     }
 }
 
-struct Sample {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MeasureOutcome {
+    Sample {
+        latency_ms: f64,
+        peak_rss_kib: Option<f64>,
+    },
+    PipeOpenError,
+}
+
+pub(crate) fn classify_collect_outcome(
+    outcome: &process::CollectOutcome,
     latency_ms: f64,
-    peak_rss_kib: Option<f64>,
-    pipe_open_error: bool,
+    timeout: Duration,
+    wrapper: TimeWrapper,
+) -> io::Result<MeasureOutcome> {
+    if outcome.timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("bench-gate command timed out after {}s", timeout.as_secs()),
+        ));
+    }
+    if outcome.pipe_open_error {
+        return Ok(MeasureOutcome::PipeOpenError);
+    }
+    if outcome.code != 0 {
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        let first_err = stderr.lines().next().unwrap_or("").trim();
+        return Err(io::Error::other(format!(
+            "bench-gate command failed (exit {}): {first_err}",
+            outcome.code
+        )));
+    }
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    let peak_rss_kib = match wrapper {
+        TimeWrapper::MacosL => parse_macos_time_l_rss_kib(&stderr),
+        TimeWrapper::LinuxV => parse_linux_time_v_rss_kib(&stderr),
+        TimeWrapper::None => None,
+    };
+    Ok(MeasureOutcome::Sample {
+        latency_ms,
+        peak_rss_kib,
+    })
 }
 
 fn measure_once(
@@ -253,7 +291,7 @@ fn measure_once(
     cmd: &str,
     timeout: Duration,
     wrapper: TimeWrapper,
-) -> io::Result<Sample> {
+) -> io::Result<MeasureOutcome> {
     let mut command = match wrapper {
         TimeWrapper::MacosL => {
             let mut c = Command::new("/usr/bin/time");
@@ -278,43 +316,20 @@ fn measure_once(
     let mut child = command.spawn()?;
     let outcome = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)?;
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    if outcome.timed_out {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("bench-gate command timed out after {}s", timeout.as_secs()),
-        ));
-    }
-    if outcome.code != 0 {
-        let stderr = String::from_utf8_lossy(&outcome.stderr);
-        let first_err = stderr.lines().next().unwrap_or("").trim();
-        return Err(io::Error::other(format!(
-            "bench-gate command failed (exit {}): {first_err}",
-            outcome.code
-        )));
-    }
-    let stderr = String::from_utf8_lossy(&outcome.stderr);
-    let peak_rss_kib = match wrapper {
-        TimeWrapper::MacosL => parse_macos_time_l_rss_kib(&stderr),
-        TimeWrapper::LinuxV => parse_linux_time_v_rss_kib(&stderr),
-        TimeWrapper::None => None,
-    };
-    Ok(Sample {
-        latency_ms,
-        peak_rss_kib,
-        pipe_open_error: outcome.pipe_open_error,
-    })
+    classify_collect_outcome(&outcome, latency_ms, timeout, wrapper)
 }
 
 fn git_safe(args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .output()
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .args(args)
+    .output()
 }
 
 struct PreparedArms {
@@ -457,6 +472,70 @@ fn prepare_arms(opts: &BenchGateOptions<'_>) -> io::Result<PreparedArms> {
     }
 }
 
+pub(crate) fn run_samples<F>(
+    mode: String,
+    pairs: usize,
+    warmup: usize,
+    expect_rss: bool,
+    mut measure: F,
+) -> io::Result<MeasuredSamples>
+where
+    F: FnMut(Arm) -> io::Result<MeasureOutcome>,
+{
+    let mut probe_errors = 0usize;
+    for _ in 0..warmup {
+        if matches!(measure(Arm::Baseline)?, MeasureOutcome::PipeOpenError) {
+            probe_errors += 1;
+        }
+        if matches!(measure(Arm::Candidate)?, MeasureOutcome::PipeOpenError) {
+            probe_errors += 1;
+        }
+    }
+    let schedule = build_abba_schedule(pairs);
+    let mut base_lat = Vec::with_capacity(pairs * 2);
+    let mut cand_lat = Vec::with_capacity(pairs * 2);
+    let mut base_rss = Vec::with_capacity(pairs * 2);
+    let mut cand_rss = Vec::with_capacity(pairs * 2);
+    let mut rss_ok = expect_rss;
+    for &arm in &schedule {
+        match measure(arm)? {
+            MeasureOutcome::PipeOpenError => {
+                probe_errors += 1;
+                rss_ok = false;
+            }
+            MeasureOutcome::Sample {
+                latency_ms,
+                peak_rss_kib,
+            } => {
+                let lat = round2(latency_ms);
+                match arm {
+                    Arm::Baseline => base_lat.push(lat),
+                    Arm::Candidate => cand_lat.push(lat),
+                }
+                match peak_rss_kib {
+                    Some(kib) => match arm {
+                        Arm::Baseline => base_rss.push(round2(kib)),
+                        Arm::Candidate => cand_rss.push(round2(kib)),
+                    },
+                    None => rss_ok = false,
+                }
+            }
+        }
+    }
+    Ok(MeasuredSamples {
+        mode,
+        pairs,
+        warmup,
+        schedule,
+        baseline_latency_ms: base_lat,
+        candidate_latency_ms: cand_lat,
+        rss_ok,
+        baseline_rss_kib: base_rss,
+        candidate_rss_kib: cand_rss,
+        probe_errors,
+    })
+}
+
 pub fn evaluate(opts: &BenchGateOptions<'_>) -> io::Result<BenchGateReport> {
     validate_threshold(
         "max-latency-regression-pct",
@@ -468,61 +547,20 @@ pub fn evaluate(opts: &BenchGateOptions<'_>) -> io::Result<BenchGateReport> {
     let warmup = opts.warmup.clamp(0, 5);
     let timeout = Duration::from_secs(opts.timeout_sec.clamp(1, 600));
     let wrapper = detect_time_wrapper();
-    let mut probe_errors = 0usize;
-    for _ in 0..warmup {
-        let base_w = measure_once(&arms.baseline_dir, &arms.baseline_cmd, timeout, wrapper)?;
-        if base_w.pipe_open_error {
-            probe_errors += 1;
-        }
-        let cand_w = measure_once(&arms.candidate_dir, &arms.candidate_cmd, timeout, wrapper)?;
-        if cand_w.pipe_open_error {
-            probe_errors += 1;
-        }
-    }
-    let schedule = build_abba_schedule(pairs);
-    let mut base_lat = Vec::with_capacity(pairs * 2);
-    let mut cand_lat = Vec::with_capacity(pairs * 2);
-    let mut base_rss = Vec::with_capacity(pairs * 2);
-    let mut cand_rss = Vec::with_capacity(pairs * 2);
-    let mut rss_ok = !matches!(wrapper, TimeWrapper::None);
-    for &arm in &schedule {
-        let sample = match arm {
-            Arm::Baseline => {
-                measure_once(&arms.baseline_dir, &arms.baseline_cmd, timeout, wrapper)?
-            }
+    let samples = run_samples(
+        arms.mode_name,
+        pairs,
+        warmup,
+        !matches!(wrapper, TimeWrapper::None),
+        |arm| match arm {
+            Arm::Baseline => measure_once(&arms.baseline_dir, &arms.baseline_cmd, timeout, wrapper),
             Arm::Candidate => {
-                measure_once(&arms.candidate_dir, &arms.candidate_cmd, timeout, wrapper)?
+                measure_once(&arms.candidate_dir, &arms.candidate_cmd, timeout, wrapper)
             }
-        };
-        if sample.pipe_open_error {
-            probe_errors += 1;
-        }
-        let lat = round2(sample.latency_ms);
-        match arm {
-            Arm::Baseline => base_lat.push(lat),
-            Arm::Candidate => cand_lat.push(lat),
-        }
-        match sample.peak_rss_kib {
-            Some(kib) => match arm {
-                Arm::Baseline => base_rss.push(round2(kib)),
-                Arm::Candidate => cand_rss.push(round2(kib)),
-            },
-            None => rss_ok = false,
-        }
-    }
-    finalize_report(
-        MeasuredSamples {
-            mode: arms.mode_name,
-            pairs,
-            warmup,
-            schedule,
-            baseline_latency_ms: base_lat,
-            candidate_latency_ms: cand_lat,
-            rss_ok,
-            baseline_rss_kib: base_rss,
-            candidate_rss_kib: cand_rss,
-            probe_errors,
         },
+    )?;
+    finalize_report(
+        samples,
         opts.max_latency_regression_pct,
         opts.max_rss_regression_pct,
     )
@@ -542,13 +580,97 @@ pub(crate) struct MeasuredSamples {
 }
 
 fn relative_spread_pct(values: &[f64], med: f64) -> f64 {
-    let (Some(min), Some(max)) = (
-        values.iter().copied().reduce(f64::min),
-        values.iter().copied().reduce(f64::max),
-    ) else {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let trimmed = if sorted.len() >= 4 {
+        &sorted[1..sorted.len() - 1]
+    } else {
+        &sorted[..]
+    };
+    let (Some(&min), Some(&max)) = (trimmed.first(), trimmed.last()) else {
         return 0.0;
     };
     (max - min) / med.max(0.001) * 100.0
+}
+
+struct VerdictInputs {
+    probe_errors: usize,
+    empty_samples: bool,
+    latency_delta_pct: f64,
+    max_latency_regression_pct: f64,
+    latency_regressed: bool,
+    rss_supported: bool,
+    rss_delta_pct: Option<f64>,
+    max_rss_regression_pct: f64,
+    rss_regressed: bool,
+    noise_band_pct: f64,
+    noisy_overlap: bool,
+}
+
+fn classify_verdict(input: &VerdictInputs) -> (BenchVerdict, String) {
+    if input.probe_errors > 0 {
+        return (
+            BenchVerdict::Inconclusive,
+            format!("probe errors detected ({})", input.probe_errors),
+        );
+    }
+    if input.empty_samples {
+        return (
+            BenchVerdict::Inconclusive,
+            "insufficient latency samples".into(),
+        );
+    }
+    if input.rss_regressed {
+        let mut reasons = Vec::new();
+        if input.latency_regressed && !input.noisy_overlap {
+            reasons.push(format!(
+                "latency {:+.2}% > +{:.1}%",
+                input.latency_delta_pct, input.max_latency_regression_pct
+            ));
+        }
+        if let Some(d) = input.rss_delta_pct {
+            reasons.push(format!(
+                "rss {d:+.2}% > +{:.1}%",
+                input.max_rss_regression_pct
+            ));
+        }
+        return (
+            BenchVerdict::NotVerified,
+            format!("REGRESSION: {}", reasons.join(", ")),
+        );
+    }
+    if input.noisy_overlap {
+        return (
+            BenchVerdict::Inconclusive,
+            format!(
+                "latency spread ({:.2}%) exceeds threshold (+{:.1}%) with overlapping ranges and delta ({:+.2}%) within noise floor",
+                input.noise_band_pct, input.max_latency_regression_pct, input.latency_delta_pct
+            ),
+        );
+    }
+    if input.latency_regressed {
+        return (
+            BenchVerdict::NotVerified,
+            format!(
+                "REGRESSION: latency {:+.2}% > +{:.1}%",
+                input.latency_delta_pct, input.max_latency_regression_pct
+            ),
+        );
+    }
+    if input.rss_supported {
+        (
+            BenchVerdict::Verified,
+            "latency and RSS within thresholds with zero probe errors".into(),
+        )
+    } else {
+        (
+            BenchVerdict::Verified,
+            "latency within thresholds (RSS unsupported) with zero probe errors".into(),
+        )
+    }
 }
 
 fn ranges_overlap(a: &[f64], b: &[f64]) -> bool {
@@ -607,45 +729,19 @@ pub(crate) fn finalize_report(
         && latency_delta_pct.abs() <= noise_band_pct
         && ranges_overlap(&samples.baseline_latency_ms, &samples.candidate_latency_ms);
 
-    let (verdict, verdict_reason) = if samples.probe_errors > 0 {
-        (
-            BenchVerdict::Inconclusive,
-            format!("probe errors detected ({})", samples.probe_errors),
-        )
-    } else if empty_samples {
-        (
-            BenchVerdict::Inconclusive,
-            "insufficient latency samples".into(),
-        )
-    } else if noisy_overlap {
-        (
-            BenchVerdict::Inconclusive,
-            format!(
-                "latency spread ({noise_band_pct:.2}%) exceeds threshold (+{max_latency_regression_pct:.1}%) with overlapping ranges and delta ({latency_delta_pct:+.2}%) within noise floor"
-            ),
-        )
-    } else if latency_regressed || rss_regressed {
-        let mut reasons = Vec::new();
-        if latency_regressed {
-            reasons.push(format!(
-                "latency {latency_delta_pct:+.2}% > +{max_latency_regression_pct:.1}%"
-            ));
-        }
-        if rss_regressed {
-            if let Some(d) = rss_delta_pct {
-                reasons.push(format!("rss {d:+.2}% > +{max_rss_regression_pct:.1}%"));
-            }
-        }
-        (
-            BenchVerdict::NotVerified,
-            format!("REGRESSION: {}", reasons.join(", ")),
-        )
-    } else {
-        (
-            BenchVerdict::Verified,
-            "latency and RSS within thresholds with zero probe errors".into(),
-        )
-    };
+    let (verdict, verdict_reason) = classify_verdict(&VerdictInputs {
+        probe_errors: samples.probe_errors,
+        empty_samples,
+        latency_delta_pct,
+        max_latency_regression_pct,
+        latency_regressed,
+        rss_supported,
+        rss_delta_pct,
+        max_rss_regression_pct,
+        rss_regressed,
+        noise_band_pct,
+        noisy_overlap,
+    });
     let passed = verdict == BenchVerdict::Verified;
     Ok(BenchGateReport {
         report_only: true,

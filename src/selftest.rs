@@ -36,13 +36,15 @@ impl Drop for Scratch {
     }
 }
 
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd.arg("-C").arg(dir).args(args);
+    cmd
+}
+
 fn git_ok(dir: &Path, args: &[&str]) -> io::Result<bool> {
-    Ok(Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .status()?
-        .success())
+    Ok(git_cmd(dir, args).status()?.success())
 }
 
 fn git_commit(dir: &Path, msg: &str) -> io::Result<bool> {
@@ -626,11 +628,7 @@ fn check_v34_bisect(tmp: &Path) -> io::Result<()> {
         if !(git_ok(&bs_dir, &["add", "v.txt"])? && git_commit(&bs_dir, &format!("c{idx}"))?) {
             return Err(io::Error::other("selftest bisect git commit failed"));
         }
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&bs_dir)
-            .args(["rev-parse", "HEAD"])
-            .output()?;
+        let out = git_cmd(&bs_dir, &["rev-parse", "HEAD"]).output()?;
         shas.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
     }
     #[cfg(unix)]

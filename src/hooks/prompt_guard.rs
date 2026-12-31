@@ -3,7 +3,33 @@ use regex::Regex;
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::LazyLock};
 
-const PROMPT_KEYS: [&str; 5] = ["prompt", "user_prompt", "message", "input", "text"];
+const PROMPT_KEYS: [&str; 8] = [
+    "prompt",
+    "user_prompt",
+    "message",
+    "messages",
+    "input",
+    "text",
+    "content",
+    "parts",
+];
+
+const SKIP_METADATA_KEYS: [&str; 10] = [
+    "cwd",
+    "session_id",
+    "conversation_id",
+    "conversationId",
+    "workspace_roots",
+    "workspacePaths",
+    "model",
+    "hook_event_name",
+    "transcript_path",
+    "transcriptPath",
+];
+
+const MAX_SCAN_DEPTH: usize = 8;
+const MAX_SCAN_STRINGS: usize = 256;
+const INVALID_PATTERN_CATEGORY: &str = "Invalid secret pattern config";
 
 struct SecretDetector {
     category: &'static str,
@@ -11,7 +37,7 @@ struct SecretDetector {
 }
 
 static BUILTIN_DETECTORS: LazyLock<Vec<SecretDetector>> = LazyLock::new(|| {
-    let specs: [(&'static str, &'static str); 6] = [
+    let specs: [(&'static str, &'static str); 7] = [
         (
             "GitHub token",
             r"(?:^|[^A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,})(?:[^A-Za-z0-9_]|$)",
@@ -23,6 +49,10 @@ static BUILTIN_DETECTORS: LazyLock<Vec<SecretDetector>> = LazyLock::new(|| {
         (
             "API secret key",
             r"(?:^|[^A-Za-z0-9_-])sk-(?:proj-|ant-api\d+-|live_|test_)?[A-Za-z0-9_-]{32,}(?:[^A-Za-z0-9_-]|$)",
+        ),
+        (
+            "Stripe secret key",
+            r"(?:^|[^A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}(?:[^A-Za-z0-9_-]|$)",
         ),
         (
             "AWS access key ID",
@@ -47,6 +77,77 @@ static BUILTIN_DETECTORS: LazyLock<Vec<SecretDetector>> = LazyLock::new(|| {
         .collect()
 });
 
+struct CompiledExtras {
+    patterns: Vec<(usize, Regex)>,
+    has_invalid: bool,
+}
+
+fn compile_extra_patterns(cfg: &PromptGuardConfig) -> CompiledExtras {
+    let mut patterns = Vec::with_capacity(cfg.extra_patterns.len());
+    let mut has_invalid = false;
+    for (idx, pattern) in cfg.extra_patterns.iter().enumerate() {
+        if pattern.is_empty() || pattern.len() > 256 {
+            has_invalid = true;
+            continue;
+        }
+        match Regex::new(pattern) {
+            Ok(re) => patterns.push((idx + 1, re)),
+            Err(_) => has_invalid = true,
+        }
+    }
+    CompiledExtras {
+        patterns,
+        has_invalid,
+    }
+}
+
+fn prefix_num(digits: &[u8], len: usize) -> Option<u32> {
+    let prefix = digits.get(..len)?;
+    let mut value = 0u32;
+    for &d in prefix {
+        value = value * 10 + u32::from(d);
+    }
+    Some(value)
+}
+
+fn is_valid_card_iin_and_length(digits: &[u8]) -> bool {
+    let len = digits.len();
+    let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
+        prefix_num(digits, 1),
+        prefix_num(digits, 2),
+        prefix_num(digits, 3),
+        prefix_num(digits, 4),
+    ) else {
+        return false;
+    };
+    // Visa: starts with 4, len 13, 16, or 19
+    if p1 == 4 && matches!(len, 13 | 16 | 19) {
+        return true;
+    }
+    // Mastercard: 51..=55 or 2221..=2720, len 16
+    if len == 16 && ((51..=55).contains(&p2) || (2221..=2720).contains(&p4)) {
+        return true;
+    }
+    // Amex: 34 or 37, len 15
+    if len == 15 && matches!(p2, 34 | 37) {
+        return true;
+    }
+    // Discover: 6011, 65, or 644..=649, len 16 or 19
+    if matches!(len, 16 | 19) && (p4 == 6011 || p2 == 65 || (644..=649).contains(&p3)) {
+        return true;
+    }
+    // JCB: 3528..=3589, len 16
+    if len == 16 && (3528..=3589).contains(&p4) {
+        return true;
+    }
+    // Diners: 300..=305, 36, or 38..=39, len 14 or 16
+    if matches!(len, 14 | 16) && ((300..=305).contains(&p3) || p2 == 36 || (38..=39).contains(&p2))
+    {
+        return true;
+    }
+    false
+}
+
 fn luhn_valid(digits: &[u8]) -> bool {
     if !(13..=19).contains(&digits.len()) || digits.iter().all(|&d| d == 0) {
         return false;
@@ -63,6 +164,10 @@ fn luhn_valid(digits: &[u8]) -> bool {
         sum += val;
     }
     sum.is_multiple_of(10)
+}
+
+fn is_valid_credit_card(digits: &[u8]) -> bool {
+    is_valid_card_iin_and_length(digits) && luhn_valid(digits)
 }
 
 fn contains_luhn_credit_card(text: &str) -> bool {
@@ -93,35 +198,17 @@ fn contains_luhn_credit_card(text: &str) -> bool {
             && (g_end == bytes.len() || !bytes[g_end].is_ascii_alphanumeric())
         {
             let digits: Vec<u8> = bytes[g_start..g_end].iter().map(|b| b - b'0').collect();
-            if luhn_valid(&digits) {
+            if is_valid_credit_card(&digits) {
                 return true;
             }
         }
 
-        // Separated digit groups using single ' ' or '-' separator.
-        if start_idx + 1 >= groups.len() {
-            continue;
-        }
-        let next_start = groups[start_idx + 1].0;
-        if next_start != g_end + 1 {
-            continue;
-        }
-        let sep = bytes[g_end];
-        if sep != b' ' && sep != b'-' {
-            continue;
-        }
-        if start_idx > 0 {
-            let prev_end = groups[start_idx - 1].1;
-            if g_start == prev_end + 1 && bytes[prev_end] == sep {
-                continue;
-            }
-        }
-
+        // Separated digit groups normalizing ' ', '-', '_' separators.
         let mut digits = Vec::with_capacity(20);
         let mut group_count = 0usize;
         let mut max_group_len = 0usize;
         let mut end_idx = start_idx;
-        loop {
+        while end_idx < groups.len() && group_count < 5 {
             let (s, e) = groups[end_idx];
             let len = e - s;
             if digits.len() + len > 19 {
@@ -130,18 +217,24 @@ fn contains_luhn_credit_card(text: &str) -> bool {
             digits.extend(bytes[s..e].iter().map(|b| b - b'0'));
             group_count += 1;
             max_group_len = max_group_len.max(len);
+
             let bounded_end = e == bytes.len() || !bytes[e].is_ascii_alphanumeric();
-            let more_same_sep =
-                end_idx + 1 < groups.len() && groups[end_idx + 1].0 == e + 1 && bytes[e] == sep;
-            if !more_same_sep {
-                if bounded_end
-                    && (2..=5).contains(&group_count)
-                    && max_group_len >= 3
-                    && (13..=19).contains(&digits.len())
-                    && luhn_valid(&digits)
-                {
-                    return true;
-                }
+            if bounded_end
+                && (2..=5).contains(&group_count)
+                && max_group_len >= 3
+                && (13..=19).contains(&digits.len())
+                && is_valid_credit_card(&digits)
+            {
+                return true;
+            }
+
+            let Some(&(next_start, _)) = groups.get(end_idx + 1) else {
+                break;
+            };
+            let gap = &bytes[e..next_start];
+            let valid_sep = (1..=3).contains(&gap.len())
+                && gap.iter().all(|&b| matches!(b, b' ' | b'-' | b'_'));
+            if !valid_sep {
                 break;
             }
             end_idx += 1;
@@ -150,7 +243,7 @@ fn contains_luhn_credit_card(text: &str) -> bool {
     false
 }
 
-fn scan_text(text: &str, cfg: &PromptGuardConfig, out: &mut BTreeSet<String>) {
+fn scan_text_compiled(text: &str, extras: &CompiledExtras, out: &mut BTreeSet<String>) {
     if text.is_empty() {
         return;
     }
@@ -162,23 +255,79 @@ fn scan_text(text: &str, cfg: &PromptGuardConfig, out: &mut BTreeSet<String>) {
     if contains_luhn_credit_card(text) {
         out.insert("Credit card number".to_owned());
     }
-    for (idx, pattern) in cfg.extra_patterns.iter().enumerate() {
-        if pattern.is_empty() || pattern.len() > 256 {
-            continue;
-        }
-        if let Ok(re) = Regex::new(pattern) {
-            if re.is_match(text) {
-                out.insert(format!("Custom secret pattern #{}", idx + 1));
-            }
+    for (one_based, re) in &extras.patterns {
+        if re.is_match(text) {
+            out.insert(format!("Custom secret pattern #{one_based}"));
         }
     }
 }
 
-pub(super) fn scan_prompt(payload: &Value, cfg: &PromptGuardConfig) -> Vec<String> {
+fn walk_prompt_value(
+    val: &Value,
+    depth: usize,
+    scanned: &mut usize,
+    extras: &CompiledExtras,
+    out: &mut BTreeSet<String>,
+) {
+    if depth > MAX_SCAN_DEPTH || *scanned >= MAX_SCAN_STRINGS {
+        return;
+    }
+    match val {
+        Value::String(text) => {
+            *scanned += 1;
+            scan_text_compiled(text, extras, out);
+        }
+        Value::Array(items) => {
+            for item in items {
+                if *scanned >= MAX_SCAN_STRINGS {
+                    break;
+                }
+                walk_prompt_value(item, depth + 1, scanned, extras, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, child) in map {
+                if *scanned >= MAX_SCAN_STRINGS {
+                    break;
+                }
+                if SKIP_METADATA_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                walk_prompt_value(child, depth + 1, scanned, extras, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn scan_prompt_text(text: &str, cfg: &PromptGuardConfig) -> Vec<String> {
+    let extras = compile_extra_patterns(cfg);
     let mut categories = BTreeSet::new();
-    for key in PROMPT_KEYS {
-        if let Some(text) = payload.get(key).and_then(Value::as_str) {
-            scan_text(text, cfg, &mut categories);
+    if extras.has_invalid {
+        categories.insert(INVALID_PATTERN_CATEGORY.to_owned());
+    }
+    scan_text_compiled(text, &extras, &mut categories);
+    categories.into_iter().collect()
+}
+
+pub(super) fn scan_prompt(payload: &Value, cfg: &PromptGuardConfig) -> Vec<String> {
+    if let Value::String(text) = payload {
+        return scan_prompt_text(text, cfg);
+    }
+    let extras = compile_extra_patterns(cfg);
+    let mut categories = BTreeSet::new();
+    if extras.has_invalid {
+        categories.insert(INVALID_PATTERN_CATEGORY.to_owned());
+    }
+    let mut scanned = 0usize;
+    if let Some(obj) = payload.as_object() {
+        for key in PROMPT_KEYS {
+            if scanned >= MAX_SCAN_STRINGS {
+                break;
+            }
+            if let Some(val) = obj.get(key) {
+                walk_prompt_value(val, 0, &mut scanned, &extras, &mut categories);
+            }
         }
     }
     categories.into_iter().collect()

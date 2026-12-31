@@ -1,0 +1,516 @@
+use crate::paths::{find_git_root, resolve_path};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, path::Path, process::Command};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoModelRule {
+    pub repo_pattern: String,
+    pub deny_pools: Vec<String>,
+    pub deny_models: Vec<String>,
+    pub allow_engines: Vec<String>,
+    pub allow_modes: Vec<String>,
+}
+
+pub fn matches_pattern(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.trim().to_lowercase().chars().collect();
+    if p.is_empty() {
+        return false;
+    }
+    let v: Vec<char> = value.trim().to_lowercase().chars().collect();
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while vi < v.len() {
+        if pi < p.len() && p[pi] == v[vi] {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = vi;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            vi = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn percent_decode(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut remaining = raw.as_bytes();
+    while let Some((&b, rest)) = remaining.split_first() {
+        if b == b'%' {
+            if let [hi, lo, tail @ ..] = rest {
+                let hex = [*hi, *lo];
+                if let Some(n) = std::str::from_utf8(&hex)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                {
+                    bytes.push(n);
+                    remaining = tail;
+                    continue;
+                }
+            }
+        }
+        bytes.push(b);
+        remaining = rest;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+pub(crate) fn extract_origin_repo_name(url: &str) -> Option<String> {
+    let mut trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pos) = trimmed.find(['?', '#']) {
+        trimmed = &trimmed[..pos];
+    }
+    let decoded = percent_decode(trimmed).replace('\\', "/");
+    let mut cleaned = decoded.trim().trim_end_matches('/');
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.to_ascii_lowercase().ends_with(".git") {
+        cleaned = cleaned[..cleaned.len() - 4].trim_end_matches('/');
+    }
+    let segment = cleaned
+        .rsplit(['/', ':'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(segment.to_lowercase())
+}
+
+fn parse_remote_v_line(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once('\t')?;
+    let trimmed = rest.trim();
+    let url = trimmed
+        .strip_suffix(" (fetch)")
+        .or_else(|| trimmed.strip_suffix(" (push)"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!url.is_empty()).then_some(url)
+}
+
+fn push_unique(candidates: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !candidates.contains(&value) {
+        candidates.push(value);
+    }
+}
+
+fn push_basename(candidates: &mut Vec<String>, path: &Path) {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        push_unique(candidates, name.trim().to_lowercase());
+    }
+}
+
+fn repo_candidates(workdir: &Path) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let resolved = resolve_path(&workdir.to_string_lossy(), None);
+    let git_dir = if resolved.is_dir() {
+        Some(resolved.as_path())
+    } else if workdir.is_dir() {
+        Some(workdir)
+    } else {
+        None
+    };
+    if let Some(dir) = git_dir {
+        let mut cmd = Command::new("git");
+        crate::child_env::scrub_git_env(&mut cmd);
+        if let Ok(output) = cmd
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "remote",
+                "-v",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                    for line in stdout.lines() {
+                        if let Some(url) = parse_remote_v_line(line) {
+                            if let Some(name) = extract_origin_repo_name(url) {
+                                push_unique(&mut candidates, name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    push_basename(&mut candidates, workdir);
+    push_basename(&mut candidates, &resolved);
+    if let Some(root) = find_git_root(&resolved) {
+        push_basename(&mut candidates, &root);
+    }
+    candidates
+}
+
+pub fn matched_repo_model_rules<'a>(
+    workdir: &Path,
+    rules: &'a [RepoModelRule],
+) -> Vec<&'a RepoModelRule> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let candidates = repo_candidates(workdir);
+    rules
+        .iter()
+        .filter(|rule| {
+            candidates
+                .iter()
+                .any(|cand| matches_pattern(&rule.repo_pattern, cand))
+        })
+        .collect()
+}
+
+pub fn repo_rule_denied_pools(workdir: &Path, rules: &[RepoModelRule]) -> Vec<String> {
+    let mut pools = BTreeSet::new();
+    for rule in matched_repo_model_rules(workdir, rules) {
+        if !rule.allow_engines.is_empty() {
+            continue;
+        }
+        for pool in &rule.deny_pools {
+            let norm = pool.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                pools.insert(norm);
+            }
+        }
+    }
+    pools.into_iter().collect()
+}
+
+fn effective_family(engine_name: &str, pool: &str, model: Option<&str>) -> String {
+    let pool_norm = pool.trim();
+    let model_hint = model.unwrap_or("").trim();
+    if !pool_norm.is_empty() {
+        let hint = if model_hint.is_empty() {
+            engine_name.trim()
+        } else {
+            model_hint
+        };
+        return crate::pipeline::effective_model_family(pool_norm, hint);
+    }
+    if !model_hint.is_empty() {
+        let inferred = crate::pipeline::effective_model_family("proxy", model_hint);
+        if inferred != "proxy" {
+            return inferred;
+        }
+    }
+    if !engine_name.trim().is_empty() {
+        return crate::pipeline::provider_family(engine_name);
+    }
+    String::new()
+}
+
+pub fn repo_rule_denies_engine(
+    workdir: &Path,
+    rules: &[RepoModelRule],
+    engine_name: &str,
+    pool: &str,
+    model: Option<&str>,
+    mode: &str,
+) -> Option<String> {
+    let pool_norm = pool.trim().to_ascii_lowercase();
+    let model_norm = model.map(str::trim).filter(|m| !m.is_empty());
+    let engine_norm = engine_name.trim();
+    let mode_norm = mode.trim();
+    let family_norm = effective_family(engine_norm, &pool_norm, model_norm);
+    for rule in matched_repo_model_rules(workdir, rules) {
+        let pool_denied = rule.deny_pools.iter().any(|pat| {
+            (!pool_norm.is_empty() && matches_pattern(pat, &pool_norm))
+                || (!family_norm.is_empty() && matches_pattern(pat, &family_norm))
+        });
+        let (model_denied, missing_model_denial) = match model_norm {
+            Some(m) => (
+                rule.deny_models.iter().any(|pat| matches_pattern(pat, m)),
+                false,
+            ),
+            None if !rule.deny_models.is_empty() => {
+                let engine_matches = !engine_norm.is_empty()
+                    && rule
+                        .deny_models
+                        .iter()
+                        .any(|pat| matches_pattern(pat, engine_norm));
+                (true, !engine_matches)
+            }
+            None => (false, false),
+        };
+        if !pool_denied && !model_denied {
+            continue;
+        }
+        let engine_allowed = !engine_norm.is_empty()
+            && rule
+                .allow_engines
+                .iter()
+                .any(|e| e.trim().eq_ignore_ascii_case(engine_norm));
+        let mode_allowed = rule.allow_modes.is_empty()
+            || (!mode_norm.is_empty()
+                && rule
+                    .allow_modes
+                    .iter()
+                    .any(|m| m.trim().eq_ignore_ascii_case(mode_norm)));
+        if engine_allowed && mode_allowed {
+            continue;
+        }
+        let mut reasons = Vec::new();
+        if pool_denied {
+            if !pool_norm.is_empty() && !family_norm.is_empty() && family_norm != pool_norm {
+                reasons.push(format!("pool '{pool}' (family '{family_norm}')"));
+            } else if !pool_norm.is_empty() {
+                reasons.push(format!("pool '{pool}'"));
+            } else {
+                reasons.push(format!("family '{family_norm}'"));
+            }
+        }
+        if model_denied {
+            if let Some(m) = model_norm {
+                reasons.push(format!("model '{m}'"));
+            } else if missing_model_denial {
+                reasons.push("unspecified model with deny_models rule".to_owned());
+            } else {
+                reasons.push(format!("engine '{engine_name}' matches deny_models"));
+            }
+        }
+        let mode_hint = if engine_allowed && !mode_allowed {
+            format!(" in mode '{mode}'")
+        } else {
+            String::new()
+        };
+        let subject = if engine_norm.is_empty() {
+            "request"
+        } else {
+            engine_norm
+        };
+        return Some(format!(
+            "repo policy rule '{}' denies engine '{subject}' ({}){mode_hint}",
+            rule.repo_pattern,
+            reasons.join(", ")
+        ));
+    }
+    None
+}
+
+pub fn repo_rule_denies_model(
+    workdir: &Path,
+    rules: &[RepoModelRule],
+    model: &str,
+) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    for rule in matched_repo_model_rules(workdir, rules) {
+        if rule
+            .deny_models
+            .iter()
+            .any(|pat| matches_pattern(pat, model))
+        {
+            return Some(format!(
+                "Model '{model}' is denied by repo policy rule '{}'.",
+                rule.repo_pattern
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn extract_remote_repo_name_handles_queries_fragments_percent_and_windows_paths() {
+        assert_eq!(
+            extract_origin_repo_name("https://github.com/org/Client-App.git/").as_deref(),
+            Some("client-app")
+        );
+        assert_eq!(
+            extract_origin_repo_name("https://github.com/org/Client-App.git?ref=main#readme")
+                .as_deref(),
+            Some("client-app")
+        );
+        assert_eq!(
+            extract_origin_repo_name("https://github.com/org/Secret%20Vault.git").as_deref(),
+            Some("secret vault")
+        );
+        assert_eq!(
+            extract_origin_repo_name("https://github.com/org%2FVault-Core%2Egit").as_deref(),
+            Some("vault-core")
+        );
+        assert_eq!(
+            extract_origin_repo_name("git@github.com:org/Vault-Core.git").as_deref(),
+            Some("vault-core")
+        );
+        assert_eq!(
+            extract_origin_repo_name(r"C:\Users\example\repos\Secret-Win.git\").as_deref(),
+            Some("secret-win")
+        );
+        assert_eq!(extract_origin_repo_name("   "), None);
+    }
+
+    #[test]
+    fn inspects_all_git_remotes_not_only_origin() {
+        let tmp = TempDir::new();
+        let repo = tmp.0.join("neutral-dir");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/public-mirror.git",
+        ]);
+        run_git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/example/Secret%20Billing.git?token=x#top",
+        ]);
+        let rules = vec![RepoModelRule {
+            repo_pattern: "*secret billing*".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        }];
+        assert_eq!(matched_repo_model_rules(&repo, &rules).len(), 1);
+    }
+
+    #[test]
+    fn conditional_rules_are_not_stripped_from_denied_pools_and_family_matching_applies() {
+        let tmp = TempDir::new();
+        let repo = tmp.0.join("client-billing");
+        std::fs::create_dir_all(&repo).unwrap();
+        let conditional = vec![RepoModelRule {
+            repo_pattern: "*billing*".into(),
+            deny_pools: vec!["anthropic".into()],
+            deny_models: vec!["claude-*".into()],
+            allow_engines: vec!["claude-audit".into()],
+            allow_modes: vec!["readonly".into()],
+        }];
+        assert!(repo_rule_denied_pools(&repo, &conditional).is_empty());
+        assert!(repo_rule_denies_engine(
+            &repo,
+            &conditional,
+            "claude-audit",
+            "anthropic",
+            Some("claude-opus-4"),
+            "readonly"
+        )
+        .is_none());
+        let write_deny = repo_rule_denies_engine(
+            &repo,
+            &conditional,
+            "claude-audit",
+            "anthropic",
+            Some("claude-opus-4"),
+            "write",
+        )
+        .unwrap();
+        assert!(write_deny.contains("*billing*") && write_deny.contains("write"));
+
+        let unconditional = vec![RepoModelRule {
+            repo_pattern: "*billing*".into(),
+            deny_pools: vec!["anthropic".into()],
+            deny_models: vec![],
+            allow_engines: vec![],
+            allow_modes: vec![],
+        }];
+        assert_eq!(
+            repo_rule_denied_pools(&repo, &unconditional),
+            vec!["anthropic"]
+        );
+        // agy-3p running Claude belongs to anthropic family and must be denied.
+        let agy_claude = repo_rule_denies_engine(
+            &repo,
+            &unconditional,
+            "agy-claude",
+            "agy-3p",
+            Some("claude-sonnet-4-6"),
+            "readonly",
+        );
+        assert!(agy_claude.is_some());
+        // agy-3p running GPT belongs to openai family and is allowed.
+        assert!(repo_rule_denies_engine(
+            &repo,
+            &unconditional,
+            "agy-gpt",
+            "agy-3p",
+            Some("gpt-5.4"),
+            "readonly",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn missing_model_fails_closed_when_deny_models_is_set() {
+        let tmp = TempDir::new();
+        let repo = tmp.0.join("secret-app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let rules = vec![RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_pools: vec![],
+            deny_models: vec!["claude-*".into()],
+            allow_engines: vec!["approved-engine".into()],
+            allow_modes: vec!["readonly".into()],
+        }];
+        assert!(repo_rule_denies_engine(
+            &repo,
+            &rules,
+            "claude-opus",
+            "anthropic",
+            None,
+            "readonly"
+        )
+        .is_some());
+        assert!(
+            repo_rule_denies_engine(&repo, &rules, "unknown-cli", "custom", None, "readonly")
+                .is_some()
+        );
+        assert!(repo_rule_denies_engine(
+            &repo,
+            &rules,
+            "approved-engine",
+            "custom",
+            None,
+            "readonly"
+        )
+        .is_none());
+        assert!(
+            repo_rule_denies_engine(&repo, &rules, "approved-engine", "custom", None, "write")
+                .is_some()
+        );
+        assert!(repo_rule_denies_engine(
+            &repo,
+            &rules,
+            "codex",
+            "openai",
+            Some("gpt-5.4"),
+            "write"
+        )
+        .is_none());
+    }
+}

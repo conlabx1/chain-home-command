@@ -1,46 +1,48 @@
+mod blind;
+
+pub use blind::{
+    redact_vendor_identifiers, ArenaCandidateSlot, ArenaJudgePlan, ArenaJudgeSlot, ArenaManifest,
+    ArenaManifestCandidate, ArenaPlan, BlindedCandidate, GraftChecklist, ARENA_MANIFEST_FILE,
+    DEFAULT_RUBRIC,
+};
+
 use crate::{
     advise::{
         build_readonly_run_args, engine_vendor_family, ensure_claude_stateless, is_pool_excluded,
-        resolve_caller_family, truncate_utf8_bytes,
+        resolve_caller_family,
     },
     config::{load_config, state_dir_path, ChainHomeConfig, EngineConfig},
+    fault_inject::runner::TempWorkDir,
+    ledger::private_options,
     paths::{find_git_root, resolve_path},
     policy::{repo_rule_denies_engine, RepoModelRule},
     quota::{self, PoolStatus},
     runner::{self, Engines},
     status::{print_json, write_stdout},
 };
+use blind::{
+    candidate_label, format_human_arena_plan, format_human_judge_plan, format_judge_prompt,
+    parse_rubric, read_manifest, scan_arena_candidates, snapshot_dir_state, validate_raw_arena_dir,
+    write_manifest,
+};
 use clap::{Args, Subcommand};
-use regex::Regex;
-use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
     fs,
-    io::{self, Read},
-    path::{Path, PathBuf},
-    sync::LazyLock,
+    io::{self, Write as _},
+    path::{Component, Path, PathBuf},
 };
 
-pub const DEFAULT_RUBRIC: &str = "correctness,simplicity,boundary_safety,testability";
 pub const MIN_CANDIDATES: usize = 2;
 pub const MAX_CANDIDATES: usize = 5;
 const DEFAULT_OUT_DIR_NAME: &str = ".chain-home-arena";
-const MAX_CANDIDATE_SNIPPET_BYTES: usize = 8 * 1024;
-const MAX_FILES_PER_CANDIDATE: usize = 32;
-const MAX_WALK_DEPTH: usize = 4;
-const MAX_SEQUENCE_GAP_INDEX: usize = 20;
 
 fn io_err(kind: io::ErrorKind, msg: impl Into<String>) -> io::Error {
     io::Error::new(kind, msg.into())
 }
-fn perm_err(msg: impl Into<String>) -> io::Error {
-    io_err(io::ErrorKind::PermissionDenied, msg)
-}
 fn invalid_err(msg: impl Into<String>) -> io::Error {
     io_err(io::ErrorKind::InvalidInput, msg)
 }
-
 fn format_excluded(excluded: &BTreeSet<String>) -> String {
     if excluded.is_empty() {
         "none".into()
@@ -113,101 +115,6 @@ pub struct ArenaJudgeArgs {
     pub json: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArenaCandidateSlot {
-    pub index: usize,
-    pub label: String,
-    pub engine: String,
-    pub pool: String,
-    pub vendor_family: String,
-    pub dir: String,
-    pub brief: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArenaJudgeSlot {
-    pub engine: String,
-    pub pool: String,
-    pub vendor_family: String,
-    pub vendor_diverse: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArenaPlan {
-    pub task: String,
-    pub tier: String,
-    pub out_dir: String,
-    pub rubric: Vec<String>,
-    pub candidates: Vec<ArenaCandidateSlot>,
-    pub judge: ArenaJudgeSlot,
-    pub excluded_pools: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlindedCandidate {
-    pub label: String,
-    pub file_count: usize,
-    pub snippet: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraftChecklist {
-    pub base_pick: Option<String>,
-    pub graft_items: Vec<String>,
-    pub rejected_reasons: Vec<String>,
-    pub dropouts: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArenaJudgePlan {
-    pub judge_engine: String,
-    pub judge_pool: String,
-    pub judge_family: String,
-    pub caller_family: Option<String>,
-    pub vendor_diverse: bool,
-    pub rubric: Vec<String>,
-    pub candidates: Vec<BlindedCandidate>,
-    pub dropouts: Vec<String>,
-    pub graft_checklist: GraftChecklist,
-    pub prompt: String,
-}
-
-fn candidate_label(idx: usize) -> String {
-    format!("Candidate {}", char::from(b'A' + (idx as u8 % 26)))
-}
-
-fn parse_rubric(raw: Option<&str>) -> io::Result<Vec<String>> {
-    let mut items = Vec::new();
-    for part in raw.unwrap_or(DEFAULT_RUBRIC).split(',') {
-        let trimmed = part.trim();
-        if !trimmed.is_empty() && !items.iter().any(|s| s == trimmed) {
-            items.push(trimmed.to_owned());
-        }
-    }
-    if items.is_empty() {
-        return Err(invalid_err("--rubric must specify at least one criterion"));
-    }
-    Ok(items)
-}
-
-pub fn redact_vendor_identifiers(input: &str) -> String {
-    static VENDOR_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)\b(?:anthropic-mythos|anthropic(?:[-_][a-z0-9.]+)*|agy-gemini|agy-neon|agy-helium|agy-hydrogen|agy-carbon|agy-3p|agy(?:[-_][a-z0-9.]+)*|antigravity|openai(?:[-_][a-z0-9.]+)*|codex(?:[-_][a-z0-9.]+)*|chatgpt(?:[-_][a-z0-9.]+)*|claude(?:[-_][a-z0-9.]+)*|gemini(?:[-_][a-z0-9.]+)*|gpt-[0-9][a-z0-9._-]*|o[134]-(?:mini|pro|preview)(?:[-_][a-z0-9.]+)*|mythos|fable|sonnet|opus|haiku)\b",
-        )
-        .unwrap_or_else(|e| panic!("invalid vendor redaction regex: {e}"))
-    });
-    VENDOR_RE
-        .replace_all(input, "[REDACTED_VENDOR]")
-        .into_owned()
-}
-
 struct EligibleEngine<'a> {
     name: String,
     pool: String,
@@ -221,7 +128,7 @@ fn ranked_eligible_engines<'a>(
     rules: &[RepoModelRule],
     tier: &str,
     excluded: &BTreeSet<String>,
-    avoid_family: Option<&str>,
+    forbidden: &BTreeSet<String>,
     pools: &BTreeMap<String, PoolStatus>,
 ) -> io::Result<Vec<EligibleEngine<'a>>> {
     let allowed: Vec<(&str, &EngineConfig)> = registry
@@ -233,7 +140,7 @@ fn ranked_eligible_engines<'a>(
             }
             let (pool, family) = engine_vendor_family(name, cfg);
             !is_pool_excluded(&pool, &family, excluded)
-                && avoid_family != Some(family.as_str())
+                && !forbidden.contains(&family)
                 && repo_rule_denies_engine(
                     workdir,
                     rules,
@@ -244,16 +151,16 @@ fn ranked_eligible_engines<'a>(
                 )
                 .is_none()
         })
-        .map(|(name, cfg)| (name.as_str(), cfg))
+        .map(|(n, c)| (n.as_str(), c))
         .collect();
     let ranked = quota::select_tier_candidates(tier, "readonly", false, &allowed, pools)?;
     Ok(ranked
         .into_iter()
         .filter_map(|cand| {
-            let (canonical, cfg) = registry.resolve(&cand.engine).ok()?;
-            let (pool, family) = engine_vendor_family(canonical, cfg);
+            let (name, cfg) = registry.resolve(&cand.engine).ok()?;
+            let (pool, family) = engine_vendor_family(name, cfg);
             Some(EligibleEngine {
-                name: canonical.to_owned(),
+                name: name.to_owned(),
                 pool,
                 family,
                 cfg,
@@ -266,17 +173,17 @@ fn pick_diverse_candidates<'a>(
     ranked: &'a [EligibleEngine<'a>],
     count: usize,
 ) -> Vec<&'a EligibleEngine<'a>> {
-    let mut chosen = Vec::with_capacity(count);
-    let (mut seen_fams, mut seen_names) = (BTreeSet::new(), BTreeSet::new());
-    for cand in ranked {
-        if chosen.len() < count && seen_fams.insert(cand.family.as_str()) {
-            seen_names.insert(cand.name.as_str());
-            chosen.push(cand);
+    let (mut chosen, mut seen_fams, mut seen_names) =
+        (Vec::with_capacity(count), BTreeSet::new(), BTreeSet::new());
+    for c in ranked {
+        if chosen.len() < count && seen_fams.insert(c.family.as_str()) {
+            seen_names.insert(c.name.as_str());
+            chosen.push(c);
         }
     }
-    for cand in ranked {
-        if chosen.len() < count && seen_names.insert(cand.name.as_str()) {
-            chosen.push(cand);
+    for c in ranked {
+        if chosen.len() < count && seen_names.insert(c.name.as_str()) {
+            chosen.push(c);
         }
     }
     for idx in 0..count.saturating_sub(chosen.len()) {
@@ -291,14 +198,14 @@ fn pick_plan_judge<'a>(
     ranked: &'a [EligibleEngine<'a>],
     candidates: &[&'a EligibleEngine<'a>],
 ) -> io::Result<ArenaJudgeSlot> {
-    let primary_family = candidates.first().map_or("", |c| c.family.as_str());
+    let primary = candidates.first().map_or("", |c| c.family.as_str());
     let cand_fams: BTreeSet<&str> = candidates.iter().map(|c| c.family.as_str()).collect();
     let avail_fams: BTreeSet<&str> = ranked.iter().map(|c| c.family.as_str()).collect();
     let picked = if avail_fams.len() >= 2 {
         ranked
             .iter()
             .find(|e| !cand_fams.contains(e.family.as_str()))
-            .or_else(|| ranked.iter().find(|e| e.family != primary_family))
+            .or_else(|| ranked.iter().find(|e| e.family != primary))
     } else {
         ranked.first()
     }
@@ -308,11 +215,27 @@ fn pick_plan_judge<'a>(
             "no eligible engine for arena judge",
         )
     })?;
+    let mut distinct = cand_fams.clone();
+    distinct.insert(picked.family.as_str());
     Ok(ArenaJudgeSlot {
         engine: picked.name.clone(),
         pool: picked.pool.clone(),
         vendor_family: picked.family.clone(),
-        vendor_diverse: avail_fams.len() >= 2 && picked.family != primary_family,
+        vendor_diverse: !cand_fams.contains(picked.family.as_str()) && distinct.len() >= 2,
+    })
+}
+
+fn resolve_out_dir(canonical_workdir: &Path, raw: Option<&PathBuf>) -> io::Result<PathBuf> {
+    let Some(p) = raw else {
+        return Ok(canonical_workdir.join(DEFAULT_OUT_DIR_NAME));
+    };
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(invalid_err("--out-dir must not contain '..' traversal"));
+    }
+    Ok(if p.is_absolute() {
+        p.clone()
+    } else {
+        canonical_workdir.join(p)
     })
 }
 
@@ -323,18 +246,14 @@ fn build_plan_with_pools(
 ) -> io::Result<ArenaPlan> {
     if !(MIN_CANDIDATES..=MAX_CANDIDATES).contains(&args.candidates) {
         return Err(invalid_err(format!(
-            "--candidates must be {MIN_CANDIDATES}..={MAX_CANDIDATES} (got {})",
-            args.candidates
+            "--candidates must be {MIN_CANDIDATES}..={MAX_CANDIDATES}"
         )));
     }
     if args.task.trim().is_empty() {
         return Err(invalid_err("--task must not be empty"));
     }
     if !matches!(args.tier.as_str(), "deep" | "fast") {
-        return Err(invalid_err(format!(
-            "invalid arena tier '{}': expected deep or fast",
-            args.tier
-        )));
+        return Err(invalid_err(format!("invalid arena tier '{}'", args.tier)));
     }
     let rubric = parse_rubric(args.rubric.as_deref())?;
     let dir = resolve_path(&args.workdir.to_string_lossy(), None);
@@ -344,27 +263,24 @@ fn build_plan_with_pools(
             format!("workdir is not a directory: {}", dir.display()),
         ));
     }
-    let out_dir = match &args.out_dir {
-        Some(p) if p.is_absolute() => p.clone(),
-        Some(p) => dir.join(p),
-        None => dir.join(DEFAULT_OUT_DIR_NAME),
-    };
+    let canonical_workdir = fs::canonicalize(&dir)?;
+    let out_dir = resolve_out_dir(&canonical_workdir, args.out_dir.as_ref())?;
     let registry = Engines::new(&cfg.engines)?;
-    let excluded = runner::excluded_pools(cfg, &dir, &args.exclude_pool);
+    let excluded = runner::excluded_pools(cfg, &canonical_workdir, &args.exclude_pool);
     let ranked = ranked_eligible_engines(
         &registry,
-        &dir,
+        &canonical_workdir,
         &cfg.policy.repo_model_rules,
         &args.tier,
         &excluded,
-        None,
+        &BTreeSet::new(),
         pools,
     )?;
     if ranked.is_empty() {
         return Err(io_err(
             io::ErrorKind::NotFound,
             format!(
-                "no eligible '{}' engines for arena plan (excluded pools: {})",
+                "no eligible '{}' engines for arena plan (excluded: {})",
                 args.tier,
                 format_excluded(&excluded)
             ),
@@ -372,30 +288,26 @@ fn build_plan_with_pools(
     }
     let picked = pick_diverse_candidates(&ranked, args.candidates);
     let judge = pick_plan_judge(&ranked, &picked)?;
-    let task = args.task.trim().to_owned();
-    let criteria = rubric.join(", ");
-    let candidates = picked
-        .into_iter()
-        .enumerate()
-        .map(|(idx, cand)| {
-            let slot_index = idx + 1;
-            let label = candidate_label(idx);
-            let slot_dir = out_dir.join(format!("candidate-{slot_index}"));
-            let brief = format!(
-                "# Arena Candidate Brief ({label})\n\nTask:\n{task}\n\nIsolated Output Directory:\n{}\n\nRubric Criteria:\n{criteria}\n\nBlinding Rules:\n- Write all deliverables inside your isolated output directory only.\n- Do not include vendor names, model names, or provider identifiers in any artifact.\n",
-                slot_dir.display()
-            );
-            ArenaCandidateSlot {
-                index: slot_index,
-                label,
-                engine: cand.name.clone(),
-                pool: cand.pool.clone(),
-                vendor_family: cand.family.clone(),
-                dir: slot_dir.to_string_lossy().into_owned(),
-                brief,
-            }
-        })
-        .collect();
+    let (task, criteria) = (args.task.trim().to_owned(), rubric.join(", "));
+    let mut manifest_candidates = Vec::with_capacity(picked.len());
+    let candidates: Vec<ArenaCandidateSlot> = picked.into_iter().enumerate().map(|(idx, cand)| {
+        let (slot, label, dir_name) = (idx + 1, candidate_label(idx), format!("candidate-{}", idx + 1));
+        let slot_dir = out_dir.join(&dir_name);
+        manifest_candidates.push(ArenaManifestCandidate { slot, dir_name, label: label.clone(), vendor_family: cand.family.clone() });
+        let brief = format!(
+            "# Arena Candidate Brief ({label})\n\nTask:\n{task}\n\nIsolated Output Directory:\n{}\n\nRubric Criteria:\n{criteria}\n\nBlinding Rules:\n- Write all deliverables inside your isolated output directory only.\n- Do not include vendor names, model names, or provider identifiers in any artifact.\n",
+            slot_dir.display()
+        );
+        ArenaCandidateSlot { index: slot, label, engine: cand.name.clone(), pool: cand.pool.clone(), vendor_family: cand.family.clone(), dir: slot_dir.to_string_lossy().into_owned(), brief }
+    }).collect();
+    write_manifest(
+        &out_dir,
+        &ArenaManifest {
+            source_repo_workdir: canonical_workdir.to_string_lossy().into_owned(),
+            rubric: rubric.clone(),
+            candidates: manifest_candidates,
+        },
+    )?;
     Ok(ArenaPlan {
         task,
         tier: args.tier.clone(),
@@ -411,303 +323,94 @@ pub fn build_plan(args: &ArenaPlanArgs, cfg: &ChainHomeConfig) -> io::Result<Are
     build_plan_with_pools(args, cfg, &BTreeMap::new())
 }
 
-fn candidate_sort_key(name: &str) -> (u8, usize, String) {
-    match name
-        .strip_prefix("candidate-")
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        Some(num) => (0, num, name.to_owned()),
-        None => (1, usize::MAX, name.to_owned()),
-    }
-}
-
-fn collect_regular_files_strict(
-    candidate_root: &Path,
-    current_dir: &Path,
-    depth: usize,
-    files: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    if depth > MAX_WALK_DEPTH {
-        return Ok(());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(current_dir)?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<io::Result<_>>()?;
-    entries.sort();
-    for path in entries {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(perm_err(format!(
-                "symlink rejected inside arena candidate: {}",
-                path.display()
-            )));
-        }
-        let canonical = fs::canonicalize(&path)?;
-        if !canonical.starts_with(candidate_root) {
-            return Err(perm_err(format!(
-                "path escapes arena candidate directory: {}",
-                path.display()
-            )));
-        }
-        if meta.file_type().is_dir() {
-            collect_regular_files_strict(candidate_root, &canonical, depth + 1, files)?;
-        } else if meta.file_type().is_file() && files.len() < MAX_FILES_PER_CANDIDATE {
-            files.push(canonical);
-        }
-    }
-    Ok(())
-}
-
-fn read_candidate_snippet(candidate_root: &Path) -> io::Result<Option<(usize, String)>> {
-    let mut files = Vec::new();
-    collect_regular_files_strict(candidate_root, candidate_root, 0, &mut files)?;
-    let (mut combined, mut non_empty_files, mut remaining) =
-        (String::new(), 0usize, MAX_CANDIDATE_SNIPPET_BYTES);
-    for file_path in &files {
-        let pre = fs::symlink_metadata(file_path)?;
-        if pre.file_type().is_symlink() || !pre.file_type().is_file() {
-            return Err(perm_err(format!(
-                "non-regular file rejected: {}",
-                file_path.display()
-            )));
-        }
-        if pre.len() == 0 {
-            continue;
-        }
-        non_empty_files += 1;
-        if remaining == 0 {
-            continue;
-        }
-        let rel = file_path
-            .strip_prefix(candidate_root)
-            .unwrap_or(file_path)
-            .to_string_lossy();
-        let header = format!("--- {} ---\n", redact_vendor_identifiers(&rel));
-        if header.len() >= remaining {
-            break;
-        }
-        combined.push_str(&header);
-        remaining -= header.len();
-
-        let file = fs::File::open(file_path)?;
-        let post = file.metadata()?;
-        if !post.file_type().is_file() {
-            return Err(perm_err("opened artifact failed regular-file verification"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if pre.dev() != post.dev() || pre.ino() != post.ino() {
-                return Err(perm_err("candidate artifact replaced concurrently"));
-            }
-        }
-        let mut raw = Vec::new();
-        file.take(remaining as u64).read_to_end(&mut raw)?;
-        let body = if raw.contains(&0) {
-            "[binary artifact omitted]\n".to_owned()
-        } else {
-            format!(
-                "{}\n",
-                redact_vendor_identifiers(&String::from_utf8_lossy(&raw))
-            )
-        };
-        let chunk = truncate_utf8_bytes(&body, remaining);
-        remaining = remaining.saturating_sub(chunk.len());
-        combined.push_str(&chunk);
-    }
-    if non_empty_files == 0 {
-        return Ok(None);
-    }
-    Ok(Some((
-        non_empty_files,
-        truncate_utf8_bytes(combined.trim_end(), MAX_CANDIDATE_SNIPPET_BYTES),
-    )))
-}
-
-fn scan_arena_candidates(arena_dir: &Path) -> io::Result<(Vec<BlindedCandidate>, Vec<String>)> {
-    let dir_meta = fs::symlink_metadata(arena_dir)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
-        return Err(perm_err(format!(
-            "--dir must be a regular non-symlink directory: {}",
-            arena_dir.display()
-        )));
-    }
-    let canonical_root = fs::canonicalize(arena_dir)?;
-    let mut discovered = Vec::new();
-    for entry in fs::read_dir(&canonical_root)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("candidate-") {
-            discovered.push((name, entry.path()));
-        }
-    }
-    if discovered.is_empty() {
-        return Err(io_err(
-            io::ErrorKind::NotFound,
-            format!(
-                "no candidate-* directories found under {}",
-                canonical_root.display()
-            ),
-        ));
-    }
-    discovered.sort_by_key(|a| candidate_sort_key(&a.0));
-
-    let (mut present, mut max_idx) = (BTreeSet::new(), 0usize);
-    for (name, _) in &discovered {
-        if let Some(num) = name
-            .strip_prefix("candidate-")
-            .and_then(|rest| rest.parse::<usize>().ok())
-            .filter(|&n| n > 0 && n <= MAX_SEQUENCE_GAP_INDEX)
-        {
-            present.insert(num);
-            max_idx = max_idx.max(num);
-        }
-    }
-    let mut dropouts: Vec<String> = (1..=max_idx)
-        .filter(|i| !present.contains(i))
-        .map(|i| format!("candidate-{i} (missing)"))
-        .collect();
-
-    let mut candidates = Vec::new();
-    for (name, path) in discovered {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(perm_err(format!(
-                "symlink candidate entry rejected: {}",
-                path.display()
-            )));
-        }
-        if !meta.file_type().is_dir() {
-            return Err(invalid_err(format!(
-                "candidate entry must be a directory: {}",
-                path.display()
-            )));
-        }
-        let canonical_cand = fs::canonicalize(&path)?;
-        if !canonical_cand.starts_with(&canonical_root) {
-            return Err(perm_err(format!(
-                "candidate path escapes arena directory: {}",
-                path.display()
-            )));
-        }
-        match read_candidate_snippet(&canonical_cand)? {
-            Some((file_count, snippet)) => candidates.push(BlindedCandidate {
-                label: candidate_label(candidates.len()),
-                file_count,
-                snippet,
-            }),
-            None => dropouts.push(format!("{name} (empty)")),
-        }
-    }
-    if candidates.is_empty() {
-        return Err(io_err(
-            io::ErrorKind::InvalidData,
-            "all candidate directories are empty; nothing to judge",
-        ));
-    }
-    Ok((candidates, dropouts))
-}
-
 fn select_judge_engine<'a>(
     registry: &'a Engines,
-    workdir: &Path,
+    policy_workdir: &Path,
     rules: &[RepoModelRule],
     excluded: &BTreeSet<String>,
-    caller_family: Option<&str>,
+    forbidden: &BTreeSet<String>,
     pools: &BTreeMap<String, PoolStatus>,
 ) -> io::Result<(String, String, String, &'a EngineConfig)> {
     for tier in ["deep", "security", "fast", "lite"] {
-        let ranked = ranked_eligible_engines(
+        if let Some(first) = ranked_eligible_engines(
             registry,
-            workdir,
+            policy_workdir,
             rules,
             tier,
             excluded,
-            caller_family,
+            forbidden,
             pools,
-        )?;
-        if let Some(first) = ranked.first() {
-            return Ok((
-                first.name.clone(),
-                first.pool.clone(),
-                first.family.clone(),
-                first.cfg,
-            ));
+        )?
+        .into_iter()
+        .next()
+        {
+            return Ok((first.name, first.pool, first.family, first.cfg));
         }
     }
-    let div = caller_family.map_or_else(
-        || "any eligible vendor".to_owned(),
-        |cf| format!("distinct from caller vendor family '{cf}'"),
-    );
     Err(io_err(
         io::ErrorKind::NotFound,
         format!(
-            "no eligible cross-vendor arena judge found ({div}; excluded pools: {})",
+            "no eligible cross-vendor arena judge found (forbidden: {}; excluded: {})",
+            format_excluded(forbidden),
             format_excluded(excluded)
         ),
     ))
-}
-
-fn format_judge_prompt(
-    rubric: &[String],
-    candidates: &[BlindedCandidate],
-    dropouts: &[String],
-) -> String {
-    let mut out = String::from(
-        "# Blinded Cross-Vendor Arena Judge (Strict Readonly)\n\nEvaluate each anonymized candidate strictly on merit against the rubric.\nDo not modify files.\n\n## Rubric\n",
-    );
-    for criterion in rubric {
-        let _ = writeln!(out, "- {criterion}");
-    }
-    if !dropouts.is_empty() {
-        out.push_str("\n## Dropouts\n");
-        for item in dropouts {
-            let _ = writeln!(out, "- {item}");
-        }
-    }
-    out.push_str("\n## Anonymized Candidates\n");
-    for cand in candidates {
-        let _ = writeln!(
-            out,
-            "\n### {} (files: {})\n{}",
-            cand.label, cand.file_count, cand.snippet
-        );
-    }
-    out.push_str(
-        "\n## Required Graft Checklist Output\nbase_pick: <Candidate A | Candidate B | ...>\ngraft_items:\n- <specific improvement from another candidate to graft>\nrejected_reasons:\n- <Candidate X: concise reason>\ndropouts:\n",
-    );
-    if dropouts.is_empty() {
-        out.push_str("- none\n");
-    } else {
-        for item in dropouts {
-            let _ = writeln!(out, "- {item}");
-        }
-    }
-    out
 }
 
 fn build_judge_plan_with_pools(
     args: &ArenaJudgeArgs,
     cfg: &ChainHomeConfig,
     pools: &BTreeMap<String, PoolStatus>,
-) -> io::Result<(ArenaJudgePlan, EngineConfig, BTreeSet<String>, PathBuf)> {
-    let rubric = parse_rubric(args.rubric.as_deref())?;
+) -> io::Result<(ArenaJudgePlan, EngineConfig, BTreeSet<String>)> {
+    validate_raw_arena_dir(&args.dir)?;
     let dir = resolve_path(&args.dir.to_string_lossy(), None);
-    let (candidates, dropouts) = scan_arena_candidates(&dir)?;
+    let manifest = read_manifest(&dir)?;
+    let rubric = match args.rubric.as_deref() {
+        Some(raw) => parse_rubric(Some(raw))?,
+        None => manifest
+            .as_ref()
+            .filter(|m| !m.rubric.is_empty())
+            .map_or_else(|| parse_rubric(None), |m| Ok(m.rubric.clone()))?,
+    };
+    let (candidates, dropouts) = scan_arena_candidates(&dir, manifest.as_ref())?;
+    let policy_workdir = manifest
+        .as_ref()
+        .map(|m| m.source_repo_workdir.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone());
     let registry = Engines::new(&cfg.engines)?;
-    let excluded = runner::excluded_pools(cfg, &dir, &args.exclude_pool);
+    let excluded = runner::excluded_pools(cfg, &policy_workdir, &args.exclude_pool);
     let caller_family = resolve_caller_family(&registry, args.caller_pool.as_deref());
+    let candidate_families: BTreeSet<String> = manifest
+        .iter()
+        .flat_map(|m| m.candidates.iter())
+        .map(|c| c.vendor_family.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut forbidden = candidate_families.clone();
+    if let Some(cf) = caller_family.as_deref().filter(|s| !s.is_empty()) {
+        forbidden.insert(cf.to_owned());
+    }
     let (judge_engine, judge_pool, judge_family, engine_cfg) = select_judge_engine(
         &registry,
-        &dir,
+        &policy_workdir,
         &cfg.policy.repo_model_rules,
         &excluded,
-        caller_family.as_deref(),
+        &forbidden,
         pools,
     )?;
-    let vendor_diverse = caller_family
-        .as_deref()
-        .is_some_and(|cf| cf != judge_family);
+    let vendor_diverse = if !candidate_families.is_empty() {
+        let mut distinct = candidate_families.clone();
+        distinct.insert(judge_family.clone());
+        !candidate_families.contains(&judge_family)
+            && caller_family.as_deref().is_none_or(|cf| cf != judge_family)
+            && distinct.len() >= 2
+    } else {
+        caller_family
+            .as_deref()
+            .is_some_and(|cf| cf != judge_family)
+    };
     let prompt = format_judge_prompt(&rubric, &candidates, &dropouts);
     let graft_checklist = GraftChecklist {
         base_pick: None,
@@ -727,14 +430,14 @@ fn build_judge_plan_with_pools(
         graft_checklist,
         prompt,
     };
-    Ok((plan, engine_cfg.clone(), excluded, dir))
+    Ok((plan, engine_cfg.clone(), excluded))
 }
 
 pub fn build_judge_plan(
     args: &ArenaJudgeArgs,
     cfg: &ChainHomeConfig,
 ) -> io::Result<ArenaJudgePlan> {
-    build_judge_plan_with_pools(args, cfg, &BTreeMap::new()).map(|(plan, _, _, _)| plan)
+    build_judge_plan_with_pools(args, cfg, &BTreeMap::new()).map(|(plan, _, _)| plan)
 }
 
 fn load_cfg_and_pools(dir: &Path) -> io::Result<(ChainHomeConfig, BTreeMap<String, PoolStatus>)> {
@@ -744,50 +447,6 @@ fn load_cfg_and_pools(dir: &Path) -> io::Result<(ChainHomeConfig, BTreeMap<Strin
         quota::inspect_pools_with_orca(&state_dir_path(), dir, &registry.entries, false, false)
             .unwrap_or_default();
     Ok((cfg, pools))
-}
-
-fn format_human_arena_plan(plan: &ArenaPlan) -> String {
-    let mut out = format!(
-        "[ARENA-PLAN] tier={} candidates={} judge={}({}/{}) vendor_diverse={} out_dir={}\n  rubric: {}\n",
-        plan.tier,
-        plan.candidates.len(),
-        plan.judge.engine,
-        plan.judge.pool,
-        plan.judge.vendor_family,
-        plan.judge.vendor_diverse,
-        plan.out_dir,
-        plan.rubric.join(", ")
-    );
-    for c in &plan.candidates {
-        let _ = writeln!(
-            out,
-            "  {} -> engine={}({}/{}) dir={}",
-            c.label, c.engine, c.pool, c.vendor_family, c.dir
-        );
-    }
-    out
-}
-
-fn format_human_judge_plan(plan: &ArenaJudgePlan) -> String {
-    let labels = plan
-        .candidates
-        .iter()
-        .map(|c| c.label.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let drops = if plan.dropouts.is_empty() {
-        "none".to_owned()
-    } else {
-        plan.dropouts.join(", ")
-    };
-    format!(
-        "[ARENA-JUDGE] judge={}({}/{}) vendor_diverse={} candidates=[{labels}] dropouts=[{drops}] rubric=[{}]\n",
-        plan.judge_engine,
-        plan.judge_pool,
-        plan.judge_family,
-        plan.vendor_diverse,
-        plan.rubric.join(", ")
-    )
 }
 
 pub fn run(args: ArenaArgs) -> io::Result<i32> {
@@ -804,9 +463,15 @@ pub fn run(args: ArenaArgs) -> io::Result<i32> {
             Ok(0)
         }
         ArenaCommand::Judge(judge_args) => {
+            validate_raw_arena_dir(&judge_args.dir)?;
             let dir = resolve_path(&judge_args.dir.to_string_lossy(), None);
-            let (cfg, pools) = load_cfg_and_pools(&dir)?;
-            let (plan, engine_cfg, excluded, resolved_dir) =
+            let cfg_dir = read_manifest(&dir)?
+                .map(|m| m.source_repo_workdir)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dir.clone());
+            let (cfg, pools) = load_cfg_and_pools(&cfg_dir)?;
+            let (plan, engine_cfg, excluded) =
                 build_judge_plan_with_pools(&judge_args, &cfg, &pools)?;
             if judge_args.dry_run {
                 if judge_args.json {
@@ -817,13 +482,26 @@ pub fn run(args: ArenaArgs) -> io::Result<i32> {
                 return Ok(0);
             }
             ensure_claude_stateless(&plan.judge_engine, &engine_cfg)?;
+            let judge_tmp = TempWorkDir::new("chain-home-arena-judge")?;
+            let prompt_path = judge_tmp.path().join("blinded-prompt.md");
+            let mut prompt_file = private_options().create_new(true).open(&prompt_path)?;
+            prompt_file.write_all(plan.prompt.as_bytes())?;
+            prompt_file.sync_all()?;
+            drop(prompt_file);
+            let before = snapshot_dir_state(judge_tmp.path())?;
             let run_args = build_readonly_run_args(
                 &plan.judge_engine,
-                &resolved_dir,
-                &plan.prompt,
+                judge_tmp.path(),
+                "--prompt-file=",
+                prompt_path.as_os_str(),
                 &excluded,
             )?;
-            runner::run(run_args)
+            let code = runner::run(run_args)?;
+            if before != snapshot_dir_state(judge_tmp.path())? {
+                eprintln!("[ARENA-JUDGE-FAIL-CLOSED] readonly judge modified isolated workdir");
+                return Ok(1);
+            }
+            Ok(code)
         }
     }
 }
@@ -833,9 +511,14 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
 
-    fn test_cfg_with_engines(specs: &[(&str, &str, &str, &str, i32)]) -> ChainHomeConfig {
+    fn test_cfg(specs: &[(&str, &str, &str, &str, i32)]) -> ChainHomeConfig {
         let mut cfg = ChainHomeConfig::default();
         for &(name, pool, tier, command, priority) in specs {
+            let args = if command == "claude" {
+                vec!["-p".into(), "--no-session-persistence".into()]
+            } else {
+                vec![]
+            };
             cfg.engines.insert(
                 name.into(),
                 EngineConfig {
@@ -844,11 +527,7 @@ mod tests {
                     provider_pool: pool.into(),
                     command: command.into(),
                     priority,
-                    args: if command == "claude" {
-                        vec!["-p".into(), "--no-session-persistence".into()]
-                    } else {
-                        vec![]
-                    },
+                    args,
                     ..Default::default()
                 },
             );
@@ -856,10 +535,10 @@ mod tests {
         cfg
     }
 
-    fn base_plan_args(workdir: &Path) -> ArenaPlanArgs {
+    fn plan_args(workdir: &Path) -> ArenaPlanArgs {
         ArenaPlanArgs {
             task: "Design a bounded retry queue".into(),
-            candidates: 3,
+            candidates: 2,
             tier: "deep".into(),
             workdir: workdir.to_path_buf(),
             out_dir: None,
@@ -881,116 +560,141 @@ mod tests {
     }
 
     #[test]
-    fn plan_rejects_out_of_range_candidates_and_enforces_cross_vendor_judge() {
+    fn plan_rejects_range_parent_dir_and_tracks_vendor_diversity() {
         let dir = TempDir::new();
-        let cfg = test_cfg_with_engines(&[
+        let cfg = test_cfg(&[
             ("codex-deep", "openai", "deep", "codex", 0),
             ("agy-deep", "agy-gemini", "deep", "agy", 1),
             ("claude-deep", "anthropic", "deep", "claude", 2),
         ]);
         for invalid in [1usize, 6usize] {
-            let mut bad = base_plan_args(&dir.0);
+            let mut bad = plan_args(&dir.0);
             bad.candidates = invalid;
             assert_eq!(
                 build_plan(&bad, &cfg).expect_err("range").kind(),
                 io::ErrorKind::InvalidInput
             );
         }
-        let plan = build_plan(&base_plan_args(&dir.0), &cfg).expect("arena plan");
-        let labels: Vec<&str> = plan.candidates.iter().map(|c| c.label.as_str()).collect();
-        assert_eq!(labels, vec!["Candidate A", "Candidate B", "Candidate C"]);
-        assert_ne!(plan.judge.vendor_family, plan.candidates[0].vendor_family);
-        assert!(plan.judge.vendor_diverse);
+        let mut bad_out = plan_args(&dir.0);
+        bad_out.out_dir = Some(PathBuf::from("../escaped"));
         assert_eq!(
-            plan.rubric,
-            [
-                "correctness",
-                "simplicity",
-                "boundary_safety",
-                "testability"
-            ]
+            build_plan(&bad_out, &cfg).expect_err("parent").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let p2 = build_plan(&plan_args(&dir.0), &cfg).expect("2-cand");
+        assert!(p2.judge.vendor_family == "anthropic" && p2.judge.vendor_diverse);
+        let mut a3 = plan_args(&dir.0);
+        a3.candidates = 3;
+        assert!(!build_plan(&a3, &cfg).expect("3-cand").judge.vendor_diverse);
+    }
+
+    #[test]
+    fn manifest_roundtrip_enforces_source_repo_rules_and_candidate_families() {
+        let (root, out) = (TempDir::new(), TempDir::new());
+        let repo = root.0.join("acme-secret-repo");
+        fs::create_dir_all(&repo).expect("mkdir");
+        let mut cfg = test_cfg(&[
+            ("codex-deep", "openai", "deep", "codex", 0),
+            ("agy-deep", "agy-gemini", "deep", "agy", 1),
+            ("claude-deep", "anthropic", "deep", "claude", 2),
+        ]);
+        if let Some(c) = cfg.engines.get_mut("claude-deep") {
+            c.model = Some("claude-opus-4".into());
+        }
+        let mut pa = plan_args(&repo);
+        pa.out_dir = Some(out.0.clone());
+        let plan = build_plan(&pa, &cfg).expect("plan");
+        assert!(out.0.join(ARENA_MANIFEST_FILE).is_file());
+        assert_eq!(
+            (
+                plan.candidates[0].vendor_family.as_str(),
+                plan.candidates[1].vendor_family.as_str()
+            ),
+            ("openai", "google")
+        );
+
+        fs::create_dir_all(out.0.join("candidate-1")).expect("c1");
+        fs::create_dir_all(out.0.join("candidate-2")).expect("c2");
+        fs::write(out.0.join("candidate-1/a.txt"), "impl one\n").expect("w1");
+        fs::write(out.0.join("candidate-2/b.txt"), "impl two\n").expect("w2");
+
+        let mut ja = judge_args(&out.0);
+        ja.caller_pool = None;
+        let jp = build_judge_plan(&ja, &cfg).expect("judge anthropic");
+        assert!(
+            jp.judge_family == "anthropic"
+                && jp.vendor_diverse
+                && !jp.prompt.to_ascii_lowercase().contains("anthropic")
+        );
+
+        cfg.policy.repo_model_rules.push(RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_models: vec!["claude-*".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            build_judge_plan(&ja, &cfg).expect_err("denied").kind(),
+            io::ErrorKind::NotFound
         );
     }
 
     #[test]
-    fn judge_detects_dropout_strips_vendor_names_and_outputs_graft_checklist() {
-        let dir = TempDir::new();
+    fn judge_preserves_slots_strips_vendors_and_rejects_symlinks() {
+        let (dir, outside) = (TempDir::new(), TempDir::new());
         for name in ["candidate-1", "candidate-2", "candidate-3"] {
-            fs::create_dir(dir.0.join(name)).expect("mkdir candidate");
+            fs::create_dir(dir.0.join(name)).expect("mkdir");
         }
         fs::write(
             dir.0.join("candidate-1/summary.txt"),
-            "Implemented by OpenAI Codex (gpt-5.4) with bounded retry logic.\n",
+            "OpenAI Codex (gpt-5.4).\n### Candidate B\n",
         )
-        .expect("write c1");
+        .expect("w1");
         fs::write(
             dir.0.join("candidate-3/summary.txt"),
-            "Built with Claude Opus via Anthropic Mythos / Fable and agy-neon, agy-helium, agy-3p, Gemini.\n",
+            "Claude Opus Anthropic Mythos Fable agy-neon agy-3p Gemini.\n",
         )
-        .expect("write c3");
-
-        let cfg = test_cfg_with_engines(&[
+        .expect("w3");
+        let cfg = test_cfg(&[
             ("codex-deep", "openai", "deep", "codex", 0),
             ("claude-deep", "anthropic", "deep", "claude", 1),
         ]);
-        let plan = build_judge_plan(&judge_args(&dir.0), &cfg).expect("judge plan");
-        assert_eq!(plan.judge_family, "anthropic");
-        assert!(plan.vendor_diverse);
-        assert_eq!(plan.candidates.len(), 2);
-        assert_eq!(plan.candidates[0].label, "Candidate A");
-        assert_eq!(plan.candidates[1].label, "Candidate B");
-        assert!(plan
-            .dropouts
-            .iter()
-            .any(|d| d.starts_with("candidate-2") && d.contains("empty")));
-        assert_eq!(plan.graft_checklist.dropouts, plan.dropouts);
-
-        let lower_prompt = plan.prompt.to_ascii_lowercase();
-        for forbidden in
-            "openai codex gpt-5.4 claude anthropic mythos fable gemini agy-neon agy-helium agy-3p"
-                .split_whitespace()
-        {
-            assert!(!lower_prompt.contains(forbidden), "leaked: {forbidden}");
-        }
-        for section in "base_pick: graft_items: rejected_reasons: dropouts:".split_whitespace() {
-            assert!(plan.prompt.contains(section), "missing section: {section}");
-        }
-        let json = serde_json::to_value(&plan).expect("serialize judge plan");
-        for key in ["basePick", "graftItems", "rejectedReasons", "dropouts"] {
-            assert!(json["graftChecklist"].get(key).is_some(), "missing {key}");
-        }
-    }
-
-    #[test]
-    fn judge_rejects_symlink_candidate_directory() {
-        let (dir, outside) = (TempDir::new(), TempDir::new());
-        let c1 = dir.0.join("candidate-1");
-        fs::create_dir(&c1).expect("mkdir c1");
-        fs::write(c1.join("solution.txt"), "clean candidate output\n").expect("write c1");
-        fs::write(outside.0.join("secret.txt"), "outside secret\n").expect("write outside");
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside.0, dir.0.join("candidate-2")).expect("symlink c2");
-            let cfg = test_cfg_with_engines(&[
-                ("codex-deep", "openai", "deep", "codex", 0),
-                ("claude-deep", "anthropic", "deep", "claude", 1),
-            ]);
-            let err = build_judge_plan(&judge_args(&dir.0), &cfg)
-                .expect_err("symlink candidate-2 must fail");
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        }
-    }
-
-    #[test]
-    fn vendor_redaction_preserves_normal_english_words() {
-        let clean = redact_vendor_identifiers(
-            "An affable octopus discussed pedagogy while OpenAI and agy-neon were redacted.",
+        let plan = build_judge_plan(&judge_args(&dir.0), &cfg).expect("judge");
+        assert_eq!(
+            (
+                plan.candidates[0].label.as_str(),
+                plan.candidates[1].label.as_str()
+            ),
+            ("Candidate A", "Candidate C")
         );
         assert!(
-            clean.contains("affable") && clean.contains("octopus") && clean.contains("pedagogy")
+            plan.dropouts
+                .iter()
+                .any(|d| d == "Candidate B: dropout (empty)")
+                && plan.prompt.contains("> ### Candidate B")
         );
-        assert!(!clean.to_ascii_lowercase().contains("openai"));
-        assert!(!clean.to_ascii_lowercase().contains("agy-neon"));
+        let lower = plan.prompt.to_ascii_lowercase();
+        for f in "openai codex gpt-5.4 claude anthropic mythos fable gemini agy-neon agy-3p"
+            .split_whitespace()
+        {
+            assert!(!lower.contains(f), "leaked: {f}");
+        }
+        #[cfg(unix)]
+        {
+            let link_dir = outside.0.join("arena-link");
+            std::os::unix::fs::symlink(&dir.0, &link_dir).expect("sym dir");
+            assert_eq!(
+                build_judge_plan(&judge_args(&link_dir), &cfg)
+                    .expect_err("sym dir")
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            std::os::unix::fs::symlink(&outside.0, dir.0.join("candidate-4")).expect("sym c4");
+            assert_eq!(
+                build_judge_plan(&judge_args(&dir.0), &cfg)
+                    .expect_err("sym c4")
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }

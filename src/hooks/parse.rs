@@ -60,10 +60,23 @@ pub(super) fn local_path(s: &str) -> String {
     path.into_owned()
 }
 
+pub(super) fn session_id(payload: &Value) -> &str {
+    field(
+        payload,
+        &["conversationId", "session_id", "conversation_id"],
+    )
+    .unwrap_or("")
+}
+
 pub(super) fn workspace(payload: &Value) -> PathBuf {
     let p = payload
         .pointer("/workspacePaths/0")
         .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .pointer("/workspace_roots/0")
+                .and_then(Value::as_str)
+        })
         .or_else(|| field(payload, &["cwd", "workdir"]))
         .unwrap_or(".");
     resolve_path(&local_path(p), None)
@@ -530,18 +543,35 @@ pub(super) struct Call {
 impl Call {
     pub(super) fn parse(payload: &Value, base: &Path, cfg: &ChainHomeConfig) -> Self {
         let tool = &payload["toolCall"];
-        let raw_tool_name = field(tool, &["name"])
-            .or_else(|| field(payload, &["tool_name"]))
-            .unwrap_or("");
+        let explicit_tool = field(tool, &["name"]).or_else(|| field(payload, &["tool_name"]));
+        let cursor_command = explicit_tool.is_none() && payload.get("command").is_some();
+        let cursor_file_edit = explicit_tool.is_none()
+            && !cursor_command
+            && (payload.get("file_path").is_some()
+                || field(payload, &["hook_event_name"]) == Some("afterFileEdit"));
+        let raw_tool_name = if let Some(name) = explicit_tool {
+            name
+        } else if cursor_command {
+            "shell"
+        } else if cursor_file_edit {
+            "write"
+        } else {
+            ""
+        };
         let norm = raw_tool_name.trim().to_ascii_lowercase();
         let base_norm = strip_mcp_prefix(&norm);
         let input = tool
             .get("args")
             .or_else(|| payload.get("tool_input"))
             .unwrap_or(&Value::Null);
+        let cwd_source = if cursor_command || cursor_file_edit {
+            payload
+        } else {
+            input
+        };
         let cwd = resolve_path(
             &local_path(
-                field(input, &["Cwd", "cwd", "workdir", "WorkingDirectory"]).unwrap_or("."),
+                field(cwd_source, &["Cwd", "cwd", "workdir", "WorkingDirectory"]).unwrap_or("."),
             ),
             Some(base),
         );
@@ -552,7 +582,13 @@ impl Call {
         let mut posix_scripts = Vec::new();
         let mut powershell_scripts = Vec::new();
         let tool_is_powershell = matches!(base_norm, "powershell" | "pwsh");
-        if !norm.is_empty() && !is_read_only_tool(&norm) && !is_patch_tool {
+        if cursor_command {
+            match payload.get("command") {
+                Some(Value::String(text)) => posix_scripts.push(text.clone()),
+                Some(val) if !val.is_null() => analysis_incomplete = true,
+                _ => {}
+            }
+        } else if !norm.is_empty() && !is_read_only_tool(&norm) && !is_patch_tool {
             let language =
                 field(input, &["language", "lang"]).map(|s| s.trim().to_ascii_lowercase());
             let lang_inspectable = language.as_deref().is_none_or(is_inspectable_language);
@@ -608,7 +644,24 @@ impl Call {
 
         collect_patch_paths(base_norm, input, &cwd, &mut direct_writes);
 
-        if !norm.is_empty() && !is_read_only_tool(&norm) {
+        if cursor_file_edit {
+            if let Some(fp) = payload.get("file_path") {
+                match fp {
+                    Value::String(s) => push_unique_path(&mut direct_writes, s, &cwd),
+                    Value::Array(items) => {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                push_unique_path(&mut direct_writes, s, &cwd);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if direct_writes.is_empty() {
+                direct_writes.push(resolve_path(".", Some(&cwd)));
+            }
+        } else if !cursor_command && !norm.is_empty() && !is_read_only_tool(&norm) {
             let mut extracted = Vec::new();
             collect_path_like_values(input, &cwd, 0, &mut extracted, &mut analysis_incomplete);
             for path in &extracted {
