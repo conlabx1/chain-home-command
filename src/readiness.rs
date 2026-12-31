@@ -127,6 +127,8 @@ pub struct ReadinessReport {
     pub git_head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_tree_hash: Option<String>,
+    #[serde(default)]
+    pub worktree_dirty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_cmd: Option<String>,
     pub proven_level: u8,
@@ -262,28 +264,39 @@ fn repo_name_from_path(root: &Path) -> String {
         .to_owned()
 }
 
-fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
+fn git_output(root: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new("git");
     scrub_git_env(&mut cmd);
-    let out = cmd
-        .arg("-C")
+    cmd.arg("-C")
         .arg(root)
         .args([
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
-            "rev-parse",
-            "--verify",
-            rev,
         ])
+        .args(args)
         .output()
-        .ok()?;
+        .ok()
+}
+
+fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
+    let out = git_output(root, &["rev-parse", "--verify", rev])?;
     if !out.status.success() {
         return None;
     }
     let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!val.is_empty()).then_some(val)
+}
+
+fn git_worktree_dirty(root: &Path) -> bool {
+    if crate::paths::find_git_root(root).is_none() {
+        return false;
+    }
+    match git_output(root, &["status", "--porcelain"]) {
+        Some(out) if out.status.success() => !out.stdout.is_empty(),
+        _ => true,
+    }
 }
 
 fn seal_envelope(
@@ -346,6 +359,13 @@ fn evaluate_core(
         ));
     }
     let resolved = resolve_path(&root.to_string_lossy(), None);
+    let worktree_dirty = git_worktree_dirty(&resolved);
+    if key.is_some() && worktree_dirty {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to seal readiness report on dirty git worktree; commit or stash changes first",
+        ));
+    }
     let c_lock = checks::check_lockfile_pinned(&resolved);
     let c_instr = checks::check_instructions_verified(&resolved);
     let c_surface = checks::check_test_and_lint_surface(&resolved);
@@ -371,6 +391,7 @@ fn evaluate_core(
         repo_name: repo_name_from_path(&resolved),
         git_head_sha: git_rev_parse(&resolved, "HEAD"),
         git_tree_hash: git_rev_parse(&resolved, "HEAD^{tree}"),
+        worktree_dirty,
         executed_cmd: cmd.map(str::to_owned),
         proven_level,
         static_ready,
@@ -407,6 +428,13 @@ pub fn evaluate(
         ));
     }
     if seal {
+        let resolved = resolve_path(&root.to_string_lossy(), None);
+        if git_worktree_dirty(&resolved) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to seal readiness report on dirty git worktree; commit or stash changes first",
+            ));
+        }
         let key = ensure_or_load_key(&default_key_path())?;
         evaluate_with_key(root, mode, cmd, Some(&key))
     } else {
@@ -545,39 +573,40 @@ mod tests {
 
     const PASSING_REPLAY_CMD: &str = "echo \"test result: ok. 2 passed; 0 failed;\"";
 
+    fn fast(root: &Path) -> ReadinessReport {
+        evaluate_with_key(root, ReadinessMode::Fast, None, None).unwrap()
+    }
+
+    fn full(root: &Path, cmd: &str, key: Option<&[u8; 32]>) -> io::Result<ReadinessReport> {
+        evaluate_with_key(root, ReadinessMode::Full, Some(cmd), key)
+    }
+
+    fn check<'a>(r: &'a ReadinessReport, id: &str) -> &'a ReadinessCheck {
+        r.checks.iter().find(|c| c.id == id).unwrap()
+    }
+
     fn seed_clean_minimal_repo(root: &Path) {
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::create_dir_all(root.join("tests")).unwrap();
-        fs::create_dir_all(root.join(".github/workflows")).unwrap();
-        fs::create_dir_all(root.join("docs/verification")).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.89\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        fs::write(root.join("Cargo.lock"), "# lockfile\nversion = 3\n").unwrap();
-        fs::write(
-            root.join("src/lib.rs"),
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("tests/basic.rs"),
-            "#[test]\nfn ok() { assert_eq!(1 + 1, 2); }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("README.md"),
-            "# Demo\nSee `src/lib.rs` and `docs/verification/` for details.\n",
-        )
-        .unwrap();
-        fs::write(root.join(".gitignore"), "target/\n.env\n").unwrap();
-        fs::write(
-            root.join(".github/workflows/ci.yml"),
-            "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
-        )
-        .unwrap();
-        fs::write(root.join("docs/verification/README.md"), "# Verification\n").unwrap();
+        for d in ["src", "tests", ".github/workflows", "docs/verification"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.89\"\nedition = \"2021\"\n",
+            ),
+            ("Cargo.lock", "# lockfile\nversion = 3\n"),
+            ("src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"),
+            ("tests/basic.rs", "#[test]\nfn ok() { assert_eq!(1 + 1, 2); }\n"),
+            ("README.md", "# Demo\nSee `src/lib.rs` and `docs/verification/` for details.\n"),
+            (".gitignore", "target/\n.env\n"),
+            (
+                ".github/workflows/ci.yml",
+                "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            ),
+            ("docs/verification/README.md", "# Verification\n"),
+        ] {
+            fs::write(root.join(rel), body).unwrap();
+        }
     }
 
     #[test]
@@ -592,88 +621,59 @@ mod tests {
 
         // Placeholder docs/verification/README.md does NOT count as a formal artifact,
         // and --seal alone does NOT inflate Level 2 to Level 3.
-        let unsealed_l2 =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
-        assert!(!unsealed_l2.report_only);
-        assert!(unsealed_l2.static_ready);
-        assert!(!unsealed_l2.formal_artifacts_present);
-        assert_eq!(unsealed_l2.proven_level, 2);
+        let unsealed_l2 = full(&tmp.0, PASSING_REPLAY_CMD, None).unwrap();
+        assert!(!unsealed_l2.report_only && unsealed_l2.static_ready);
+        assert!(!unsealed_l2.formal_artifacts_present && unsealed_l2.proven_level == 2);
         assert_eq!(
             unsealed_l2.executed_cmd.as_deref(),
             Some(PASSING_REPLAY_CMD)
         );
-        assert!(unsealed_l2.seal.is_none());
-        assert!(unsealed_l2.top_blockers.is_empty());
+        assert!(unsealed_l2.seal.is_none() && unsealed_l2.top_blockers.is_empty());
 
         let key = [0x5Au8; 32];
-        let sealed_l2 = evaluate_with_key(
-            &tmp.0,
-            ReadinessMode::Full,
-            Some(PASSING_REPLAY_CMD),
-            Some(&key),
-        )
-        .unwrap();
+        let sealed_l2 = full(&tmp.0, PASSING_REPLAY_CMD, Some(&key)).unwrap();
         assert_eq!(sealed_l2.proven_level, 2);
-        assert!(sealed_l2.seal.is_some());
-        assert!(verify_report_seal(&sealed_l2, &key).unwrap());
+        assert!(sealed_l2.seal.is_some() && verify_report_seal(&sealed_l2, &key).unwrap());
 
         // Lone .tla without matching .cfg is not enough for L3.
         fs::create_dir_all(tmp.0.join("tla")).unwrap();
         fs::write(tmp.0.join("tla/Spec.tla"), "---- MODULE Spec ----\n====\n").unwrap();
-        let lone_tla =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
-        assert!(!lone_tla.formal_artifacts_present);
-        assert_eq!(lone_tla.proven_level, 2);
+        let lone_tla = full(&tmp.0, PASSING_REPLAY_CMD, None).unwrap();
+        assert!(!lone_tla.formal_artifacts_present && lone_tla.proven_level == 2);
 
-        // Matching .tla + .cfg pair unlocks honest L3 even without --seal.
+        // Matching .tla + .cfg pair unlocks honest L3 even without --seal,
+        // while uncommitted files make worktree_dirty == true and block --seal.
         fs::write(tmp.0.join("tla/Spec.cfg"), "INIT Init\nNEXT Next\n").unwrap();
-        let unsealed_l3 =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
-        assert!(unsealed_l3.formal_artifacts_present);
+        let unsealed_l3 = full(&tmp.0, PASSING_REPLAY_CMD, None).unwrap();
+        assert!(unsealed_l3.formal_artifacts_present && unsealed_l3.worktree_dirty);
         assert_eq!(unsealed_l3.proven_level, 3);
+        let dirty_err = full(&tmp.0, PASSING_REPLAY_CMD, Some(&key)).unwrap_err();
+        assert_eq!(dirty_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dirty_err.to_string().contains("dirty git worktree"));
 
-        // Sealed L3 binds repo_name, git_head_sha, git_tree_hash, and executed_cmd.
-        let sealed = evaluate_with_key(
-            &tmp.0,
-            ReadinessMode::Full,
-            Some(PASSING_REPLAY_CMD),
-            Some(&key),
-        )
-        .unwrap();
+        // Commit the formal artifacts so worktree is clean, then seal succeeds.
+        tmp.git(&["add", "tla"]);
+        tmp.git(&["commit", "-q", "-m", "add tla spec"]);
+
+        // Sealed L3 binds repo_name, git_head_sha, git_tree_hash, worktree_dirty, and executed_cmd.
+        let sealed = full(&tmp.0, PASSING_REPLAY_CMD, Some(&key)).unwrap();
         assert_eq!(sealed.proven_level, 3);
-        assert!(!sealed.repo_name.is_empty());
-        assert!(sealed.git_head_sha.is_some());
-        assert!(sealed.git_tree_hash.is_some());
+        assert!(!sealed.worktree_dirty && !sealed.repo_name.is_empty());
+        assert!(sealed.git_head_sha.is_some() && sealed.git_tree_hash.is_some());
         assert_eq!(sealed.executed_cmd.as_deref(), Some(PASSING_REPLAY_CMD));
         assert!(verify_report_seal(&sealed, &key).unwrap());
 
-        for mut tampered in [
-            {
-                let mut r = sealed.clone();
-                r.proven_level = 2;
-                r
-            },
-            {
-                let mut r = sealed.clone();
-                r.repo_name = "other-repo".into();
-                r
-            },
-            {
-                let mut r = sealed.clone();
-                r.git_head_sha = Some("0000000000000000000000000000000000000000".into());
-                r
-            },
-            {
-                let mut r = sealed.clone();
-                r.git_tree_hash = Some("1111111111111111111111111111111111111111".into());
-                r
-            },
-            {
-                let mut r = sealed.clone();
-                r.executed_cmd = Some("cargo test --other".into());
-                r
-            },
-        ] {
+        let tamper_fns: &[fn(&mut ReadinessReport)] = &[
+            |r| r.proven_level = 2,
+            |r| r.repo_name = "other-repo".into(),
+            |r| r.git_head_sha = Some("0".repeat(40)),
+            |r| r.git_tree_hash = Some("1".repeat(40)),
+            |r| r.worktree_dirty = true,
+            |r| r.executed_cmd = Some("cargo test --other".into()),
+        ];
+        for mutate in tamper_fns {
+            let mut tampered = sealed.clone();
+            mutate(&mut tampered);
             assert!(!verify_report_seal(&tampered, &key).unwrap());
             tampered.seal = None;
             assert!(!verify_report_seal(&tampered, &key).unwrap());
@@ -682,11 +682,11 @@ mod tests {
         let mut sig_tampered = sealed.clone();
         if let Some(s) = sig_tampered.seal.as_mut() {
             let flipped = if s.signature.starts_with('0') {
-                '1'
+                "1"
             } else {
-                '0'
+                "0"
             };
-            s.signature.replace_range(0..1, &flipped.to_string());
+            s.signature.replace_range(0..1, flipped);
         }
         assert!(!verify_report_seal(&sig_tampered, &key).unwrap());
     }
@@ -696,17 +696,13 @@ mod tests {
         let tmp = TempDir::new();
         seed_clean_minimal_repo(&tmp.0);
 
-        let report = evaluate_with_key(&tmp.0, ReadinessMode::Fast, None, None).unwrap();
-        assert!(report.report_only);
-        assert!(report.static_ready);
-        assert_eq!(report.proven_level, 0);
-        let replay = report
-            .checks
-            .iter()
-            .find(|c| c.id == "verify.isolated_replay")
-            .unwrap();
-        assert_eq!(replay.verdict, CheckVerdict::NotProven);
-        assert_eq!(replay.evidence, EvidenceStrength::Asserted);
+        let report = fast(&tmp.0);
+        assert!(report.report_only && report.static_ready && report.proven_level == 0);
+        let replay = check(&report, "verify.isolated_replay");
+        assert_eq!(
+            (replay.verdict, replay.evidence),
+            (CheckVerdict::NotProven, EvidenceStrength::Asserted)
+        );
         assert!(report
             .top_blockers
             .iter()
@@ -726,16 +722,12 @@ mod tests {
         seed_clean_minimal_repo(&tmp.0);
         fs::remove_file(tmp.0.join("Cargo.lock")).unwrap();
 
-        let report =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
-        assert!(!report.static_ready);
-        assert_eq!(report.proven_level, 0);
-        let lock = report
-            .checks
-            .iter()
-            .find(|c| c.id == "bootstrap.lockfile_pinned")
-            .unwrap();
-        assert_eq!(lock.verdict, CheckVerdict::NotMet);
+        let report = full(&tmp.0, PASSING_REPLAY_CMD, None).unwrap();
+        assert!(!report.static_ready && report.proven_level == 0);
+        assert_eq!(
+            check(&report, "bootstrap.lockfile_pinned").verdict,
+            CheckVerdict::NotMet
+        );
         assert!(report
             .top_blockers
             .iter()
@@ -752,13 +744,9 @@ mod tests {
         )
         .unwrap();
 
-        let report = evaluate_with_key(&tmp.0, ReadinessMode::Fast, None, None).unwrap();
+        let report = fast(&tmp.0);
         assert!(!report.static_ready);
-        let ctx = report
-            .checks
-            .iter()
-            .find(|c| c.id == "context.instructions_verified")
-            .unwrap();
+        let ctx = check(&report, "context.instructions_verified");
         assert_eq!(ctx.verdict, CheckVerdict::NotMet);
         assert!(ctx.detail.contains("scripts/nonexistent.sh"));
     }
@@ -774,16 +762,9 @@ mod tests {
             "name: CI\non: [push]\npermissions: WRITE-ALL\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
         ] {
             fs::write(tmp.0.join(".github/workflows/ci.yml"), bad_wf).unwrap();
-            let report =
-                evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None)
-                    .unwrap();
-            assert!(!report.static_ready);
-            assert_eq!(report.proven_level, 0);
-            let blast = report
-                .checks
-                .iter()
-                .find(|c| c.id == "safety.blast_radius")
-                .unwrap();
+            let report = full(&tmp.0, PASSING_REPLAY_CMD, None).unwrap();
+            assert!(!report.static_ready && report.proven_level == 0);
+            let blast = check(&report, "safety.blast_radius");
             assert_eq!(blast.verdict, CheckVerdict::NotMet);
             assert!(blast.detail.contains(".github/workflows/ci.yml"));
         }
@@ -796,20 +777,15 @@ mod tests {
         .unwrap();
         for bad_ignore in [
             ".env.example\n",
+            ".env.*\n",
             "my.env.txt\n",
             "# .env\n",
             "!.env\n",
             ".env\n!.env\n",
         ] {
             fs::write(tmp.0.join(".gitignore"), bad_ignore).unwrap();
-            let rep = evaluate_with_key(&tmp.0, ReadinessMode::Fast, None, None).unwrap();
-            let blast = rep
-                .checks
-                .iter()
-                .find(|c| c.id == "safety.blast_radius")
-                .unwrap();
             assert_eq!(
-                blast.verdict,
+                check(&fast(&tmp.0), "safety.blast_radius").verdict,
                 CheckVerdict::NotMet,
                 "gitignore should fail for: {bad_ignore:?}"
             );
@@ -819,21 +795,30 @@ mod tests {
             "/.env\n",
             "**/.env\n",
             ".env*\n",
-            ".env.*\n",
             "*.env\n",
             ".env\n!.env.example\n",
         ] {
             fs::write(tmp.0.join(".gitignore"), good_ignore).unwrap();
-            let rep = evaluate_with_key(&tmp.0, ReadinessMode::Fast, None, None).unwrap();
-            let blast = rep
-                .checks
-                .iter()
-                .find(|c| c.id == "safety.blast_radius")
-                .unwrap();
             assert_eq!(
-                blast.verdict,
+                check(&fast(&tmp.0), "safety.blast_radius").verdict,
                 CheckVerdict::Met,
                 "gitignore should pass for: {good_ignore:?}"
+            );
+        }
+
+        // In a git repo, `git check-ignore -q --no-index .env` is authoritative.
+        tmp.git(&["init", "-q"]);
+        for (ignore, expect) in [
+            (".env.*\n", CheckVerdict::NotMet),
+            (".env\n!.env\n", CheckVerdict::NotMet),
+            (".env\n!.env.example\n", CheckVerdict::Met),
+            (".env*\n", CheckVerdict::Met),
+        ] {
+            fs::write(tmp.0.join(".gitignore"), ignore).unwrap();
+            assert_eq!(
+                check(&fast(&tmp.0), "safety.blast_radius").verdict,
+                expect,
+                "git check-ignore for: {ignore:?}"
             );
         }
     }
@@ -843,17 +828,108 @@ mod tests {
         let tmp = TempDir::new();
         seed_clean_minimal_repo(&tmp.0);
 
-        for bad_cmd in ["true", ":", "exit 0", "echo ok", "echo \"running 0 tests\""] {
-            let report =
-                evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(bad_cmd), None).unwrap();
+        for bad_cmd in [
+            "true",
+            ":",
+            "exit 0",
+            "echo ok",
+            "echo PASS",
+            "echo \"ok done\"",
+            "echo \"All checks passed!\"",
+            "echo \"Finished dev profile target(s) in 0.10s\"",
+            "echo \"running 0 tests\"",
+        ] {
+            let report = full(&tmp.0, bad_cmd, None).unwrap();
             assert_eq!(report.proven_level, 0, "cmd={bad_cmd}");
-            let replay = report
-                .checks
-                .iter()
-                .find(|c| c.id == "verify.isolated_replay")
-                .unwrap();
-            assert_eq!(replay.verdict, CheckVerdict::NotMet, "cmd={bad_cmd}");
+            assert_eq!(
+                check(&report, "verify.isolated_replay").verdict,
+                CheckVerdict::NotMet,
+                "cmd={bad_cmd}"
+            );
         }
+
+        for good_cmd in [
+            "echo \"Ran 3 tests in 0.01s\"",
+            "echo \"Tests: 4 passed, 4 total\"",
+            "echo \"--- PASS: TestOk (0.00s)\"",
+            "echo \"5 passed in 0.10s\"",
+        ] {
+            let report = full(&tmp.0, good_cmd, None).unwrap();
+            assert_eq!(
+                check(&report, "verify.isolated_replay").verdict,
+                CheckVerdict::Met,
+                "cmd={good_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn formal_artifacts_require_real_kani_lean_and_tla_content() {
+        let tmp = TempDir::new();
+        seed_clean_minimal_repo(&tmp.0);
+        fs::write(
+            tmp.0.join("src/lib.rs"),
+            "// #[kani::proof]\n/*\n#[kani::proof]\n*/\npub fn s() -> &'static str { \"#[kani::proof]\" }\n",
+        )
+        .unwrap();
+        assert!(!fast(&tmp.0).formal_artifacts_present);
+        fs::write(
+            tmp.0.join("src/lib.rs"),
+            "#[kani::proof]\nfn verify_ok() {}\n",
+        )
+        .unwrap();
+        assert!(fast(&tmp.0).formal_artifacts_present);
+
+        let lean_tmp = TempDir::new();
+        seed_clean_minimal_repo(&lean_tmp.0);
+        fs::create_dir_all(lean_tmp.0.join("proofs")).unwrap();
+        for bad in [
+            "",
+            "-- theorem fake : True := by trivial\n",
+            "hello world\n",
+        ] {
+            fs::write(lean_tmp.0.join("proofs/Spec.lean"), bad).unwrap();
+            assert!(!fast(&lean_tmp.0).formal_artifacts_present, "lean={bad:?}");
+        }
+        for good in [
+            "theorem t : True := by trivial\n",
+            "lemma l : True := by trivial\n",
+            "def f := 1\n",
+            "inductive E | a\n",
+            "structure S where x : Nat\n",
+        ] {
+            fs::write(lean_tmp.0.join("proofs/Spec.lean"), good).unwrap();
+            assert!(fast(&lean_tmp.0).formal_artifacts_present, "lean={good:?}");
+        }
+
+        let tla_tmp = TempDir::new();
+        seed_clean_minimal_repo(&tla_tmp.0);
+        fs::create_dir_all(tla_tmp.0.join("tla")).unwrap();
+        for (tla, cfg, expect) in [
+            ("", "INIT Init\n", false),
+            ("---- Spec ----\n", "INIT Init\n", false),
+            ("---- MODULE Spec ----\n====\n", "   \n", false),
+            ("---- MODULE Spec ----\n====\n", "INIT Init\n", true),
+        ] {
+            fs::write(tla_tmp.0.join("tla/Spec.tla"), tla).unwrap();
+            fs::write(tla_tmp.0.join("tla/Spec.cfg"), cfg).unwrap();
+            assert_eq!(
+                fast(&tla_tmp.0).formal_artifacts_present,
+                expect,
+                "tla={tla:?}, cfg={cfg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_or_oversized_instruction_file_returns_not_proven() {
+        let tmp = TempDir::new();
+        seed_clean_minimal_repo(&tmp.0);
+        fs::write(tmp.0.join("AGENTS.md"), "a".repeat(300 * 1024)).unwrap();
+        let rep = fast(&tmp.0);
+        let ctx = check(&rep, "context.instructions_verified");
+        assert_eq!(ctx.verdict, CheckVerdict::NotProven);
+        assert!(ctx.detail.contains("AGENTS.md") && !rep.static_ready);
     }
 
     #[test]
@@ -870,16 +946,10 @@ mod tests {
             )
             .unwrap();
         }
-        let report =
-            evaluate_with_key(&tmp.0, ReadinessMode::Full, Some(PASSING_REPLAY_CMD), None).unwrap();
-        let hygiene = report
-            .checks
-            .iter()
-            .find(|c| c.id == "verify.static_hygiene")
-            .unwrap();
+        let report = full(&tmp.0, PASSING_REPLAY_CMD, None).unwrap();
+        let hygiene = check(&report, "verify.static_hygiene");
         assert_eq!(hygiene.verdict, CheckVerdict::NotProven);
         assert!(hygiene.detail.contains("scan truncated at limit"));
-        assert!(!report.static_ready);
-        assert!(report.proven_level < 2);
+        assert!(!report.static_ready && report.proven_level < 2);
     }
 }

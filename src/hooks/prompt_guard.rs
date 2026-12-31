@@ -30,6 +30,7 @@ const SKIP_METADATA_KEYS: [&str; 10] = [
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_SCAN_STRINGS: usize = 256;
 const INVALID_PATTERN_CATEGORY: &str = "Invalid secret pattern config";
+const SCAN_LIMIT_CATEGORY: &str = "Scan limit exceeded";
 
 struct SecretDetector {
     category: &'static str,
@@ -269,31 +270,36 @@ fn walk_prompt_value(
     extras: &CompiledExtras,
     out: &mut BTreeSet<String>,
 ) {
-    if depth > MAX_SCAN_DEPTH || *scanned >= MAX_SCAN_STRINGS {
+    if depth > MAX_SCAN_DEPTH {
+        out.insert(SCAN_LIMIT_CATEGORY.to_owned());
         return;
     }
     match val {
         Value::String(text) => {
+            if *scanned >= MAX_SCAN_STRINGS {
+                out.insert(SCAN_LIMIT_CATEGORY.to_owned());
+                return;
+            }
             *scanned += 1;
             scan_text_compiled(text, extras, out);
         }
         Value::Array(items) => {
             for item in items {
-                if *scanned >= MAX_SCAN_STRINGS {
-                    break;
-                }
                 walk_prompt_value(item, depth + 1, scanned, extras, out);
+                if out.contains(SCAN_LIMIT_CATEGORY) {
+                    return;
+                }
             }
         }
         Value::Object(map) => {
             for (key, child) in map {
-                if *scanned >= MAX_SCAN_STRINGS {
-                    break;
-                }
-                if SKIP_METADATA_KEYS.contains(&key.as_str()) {
+                if depth == 0 && SKIP_METADATA_KEYS.contains(&key.as_str()) {
                     continue;
                 }
                 walk_prompt_value(child, depth + 1, scanned, extras, out);
+                if out.contains(SCAN_LIMIT_CATEGORY) {
+                    return;
+                }
             }
         }
         _ => {}
@@ -322,11 +328,11 @@ pub(super) fn scan_prompt(payload: &Value, cfg: &PromptGuardConfig) -> Vec<Strin
     let mut scanned = 0usize;
     if let Some(obj) = payload.as_object() {
         for key in PROMPT_KEYS {
-            if scanned >= MAX_SCAN_STRINGS {
-                break;
-            }
             if let Some(val) = obj.get(key) {
-                walk_prompt_value(val, 0, &mut scanned, &extras, &mut categories);
+                walk_prompt_value(val, 1, &mut scanned, &extras, &mut categories);
+                if categories.contains(SCAN_LIMIT_CATEGORY) {
+                    break;
+                }
             }
         }
     }

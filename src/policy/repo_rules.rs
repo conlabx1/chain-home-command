@@ -12,6 +12,24 @@ pub struct RepoModelRule {
     pub allow_modes: Vec<String>,
 }
 
+impl RepoModelRule {
+    pub fn allows_engine_in_mode(&self, engine_name: &str, mode: &str) -> bool {
+        let engine_norm = engine_name.trim();
+        let mode_norm = mode.trim();
+        !engine_norm.is_empty()
+            && self
+                .allow_engines
+                .iter()
+                .any(|e| e.trim().eq_ignore_ascii_case(engine_norm))
+            && (self.allow_modes.is_empty()
+                || (!mode_norm.is_empty()
+                    && self
+                        .allow_modes
+                        .iter()
+                        .any(|m| m.trim().eq_ignore_ascii_case(mode_norm))))
+    }
+}
+
 pub fn matches_pattern(pattern: &str, value: &str) -> bool {
     let p: Vec<char> = pattern.trim().to_lowercase().chars().collect();
     if p.is_empty() {
@@ -194,8 +212,117 @@ pub fn repo_rule_denied_pools(workdir: &Path, rules: &[RepoModelRule]) -> Vec<St
     pools.into_iter().collect()
 }
 
+fn is_unclassified_proxy_pool(pool_lower: &str) -> bool {
+    matches!(
+        pool_lower,
+        "openrouter" | "litellm" | "proxy" | "bedrock" | "vertex"
+    ) || ["openrouter-", "litellm-", "proxy-", "bedrock-", "vertex-"]
+        .iter()
+        .any(|prefix| pool_lower.starts_with(prefix))
+}
+
+fn alias_matches(s: &str, alias: &str, strict_num: bool) -> bool {
+    let Some(rest) = s.strip_prefix(alias) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let first = rest.as_bytes()[0];
+    if strict_num {
+        !first.is_ascii_alphanumeric()
+    } else {
+        !first.is_ascii_alphabetic()
+    }
+}
+
+fn classify_model_alias_family(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.starts_with("anthropic/")
+        || ["claude", "opus", "sonnet", "haiku", "fable", "mythos"]
+            .iter()
+            .any(|a| alias_matches(tail, a, false))
+    {
+        Some("anthropic")
+    } else if lower.starts_with("openai/")
+        || ["codex", "gpt"]
+            .iter()
+            .any(|a| alias_matches(tail, a, false))
+        || ["o1", "o3", "o4"]
+            .iter()
+            .any(|a| alias_matches(tail, a, true))
+    {
+        Some("openai")
+    } else if lower.starts_with("google/")
+        || ["gemini", "neon", "helium", "hydrogen", "carbon"]
+            .iter()
+            .any(|a| alias_matches(tail, a, false))
+    {
+        Some("google")
+    } else {
+        None
+    }
+}
+
+fn normalized_model_candidates(model: &str) -> Vec<String> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![lower.clone()];
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    if tail != lower {
+        push_unique(&mut out, tail.to_owned());
+    }
+    if let Some(fam) = classify_model_alias_family(&lower) {
+        push_unique(&mut out, format!("{fam}/{tail}"));
+        push_unique(&mut out, format!("{fam}-{tail}"));
+        match fam {
+            "anthropic" => {
+                if tail == "claude" {
+                    push_unique(&mut out, "claude-".to_owned());
+                } else if !alias_matches(tail, "claude", false) {
+                    push_unique(&mut out, format!("claude-{tail}"));
+                    push_unique(&mut out, format!("anthropic/claude-{tail}"));
+                    if matches!(tail, "opus" | "sonnet" | "haiku" | "fable" | "mythos") {
+                        push_unique(&mut out, format!("claude-{tail}-"));
+                    }
+                }
+            }
+            "openai" => {
+                if matches!(tail, "codex" | "gpt" | "o1" | "o3" | "o4") {
+                    push_unique(&mut out, format!("{tail}-"));
+                }
+            }
+            "google" => {
+                if tail == "gemini" {
+                    push_unique(&mut out, "gemini-".to_owned());
+                } else if !alias_matches(tail, "gemini", false) {
+                    push_unique(&mut out, format!("gemini-{tail}"));
+                    push_unique(&mut out, format!("google/gemini-{tail}"));
+                    if matches!(tail, "neon" | "helium") {
+                        push_unique(&mut out, format!("gemini-{tail}-"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn model_matches_pattern(pattern: &str, model: &str) -> bool {
+    normalized_model_candidates(model)
+        .iter()
+        .any(|cand| matches_pattern(pattern, cand))
+}
+
 fn effective_family(engine_name: &str, pool: &str, model: Option<&str>) -> String {
-    let pool_norm = pool.trim();
+    let pool_norm = pool.trim().to_ascii_lowercase();
     let model_hint = model.unwrap_or("").trim();
     if !pool_norm.is_empty() {
         let hint = if model_hint.is_empty() {
@@ -203,15 +330,30 @@ fn effective_family(engine_name: &str, pool: &str, model: Option<&str>) -> Strin
         } else {
             model_hint
         };
-        return crate::pipeline::effective_model_family(pool_norm, hint);
+        if (pool_norm == "agy-3p"
+            || pool_norm.starts_with("agy-3p-")
+            || is_unclassified_proxy_pool(&pool_norm))
+            && !hint.is_empty()
+        {
+            if let Some(fam) = classify_model_alias_family(hint) {
+                return fam.to_owned();
+            }
+        }
+        return crate::pipeline::effective_model_family(&pool_norm, hint);
     }
     if !model_hint.is_empty() {
+        if let Some(fam) = classify_model_alias_family(model_hint) {
+            return fam.to_owned();
+        }
         let inferred = crate::pipeline::effective_model_family("proxy", model_hint);
         if inferred != "proxy" {
             return inferred;
         }
     }
     if !engine_name.trim().is_empty() {
+        if let Some(fam) = classify_model_alias_family(engine_name) {
+            return fam.to_owned();
+        }
         return crate::pipeline::provider_family(engine_name);
     }
     String::new()
@@ -230,14 +372,21 @@ pub fn repo_rule_denies_engine(
     let engine_norm = engine_name.trim();
     let mode_norm = mode.trim();
     let family_norm = effective_family(engine_norm, &pool_norm, model_norm);
+    let known_family = matches!(family_norm.as_str(), "anthropic" | "openai" | "google");
+    let unclassified_proxy = is_unclassified_proxy_pool(&pool_norm) && !known_family;
     for rule in matched_repo_model_rules(workdir, rules) {
-        let pool_denied = rule.deny_pools.iter().any(|pat| {
+        let explicit_pool_denied = rule.deny_pools.iter().any(|pat| {
             (!pool_norm.is_empty() && matches_pattern(pat, &pool_norm))
                 || (!family_norm.is_empty() && matches_pattern(pat, &family_norm))
         });
+        let unknown_pool_denial =
+            !rule.deny_pools.is_empty() && (family_norm.is_empty() || unclassified_proxy);
+        let pool_denied = explicit_pool_denied || unknown_pool_denial;
         let (model_denied, missing_model_denial) = match model_norm {
             Some(m) => (
-                rule.deny_models.iter().any(|pat| matches_pattern(pat, m)),
+                rule.deny_models
+                    .iter()
+                    .any(|pat| model_matches_pattern(pat, m)),
                 false,
             ),
             None if !rule.deny_models.is_empty() => {
@@ -245,7 +394,7 @@ pub fn repo_rule_denies_engine(
                     && rule
                         .deny_models
                         .iter()
-                        .any(|pat| matches_pattern(pat, engine_norm));
+                        .any(|pat| model_matches_pattern(pat, engine_norm));
                 (true, !engine_matches)
             }
             None => (false, false),
@@ -269,7 +418,15 @@ pub fn repo_rule_denies_engine(
         }
         let mut reasons = Vec::new();
         if pool_denied {
-            if !pool_norm.is_empty() && !family_norm.is_empty() && family_norm != pool_norm {
+            if unknown_pool_denial && !explicit_pool_denied {
+                if unclassified_proxy {
+                    reasons.push(format!(
+                        "unclassified proxy pool '{pool}' with unknown model family"
+                    ));
+                } else {
+                    reasons.push("unknown pool/model family with deny_pools rule".to_owned());
+                }
+            } else if !pool_norm.is_empty() && !family_norm.is_empty() && family_norm != pool_norm {
                 reasons.push(format!("pool '{pool}' (family '{family_norm}')"));
             } else if !pool_norm.is_empty() {
                 reasons.push(format!("pool '{pool}'"));
@@ -318,7 +475,7 @@ pub fn repo_rule_denies_model(
         if rule
             .deny_models
             .iter()
-            .any(|pat| matches_pattern(pat, model))
+            .any(|pat| model_matches_pattern(pat, model))
         {
             return Some(format!(
                 "Model '{model}' is denied by repo policy rule '{}'.",
@@ -512,5 +669,135 @@ mod tests {
             "write"
         )
         .is_none());
+    }
+
+    #[test]
+    fn empty_family_and_unclassified_proxies_fail_closed_for_deny_pools() {
+        let tmp = TempDir::new();
+        let repo = tmp.0.join("secret-core");
+        std::fs::create_dir_all(&repo).unwrap();
+        let rules = vec![RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_pools: vec!["anthropic".into()],
+            deny_models: vec![],
+            allow_engines: vec![],
+            allow_modes: vec![],
+        }];
+        // Empty engine/pool/model -> empty family -> fails closed.
+        assert!(repo_rule_denies_engine(&repo, &rules, "", "", None, "readonly").is_some());
+        // Multi-vendor proxies with unknown model family -> fail closed.
+        for proxy in [
+            "openrouter",
+            "openrouter-main",
+            "litellm",
+            "proxy",
+            "bedrock",
+            "vertex",
+        ] {
+            assert!(
+                repo_rule_denies_engine(&repo, &rules, "custom", proxy, None, "readonly").is_some(),
+                "{proxy} with no model should fail closed"
+            );
+            assert!(
+                repo_rule_denies_engine(
+                    &repo,
+                    &rules,
+                    "custom",
+                    proxy,
+                    Some("unknown-model-v1"),
+                    "readonly"
+                )
+                .is_some(),
+                "{proxy} with unknown model should fail closed"
+            );
+            // Known non-denied OpenAI model over proxy is allowed.
+            assert!(
+                repo_rule_denies_engine(
+                    &repo,
+                    &rules,
+                    "custom",
+                    proxy,
+                    Some("gpt-5.4"),
+                    "readonly"
+                )
+                .is_none(),
+                "{proxy} with gpt-5.4 should be allowed"
+            );
+            // Known denied Anthropic alias over proxy is denied.
+            assert!(
+                repo_rule_denies_engine(&repo, &rules, "custom", proxy, Some("fable"), "readonly")
+                    .is_some(),
+                "{proxy} with fable should be denied"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_models_normalizes_family_aliases() {
+        let tmp = TempDir::new();
+        let repo = tmp.0.join("secret-vault");
+        std::fs::create_dir_all(&repo).unwrap();
+        let claude_rules = vec![RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_pools: vec![],
+            deny_models: vec!["claude-*".into()],
+            allow_engines: vec![],
+            allow_modes: vec![],
+        }];
+        for alias in [
+            "opus",
+            "opus-4-6",
+            "sonnet",
+            "haiku",
+            "fable",
+            "mythos",
+            "anthropic/opus",
+        ] {
+            assert!(
+                repo_rule_denies_engine(
+                    &repo,
+                    &claude_rules,
+                    "claude",
+                    "anthropic",
+                    Some(alias),
+                    "readonly"
+                )
+                .is_some(),
+                "claude-* must catch {alias}"
+            );
+            assert!(
+                repo_rule_denies_model(&repo, &claude_rules, alias).is_some(),
+                "repo_rule_denies_model must catch {alias}"
+            );
+        }
+        assert!(repo_rule_denies_model(&repo, &claude_rules, "gpt-5.4").is_none());
+
+        let openai_rules = vec![RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_pools: vec![],
+            deny_models: vec!["openai-*".into()],
+            allow_engines: vec![],
+            allow_modes: vec![],
+        }];
+        for alias in ["codex", "gpt", "gpt-5.4", "o1", "o3", "o3-mini", "o4-mini"] {
+            assert!(
+                repo_rule_denies_model(&repo, &openai_rules, alias).is_some(),
+                "openai-* must catch {alias}"
+            );
+        }
+
+        let google_rules = vec![RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_pools: vec![],
+            deny_models: vec!["gemini-*".into()],
+            allow_engines: vec![],
+            allow_modes: vec![],
+        }];
+        for alias in ["gemini", "neon", "helium", "google/neon"] {
+            assert!(
+                repo_rule_denies_model(&repo, &google_rules, alias).is_some(),
+                "gemini-* must catch {alias}"
+            );
+        }
     }
 }

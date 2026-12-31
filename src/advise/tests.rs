@@ -132,6 +132,8 @@ fn error_log_confinement_rejects_traversal_receipt_key_symlink_and_protected() {
     for (p, c) in [
         (outer.0.join("secret.log"), "out\n"),
         (work.join("receipt.key"), "k\n"),
+        (work.join(".env"), "SECRET_KEY=example\n"),
+        (work.join(".env.local"), "SECRET_KEY=example\n"),
         (work.join("vault/priv.log"), "v\n"),
     ] {
         fs::write(p, c).expect("w");
@@ -160,6 +162,9 @@ fn error_log_confinement_rejects_traversal_receipt_key_symlink_and_protected() {
     let mut bads = vec![
         PathBuf::from("../secret.log"),
         PathBuf::from("receipt.key"),
+        PathBuf::from(".env"),
+        PathBuf::from(".env.local"),
+        work.join(".env"),
         receipt::default_key_path(),
         PathBuf::from("vault/priv.log"),
         outer.0.join("secret.log"),
@@ -231,14 +236,14 @@ fn wrappers_readonly_verdict_diff_base_and_repo_rules() {
     fs::write(dir.0.join("a.txt"), "one\n").expect("w");
     dir.git(&["add", "a.txt"]);
     dir.git(&["commit", "-m", "init"]);
-    let before = Tree::read(&dir.0).expect("tree");
+    let before = capture_readonly_snapshot(&dir.0, Some(&dir.0)).expect("tree");
     assert_eq!(
-        verify_readonly_unchanged(Some(&before), Some(&dir.0)).expect("ok"),
+        verify_readonly_snapshot(&before).expect("ok"),
         "NO_CHANGES_DETECTED"
     );
     fs::write(dir.0.join("a.txt"), "two\n").expect("mut");
     assert_eq!(
-        verify_readonly_unchanged(Some(&before), Some(&dir.0)).expect("mut"),
+        verify_readonly_snapshot(&before).expect("mut"),
         "UNEXPECTED_CHANGES_IN_READONLY"
     );
 
@@ -273,4 +278,47 @@ fn wrappers_readonly_verdict_diff_base_and_repo_rules() {
             .kind(),
         io::ErrorKind::NotFound
     );
+}
+
+#[test]
+fn nongit_readonly_snapshot_detects_mutations_and_enforces_bounds() {
+    let dir = TempDir::new();
+    let sub = dir.0.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir");
+    let f1 = sub.join("note.txt");
+    fs::write(&f1, "alpha\n").expect("w1");
+
+    let snap = capture_readonly_snapshot(&dir.0, None).expect("snap");
+    assert_eq!(
+        verify_readonly_snapshot(&snap).expect("unchanged"),
+        "NO_CHANGES_DETECTED"
+    );
+
+    // Content modification
+    fs::write(&f1, "beta!\n").expect("mod");
+    assert_eq!(
+        verify_readonly_snapshot(&snap).expect("modified"),
+        "UNEXPECTED_CHANGES_IN_READONLY"
+    );
+
+    // Re-snapshot then test file addition
+    let snap2 = capture_readonly_snapshot(&dir.0, None).expect("snap2");
+    let f2 = dir.0.join("added.txt");
+    fs::write(&f2, "new\n").expect("add");
+    assert_eq!(
+        verify_readonly_snapshot(&snap2).expect("added"),
+        "UNEXPECTED_CHANGES_IN_READONLY"
+    );
+
+    // Re-snapshot then test file deletion
+    let snap3 = capture_readonly_snapshot(&dir.0, None).expect("snap3");
+    fs::remove_file(&f2).expect("del");
+    assert_eq!(
+        verify_readonly_snapshot(&snap3).expect("deleted"),
+        "UNEXPECTED_CHANGES_IN_READONLY"
+    );
+
+    // Bounded file count & byte size fail closed
+    assert!(snapshot_non_git_dir(&dir.0, 1, 1024).is_err());
+    assert!(snapshot_non_git_dir(&dir.0, 100, 2).is_err());
 }

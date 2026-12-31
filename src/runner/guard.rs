@@ -268,14 +268,31 @@ impl AttemptPolicy<'_> {
     pub(super) fn repo_policy_denial(&self, name: &str, engine: &EngineConfig) -> Option<String> {
         let pool = engine.effective_pool(name);
         let model = super::active::selected_model(engine, self.requested_model);
-        crate::policy::repo_rule_denies_engine(
+        if let Some(reason) = crate::policy::repo_rule_denies_engine(
             self.repo_dir,
             self.repo_model_rules,
             name,
             &pool,
             (!model.is_empty()).then_some(model),
             self.mode,
-        )
+        ) {
+            return Some(reason);
+        }
+        if !super::process::cli_forwards_model(name, engine, self.mode, model) {
+            let restricted =
+                crate::policy::matched_repo_model_rules(self.repo_dir, self.repo_model_rules)
+                    .into_iter()
+                    .find(|rule| {
+                        !rule.deny_models.is_empty() && !rule.allows_engine_in_mode(name, self.mode)
+                    });
+            if let Some(rule) = restricted {
+                return Some(format!(
+                    "repo policy rule '{}' denies custom CLI engine '{name}': model '{model}' is not forwarded in argv (add --model or {{model}})",
+                    rule.repo_pattern
+                ));
+            }
+        }
+        None
     }
 
     pub(super) fn limit_fallback<'a>(
@@ -857,6 +874,7 @@ mod tests {
                 tier: "deep".into(),
                 provider_pool: "agy-gemini".into(),
                 model: Some("gemini-3-pro".into()),
+                args: vec!["--model".into(), "{model}".into()],
                 ..Default::default()
             },
         );
@@ -916,6 +934,52 @@ mod tests {
                 .unwrap(),
             Some("claude-audit")
         );
+    }
+
+    #[test]
+    fn custom_cli_without_model_forwarding_fails_closed_when_deny_models_is_active() {
+        let repo = Repo::new(&[]);
+        let repo_dir = repo.dir.0.join("secret-vault");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let before = repo.tree();
+        let rules = [crate::policy::RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_models: vec!["claude-*".into()],
+            ..Default::default()
+        }];
+        let mut policy = repo.policy(&before);
+        policy.repo_dir = &repo_dir;
+        policy.mode = "readonly";
+        policy.requested_model = "gpt-5.4";
+        policy.repo_model_rules = &rules;
+        let unforwarded = EngineConfig {
+            kind: "cli".into(),
+            provider_pool: "openai".into(),
+            args: vec!["exec".into(), "{prompt}".into()],
+            ..Default::default()
+        };
+        assert!(policy
+            .repo_policy_denial("custom-cli", &unforwarded)
+            .unwrap()
+            .contains("not forwarded"));
+        assert!(policy.repo_policy_denial("codex", &unforwarded).is_none());
+        let with_args = |args: &[&str]| EngineConfig {
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            ..unforwarded.clone()
+        };
+        assert!(policy
+            .repo_policy_denial("custom-cli", &with_args(&["--model", "{model}"]))
+            .is_none());
+        assert!(policy
+            .repo_policy_denial("custom-cli", &with_args(&["--model=gpt-5.4"]))
+            .is_none());
+        assert!(policy
+            .repo_policy_denial("custom-cli", &with_args(&["--model", "claude-opus-4-6"]))
+            .is_some());
+        policy.repo_model_rules = &[];
+        assert!(policy
+            .repo_policy_denial("custom-cli", &unforwarded)
+            .is_none());
     }
 
     #[test]

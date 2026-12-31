@@ -2,8 +2,8 @@ mod blind;
 
 pub use blind::{
     redact_vendor_identifiers, ArenaCandidateSlot, ArenaJudgePlan, ArenaJudgeSlot, ArenaManifest,
-    ArenaManifestCandidate, ArenaPlan, BlindedCandidate, GraftChecklist, ARENA_MANIFEST_FILE,
-    DEFAULT_RUBRIC,
+    ArenaManifestCandidate, ArenaManifestSeal, ArenaPlan, BlindedCandidate, GraftChecklist,
+    SignedArenaManifest, ARENA_MANIFEST_DOMAIN, ARENA_MANIFEST_FILE, DEFAULT_RUBRIC,
 };
 
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
     paths::{find_git_root, resolve_path},
     policy::{repo_rule_denies_engine, RepoModelRule},
     quota::{self, PoolStatus},
+    receipt,
     runner::{self, Engines},
     status::{print_json, write_stdout},
 };
@@ -124,7 +125,7 @@ struct EligibleEngine<'a> {
 
 fn ranked_eligible_engines<'a>(
     registry: &'a Engines,
-    workdir: &Path,
+    policy_dirs: &[PathBuf],
     rules: &[RepoModelRule],
     tier: &str,
     excluded: &BTreeSet<String>,
@@ -141,15 +142,17 @@ fn ranked_eligible_engines<'a>(
             let (pool, family) = engine_vendor_family(name, cfg);
             !is_pool_excluded(&pool, &family, excluded)
                 && !forbidden.contains(&family)
-                && repo_rule_denies_engine(
-                    workdir,
-                    rules,
-                    name,
-                    &pool,
-                    cfg.model.as_deref(),
-                    "readonly",
-                )
-                .is_none()
+                && policy_dirs.iter().all(|dir| {
+                    repo_rule_denies_engine(
+                        dir,
+                        rules,
+                        name,
+                        &pool,
+                        cfg.model.as_deref(),
+                        "readonly",
+                    )
+                    .is_none()
+                })
         })
         .map(|(n, c)| (n.as_str(), c))
         .collect();
@@ -239,10 +242,11 @@ fn resolve_out_dir(canonical_workdir: &Path, raw: Option<&PathBuf>) -> io::Resul
     })
 }
 
-fn build_plan_with_pools(
+fn build_plan_with_pools_and_key(
     args: &ArenaPlanArgs,
     cfg: &ChainHomeConfig,
     pools: &BTreeMap<String, PoolStatus>,
+    key_path: &Path,
 ) -> io::Result<ArenaPlan> {
     if !(MIN_CANDIDATES..=MAX_CANDIDATES).contains(&args.candidates) {
         return Err(invalid_err(format!(
@@ -267,9 +271,10 @@ fn build_plan_with_pools(
     let out_dir = resolve_out_dir(&canonical_workdir, args.out_dir.as_ref())?;
     let registry = Engines::new(&cfg.engines)?;
     let excluded = runner::excluded_pools(cfg, &canonical_workdir, &args.exclude_pool);
+    let policy_dirs = [canonical_workdir.clone()];
     let ranked = ranked_eligible_engines(
         &registry,
-        &canonical_workdir,
+        &policy_dirs,
         &cfg.policy.repo_model_rules,
         &args.tier,
         &excluded,
@@ -307,6 +312,7 @@ fn build_plan_with_pools(
             rubric: rubric.clone(),
             candidates: manifest_candidates,
         },
+        key_path,
     )?;
     Ok(ArenaPlan {
         task,
@@ -319,13 +325,21 @@ fn build_plan_with_pools(
     })
 }
 
+pub(crate) fn plan_with_key(
+    args: &ArenaPlanArgs,
+    cfg: &ChainHomeConfig,
+    key_path: &Path,
+) -> io::Result<ArenaPlan> {
+    build_plan_with_pools_and_key(args, cfg, &BTreeMap::new(), key_path)
+}
+
 pub fn build_plan(args: &ArenaPlanArgs, cfg: &ChainHomeConfig) -> io::Result<ArenaPlan> {
-    build_plan_with_pools(args, cfg, &BTreeMap::new())
+    plan_with_key(args, cfg, &receipt::default_key_path())
 }
 
 fn select_judge_engine<'a>(
     registry: &'a Engines,
-    policy_workdir: &Path,
+    policy_dirs: &[PathBuf],
     rules: &[RepoModelRule],
     excluded: &BTreeSet<String>,
     forbidden: &BTreeSet<String>,
@@ -334,7 +348,7 @@ fn select_judge_engine<'a>(
     for tier in ["deep", "security", "fast", "lite"] {
         if let Some(first) = ranked_eligible_engines(
             registry,
-            policy_workdir,
+            policy_dirs,
             rules,
             tier,
             excluded,
@@ -357,14 +371,92 @@ fn select_judge_engine<'a>(
     ))
 }
 
-fn build_judge_plan_with_pools(
+fn build_judge_exec_exclusions(
+    registry: &Engines,
+    base_excluded: &BTreeSet<String>,
+    forbidden: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut exec_excluded = base_excluded.clone();
+    exec_excluded.extend(forbidden.iter().cloned());
+    for (name, eng) in &registry.entries {
+        let (pool, fam) = engine_vendor_family(name, eng);
+        if forbidden.contains(&fam) || is_pool_excluded(&pool, &fam, base_excluded) {
+            exec_excluded.insert(pool);
+        }
+    }
+    exec_excluded
+}
+
+fn enforce_judge_fallback_constraints(
+    registry: &Engines,
+    judge_engine: &str,
+    judge_pool: &str,
+    policy_dirs: &[PathBuf],
+    rules: &[RepoModelRule],
+    forbidden: &BTreeSet<String>,
+    exec_excluded: &mut BTreeSet<String>,
+) -> io::Result<()> {
+    let mut visited = BTreeSet::new();
+    let mut current = judge_engine.to_owned();
+    while visited.insert(current.clone()) {
+        let (_, cur_cfg) = registry.resolve(&current)?;
+        if cur_cfg.fallback_engine.is_empty() {
+            break;
+        }
+        let (fb_name, fb_cfg) = registry.resolve(&cur_cfg.fallback_engine).map_err(|e| {
+            io_err(
+                io::ErrorKind::PermissionDenied,
+                format!("arena judge '{judge_engine}' has unresolvable fallback: {e}"),
+            )
+        })?;
+        if fb_cfg.tier != cur_cfg.tier {
+            break;
+        }
+        let (fb_pool, fb_fam) = engine_vendor_family(fb_name, fb_cfg);
+        if exec_excluded.contains(&fb_pool) {
+            break;
+        }
+        let rule_denied = policy_dirs.iter().any(|pdir| {
+            repo_rule_denies_engine(
+                pdir,
+                rules,
+                fb_name,
+                &fb_pool,
+                fb_cfg.model.as_deref(),
+                "readonly",
+            )
+            .is_some()
+        });
+        let violates = forbidden.contains(&fb_fam)
+            || is_pool_excluded(&fb_pool, &fb_fam, exec_excluded)
+            || rule_denied
+            || ensure_claude_stateless(fb_name, fb_cfg).is_err();
+        if violates {
+            if fb_pool != judge_pool {
+                exec_excluded.insert(fb_pool);
+                break;
+            }
+            return Err(io_err(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "arena judge '{judge_engine}' fallback '{fb_name}' violates source constraints on same pool '{fb_pool}'"
+                ),
+            ));
+        }
+        current = fb_name.to_owned();
+    }
+    Ok(())
+}
+
+fn build_judge_plan_with_pools_and_key(
     args: &ArenaJudgeArgs,
     cfg: &ChainHomeConfig,
     pools: &BTreeMap<String, PoolStatus>,
+    key_path: &Path,
 ) -> io::Result<(ArenaJudgePlan, EngineConfig, BTreeSet<String>)> {
     validate_raw_arena_dir(&args.dir)?;
     let dir = resolve_path(&args.dir.to_string_lossy(), None);
-    let manifest = read_manifest(&dir)?;
+    let manifest = read_manifest(&dir, key_path)?;
     let rubric = match args.rubric.as_deref() {
         Some(raw) => parse_rubric(Some(raw))?,
         None => manifest
@@ -372,16 +464,40 @@ fn build_judge_plan_with_pools(
             .filter(|m| !m.rubric.is_empty())
             .map_or_else(|| parse_rubric(None), |m| Ok(m.rubric.clone()))?,
     };
-    let (candidates, dropouts) = scan_arena_candidates(&dir, manifest.as_ref())?;
-    let policy_workdir = manifest
+    let scanned = scan_arena_candidates(&dir, manifest.as_ref())?;
+    let has_unmanifested = !scanned.unmanifested_dirs.is_empty();
+    if has_unmanifested && !args.dry_run {
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unmanifested candidate directory rejected: {}",
+                scanned.unmanifested_dirs.join(", ")
+            ),
+        ));
+    }
+    let mut policy_dirs = vec![dir.clone()];
+    if let Some(src) = manifest
         .as_ref()
         .map(|m| m.source_repo_workdir.trim())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.clone());
+    {
+        let src_path = PathBuf::from(src);
+        if src_path != dir {
+            policy_dirs.push(src_path);
+        }
+    }
     let registry = Engines::new(&cfg.engines)?;
-    let excluded = runner::excluded_pools(cfg, &policy_workdir, &args.exclude_pool);
+    let mut excluded = BTreeSet::new();
+    for pdir in &policy_dirs {
+        excluded.extend(runner::excluded_pools(cfg, pdir, &args.exclude_pool));
+    }
     let caller_family = resolve_caller_family(&registry, args.caller_pool.as_deref());
+    let has_empty_manifest_vendor = manifest.as_ref().is_some_and(|m| {
+        m.candidates.is_empty()
+            || m.candidates
+                .iter()
+                .any(|c| c.vendor_family.trim().is_empty())
+    });
     let candidate_families: BTreeSet<String> = manifest
         .iter()
         .flat_map(|m| m.candidates.iter())
@@ -394,13 +510,25 @@ fn build_judge_plan_with_pools(
     }
     let (judge_engine, judge_pool, judge_family, engine_cfg) = select_judge_engine(
         &registry,
-        &policy_workdir,
+        &policy_dirs,
         &cfg.policy.repo_model_rules,
         &excluded,
         &forbidden,
         pools,
     )?;
-    let vendor_diverse = if !candidate_families.is_empty() {
+    let mut exec_excluded = build_judge_exec_exclusions(&registry, &excluded, &forbidden);
+    enforce_judge_fallback_constraints(
+        &registry,
+        &judge_engine,
+        &judge_pool,
+        &policy_dirs,
+        &cfg.policy.repo_model_rules,
+        &forbidden,
+        &mut exec_excluded,
+    )?;
+    let vendor_diverse = if has_unmanifested || has_empty_manifest_vendor {
+        false
+    } else if !candidate_families.is_empty() {
         let mut distinct = candidate_families.clone();
         distinct.insert(judge_family.clone());
         !candidate_families.contains(&judge_family)
@@ -411,12 +539,12 @@ fn build_judge_plan_with_pools(
             .as_deref()
             .is_some_and(|cf| cf != judge_family)
     };
-    let prompt = format_judge_prompt(&rubric, &candidates, &dropouts);
+    let prompt = format_judge_prompt(&rubric, &scanned.candidates, &scanned.dropouts);
     let graft_checklist = GraftChecklist {
         base_pick: None,
         graft_items: Vec::new(),
         rejected_reasons: Vec::new(),
-        dropouts: dropouts.clone(),
+        dropouts: scanned.dropouts.clone(),
     };
     let plan = ArenaJudgePlan {
         judge_engine,
@@ -425,19 +553,28 @@ fn build_judge_plan_with_pools(
         caller_family,
         vendor_diverse,
         rubric,
-        candidates,
-        dropouts,
+        candidates: scanned.candidates,
+        dropouts: scanned.dropouts,
         graft_checklist,
         prompt,
     };
-    Ok((plan, engine_cfg.clone(), excluded))
+    Ok((plan, engine_cfg.clone(), exec_excluded))
+}
+
+pub(crate) fn judge_with_key(
+    args: &ArenaJudgeArgs,
+    cfg: &ChainHomeConfig,
+    key_path: &Path,
+) -> io::Result<ArenaJudgePlan> {
+    build_judge_plan_with_pools_and_key(args, cfg, &BTreeMap::new(), key_path)
+        .map(|(plan, _, _)| plan)
 }
 
 pub fn build_judge_plan(
     args: &ArenaJudgeArgs,
     cfg: &ChainHomeConfig,
 ) -> io::Result<ArenaJudgePlan> {
-    build_judge_plan_with_pools(args, cfg, &BTreeMap::new()).map(|(plan, _, _)| plan)
+    judge_with_key(args, cfg, &receipt::default_key_path())
 }
 
 fn load_cfg_and_pools(dir: &Path) -> io::Result<(ChainHomeConfig, BTreeMap<String, PoolStatus>)> {
@@ -450,11 +587,12 @@ fn load_cfg_and_pools(dir: &Path) -> io::Result<(ChainHomeConfig, BTreeMap<Strin
 }
 
 pub fn run(args: ArenaArgs) -> io::Result<i32> {
+    let key_path = receipt::default_key_path();
     match args.command {
         ArenaCommand::Plan(plan_args) => {
             let dir = resolve_path(&plan_args.workdir.to_string_lossy(), None);
             let (cfg, pools) = load_cfg_and_pools(&dir)?;
-            let plan = build_plan_with_pools(&plan_args, &cfg, &pools)?;
+            let plan = build_plan_with_pools_and_key(&plan_args, &cfg, &pools, &key_path)?;
             if plan_args.json {
                 print_json(&plan)?;
             } else {
@@ -465,14 +603,14 @@ pub fn run(args: ArenaArgs) -> io::Result<i32> {
         ArenaCommand::Judge(judge_args) => {
             validate_raw_arena_dir(&judge_args.dir)?;
             let dir = resolve_path(&judge_args.dir.to_string_lossy(), None);
-            let cfg_dir = read_manifest(&dir)?
+            let cfg_dir = read_manifest(&dir, &key_path)?
                 .map(|m| m.source_repo_workdir)
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| dir.clone());
             let (cfg, pools) = load_cfg_and_pools(&cfg_dir)?;
             let (plan, engine_cfg, excluded) =
-                build_judge_plan_with_pools(&judge_args, &cfg, &pools)?;
+                build_judge_plan_with_pools_and_key(&judge_args, &cfg, &pools, &key_path)?;
             if judge_args.dry_run {
                 if judge_args.json {
                     print_json(&plan)?;
@@ -561,7 +699,8 @@ mod tests {
 
     #[test]
     fn plan_rejects_range_parent_dir_and_tracks_vendor_diversity() {
-        let dir = TempDir::new();
+        let (dir, key_dir) = (TempDir::new(), TempDir::new());
+        let key_path = key_dir.0.join("receipt.key");
         let cfg = test_cfg(&[
             ("codex-deep", "openai", "deep", "codex", 0),
             ("agy-deep", "agy-gemini", "deep", "agy", 1),
@@ -571,26 +710,36 @@ mod tests {
             let mut bad = plan_args(&dir.0);
             bad.candidates = invalid;
             assert_eq!(
-                build_plan(&bad, &cfg).expect_err("range").kind(),
+                plan_with_key(&bad, &cfg, &key_path)
+                    .expect_err("range")
+                    .kind(),
                 io::ErrorKind::InvalidInput
             );
         }
         let mut bad_out = plan_args(&dir.0);
         bad_out.out_dir = Some(PathBuf::from("../escaped"));
         assert_eq!(
-            build_plan(&bad_out, &cfg).expect_err("parent").kind(),
+            plan_with_key(&bad_out, &cfg, &key_path)
+                .expect_err("parent")
+                .kind(),
             io::ErrorKind::InvalidInput
         );
-        let p2 = build_plan(&plan_args(&dir.0), &cfg).expect("2-cand");
+        let p2 = plan_with_key(&plan_args(&dir.0), &cfg, &key_path).expect("2-cand");
         assert!(p2.judge.vendor_family == "anthropic" && p2.judge.vendor_diverse);
         let mut a3 = plan_args(&dir.0);
         a3.candidates = 3;
-        assert!(!build_plan(&a3, &cfg).expect("3-cand").judge.vendor_diverse);
+        assert!(
+            !plan_with_key(&a3, &cfg, &key_path)
+                .expect("3-cand")
+                .judge
+                .vendor_diverse
+        );
     }
 
     #[test]
-    fn manifest_roundtrip_enforces_source_repo_rules_and_candidate_families() {
-        let (root, out) = (TempDir::new(), TempDir::new());
+    fn manifest_roundtrip_enforces_hmac_rules_slots_and_fallback_constraints() {
+        let (root, out, key_dir) = (TempDir::new(), TempDir::new(), TempDir::new());
+        let key_path = key_dir.0.join("receipt.key");
         let repo = root.0.join("acme-secret-repo");
         fs::create_dir_all(&repo).expect("mkdir");
         let mut cfg = test_cfg(&[
@@ -603,7 +752,7 @@ mod tests {
         }
         let mut pa = plan_args(&repo);
         pa.out_dir = Some(out.0.clone());
-        let plan = build_plan(&pa, &cfg).expect("plan");
+        let plan = plan_with_key(&pa, &cfg, &key_path).expect("plan");
         assert!(out.0.join(ARENA_MANIFEST_FILE).is_file());
         assert_eq!(
             (
@@ -620,11 +769,125 @@ mod tests {
 
         let mut ja = judge_args(&out.0);
         ja.caller_pool = None;
-        let jp = build_judge_plan(&ja, &cfg).expect("judge anthropic");
+        let (jp, _, exec_excl) =
+            build_judge_plan_with_pools_and_key(&ja, &cfg, &BTreeMap::new(), &key_path)
+                .expect("judge anthropic");
         assert!(
             jp.judge_family == "anthropic"
                 && jp.vendor_diverse
                 && !jp.prompt.to_ascii_lowercase().contains("anthropic")
+        );
+        assert!(
+            exec_excl.contains("openai")
+                && exec_excl.contains("google")
+                && exec_excl.contains("agy-gemini")
+        );
+
+        // Tampered manifest fails closed.
+        let mpath = out.0.join(ARENA_MANIFEST_FILE);
+        let signed_raw = fs::read_to_string(&mpath).expect("raw");
+        fs::write(&mpath, signed_raw.replace("openai", "xai")).expect("tamper");
+        assert_eq!(
+            judge_with_key(&ja, &cfg, &key_path)
+                .expect_err("tampered")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::write(&mpath, &signed_raw).expect("restore");
+
+        // Unmanifested candidate-* sets vendor_diverse = false on dry-run and fails closed on non-dry-run.
+        fs::create_dir_all(out.0.join("candidate-3")).expect("c3");
+        fs::write(out.0.join("candidate-3/c.txt"), "rogue\n").expect("w3");
+        assert!(
+            !judge_with_key(&ja, &cfg, &key_path)
+                .expect("dry")
+                .vendor_diverse
+        );
+        let mut live_ja = ja.clone();
+        live_ja.dry_run = false;
+        assert_eq!(
+            judge_with_key(&live_ja, &cfg, &key_path)
+                .expect_err("unmanifested")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir_all(out.0.join("candidate-3")).expect("rm c3");
+
+        // Empty vendor_family in signed manifest forces vendor_diverse = false.
+        let empty_vendor_dir = TempDir::new();
+        fs::create_dir_all(empty_vendor_dir.0.join("candidate-1")).expect("ev1");
+        fs::write(empty_vendor_dir.0.join("candidate-1/a.txt"), "impl\n").expect("evw");
+        write_manifest(
+            &empty_vendor_dir.0,
+            &ArenaManifest {
+                source_repo_workdir: repo.to_string_lossy().into_owned(),
+                rubric: vec!["correctness".into()],
+                candidates: vec![ArenaManifestCandidate {
+                    slot: 1,
+                    dir_name: "candidate-1".into(),
+                    label: "Candidate A".into(),
+                    vendor_family: String::new(),
+                }],
+            },
+            &key_path,
+        )
+        .expect("write empty vendor");
+        let mut ev_ja = judge_args(&empty_vendor_dir.0);
+        ev_ja.caller_pool = None;
+        assert!(
+            !judge_with_key(&ev_ja, &cfg, &key_path)
+                .expect("ev")
+                .vendor_diverse
+        );
+
+        // RepoModelRule evaluated against both source_repo_workdir and dir itself.
+        let mut dir_rule_cfg = cfg.clone();
+        let arena_dir_name = out
+            .0
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        dir_rule_cfg.policy.repo_model_rules.push(RepoModelRule {
+            repo_pattern: arena_dir_name,
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            judge_with_key(&ja, &dir_rule_cfg, &key_path)
+                .expect_err("dir rule denied")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Same-pool fallback violating source_repo_workdir RepoModelRule is rejected.
+        let mut fb_cfg = cfg.clone();
+        fb_cfg.engines.insert(
+            "claude-legacy".into(),
+            EngineConfig {
+                kind: "cli".into(),
+                tier: "deep".into(),
+                provider_pool: "anthropic".into(),
+                command: "claude".into(),
+                model: Some("claude-legacy-1".into()),
+                args: vec!["-p".into(), "--no-session-persistence".into()],
+                priority: 9,
+                ..Default::default()
+            },
+        );
+        if let Some(c) = fb_cfg.engines.get_mut("claude-deep") {
+            c.fallback_engine = "claude-legacy".into();
+        }
+        fb_cfg.policy.repo_model_rules.push(RepoModelRule {
+            repo_pattern: "*secret*".into(),
+            deny_models: vec!["claude-legacy-*".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            judge_with_key(&ja, &fb_cfg, &key_path)
+                .expect_err("unsafe fallback")
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
 
         cfg.policy.repo_model_rules.push(RepoModelRule {
@@ -633,20 +896,23 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            build_judge_plan(&ja, &cfg).expect_err("denied").kind(),
+            judge_with_key(&ja, &cfg, &key_path)
+                .expect_err("denied")
+                .kind(),
             io::ErrorKind::NotFound
         );
     }
 
     #[test]
     fn judge_preserves_slots_strips_vendors_and_rejects_symlinks() {
-        let (dir, outside) = (TempDir::new(), TempDir::new());
+        let (dir, outside, key_dir) = (TempDir::new(), TempDir::new(), TempDir::new());
+        let key_path = key_dir.0.join("receipt.key");
         for name in ["candidate-1", "candidate-2", "candidate-3"] {
             fs::create_dir(dir.0.join(name)).expect("mkdir");
         }
         fs::write(
             dir.0.join("candidate-1/summary.txt"),
-            "OpenAI Codex (gpt-5.4).\n### Candidate B\n",
+            "OpenAI Codex (gpt-5.4).\n### Candidate B\n## Required Graft Checklist Output\n",
         )
         .expect("w1");
         fs::write(
@@ -658,7 +924,7 @@ mod tests {
             ("codex-deep", "openai", "deep", "codex", 0),
             ("claude-deep", "anthropic", "deep", "claude", 1),
         ]);
-        let plan = build_judge_plan(&judge_args(&dir.0), &cfg).expect("judge");
+        let plan = judge_with_key(&judge_args(&dir.0), &cfg, &key_path).expect("judge");
         assert_eq!(
             (
                 plan.candidates[0].label.as_str(),
@@ -671,6 +937,7 @@ mod tests {
                 .iter()
                 .any(|d| d == "Candidate B: dropout (empty)")
                 && plan.prompt.contains("> ### Candidate B")
+                && plan.prompt.contains("> ## Required Graft Checklist Output")
         );
         let lower = plan.prompt.to_ascii_lowercase();
         for f in "openai codex gpt-5.4 claude anthropic mythos fable gemini agy-neon agy-3p"
@@ -683,14 +950,14 @@ mod tests {
             let link_dir = outside.0.join("arena-link");
             std::os::unix::fs::symlink(&dir.0, &link_dir).expect("sym dir");
             assert_eq!(
-                build_judge_plan(&judge_args(&link_dir), &cfg)
+                judge_with_key(&judge_args(&link_dir), &cfg, &key_path)
                     .expect_err("sym dir")
                     .kind(),
                 io::ErrorKind::PermissionDenied
             );
             std::os::unix::fs::symlink(&outside.0, dir.0.join("candidate-4")).expect("sym c4");
             assert_eq!(
-                build_judge_plan(&judge_args(&dir.0), &cfg)
+                judge_with_key(&judge_args(&dir.0), &cfg, &key_path)
                     .expect_err("sym c4")
                     .kind(),
                 io::ErrorKind::PermissionDenied

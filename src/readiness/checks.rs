@@ -1,10 +1,14 @@
 use super::{CheckVerdict, EvidenceStrength, ReadinessCheck};
 use crate::{
     bug_check::{self, BugCheckOptions, BugCheckReport},
+    child_env::scrub_git_env,
     fault_inject::{
         is_safe_rel_path,
-        runner::{copy_workspace_isolated, run_isolated_probe_command, TempWorkDir},
+        runner::{
+            copy_workspace_isolated, run_isolated_probe_command, TempWorkDir, SKIP_COPY_DIRS,
+        },
     },
+    paths::find_git_root,
     receipt::read_regular_file_bounded,
     runner::gate::detect_zero_work_output,
     skill_audit::{self, SkillAuditReport},
@@ -14,23 +18,14 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    process::Command,
     sync::LazyLock,
     time::Duration,
 };
 
 const MAX_DOC_BYTES: u64 = 256 * 1024;
-const MAX_WORKFLOW_BYTES: u64 = 256 * 1024;
 const MAX_SCAN_FILES: usize = 300;
 const REPLAY_TIMEOUT_SECS: u64 = 120;
-const SKIP_WALK_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    ".build",
-    "dist",
-    "build",
-    ".venv",
-];
 const REPO_PATH_PREFIXES: &[&str] = &[
     "scripts/",
     "docs/",
@@ -128,7 +123,7 @@ fn walk_files_bounded(
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if meta.file_type().is_dir() {
-                if !skip_walk_dirs || !SKIP_WALK_DIRS.contains(&name.as_str()) {
+                if !skip_walk_dirs || !SKIP_COPY_DIRS.contains(&name.as_str()) {
                     stack.push(path);
                 }
             } else if meta.file_type().is_file() && pred(&path, &name.to_ascii_lowercase()) {
@@ -144,17 +139,18 @@ fn dir_has_regular_file(dir: &Path, max_entries: usize) -> bool {
         == ScanPresence::Found
 }
 
+fn has_ext_ci(path: &Path, exts: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 fn has_root_csproj(root: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let p = entry.path();
-        is_regular_non_symlink(&p)
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("csproj"))
-    })
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| is_regular_non_symlink(&e.path()) && has_ext_ci(&e.path(), &["csproj"]))
 }
 
 fn detect_toolchain_pin(root: &Path) -> Option<String> {
@@ -169,35 +165,28 @@ fn detect_toolchain_pin(root: &Path) -> Option<String> {
     if let Some(f) = PINS.iter().find(|f| is_regular_non_symlink(&root.join(f))) {
         return Some((*f).to_owned());
     }
-    if read_text_bounded(&root.join("Cargo.toml"), MAX_DOC_BYTES).is_some_and(|c| {
-        c.lines().any(|raw| {
-            let l = raw.trim();
-            !l.starts_with('#')
-                && l.strip_prefix("rust-version")
-                    .is_some_and(|r| r.trim_start().starts_with('='))
-        })
+    let has_line = |file: &str, pred: fn(&str) -> bool| {
+        read_text_bounded(&root.join(file), MAX_DOC_BYTES)
+            .is_some_and(|c| c.lines().map(str::trim).any(pred))
+    };
+    if has_line("Cargo.toml", |l| {
+        !l.starts_with('#')
+            && l.strip_prefix("rust-version")
+                .is_some_and(|r| r.trim_start().starts_with('='))
     }) {
         return Some("Cargo.toml(rust-version)".into());
     }
-    if read_text_bounded(&root.join("go.mod"), MAX_DOC_BYTES).is_some_and(|g| {
-        g.lines().any(|raw| {
-            raw.trim().strip_prefix("go ").is_some_and(|v| {
-                v.trim_start()
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_digit())
-            })
-        })
+    if has_line("go.mod", |l| {
+        l.strip_prefix("go ")
+            .and_then(|v| v.trim_start().bytes().next())
+            .is_some_and(|b| b.is_ascii_digit())
     }) {
         return Some("go.mod(go)".into());
     }
-    if read_text_bounded(&root.join("package.json"), MAX_DOC_BYTES)
+    read_text_bounded(&root.join("package.json"), MAX_DOC_BYTES)
         .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
         .is_some_and(|v| v.get("engines").is_some_and(serde_json::Value::is_object))
-    {
-        return Some("package.json(engines)".into());
-    }
-    None
+        .then(|| "package.json(engines)".into())
 }
 
 pub(crate) fn check_lockfile_pinned(root: &Path) -> ReadinessCheck {
@@ -251,22 +240,17 @@ pub(crate) fn check_lockfile_pinned(root: &Path) -> ReadinessCheck {
             format!("missing committed lockfile(s): {}", missing.join(", ")),
         );
     }
+    let list = detected.join(", ");
     match detect_toolchain_pin(root) {
         Some(pin) => static_check(
             id,
             CheckVerdict::Met,
-            format!(
-                "manifests [{}] lockfile-pinned with toolchain pin {pin}",
-                detected.join(", ")
-            ),
+            format!("manifests [{list}] lockfile-pinned with toolchain pin {pin}"),
         ),
         None => static_check(
             id,
             CheckVerdict::NotMet,
-            format!(
-                "lockfile present for [{}], but no toolchain pin found",
-                detected.join(", ")
-            ),
+            format!("lockfile present for [{list}], but no toolchain pin found"),
         ),
     }
 }
@@ -354,28 +338,20 @@ fn normalize_repo_ref(raw: &str) -> Option<(String, bool)> {
     {
         return None;
     }
-    let rel = t
-        .split('#')
-        .next()
-        .unwrap_or(t)
-        .strip_prefix("./")
-        .unwrap_or(t.split('#').next().unwrap_or(t));
+    let no_frag = t.split('#').next().unwrap_or(t);
+    let rel = no_frag.strip_prefix("./").unwrap_or(no_frag);
     if !REPO_PATH_PREFIXES.iter().any(|p| rel.starts_with(p)) {
         return None;
     }
-    let is_dir = rel.ends_with('/');
-    let clean = rel.trim_end_matches('/');
+    let (is_dir, clean) = (rel.ends_with('/'), rel.trim_end_matches('/'));
     if clean.is_empty() || !is_safe_rel_path(clean) {
         return None;
     }
-    if !is_dir
-        && !RECOGNIZED_EXTS
+    let ext_ok = is_dir
+        || RECOGNIZED_EXTS
             .iter()
-            .any(|e| clean.to_ascii_lowercase().ends_with(e))
-    {
-        return None;
-    }
-    Some((clean.to_owned(), is_dir))
+            .any(|e| clean.to_ascii_lowercase().ends_with(e));
+    ext_ok.then(|| (clean.to_owned(), is_dir))
 }
 
 fn safe_path_exists_under(root: &Path, rel: &str, expect_dir: bool) -> bool {
@@ -409,8 +385,10 @@ pub(crate) fn check_instructions_verified(root: &Path) -> ReadinessCheck {
         );
     }
     let (mut checked_refs, mut stale_refs, mut seen_stale) = (0usize, Vec::new(), BTreeSet::new());
+    let mut unread_files = Vec::new();
     for (rel_doc, full_path) in &files {
         let Some(text) = read_text_bounded(full_path, MAX_DOC_BYTES) else {
+            unread_files.push(rel_doc.clone());
             continue;
         };
         let mut in_fence = false;
@@ -449,6 +427,16 @@ pub(crate) fn check_instructions_verified(root: &Path) -> ReadinessCheck {
             ),
         );
     }
+    if !unread_files.is_empty() {
+        return static_check(
+            id,
+            CheckVerdict::NotProven,
+            format!(
+                "instruction file(s) unreadable or exceeded {MAX_DOC_BYTES} bytes: {}",
+                unread_files.join(", ")
+            ),
+        );
+    }
     if truncated {
         return static_check(id, CheckVerdict::NotProven, "scan truncated at limit");
     }
@@ -463,27 +451,20 @@ pub(crate) fn check_instructions_verified(root: &Path) -> ReadinessCheck {
 }
 
 fn list_workflow_files(root: &Path) -> Vec<(String, PathBuf)> {
-    let dir = root.join(".github").join("workflows");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
+    let dir = root.join(".github/workflows");
     if !is_dir_non_symlink(&dir) {
         return Vec::new();
     }
-    let mut out: Vec<(String, PathBuf)> = entries
+    let mut out: Vec<(String, PathBuf)> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            is_regular_non_symlink(p)
-                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                    e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml")
-                })
-        })
+        .filter(|p| is_regular_non_symlink(p) && has_ext_ci(p, &["yml", "yaml"]))
         .map(|p| {
             let name = p
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
             (format!(".github/workflows/{name}"), p)
         })
         .collect();
@@ -508,13 +489,11 @@ fn has_verify_skill(root: &Path) -> bool {
 }
 
 fn is_named_test_file(name_lower: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "_test.py", ".test.ts", ".spec.ts", ".test.js", ".spec.js", "_test.go",
+    ];
     (name_lower.starts_with("test_") && name_lower.ends_with(".py"))
-        || name_lower.ends_with("_test.py")
-        || name_lower.ends_with(".test.ts")
-        || name_lower.ends_with(".spec.ts")
-        || name_lower.ends_with(".test.js")
-        || name_lower.ends_with(".spec.js")
-        || name_lower.ends_with("_test.go")
+        || SUFFIXES.iter().any(|s| name_lower.ends_with(s))
 }
 
 fn has_test_surface(root: &Path) -> ScanPresence {
@@ -523,7 +502,7 @@ fn has_test_surface(root: &Path) -> ScanPresence {
     if tests_dir == ScanPresence::Found {
         return ScanPresence::Found;
     }
-    match walk_files_bounded(
+    let found = walk_files_bounded(
         vec![root.to_path_buf()],
         MAX_SCAN_FILES,
         true,
@@ -533,9 +512,11 @@ fn has_test_surface(root: &Path) -> ScanPresence {
                     && read_text_bounded(p, MAX_DOC_BYTES)
                         .is_some_and(|t| t.contains("#[test]") || t.contains("#[cfg(test)]")))
         },
-    ) {
-        ScanPresence::NotFound => tests_dir,
-        other => other,
+    );
+    if found == ScanPresence::NotFound {
+        tests_dir
+    } else {
+        found
     }
 }
 
@@ -547,7 +528,7 @@ pub(crate) fn check_test_and_lint_surface(root: &Path) -> ReadinessCheck {
     if !workflows.is_empty() {
         surfaces.push(format!("ci-workflows({})", workflows.len()));
     }
-    if dir_has_regular_file(&root.join("docs").join("verification"), 100) {
+    if dir_has_regular_file(&root.join("docs/verification"), 100) {
         surfaces.push("docs/verification".into());
     }
     if has_verify_skill(root) {
@@ -581,15 +562,34 @@ pub(crate) fn check_test_and_lint_surface(root: &Path) -> ReadinessCheck {
 }
 
 fn is_env_gitignore_pattern(pattern: &str) -> bool {
-    let p = pattern.trim();
-    let stripped = p
-        .strip_prefix("**/")
-        .or_else(|| p.strip_prefix('/'))
-        .unwrap_or(p);
-    matches!(stripped, ".env" | ".env*" | ".env.*" | "*.env")
+    matches!(
+        pattern.trim(),
+        ".env" | "/.env" | "**/.env" | ".env*" | "*.env"
+    )
 }
 
 fn gitignore_covers_env(root: &Path) -> bool {
+    if find_git_root(root).is_some() {
+        let mut cmd = Command::new("git");
+        scrub_git_env(&mut cmd);
+        return cmd
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "-q",
+                "--no-index",
+                ".env",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+    }
     let Some(text) = read_text_bounded(&root.join(".gitignore"), MAX_DOC_BYTES) else {
         return false;
     };
@@ -637,18 +637,19 @@ fn is_valid_perm_entry(entry: &str) -> bool {
             || val.eq_ignore_ascii_case("none"))
 }
 
+fn line_indent(raw: &str) -> usize {
+    raw.len() - raw.trim_start_matches([' ', '\t']).len()
+}
+
 fn parse_perm_block(lines: &[&str], start: usize, base_indent: usize) -> Option<usize> {
-    let mut count = 0usize;
-    let mut j = start;
+    let (mut count, mut j) = (0usize, start);
     while j < lines.len() {
-        let raw = lines[j];
-        let trimmed = raw.trim();
+        let trimmed = lines[j].trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             j += 1;
             continue;
         }
-        let next_indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
-        if next_indent <= base_indent {
+        if line_indent(lines[j]) <= base_indent {
             break;
         }
         if !is_valid_perm_entry(strip_yaml_comment(trimmed).trim()) {
@@ -661,21 +662,18 @@ fn parse_perm_block(lines: &[&str], start: usize, base_indent: usize) -> Option<
 }
 
 fn workflow_declares_permissions(path: &Path) -> bool {
-    let Some(text) = read_text_bounded(path, MAX_WORKFLOW_BYTES) else {
+    let Some(text) = read_text_bounded(path, MAX_DOC_BYTES) else {
         return false;
     };
     let lines: Vec<&str> = text.lines().collect();
-    let mut has_valid_scoped = false;
-    let mut block_scalar_indent: Option<usize> = None;
-    let mut idx = 0usize;
+    let (mut has_valid_scoped, mut block_scalar_indent, mut idx) = (false, None, 0usize);
     while idx < lines.len() {
-        let raw = lines[idx];
-        let trimmed = raw.trim();
+        let trimmed = lines[idx].trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             idx += 1;
             continue;
         }
-        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let indent = line_indent(lines[idx]);
         if let Some(bs) = block_scalar_indent {
             if indent > bs {
                 idx += 1;
@@ -689,14 +687,12 @@ fn workflow_declares_permissions(path: &Path) -> bool {
                 block_scalar_indent = Some(indent);
             }
             if key.trim().eq_ignore_ascii_case("permissions") {
-                let unquoted = val.trim_matches(|c| c == '\'' || c == '"').trim();
-                if unquoted.eq_ignore_ascii_case("write-all") {
+                let u = val.trim_matches(|c| c == '\'' || c == '"').trim();
+                if u.eq_ignore_ascii_case("write-all") {
                     return false;
-                } else if unquoted == "{}" {
+                } else if u == "{}" {
                     has_valid_scoped = true;
-                } else if let Some(inner) =
-                    unquoted.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-                {
+                } else if let Some(inner) = u.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                     let items: Vec<&str> = inner
                         .split(',')
                         .map(str::trim)
@@ -706,12 +702,12 @@ fn workflow_declares_permissions(path: &Path) -> bool {
                         return false;
                     }
                     has_valid_scoped = true;
-                } else if unquoted.is_empty() {
-                    let Some(next_idx) = parse_perm_block(&lines, idx + 1, indent) else {
+                } else if u.is_empty() {
+                    let Some(next) = parse_perm_block(&lines, idx + 1, indent) else {
                         return false;
                     };
                     has_valid_scoped = true;
-                    idx = next_idx;
+                    idx = next;
                     continue;
                 } else {
                     return false;
@@ -748,9 +744,8 @@ pub(crate) fn check_blast_radius(root: &Path) -> ReadinessCheck {
             missing_perms.join(", ")
         ));
     }
-    if gaps.is_empty() {
-        static_check(
-            "safety.blast_radius",
+    let (verdict, detail) = if gaps.is_empty() {
+        (
             CheckVerdict::Met,
             format!(
                 ".gitignore covers .env; {} workflow(s) declare scoped permissions; {gov}",
@@ -758,12 +753,9 @@ pub(crate) fn check_blast_radius(root: &Path) -> ReadinessCheck {
             ),
         )
     } else {
-        static_check(
-            "safety.blast_radius",
-            CheckVerdict::NotMet,
-            format!("{}; {gov}", gaps.join("; ")),
-        )
-    }
+        (CheckVerdict::NotMet, format!("{}; {gov}", gaps.join("; ")))
+    };
+    static_check("safety.blast_radius", verdict, detail)
 }
 
 pub(crate) fn static_hygiene_from(
@@ -835,37 +827,20 @@ fn is_trivial_noop_cmd(cmd: &str) -> bool {
         })
 }
 
-fn has_positive_test_count(output: &str) -> bool {
-    static POSITIVE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+fn has_recognized_positive_summary(output: &str) -> bool {
+    static SUMMARY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b[1-9][0-9]*\s+(?:passed|passing|tests?\s+completed|examples?,\s*0\s+failures?)\b",
+            r"(?i)\btest\s+result:\s*ok\.\s*[1-9][0-9]*\s+passed\b",
+            r"|(?i)\btests:\s*(?:[0-9]+\s+\w+,\s*)*[1-9][0-9]*\s+passed\b",
+            r"|(?i)\b[1-9][0-9]*\s+(?:passed|passing|tests?\s+completed|examples?,\s*0\s+failures?)\b",
             r"|\b(?:Ran|Executed)\s+[1-9][0-9]*\s+tests?\b",
             r"|(?i)\b(?:Tests\s+run|Passed):\s*[1-9][0-9]*\b",
+            r"|Success:\s+no issues found in [1-9][0-9]* source files?\b",
         ))
         .ok()
     });
-    POSITIVE_RE.as_ref().is_some_and(|re| re.is_match(output))
-        || output.lines().any(|line| {
-            let t = line.trim();
-            t.starts_with("--- PASS:")
-                || (t.starts_with("ok")
-                    && t.as_bytes().get(2).is_some_and(u8::is_ascii_whitespace)
-                    && !t.contains("[no tests to run]")
-                    && !t.contains("[no test files]"))
-        })
-}
-
-fn has_recognized_check_runner_output(cmd: &str, output: &str) -> bool {
-    static MYPY_OK: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"Success:\s+no issues found in [1-9][0-9]* source files?").ok()
-    });
-    let cmd_lower = cmd.to_ascii_lowercase();
-    (output.contains("Finished ") && output.contains("target(s) in "))
-        || MYPY_OK.as_ref().is_some_and(|re| re.is_match(output))
-        || (cmd_lower.contains("ruff") && output.contains("All checks passed!"))
-        || (output.contains("BUILD SUCCESSFUL") && output.contains("> Task :"))
-        || (output.contains("BUILD SUCCESS") && output.contains("[INFO]"))
-        || (cmd_lower.contains("swift") && output.contains("Build complete!"))
+    SUMMARY_RE.as_ref().is_some_and(|re| re.is_match(output))
+        || output.lines().any(|l| l.trim().starts_with("--- PASS:"))
 }
 
 fn detect_replay_zero_work(cmd: &str, output: &str) -> Option<&'static str> {
@@ -886,14 +861,20 @@ fn detect_replay_zero_work(cmd: &str, output: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn check_isolated_replay(root: &Path, cmd: Option<&str>) -> io::Result<ReadinessCheck> {
-    let id = "verify.isolated_replay";
+    let mk = |verdict, evidence, detail: String| {
+        mk_check(
+            "verify.isolated_replay",
+            verdict,
+            evidence,
+            EvidenceStrength::CleanReplay,
+            detail,
+        )
+    };
     let Some(raw_cmd) = cmd else {
-        return Ok(mk_check(
-            id,
+        return Ok(mk(
             CheckVerdict::NotProven,
             EvidenceStrength::Asserted,
-            EvidenceStrength::CleanReplay,
-            "isolated replay not executed (--cmd required)",
+            "isolated replay not executed (--cmd required)".into(),
         ));
     };
     if raw_cmd.trim().is_empty() {
@@ -903,12 +884,10 @@ pub(crate) fn check_isolated_replay(root: &Path, cmd: Option<&str>) -> io::Resul
         ));
     }
     if is_trivial_noop_cmd(raw_cmd) {
-        return Ok(mk_check(
-            id,
+        return Ok(mk(
             CheckVerdict::NotMet,
             EvidenceStrength::Asserted,
-            EvidenceStrength::CleanReplay,
-            "isolated replay rejected trivial no-op command",
+            "isolated replay rejected trivial no-op command".into(),
         ));
     }
 
@@ -921,11 +900,10 @@ pub(crate) fn check_isolated_replay(root: &Path, cmd: Option<&str>) -> io::Resul
         raw_cmd,
         Duration::from_secs(REPLAY_TIMEOUT_SECS),
     )?;
-    drop(probe_env);
-    drop(work_dir);
+    drop((probe_env, work_dir));
 
     let failure = if run.pipe_open_error {
-        Some("isolated replay output pipe collection failed".to_owned())
+        Some("isolated replay output pipe collection failed".into())
     } else if run.timed_out {
         Some(format!(
             "isolated replay timed out ({REPLAY_TIMEOUT_SECS}s)"
@@ -936,51 +914,76 @@ pub(crate) fn check_isolated_replay(root: &Path, cmd: Option<&str>) -> io::Resul
         Some(format!(
             "isolated replay tripped zero-work guard ({reason})"
         ))
-    } else if !has_positive_test_count(&run.combined_output)
-        && !has_recognized_check_runner_output(raw_cmd, &run.combined_output)
-    {
-        Some(
-            "isolated replay lacked recognized test/check runner output or positive test count"
-                .to_owned(),
-        )
+    } else if !has_recognized_positive_summary(&run.combined_output) {
+        Some("isolated replay lacked recognized test/check runner summary with count > 0".into())
     } else {
         None
     };
 
     if let Some(detail) = failure {
-        return Ok(mk_check(
-            id,
-            CheckVerdict::NotMet,
-            EvidenceStrength::Executed,
-            EvidenceStrength::CleanReplay,
-            detail,
-        ));
+        return Ok(mk(CheckVerdict::NotMet, EvidenceStrength::Executed, detail));
     }
-    Ok(mk_check(
-        id,
+    Ok(mk(
         CheckVerdict::Met,
-        EvidenceStrength::CleanReplay,
         EvidenceStrength::CleanReplay,
         format!("isolated clean replay passed ({:.2}s)", run.duration_sec),
     ))
 }
 
-fn is_formal_artifact_file(path: &Path, name_lower: &str) -> bool {
-    if name_lower.ends_with(".tla") {
-        return is_regular_non_symlink(&path.with_extension("cfg"));
-    }
-    if name_lower.ends_with(".lean") {
-        return true;
-    }
-    if name_lower.ends_with(".rs") {
-        if let Some(text) = read_text_bounded(path, MAX_DOC_BYTES) {
-            return text.lines().any(|line| {
-                let t = line.trim();
-                !t.starts_with("//") && t.contains("#[kani::proof]")
-            });
+fn any_code_line(
+    text: &str,
+    line_cmt: &str,
+    open_blk: &str,
+    close_blk: &str,
+    mut pred: impl FnMut(&str) -> bool,
+) -> bool {
+    let mut in_block = false;
+    for raw in text.lines() {
+        let s = raw.trim();
+        if in_block {
+            if s.contains(close_blk) {
+                in_block = false;
+            }
+            continue;
+        }
+        if s.starts_with(open_blk) {
+            in_block = !s.contains(close_blk);
+            continue;
+        }
+        if !s.is_empty() && !s.starts_with(line_cmt) && pred(s) {
+            return true;
         }
     }
     false
+}
+
+fn has_lean_declaration(text: &str) -> bool {
+    const KW: &[&str] = &["theorem ", "lemma ", "def ", "inductive ", "structure "];
+    any_code_line(text, "--", "/-", "-/", |mut s| {
+        for p in ["private ", "protected ", "noncomputable ", "partial "] {
+            if let Some(rest) = s.strip_prefix(p) {
+                s = rest.trim_start();
+            }
+        }
+        KW.iter().any(|k| s.starts_with(k))
+    })
+}
+
+fn is_formal_artifact_file(path: &Path, name_lower: &str) -> bool {
+    if name_lower.ends_with(".tla") {
+        let cfg = path.with_extension("cfg");
+        return is_regular_non_symlink(&cfg)
+            && read_text_bounded(path, MAX_DOC_BYTES)
+                .is_some_and(|t| any_code_line(&t, r"\*", "(*", "*)", |s| s.contains("MODULE ")))
+            && read_text_bounded(&cfg, MAX_DOC_BYTES).is_some_and(|c| !c.trim().is_empty());
+    }
+    if name_lower.ends_with(".lean") {
+        return read_text_bounded(path, MAX_DOC_BYTES).is_some_and(|t| has_lean_declaration(&t));
+    }
+    name_lower.ends_with(".rs")
+        && read_text_bounded(path, MAX_DOC_BYTES).is_some_and(|t| {
+            any_code_line(&t, "//", "/*", "*/", |s| s.starts_with("#[kani::proof]"))
+        })
 }
 
 pub(crate) fn has_formal_or_verification_artifacts(root: &Path) -> bool {

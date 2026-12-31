@@ -16,6 +16,7 @@ use crate::{
 };
 use clap::{Args, Parser, ValueEnum};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -23,11 +24,14 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     process::{Command, Output},
+    time::SystemTime,
 };
 
 pub const MAX_DIFF_BYTES: usize = 16 * 1024;
 pub const MAX_DIFF_STAT_BYTES: usize = 4 * 1024;
 pub const MAX_ERROR_LOG_BYTES: usize = 4 * 1024;
+const MAX_NONGIT_SNAPSHOT_FILES: usize = 2_000;
+const MAX_NONGIT_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -375,6 +379,9 @@ fn resolve_confined_error_log(
     } else {
         raw_path.to_path_buf()
     };
+    if is_sensitive_diff_filename(&rel) {
+        return Err(perm_err("--error-log targets a sensitive file"));
+    }
     let (mut cursor, mut saw_normal) = (canon_work.clone(), false);
     for comp in rel.components() {
         match comp {
@@ -398,6 +405,10 @@ fn resolve_confined_error_log(
         return Err(perm_err("--error-log must point to a regular file"));
     };
     if !is_path_equal_or_inside(&canon_target, &canon_work)
+        || canon_target
+            .strip_prefix(&canon_work)
+            .ok()
+            .is_some_and(is_sensitive_diff_filename)
         || is_chain_home_internal_path(&canon_target)
         || is_protected_path(&canon_target, &canon_work, git_root, &cfg.protected_paths)
         || is_protected_path(&cursor, resolved_workdir, git_root, &cfg.protected_paths)
@@ -724,18 +735,167 @@ fn format_human_plan(plan: &AdvisePlan) -> String {
     )
 }
 
-fn verify_readonly_unchanged(
-    before: Option<&Tree>,
-    root: Option<&Path>,
-) -> io::Result<&'static str> {
-    let (Some(prior), Some(repo_root)) = (before, root) else {
-        return Ok("NOT_GIT_REPO");
-    };
-    Ok(if Tree::read(repo_root)?.hash == prior.hash {
-        "NO_CHANGES_DETECTED"
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NonGitEntry {
+    File {
+        size: u64,
+        mtime: Option<SystemTime>,
+        sha256: [u8; 32],
+    },
+    Dir,
+    Symlink(PathBuf),
+    Other,
+}
+
+fn hash_bounded_file(
+    path: &Path,
+    remaining: u64,
+) -> io::Result<(u64, Option<SystemTime>, [u8; 32])> {
+    let mut file = open_regular_nofollow(path)?;
+    let post = file.metadata()?;
+    if !post.file_type().is_file() {
+        return Err(perm_err("readonly snapshot encountered non-regular file"));
+    }
+    if post.len() > remaining {
+        return Err(io::Error::other(
+            "non-git workdir exceeds readonly snapshot byte limit",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut read_total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > remaining {
+            return Err(io::Error::other(
+                "non-git workdir exceeds readonly snapshot byte limit",
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((read_total, post.modified().ok(), hasher.finalize().into()))
+}
+
+fn snapshot_non_git_dir(
+    root: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> io::Result<BTreeMap<PathBuf, NonGitEntry>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        max_files: usize,
+        max_bytes: u64,
+        total_bytes: &mut u64,
+        out: &mut BTreeMap<PathBuf, NonGitEntry>,
+    ) -> io::Result<()> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<_>>()?;
+        paths.sort();
+        for path in paths {
+            if out.len() >= max_files {
+                return Err(io::Error::other(format!(
+                    "non-git workdir exceeds readonly snapshot entry limit ({max_files})"
+                )));
+            }
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                out.insert(rel, NonGitEntry::Symlink(fs::read_link(&path)?));
+            } else if meta.file_type().is_dir() {
+                out.insert(rel, NonGitEntry::Dir);
+                walk(root, &path, max_files, max_bytes, total_bytes, out)?;
+            } else if meta.file_type().is_file() {
+                let remaining = max_bytes.saturating_sub(*total_bytes);
+                if meta.len() > remaining {
+                    return Err(io::Error::other(format!(
+                        "non-git workdir exceeds readonly snapshot byte limit ({max_bytes})"
+                    )));
+                }
+                let (size, mtime, sha256) = hash_bounded_file(&path, remaining)?;
+                *total_bytes = total_bytes.saturating_add(size);
+                out.insert(
+                    rel,
+                    NonGitEntry::File {
+                        size,
+                        mtime,
+                        sha256,
+                    },
+                );
+            } else {
+                out.insert(rel, NonGitEntry::Other);
+            }
+        }
+        Ok(())
+    }
+    let canon = fs::canonicalize(root)?;
+    let mut entries = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    walk(
+        &canon,
+        &canon,
+        max_files,
+        max_bytes,
+        &mut total_bytes,
+        &mut entries,
+    )?;
+    Ok(entries)
+}
+
+enum ReadonlySnapshot {
+    Git {
+        root: PathBuf,
+        tree: Tree,
+    },
+    NonGit {
+        dir: PathBuf,
+        entries: BTreeMap<PathBuf, NonGitEntry>,
+    },
+}
+
+fn capture_readonly_snapshot(
+    workdir: &Path,
+    git_root: Option<&Path>,
+) -> io::Result<ReadonlySnapshot> {
+    if let Some(root) = git_root {
+        Ok(ReadonlySnapshot::Git {
+            root: root.to_path_buf(),
+            tree: Tree::read(root)?,
+        })
     } else {
-        "UNEXPECTED_CHANGES_IN_READONLY"
-    })
+        Ok(ReadonlySnapshot::NonGit {
+            dir: workdir.to_path_buf(),
+            entries: snapshot_non_git_dir(
+                workdir,
+                MAX_NONGIT_SNAPSHOT_FILES,
+                MAX_NONGIT_SNAPSHOT_BYTES,
+            )?,
+        })
+    }
+}
+
+fn verify_readonly_snapshot(before: &ReadonlySnapshot) -> io::Result<&'static str> {
+    match before {
+        ReadonlySnapshot::Git { root, tree } => Ok(if Tree::read(root)?.hash == tree.hash {
+            "NO_CHANGES_DETECTED"
+        } else {
+            "UNEXPECTED_CHANGES_IN_READONLY"
+        }),
+        ReadonlySnapshot::NonGit { dir, entries } => {
+            let after =
+                snapshot_non_git_dir(dir, MAX_NONGIT_SNAPSHOT_FILES, MAX_NONGIT_SNAPSHOT_BYTES)?;
+            Ok(if after == *entries {
+                "NO_CHANGES_DETECTED"
+            } else {
+                "UNEXPECTED_CHANGES_IN_READONLY"
+            })
+        }
+    }
 }
 
 pub fn run(args: AdviseArgs) -> io::Result<i32> {
@@ -756,7 +916,7 @@ pub fn run(args: AdviseArgs) -> io::Result<i32> {
         return Ok(0);
     }
     ensure_claude_stateless(&plan.engine, &engine_cfg)?;
-    let before = root.as_deref().map(Tree::read).transpose()?;
+    let before = capture_readonly_snapshot(&resolved_dir, root.as_deref())?;
     let run_args = build_readonly_run_args(
         &plan.engine,
         &resolved_dir,
@@ -765,14 +925,19 @@ pub fn run(args: AdviseArgs) -> io::Result<i32> {
         &excluded,
     )?;
     let code = runner::run(run_args)?;
-    let verdict = verify_readonly_unchanged(before.as_ref(), root.as_deref())?;
-    if !matches!(verdict, "NO_CHANGES_DETECTED" | "NOT_GIT_REPO") {
-        eprintln!(
-            "[ADVISE-FAIL-CLOSED] readonly advisor modified workspace (change_verdict={verdict})"
-        );
-        return Ok(1);
+    match verify_readonly_snapshot(&before) {
+        Ok("NO_CHANGES_DETECTED") => Ok(code),
+        Ok(verdict) => {
+            eprintln!(
+                "[ADVISE-FAIL-CLOSED] readonly advisor modified workspace (change_verdict={verdict})"
+            );
+            Ok(1)
+        }
+        Err(err) => {
+            eprintln!("[ADVISE-FAIL-CLOSED] readonly workspace verification failed: {err}");
+            Ok(1)
+        }
     }
-    Ok(code)
 }
 
 #[cfg(test)]

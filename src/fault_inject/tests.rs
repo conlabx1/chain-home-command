@@ -480,6 +480,16 @@ fn compile_error_detection_across_languages_and_denominator_exclusion() {
         "error[E12]: short code",
         "error TS12: short code",
         "error CS12: short code",
+        "assertion failed: expected \"error[E0308]: mismatched types\"",
+        "left: \"error: could not compile `demo`\"",
+        "assertion failed: expected \"src/app.ts(10,5): error TS2322: bad\"",
+        "assertion failed: expected \"/example/main.swift:14:9: error: nope\"",
+        "assertion failed: expected \"/example/main.c:10:5: error: nope\"",
+        "assertion failed: expected \"Program.cs(12,9): error CS1002: nope\"",
+        "assertion failed: expected \"[ERROR] Compilation failure\"",
+        "assertion failed: expected \"Main.java:8: error: cannot find symbol\"",
+        "assertion failed: BUILD FAILED > Task :compileJava FAILED",
+        "assertion failed: build failed main.go:10:3: syntax error",
     ];
     for sample in negative_samples {
         assert!(
@@ -812,4 +822,28 @@ fn canary_probe_fails_closed_on_baseline_failure_exec_errors_timeout_and_markdow
     .unwrap();
     assert_eq!(no_code_target.canary_passed, Some(false));
     assert_eq!(exit_code_for_report(&no_code_target, false, true), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn mutant_exec_error_126_and_127_fails_closed_instead_of_counting_killed() {
+    let tmp = TempDir::new();
+    fs::write(tmp.0.join("app.js"), "function f(x) { return x == 1; }\n").unwrap();
+    let files = vec!["app.js".to_owned()];
+    for code in [126, 127] {
+        let cmd = format!("if grep -Fq 'x == 1' app.js; then exit 0; else exit {code}; fi");
+        let opts = FaultInjectOptions {
+            cmd: &cmd,
+            base: None,
+            cached: false,
+            files: &files,
+            max_mutants: 4,
+            timeout_sec: 15,
+        };
+        let err = evaluate(&tmp.0, &opts).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("exit {code}")),
+            "expected exit {code} error, got: {err}"
+        );
+    }
 }

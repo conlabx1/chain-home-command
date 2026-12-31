@@ -355,23 +355,50 @@ fn round_one_decimal(v: f64) -> f64 {
 
 pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
     static RUST_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"error\[E[0-9]{4}\]|could not compile `|aborting due to [0-9]+ previous error")
-            .ok()
+        Regex::new(
+            r"(?m)^\s*(?:error\[E[0-9]{4}\]|(?:error:\s*)?(?:could not compile `|aborting due to [0-9]+ previous error))",
+        )
+        .ok()
     });
-    static TS_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"error TS[0-9]{4,5}:").ok());
+    static TS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^\s*(?:(?:[A-Za-z]:)?[^\s\x22'():]+(?:\([0-9]+,[0-9]+\)|:[0-9]+:[0-9]+)\s*(?::|-)\s*)?error TS[0-9]{4,5}:",
+        )
+        .ok()
+    });
     static GO_LOC_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"\.go:[0-9]+:[0-9]+:").ok());
-    static SWIFT_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"\.swift:[0-9]+:[0-9]+: error:").ok());
-    static C_CPP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?:\.c|\.cc|\.cpp|\.h):[0-9]+:[0-9]+: (?:fatal )?error:").ok()
+        LazyLock::new(|| Regex::new(r"^\s*(?:[A-Za-z]:)?[^\s\x22'():]+\.go:[0-9]+:[0-9]+:").ok());
+    static SWIFT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*(?:[A-Za-z]:)?[^\s\x22'():]+\.swift:[0-9]+:[0-9]+: error:").ok()
     });
-    static CSHARP_RE: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"error CS[0-9]{4}:").ok());
+    static C_CPP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^\s*(?:[A-Za-z]:)?[^\s\x22'():]+\.(?:c|cc|cpp|cxx|h|hpp):[0-9]+:[0-9]+: (?:fatal )?error:",
+        )
+        .ok()
+    });
+    static CSHARP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^\s*(?:(?:(?:[A-Za-z]:)?[^\s\x22'():]+\([0-9]+,[0-9]+\)|CSC)\s*:\s*)?error CS[0-9]{4}:",
+        )
+        .ok()
+    });
+    static COMP_FAIL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?mi)^\s*(?:(?:\[ERROR\]\s+)?compilation fail|(?:(?:[A-Za-z]:)?[^\s\x22'():]+\.java:[0-9]+(?::[0-9]+)?:\s*)?error:\s+cannot find symbol\b)",
+        )
+        .ok()
+    });
+    static BUILD_FAILED_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?mi)^\s*(?:failure:\s*)?build failed\b").ok());
+    static KT_JAVA_LOC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*(?:e:\s*)?(?:[A-Za-z]:)?[^\s\x22'():]+\.(?:kt|kts|java):[0-9]+:").ok()
+    });
     static GRADLE_COMPILE_TASK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:>\s*task\s+[^\n]*compile|execution failed for task\s+'[^']*compile|:\s*compile[a-z0-9_-]*\s+failed)")
-            .ok()
+        Regex::new(
+            r"(?mi)^\s*(?:>\s*task\s+[^\n]*compile|execution failed for task\s+'[^']*compile|:\s*compile[a-z0-9_-]*\s+failed)",
+        )
+        .ok()
     });
 
     let matches = |re: &LazyLock<Option<Regex>>| re.as_ref().is_some_and(|r| r.is_match(output));
@@ -381,23 +408,18 @@ pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
         || matches(&SWIFT_RE)
         || matches(&C_CPP_RE)
         || matches(&CSHARP_RE)
+        || matches(&COMP_FAIL_RE)
     {
         return true;
     }
 
-    let mut saw_go_pkg = false;
+    let mut saw_go_header = false;
     for line in output.lines() {
-        if saw_go_pkg && GO_LOC_RE.as_ref().is_some_and(|r| r.is_match(line)) {
+        if saw_go_header && GO_LOC_RE.as_ref().is_some_and(|r| r.is_match(line)) {
             return true;
         }
-        if line.starts_with("# ") {
-            saw_go_pkg = true;
-        }
-    }
-    let lower = output.to_ascii_lowercase();
-    if let Some(pos) = lower.find("build failed") {
-        if lower[pos..].contains(".go:") {
-            return true;
+        if line.starts_with("# ") || BUILD_FAILED_RE.as_ref().is_some_and(|r| r.is_match(line)) {
+            saw_go_header = true;
         }
     }
 
@@ -415,16 +437,7 @@ pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
         }
     }
 
-    if lower.contains("compilation fail") || lower.contains("error: cannot find symbol") {
-        return true;
-    }
-    if lower.contains("build failed")
-        && (lower.contains(".kt:") || lower.contains(".java:") || matches(&GRADLE_COMPILE_TASK_RE))
-    {
-        return true;
-    }
-
-    false
+    matches(&BUILD_FAILED_RE) && (matches(&KT_JAVA_LOC_RE) || matches(&GRADLE_COMPILE_TASK_RE))
 }
 
 fn canary_syntax_snippet(rel: Option<&str>) -> &'static str {
@@ -539,6 +552,12 @@ fn run_single_mutant(
         return Err(io::Error::other(format!(
             "변이 테스트 출력 파이프 수집 실패(하위 프로세스 잔류): {}:{}",
             candidate.file, candidate.line
+        )));
+    }
+    if !run.timed_out && matches!(run.exit_code, 126 | 127) {
+        return Err(io::Error::other(format!(
+            "변이 테스트 명령 실행 오류 (exit {}): {}:{}",
+            run.exit_code, candidate.file, candidate.line
         )));
     }
     let status = if run.timed_out {

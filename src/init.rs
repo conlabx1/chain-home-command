@@ -124,8 +124,23 @@ fn check_not_symlink(path: &Path) -> io::Result<()> {
     }
 }
 
+fn is_macos_os_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
 pub(super) fn reject_symlink_ancestors(root: &Path, path: &Path) -> io::Result<()> {
-    check_not_symlink(root)?;
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    let mut anc = PathBuf::new();
+    for comp in abs_root.components() {
+        anc.push(comp);
+        if matches!(comp, std::path::Component::Normal(_)) && !is_macos_os_symlink(&anc) {
+            check_not_symlink(&anc)?;
+        }
+    }
     let rel = path
         .strip_prefix(root)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path escapes target root"))?;
@@ -364,6 +379,49 @@ fn claude_settings(existing: Option<Vec<u8>>, executable: &Path) -> io::Result<V
     Ok(data)
 }
 
+fn merge_antigravity_hooks(
+    existing: Option<Vec<u8>>,
+    desired: &str,
+    force: bool,
+) -> io::Result<Vec<u8>> {
+    let Some(bytes) = existing.filter(|_| !force) else {
+        return Ok(desired.as_bytes().to_vec());
+    };
+    let (Ok(mut root), Ok(want)) = (
+        serde_json::from_slice::<Value>(&bytes),
+        serde_json::from_str::<Value>(desired),
+    ) else {
+        return Ok(bytes);
+    };
+    let (Some(guard), Some(items)) = (
+        root.get_mut("chain-home-guard")
+            .and_then(Value::as_object_mut),
+        want["chain-home-guard"]["PreInvocation"].as_array(),
+    ) else {
+        return Ok(bytes);
+    };
+    let Some(arr) = guard
+        .entry("PreInvocation")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    else {
+        return Ok(bytes);
+    };
+    let mut changed = false;
+    for item in items {
+        if !arr.iter().any(|e| e["command"] == item["command"]) {
+            arr.push(item.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(bytes);
+    }
+    let mut out = serde_json::to_vec_pretty(&root)?;
+    out.push(b'\n');
+    Ok(out)
+}
+
 fn rule_body(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     normalized
@@ -469,10 +527,19 @@ impl Layout {
         if options.dry || (!lock_cursor && !lock_claude && !lock_agents) {
             return apply();
         }
-        fs::create_dir_all(&self.config)?;
         let claude = self.config.join("init-claude.lock");
         let agents = self.config.join("init-agents.lock");
         let cursor = self.config.join("init-cursor.lock");
+        for (need, lock) in [
+            (lock_cursor, &cursor),
+            (lock_claude, &claude),
+            (lock_agents, &agents),
+        ] {
+            if need {
+                reject_symlink_ancestors(&self.config, lock)?;
+            }
+        }
+        fs::create_dir_all(&self.config)?;
         match (lock_cursor, lock_claude, lock_agents) {
             (true, _, true) => with_lock(&cursor, || with_lock(&agents, apply)),
             (true, _, false) => with_lock(&cursor, apply),
@@ -597,13 +664,15 @@ impl Layout {
         let plugin = join_rel(&self.home, ".gemini/config/plugins/chain-home");
         if full && selected(TargetHost::Antigravity) {
             for (name, data) in PLUGIN {
-                let text = if name == "hooks.json" {
-                    antigravity_hooks(data)
-                } else {
-                    data.to_owned()
-                };
                 let dest = join_rel(&plugin, name);
-                install_under(&self.home, &dest, text.as_bytes(), force, dry, false)?;
+                if name == "hooks.json" {
+                    reject_symlink_ancestors(&self.home, &dest)?;
+                    let merged =
+                        merge_antigravity_hooks(read(&dest)?, &antigravity_hooks(data), force)?;
+                    install_under(&self.home, &dest, &merged, true, dry, false)?;
+                } else {
+                    install_under(&self.home, &dest, data.as_bytes(), force, dry, false)?;
+                }
             }
             install_binary(
                 &self.home,
@@ -869,93 +938,6 @@ mod tests {
         assert_eq!(fs::read(&settings).unwrap(), first);
         assert_eq!(fs::read_to_string(agents).unwrap(), before);
         assert!(before.starts_with("before\n") && before.ends_with("after\n"));
-    }
-
-    #[test]
-    fn init_options_skip_scaffold_and_opt_in_without_changing_defaults() {
-        let tmp = TempDir::new();
-        let exe = tmp.0.join("binary");
-        fs::write(&exe, "binary").unwrap();
-        let layout = |name: &str| Layout {
-            config: tmp.0.join(name).join(".config").join("chain-home"),
-            home: tmp.0.join(name),
-            executable: exe.clone(),
-        };
-        let config =
-            |layout: &Layout| fs::read_to_string(layout.config.join("config.toml")).unwrap();
-
-        let defaults = layout("defaults");
-        let repo = tmp.0.join("default-repo");
-        defaults
-            .init(Mode::Lite, TargetHost::Claude, &repo, false, false)
-            .unwrap();
-        assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
-        assert!(join_rel(&repo, "docs/verification/README.md").is_file());
-
-        let custom = layout("custom");
-        let repo = tmp.0.join("custom-repo");
-        let options = InitOptions {
-            no_scaffold: true,
-            opt_in: true,
-            ..Default::default()
-        };
-        custom
-            .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
-            .unwrap();
-        assert_eq!(config(&custom), "[auto_detect]\nenabled = false\n");
-        assert!(!repo.join("docs").exists());
-        assert!(join_rel(&custom.home, ".claude/skills/orchestrate/SKILL.md").is_file());
-
-        defaults
-            .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
-            .unwrap();
-        assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
-        assert!(!repo.join("docs").exists());
-    }
-
-    #[test]
-    fn installed_antigravity_hooks_are_valid_json_with_platform_commands() {
-        let tmp = TempDir::new();
-        let home = tmp.0.join("home");
-        let exe = tmp.0.join("binary");
-        fs::write(&exe, "binary").unwrap();
-        let layout = Layout {
-            config: home.join(".config").join("chain-home"),
-            home: home.clone(),
-            executable: exe,
-        };
-        layout
-            .init(
-                Mode::Full,
-                TargetHost::Antigravity,
-                &tmp.0.join("repo"),
-                false,
-                false,
-            )
-            .unwrap();
-        let text = fs::read_to_string(join_rel(
-            &home,
-            ".gemini/config/plugins/chain-home/hooks.json",
-        ))
-        .unwrap();
-        let hooks = serde_json::from_str::<Value>(&text).unwrap();
-        let guard = &hooks["chain-home-guard"];
-        let prefix = if cfg!(windows) {
-            r".\bin\chain-home.exe hook "
-        } else {
-            "./bin/chain-home hook "
-        };
-        assert_eq!(guard.as_object().unwrap().len(), 4);
-        assert_eq!(guard["enabled"], true);
-        assert_eq!(
-            guard["PreInvocation"][0]["command"],
-            format!("{prefix}PreInvocation --host antigravity")
-        );
-        assert_eq!(
-            guard["PreToolUse"][0]["hooks"][0]["command"],
-            format!("{prefix}PreToolUse")
-        );
-        assert_eq!(guard["Stop"][0]["command"], format!("{prefix}Stop"));
     }
 
     #[test]

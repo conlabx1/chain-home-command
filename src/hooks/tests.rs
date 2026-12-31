@@ -2081,11 +2081,45 @@ fn prompt_guard_nested_stripe_iin_timestamps_and_invalid_regex_fail_closed() {
         "transcript_path": format!("/Users/example/{stripe_live}"),
         "transcriptPath": format!("/Users/example/{stripe_live}"),
         "prompt": {
-            "cwd": format!("/Users/example/{stripe_live}"),
             "text": "totally clean"
         }
     });
     assert!(prompt_guard::scan_prompt(&metadata_only, &cfg).is_empty());
+
+    // Nested keys named `cwd` or `model` inside a prompt object are NOT skipped.
+    for key in ["cwd", "model"] {
+        let nested_meta = json!({
+            "prompt": {
+                key: format!("/Users/example/{stripe_live}"),
+                "text": "clean"
+            }
+        });
+        assert!(
+            prompt_guard::scan_prompt(&nested_meta, &cfg).contains(&"Stripe secret key".to_owned()),
+            "nested key {key} inside prompt should be scanned"
+        );
+    }
+
+    // Exceeding max recursion depth (> 8) fails closed with "Scan limit exceeded".
+    let mut deep = json!("clean");
+    for _ in 0..8 {
+        deep = json!({"nested": deep});
+    }
+    let deep_cats = prompt_guard::scan_prompt(&json!({"prompt": deep}), &cfg);
+    assert!(
+        deep_cats.contains(&"Scan limit exceeded".to_owned()),
+        "deep nesting must fail closed: {deep_cats:?}"
+    );
+
+    // Exactly 256 strings is allowed; 257 strings fails closed with "Scan limit exceeded".
+    let exact_256: Vec<Value> = (0..256).map(|_| json!("ok")).collect();
+    assert!(prompt_guard::scan_prompt(&json!({"prompt": exact_256}), &cfg).is_empty());
+    let over_256: Vec<Value> = (0..257).map(|_| json!("ok")).collect();
+    let over_cats = prompt_guard::scan_prompt(&json!({"prompt": over_256}), &cfg);
+    assert!(
+        over_cats.contains(&"Scan limit exceeded".to_owned()),
+        "over 256 strings must fail closed: {over_cats:?}"
+    );
 
     // Invalid regex in extra_patterns fails closed at runtime.
     let bad_cfg = crate::config::PromptGuardConfig {
@@ -2175,4 +2209,22 @@ fn pre_invocation_enforces_deny_pools_allow_engines_modes_and_missing_model() {
     )
     .unwrap();
     assert_eq!(denied_wr["decision"], "block");
+
+    // Short aliases (opus/sonnet) match claude-* deny_models in PreInvocation.
+    for alias in ["opus", "sonnet"] {
+        let alias_blocked = handle_hook(
+            HookEvent::PreInvocation,
+            Host::Cursor,
+            &json!({
+                "workspace_roots": [repo_dir],
+                "conversation_id": format!("c-{alias}"),
+                "model": alias,
+                "prompt": "hi"
+            }),
+            &f.cfg,
+            &f.state.0,
+        )
+        .unwrap();
+        assert_eq!(alias_blocked["continue"], false, "alias {alias}");
+    }
 }

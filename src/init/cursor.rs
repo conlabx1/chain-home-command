@@ -174,13 +174,7 @@ pub(super) fn cursor_hooks_json(
             .iter_mut()
             .find(|entry| is_chain_home_cursor_entry(entry, hook_event))
         {
-            if force {
-                *existing_entry = desired;
-            } else if fail_closed && existing_entry.get("failClosed") != Some(&json!(true)) {
-                if let Some(map) = existing_entry.as_object_mut() {
-                    map.insert("failClosed".into(), json!(true));
-                }
-            }
+            *existing_entry = desired;
         } else {
             entries.push(desired);
         }
@@ -240,7 +234,7 @@ pub(super) fn install_cursor(
 mod tests {
     use super::*;
     use crate::{
-        init::{Layout, Mode, TargetHost},
+        init::{InitOptions, Layout, Mode, TargetHost},
         test_support::TempDir,
     };
     use std::fs;
@@ -294,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_hooks_json_preserves_custom_entries_upgrades_fail_closed_and_respects_force() {
+    fn cursor_hooks_json_preserves_custom_entries_and_upgrades_managed_entries_without_force() {
         let exe = Path::new("/opt/example/bin/chain-home");
         let existing = br#"{
             "version": 1,
@@ -308,49 +302,46 @@ mod tests {
         }"#
         .to_vec();
 
-        let kept = cursor_hooks_json(Some(existing.clone()), exe, false).unwrap();
-        let kept_val: Value = serde_json::from_slice(&kept).unwrap();
-        assert_eq!(kept_val["version"], 1);
+        let upgraded = cursor_hooks_json(Some(existing.clone()), exe, false).unwrap();
+        let upgraded_val: Value = serde_json::from_slice(&upgraded).unwrap();
+        assert_eq!(upgraded_val["version"], 1);
         assert_eq!(
-            kept_val["hooks"]["beforeShellExecution"][0]["command"],
+            upgraded_val["hooks"]["beforeShellExecution"][0]["command"],
             "custom-guard"
         );
         assert_eq!(
-            kept_val["hooks"]["beforeShellExecution"][2]["failClosed"],
+            upgraded_val["hooks"]["beforeShellExecution"][1]["command"],
+            "echo '/old/chain-home' hook PreToolUse --host cursor"
+        );
+        assert_eq!(
+            upgraded_val["hooks"]["beforeShellExecution"][2]["failClosed"],
             true
         );
-        assert!(kept_val["hooks"]["beforeShellExecution"][2]["command"]
+        assert!(upgraded_val["hooks"]["beforeShellExecution"][2]["command"]
             .as_str()
             .unwrap()
             .ends_with(" hook PreToolUse --host cursor"));
-        assert!(kept_val["hooks"]["beforeSubmitPrompt"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("/old/chain-home"));
+        // Even without --force, stale --host claude and relocated binary path upgrade cleanly.
         assert_eq!(
-            kept_val["hooks"]["beforeSubmitPrompt"][0]["failClosed"],
+            upgraded_val["hooks"]["beforeSubmitPrompt"][0]["failClosed"],
             true
         );
-
-        let forced = cursor_hooks_json(Some(existing), exe, true).unwrap();
-        let forced_val: Value = serde_json::from_slice(&forced).unwrap();
-        assert_eq!(
-            forced_val["hooks"]["beforeSubmitPrompt"][0]["failClosed"],
-            true
-        );
-        assert!(forced_val["hooks"]["beforeSubmitPrompt"][0]["command"]
+        assert!(upgraded_val["hooks"]["beforeSubmitPrompt"][0]["command"]
             .as_str()
             .unwrap()
             .ends_with(" hook PreInvocation --host cursor"));
-        assert!(forced_val["hooks"]["beforeSubmitPrompt"][0]["command"]
+        assert!(upgraded_val["hooks"]["beforeSubmitPrompt"][0]["command"]
             .as_str()
             .unwrap()
             .contains("/opt/example/bin/chain-home"));
         assert_eq!(
-            forced_val["hooks"]["afterFileEdit"][0]["failClosed"],
+            upgraded_val["hooks"]["afterFileEdit"][0]["failClosed"],
             Value::Null
         );
-        assert_eq!(forced_val["hooks"]["stop"][0]["failClosed"], Value::Null);
+        assert_eq!(upgraded_val["hooks"]["stop"][0]["failClosed"], Value::Null);
+
+        let forced = cursor_hooks_json(Some(existing), exe, true).unwrap();
+        assert_eq!(forced, upgraded);
     }
 
     #[test]
@@ -447,5 +438,155 @@ mod tests {
         let err = crate::init::scaffold(&target2, false, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!outside.join("verification").exists());
+
+        // Symlinked ancestor above target_dir or config_dir must fail closed before dir/lock creation.
+        let link_parent = tmp.0.join("link-parent");
+        symlink(&outside, &link_parent).unwrap();
+        let nested_target = link_parent.join("subrepo");
+        let err =
+            install_cursor(&home, &config, &nested_target, &exe, true, false, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("subrepo").exists());
+
+        let layout = Layout {
+            home: tmp.0.join("home2"),
+            config: link_parent.join("cfg"),
+            executable: exe,
+        };
+        let err = layout
+            .init(Mode::Full, TargetHost::Cursor, &target2, false, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("cfg").exists());
+    }
+
+    #[test]
+    fn init_options_skip_scaffold_and_opt_in_without_changing_defaults() {
+        let tmp = TempDir::new();
+        let exe = tmp.0.join("binary");
+        fs::write(&exe, "binary").unwrap();
+        let layout = |name: &str| Layout {
+            config: tmp.0.join(name).join(".config").join("chain-home"),
+            home: tmp.0.join(name),
+            executable: exe.clone(),
+        };
+        let config =
+            |layout: &Layout| fs::read_to_string(layout.config.join("config.toml")).unwrap();
+
+        let defaults = layout("defaults");
+        let repo = tmp.0.join("default-repo");
+        defaults
+            .init(Mode::Lite, TargetHost::Claude, &repo, false, false)
+            .unwrap();
+        assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
+        assert!(join_rel(&repo, "docs/verification/README.md").is_file());
+
+        let custom = layout("custom");
+        let repo = tmp.0.join("custom-repo");
+        let options = InitOptions {
+            no_scaffold: true,
+            opt_in: true,
+            ..Default::default()
+        };
+        custom
+            .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
+            .unwrap();
+        assert_eq!(config(&custom), "[auto_detect]\nenabled = false\n");
+        assert!(!repo.join("docs").exists());
+        assert!(join_rel(&custom.home, ".claude/skills/orchestrate/SKILL.md").is_file());
+
+        defaults
+            .init_with_options(Mode::Lite, TargetHost::Claude, &repo, options)
+            .unwrap();
+        assert_eq!(config(&defaults), "[auto_detect]\nenabled = true\n");
+        assert!(!repo.join("docs").exists());
+    }
+
+    #[test]
+    fn antigravity_and_claude_upgrade_add_pre_invocation_preserving_user_hooks() {
+        let tmp = TempDir::new();
+        let home = tmp.0.join("home");
+        let exe = tmp.0.join("binary");
+        fs::write(&exe, "binary").unwrap();
+        let layout = Layout {
+            config: home.join(".config").join("chain-home"),
+            home: home.clone(),
+            executable: exe,
+        };
+        let agy_hooks_path = join_rel(&home, ".gemini/config/plugins/chain-home/hooks.json");
+        fs::create_dir_all(agy_hooks_path.parent().unwrap()).unwrap();
+        fs::write(
+            &agy_hooks_path,
+            serde_json::to_vec_pretty(&json!({
+                "user-custom-guard": {"enabled": true},
+                "chain-home-guard": {
+                    "enabled": true,
+                    "PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": "./bin/chain-home hook PreToolUse", "timeout": 10}]}],
+                    "Stop": [{"type": "command", "command": "./bin/chain-home hook Stop", "timeout": 10}]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        layout
+            .init(
+                Mode::Full,
+                TargetHost::Antigravity,
+                &tmp.0.join("repo"),
+                false,
+                false,
+            )
+            .unwrap();
+        let upgraded: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_hooks_path).unwrap()).unwrap();
+        let prefix = if cfg!(windows) {
+            r".\bin\chain-home.exe hook "
+        } else {
+            "./bin/chain-home hook "
+        };
+        assert_eq!(upgraded["user-custom-guard"]["enabled"], true);
+        assert_eq!(
+            upgraded["chain-home-guard"]["PreInvocation"][0]["command"],
+            format!("{prefix}PreInvocation --host antigravity")
+        );
+        assert_eq!(
+            upgraded["chain-home-guard"]["PreToolUse"][0]["hooks"][0]["command"],
+            "./bin/chain-home hook PreToolUse"
+        );
+        assert_eq!(
+            upgraded["chain-home-guard"]["Stop"][0]["command"],
+            "./bin/chain-home hook Stop"
+        );
+
+        // Fresh Antigravity install produces valid JSON with platform commands.
+        let home2 = tmp.0.join("home-fresh");
+        let layout2 = Layout {
+            config: home2.join(".config").join("chain-home"),
+            home: home2.clone(),
+            executable: tmp.0.join("binary"),
+        };
+        layout2
+            .init(
+                Mode::Full,
+                TargetHost::Antigravity,
+                &tmp.0.join("repo2"),
+                false,
+                false,
+            )
+            .unwrap();
+        let fresh: Value = serde_json::from_str(
+            &fs::read_to_string(join_rel(
+                &home2,
+                ".gemini/config/plugins/chain-home/hooks.json",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh["chain-home-guard"].as_object().unwrap().len(), 4);
+        assert_eq!(
+            fresh["chain-home-guard"]["PreInvocation"][0]["command"],
+            format!("{prefix}PreInvocation --host antigravity")
+        );
     }
 }

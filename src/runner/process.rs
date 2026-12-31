@@ -211,6 +211,39 @@ struct PreparedCli {
     applied_modes: Vec<String>,
 }
 
+pub(super) fn cli_forwards_model(
+    canonical: &str,
+    engine: &EngineConfig,
+    mode: &str,
+    model: &str,
+) -> bool {
+    if engine.kind == "http" || super::CLIS.contains(&canonical) || model.is_empty() {
+        return true;
+    }
+    let args: Vec<&str> = engine.args_for(mode).collect();
+    if args.iter().any(|s| s.contains("{model}")) {
+        return true;
+    }
+    let mut matched = false;
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        let val = if arg == "--model" {
+            iter.next()
+        } else {
+            arg.strip_prefix("--model=")
+        };
+        if let Some(v) = val {
+            if v != model {
+                return false;
+            }
+            matched = true;
+        } else if arg == "--model" {
+            return false;
+        }
+    }
+    matched
+}
+
 fn prepare_cli(
     invocation: &Invocation<'_>,
     engine: &EngineConfig,

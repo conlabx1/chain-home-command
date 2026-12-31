@@ -1053,7 +1053,7 @@ fn v36_readiness_advise_arena_trail_and_help_examples_cli() {
     let sha = git(&["rev-parse", "--short", "HEAD"]);
     let short_sha = sha.trim();
 
-    // 1. readiness <tmp_repo> --mode fast --seal --json
+    // 1. readiness <tmp_repo> --mode fast --seal --json (clean repo succeeds; dirty repo refuses --seal)
     let rd_out = f.run(&[
         "readiness",
         f.repo().to_str().unwrap(),
@@ -1065,12 +1065,26 @@ fn v36_readiness_advise_arena_trail_and_help_examples_cli() {
     let rd: Value = serde_json::from_str(&stdout(&rd_out, 0)).unwrap();
     assert_eq!(rd["mode"], "fast");
     assert_eq!(rd["provenLevel"], 0);
+    assert_eq!(rd["worktreeDirty"], false);
     assert!(rd["seal"]["signature"].as_str().is_some());
     assert!(rd["checks"]
         .as_array()
         .unwrap()
         .iter()
         .any(|c| c["id"] == "verify.isolated_replay" && c["verdict"] == "not_proven"));
+
+    fs::write(f.repo().join("uncommitted.txt"), "dirty\n").unwrap();
+    let rd_dirty_seal = f.run(&[
+        "readiness",
+        f.repo().to_str().unwrap(),
+        "--mode",
+        "fast",
+        "--seal",
+        "--json",
+    ]);
+    assert_ne!(rd_dirty_seal.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rd_dirty_seal.stderr).contains("dirty git worktree"));
+    fs::remove_file(f.repo().join("uncommitted.txt")).unwrap();
 
     // Configure both openai and agy-gemini deep engines in temp config.
     fs::write(
