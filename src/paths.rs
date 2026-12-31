@@ -1,5 +1,9 @@
 use std::{
-    env, fs,
+    collections::VecDeque,
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
@@ -102,6 +106,81 @@ pub fn resolve_path(raw: &str, base: Option<&Path>) -> PathBuf {
     existing_prefix(&clean)
 }
 
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn to_owned_components(path: &Path) -> Vec<OwnedComponent> {
+    path.components()
+        .map(|c| match c {
+            Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_owned()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(s) => OwnedComponent::Normal(s.to_owned()),
+        })
+        .collect()
+}
+
+pub fn resolve_path_following_dangling_symlinks(
+    raw: &str,
+    base: Option<&Path>,
+) -> io::Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+    let absolute = absolute_path(raw, base);
+    let mut queue: VecDeque<OwnedComponent> = to_owned_components(&absolute).into();
+    let mut clean = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        match part {
+            OwnedComponent::Prefix(p) => clean.push(p),
+            OwnedComponent::RootDir => clean.push(Component::RootDir.as_os_str()),
+            OwnedComponent::CurDir => (),
+            OwnedComponent::ParentDir => {
+                clean = existing_prefix(&clean);
+                clean.pop();
+            }
+            OwnedComponent::Normal(seg) => {
+                let candidate = clean.join(&seg);
+                if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                    if meta.file_type().is_symlink() {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "symlink loop detected",
+                            ));
+                        }
+                        let target = strip_verbatim_prefix(fs::read_link(&candidate)?);
+                        if target.is_absolute() {
+                            clean.clear();
+                        } else if target.has_root() {
+                            let prefix = clean.components().next().and_then(|c| match c {
+                                Component::Prefix(p) => Some(p.as_os_str().to_owned()),
+                                _ => None,
+                            });
+                            clean.clear();
+                            if let Some(p) = prefix {
+                                clean.push(p);
+                            }
+                        }
+                        for item in to_owned_components(&target).into_iter().rev() {
+                            queue.push_front(item);
+                        }
+                        continue;
+                    }
+                }
+                clean = candidate;
+            }
+        }
+    }
+    Ok(existing_prefix(&clean))
+}
+
 fn component_matches(c: Component<'_>, p: Component<'_>) -> bool {
     let (c_os, p_os) = (c.as_os_str(), p.as_os_str());
     if c_os == p_os {
@@ -137,11 +216,123 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     is_path_equal_or_inside(a, b) && is_path_equal_or_inside(b, a)
 }
 
+const MAX_GITDIR_POINTER_BYTES: u64 = 4096;
+
+fn stat_entry(path: &Path) -> Option<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "chain-home: warning: failed to inspect {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn has_valid_git_layout(git_dir: &Path) -> bool {
+    let head_ok =
+        stat_entry(&git_dir.join("HEAD")).is_some_and(|m| m.file_type().is_file() && m.len() > 0);
+    if !head_ok {
+        return false;
+    }
+    let objects_ok = stat_entry(&git_dir.join("objects")).is_some_and(|m| m.file_type().is_dir());
+    let commondir_ok = stat_entry(&git_dir.join("commondir"))
+        .is_some_and(|m| m.file_type().is_file() && m.len() > 0);
+    objects_ok || commondir_ok
+}
+
+fn is_valid_git_dir(dir: &Path) -> bool {
+    let git_entry = dir.join(".git");
+    let Some(meta) = stat_entry(&git_entry) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return false;
+    }
+    if ft.is_dir() {
+        return has_valid_git_layout(&git_entry);
+    }
+    if ft.is_file() {
+        if meta.len() > MAX_GITDIR_POINTER_BYTES {
+            return false;
+        }
+        let file = match fs::File::open(&git_entry) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(e) => {
+                eprintln!(
+                    "chain-home: warning: failed to open {}: {e}",
+                    git_entry.display()
+                );
+                return false;
+            }
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_GITDIR_POINTER_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return false;
+        }
+        if buf.len() as u64 > MAX_GITDIR_POINTER_BYTES {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            return false;
+        };
+        let Some(rest) = text.trim().strip_prefix("gitdir:") else {
+            return false;
+        };
+        let target_raw = rest.trim();
+        if target_raw.is_empty() || target_raw.contains(['\0', '\r', '\n']) {
+            return false;
+        }
+        let target_path = Path::new(target_raw);
+        let resolved = if target_path.is_absolute() {
+            target_path.to_owned()
+        } else {
+            dir.join(target_path)
+        };
+        let target_meta = match fs::metadata(&resolved) {
+            Ok(m) => m,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return false;
+            }
+            Err(e) => {
+                eprintln!(
+                    "chain-home: warning: failed to inspect gitdir target {}: {e}",
+                    resolved.display()
+                );
+                return false;
+            }
+        };
+        return target_meta.is_dir() && has_valid_git_layout(&resolved);
+    }
+    false
+}
+
 pub fn find_git_root(path: &Path) -> Option<PathBuf> {
     let path = resolve_path(&path.to_string_lossy(), None);
     let home = resolve_path(&home_dir().to_string_lossy(), None);
     for dir in path.ancestors() {
-        if dir.join(".git").exists() {
+        if is_valid_git_dir(dir) {
             return Some(dir.to_owned());
         }
         if dir == home {
@@ -206,11 +397,104 @@ mod tests {
     #[test]
     fn finds_nearest_worktree_file_or_directory() {
         let tmp = TempDir::new();
-        std::fs::create_dir(tmp.0.join(".git")).unwrap();
-        std::fs::create_dir(tmp.0.join("sub")).unwrap();
+        fs::create_dir_all(tmp.0.join(".git/objects")).unwrap();
+        fs::write(tmp.0.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let wt_gitdir = tmp.0.join(".git/worktrees/sub");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/sub\n").unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        fs::create_dir(tmp.0.join("sub")).unwrap();
         let sub = resolve_path("sub", Some(&tmp.0));
-        std::fs::write(sub.join(".git"), "gitdir: elsewhere").unwrap();
+        fs::write(sub.join(".git"), "gitdir: ../.git/worktrees/sub\n").unwrap();
         assert_eq!(find_git_root(&sub.join("future/path")), Some(sub));
+    }
+
+    #[test]
+    fn gitdir_pointer_validates_layout_nonempty_head_and_4096_cap() {
+        let tmp = TempDir::new();
+        let root = resolve_path(".", Some(&tmp.0));
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // Pointer target with only HEAD (no objects or commondir) must be skipped.
+        let head_only_target = root.join("head_only_gitdir");
+        fs::create_dir_all(&head_only_target).unwrap();
+        fs::write(head_only_target.join("HEAD"), "ref: refs/heads/x\n").unwrap();
+        let head_only_sub = root.join("head_only_sub");
+        fs::create_dir_all(&head_only_sub).unwrap();
+        fs::write(head_only_sub.join(".git"), "gitdir: ../head_only_gitdir\n").unwrap();
+        assert_eq!(find_git_root(&head_only_sub), Some(root.clone()));
+
+        // Pointer target with empty HEAD must be skipped.
+        let empty_head_target = root.join("empty_head_gitdir");
+        fs::create_dir_all(empty_head_target.join("objects")).unwrap();
+        fs::write(empty_head_target.join("HEAD"), "").unwrap();
+        let empty_head_sub = root.join("empty_head_sub");
+        fs::create_dir_all(&empty_head_sub).unwrap();
+        fs::write(
+            empty_head_sub.join(".git"),
+            "gitdir: ../empty_head_gitdir\n",
+        )
+        .unwrap();
+        assert_eq!(find_git_root(&empty_head_sub), Some(root.clone()));
+
+        // Pointer file > 4096 bytes must be rejected even if prefix is valid.
+        let oversized_sub = root.join("oversized_sub");
+        fs::create_dir_all(&oversized_sub).unwrap();
+        let valid_target = root.join("valid_gitdir");
+        fs::create_dir_all(valid_target.join("objects")).unwrap();
+        fs::write(valid_target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let padding = " ".repeat(4100);
+        fs::write(
+            oversized_sub.join(".git"),
+            format!("gitdir: ../valid_gitdir{padding}\n"),
+        )
+        .unwrap();
+        assert_eq!(find_git_root(&oversized_sub), Some(root));
+    }
+
+    #[test]
+    fn skips_fake_git_dir_or_file_and_finds_real_parent_repo() {
+        let tmp = TempDir::new();
+        let root = resolve_path(".", Some(&tmp.0));
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let fake_dir = root.join("fake_dir");
+        fs::create_dir_all(fake_dir.join(".git")).unwrap();
+        assert_eq!(find_git_root(&fake_dir.join("src")), Some(root.clone()));
+
+        let fake_file = root.join("fake_file");
+        fs::create_dir_all(&fake_file).unwrap();
+        fs::write(fake_file.join(".git"), "gitdir: ./does-not-exist\n").unwrap();
+        assert_eq!(find_git_root(&fake_file.join("src")), Some(root.clone()));
+
+        let bogus_file = root.join("bogus_file");
+        fs::create_dir_all(&bogus_file).unwrap();
+        fs::write(bogus_file.join(".git"), "not a gitdir pointer\n").unwrap();
+        assert_eq!(find_git_root(&bogus_file.join("src")), Some(root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_dangling_symlink_and_rejects_symlink_loops() {
+        let tmp = TempDir::new();
+        let root = resolve_path(".", Some(&tmp.0));
+        let protected = root.join("protected");
+        fs::create_dir_all(&protected).unwrap();
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink("../protected/nonexistent/secret.key", work.join("dangling"))
+            .unwrap();
+        let resolved = resolve_path_following_dangling_symlinks("dangling", Some(&work)).unwrap();
+        assert_eq!(resolved, protected.join("nonexistent/secret.key"));
+        assert!(is_path_equal_or_inside(&resolved, &protected));
+
+        std::os::unix::fs::symlink("loop_b", work.join("loop_a")).unwrap();
+        std::os::unix::fs::symlink("loop_a", work.join("loop_b")).unwrap();
+        let err = resolve_path_following_dangling_symlinks("loop_a", Some(&work)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink loop"));
     }
 
     #[cfg(windows)]

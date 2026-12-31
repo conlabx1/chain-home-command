@@ -3,7 +3,7 @@ use crate::{
     classifier::{classify_path, contains_protected_path, protected},
     config::ChainHomeConfig,
     ledger::{is_verified_leaf_worker, now, OrcaWorkerRecord, SessionState},
-    paths::{resolve_path, same_path},
+    paths::{resolve_path, resolve_path_following_dangling_symlinks, same_path},
     shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
 };
 use serde_json::Value;
@@ -12,6 +12,8 @@ use std::{
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
 };
+
+const MAX_JSON_INSPECT_DEPTH: usize = 8;
 
 pub(super) fn field<'a>(object: &'a Value, names: &[&str]) -> Option<&'a str> {
     names
@@ -132,31 +134,324 @@ pub(super) fn failed(payload: &Value) -> bool {
                 || ["is_error", "isError", "interrupted"]
                     .iter()
                     .any(|k| v[k].as_bool() == Some(true))
-                || ["exitCode", "exit_code", "code"]
-                    .iter()
-                    .any(|k| v[k].as_i64().is_some_and(|n| n != 0))
+                || ["exitCode", "exit_code", "code"].iter().any(|k| {
+                    v[k].as_i64().is_some_and(|n| n != 0)
+                        || v[k]
+                            .as_str()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .is_some_and(|n| n != 0)
+                })
         })
 }
 
-pub(super) fn write_tool(name: &str) -> bool {
+fn is_shell_tool(norm: &str) -> bool {
     matches!(
-        name,
-        "Write"
-            | "Edit"
-            | "MultiEdit"
-            | "NotebookEdit"
+        norm,
+        "bash"
+            | "run_command"
+            | "exec_command"
+            | "shell"
+            | "terminal"
+            | "run_shell_command"
+            | "execute_command"
+            | "sh"
+    )
+}
+
+fn is_explicit_write_tool(norm: &str) -> bool {
+    matches!(
+        norm,
+        "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
             | "write_to_file"
             | "replace_file_content"
             | "multi_replace_file_content"
             | "write_file"
             | "edit_file"
             | "apply_patch"
+            | "applypatch"
+            | "patch_file"
+            | "create_file"
+            | "delete_file"
+            | "remove_file"
+            | "unlink_file"
+            | "move_file"
+            | "rename_file"
+            | "append_file"
+            | "str_replace_editor"
+            | "insert_edit_into_file"
+            | "create_new_file"
     )
+}
+
+fn is_read_only_tool(norm: &str) -> bool {
+    matches!(
+        norm,
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "grep"
+            | "grep_search"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "ls"
+            | "cat"
+            | "search_web"
+            | "websearch"
+            | "webfetch"
+            | "read_url_content"
+            | "todoread"
+            | "taskoutput"
+            | "list_resources"
+            | "read_resource"
+    )
+}
+
+fn split_tool_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut cur = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur).to_ascii_lowercase());
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
+        let next = chars.get(i + 1).copied();
+        let boundary = ch.is_ascii_uppercase()
+            && !cur.is_empty()
+            && (prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+        if boundary {
+            tokens.push(std::mem::take(&mut cur).to_ascii_lowercase());
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur.to_ascii_lowercase());
+    }
+    tokens
+}
+
+fn has_mutating_verb(raw_name: &str) -> bool {
+    let trimmed = raw_name.trim();
+    let target = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp__"))
+    {
+        trimmed.rsplit("__").next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let tokens = split_tool_tokens(target);
+    const SINGLE_VERBS: &[&str] = &[
+        "write", "edit", "patch", "delete", "remove", "unlink", "move", "rename", "create", "save",
+        "append", "truncate", "exec", "shell", "eval", "rm", "put", "run", "cmd",
+    ];
+    if tokens.iter().any(|t| SINGLE_VERBS.contains(&t.as_str())) {
+        return true;
+    }
+    tokens.windows(2).any(|pair| {
+        matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            ("set", "content") | ("update", "file")
+        )
+    })
+}
+
+fn is_path_like_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "file_path"
+            | "path"
+            | "target"
+            | "target_file"
+            | "targetfile"
+            | "target_path"
+            | "targetpath"
+            | "absolutepath"
+            | "filepath"
+            | "filename"
+            | "file_name"
+            | "output_path"
+            | "outputpath"
+            | "output"
+            | "dest"
+            | "dest_path"
+            | "destpath"
+            | "destination"
+            | "destination_path"
+            | "destinationpath"
+            | "source"
+            | "src"
+            | "uri"
+            | "file"
+            | "dir"
+            | "directory"
+            | "paths"
+            | "files"
+            | "old_path"
+            | "oldpath"
+            | "new_path"
+            | "newpath"
+            | "notebook_path"
+            | "notebookpath"
+            | "to"
+            | "from"
+    )
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, raw: &str, cwd: &Path) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/dev/null" {
+        return;
+    }
+    let resolved = resolve_path(&local_path(trimmed), Some(cwd));
+    if !out.contains(&resolved) {
+        out.push(resolved);
+    }
+}
+
+fn collect_path_like_values(
+    val: &Value,
+    cwd: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    incomplete: &mut bool,
+) {
+    if depth > MAX_JSON_INSPECT_DEPTH {
+        *incomplete = true;
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_path_like_key(k) {
+                    match v {
+                        Value::String(s) => push_unique_path(out, s, cwd),
+                        Value::Array(items) => {
+                            for item in items {
+                                if let Some(s) = item.as_str() {
+                                    push_unique_path(out, s, cwd);
+                                } else {
+                                    collect_path_like_values(item, cwd, depth + 1, out, incomplete);
+                                }
+                            }
+                        }
+                        _ => collect_path_like_values(v, cwd, depth + 1, out, incomplete),
+                    }
+                } else {
+                    collect_path_like_values(v, cwd, depth + 1, out, incomplete);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_path_like_values(item, cwd, depth + 1, out, incomplete);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn strip_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let cleaned = raw.split('\t').next().unwrap_or(raw).trim();
+    let unquoted = cleaned
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(cleaned);
+    if unquoted.is_empty() || unquoted == "/dev/null" {
+        return None;
+    }
+    let path = unquoted.strip_prefix(prefix).unwrap_or(unquoted).trim();
+    (!path.is_empty() && path != "/dev/null").then(|| path.to_owned())
+}
+
+fn parse_patch_body_paths(body: &str, cwd: &Path, out: &mut Vec<PathBuf>) {
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        for prefix in [
+            "*** Add File:",
+            "*** Update File:",
+            "*** Delete File:",
+            "*** Move to:",
+            "rename from ",
+            "rename to ",
+            "copy to ",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let p = rest.trim();
+                let p = p
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(p);
+                push_unique_path(out, p, cwd);
+            }
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            if let Some(p) = strip_diff_header_path(rest, "a/") {
+                push_unique_path(out, &p, cwd);
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(p) = strip_diff_header_path(rest, "b/") {
+                push_unique_path(out, &p, cwd);
+            }
+        }
+    }
+}
+
+fn collect_patch_paths(norm: &str, input: &Value, cwd: &Path, out: &mut Vec<PathBuf>) {
+    let is_apply_patch = norm == "apply_patch" || norm == "applypatch";
+    let tool_is_patch_like = norm.contains("patch") || norm.contains("diff");
+    let inspect_text = |text: &str, key_is_patch_like: bool, out: &mut Vec<PathBuf>| {
+        let trimmed = text.trim_start();
+        let has_unified = text.lines().any(|l| {
+            let l = l.trim_end_matches('\r');
+            l.starts_with("--- ") || l.starts_with("+++ ")
+        });
+        if is_apply_patch
+            || trimmed.starts_with("*** ")
+            || trimmed.starts_with("diff --git")
+            || ((tool_is_patch_like || key_is_patch_like) && has_unified)
+        {
+            parse_patch_body_paths(text, cwd, out);
+        }
+    };
+    if let Some(raw) = input.as_str() {
+        inspect_text(raw, false, out);
+        return;
+    }
+    if let Some(map) = input.as_object() {
+        for (key, val) in map {
+            let lower_key = key.to_ascii_lowercase();
+            let key_is_patch_like = lower_key.contains("patch") || lower_key.contains("diff");
+            if key_is_patch_like
+                || matches!(
+                    key.as_str(),
+                    "patch" | "diff" | "input" | "patchText" | "patch_text" | "content" | "command"
+                )
+            {
+                if let Some(text) = val.as_str() {
+                    inspect_text(text, key_is_patch_like, out);
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct Call {
     pub(super) shell: ShellCommandInspection,
-    pub(super) direct_write: Option<PathBuf>,
+    pub(super) direct_writes: Vec<PathBuf>,
+    pub(super) candidate_paths: Vec<PathBuf>,
+    pub(super) analysis_incomplete: bool,
     pub(super) cwd: PathBuf,
     pub(super) tool_name: String,
     pub(super) tool_id: String,
@@ -165,9 +460,10 @@ pub(super) struct Call {
 impl Call {
     pub(super) fn parse(payload: &Value, base: &Path, cfg: &ChainHomeConfig) -> Self {
         let tool = &payload["toolCall"];
-        let tool_name = field(tool, &["name"])
+        let raw_tool_name = field(tool, &["name"])
             .or_else(|| field(payload, &["tool_name"]))
             .unwrap_or("");
+        let norm = raw_tool_name.trim().to_ascii_lowercase();
         let input = tool
             .get("args")
             .or_else(|| payload.get("tool_input"))
@@ -178,10 +474,8 @@ impl Call {
             ),
             Some(base),
         );
-        let shell = if matches!(
-            tool_name,
-            "Bash" | "run_command" | "exec_command" | "Shell" | "shell" | "terminal"
-        ) {
+        let shell_tool = is_shell_tool(&norm);
+        let shell = if shell_tool {
             inspect_shell_command(
                 field(input, &["CommandLine", "command", "cmd"]).unwrap_or(""),
                 &cwd,
@@ -190,32 +484,47 @@ impl Call {
         } else {
             Default::default()
         };
-        let direct_write = write_tool(tool_name).then(|| {
-            resolve_path(
-                &local_path(
-                    field(
-                        input,
-                        &[
-                            "file_path",
-                            "TargetFile",
-                            "target_file",
-                            "path",
-                            "Path",
-                            "filePath",
-                            "AbsolutePath",
-                            "notebook_path",
-                        ],
-                    )
-                    .unwrap_or("."),
-                ),
-                Some(&cwd),
-            )
-        });
+
+        let mut direct_writes = Vec::new();
+        let mut candidate_paths = Vec::new();
+        let mut analysis_incomplete = false;
+
+        collect_patch_paths(&norm, input, &cwd, &mut direct_writes);
+
+        if !norm.is_empty() && !is_read_only_tool(&norm) {
+            let mut extracted = Vec::new();
+            collect_path_like_values(input, &cwd, 0, &mut extracted, &mut analysis_incomplete);
+            for path in &extracted {
+                if !candidate_paths.contains(path) {
+                    candidate_paths.push(path.clone());
+                }
+            }
+            let explicit_write = is_explicit_write_tool(&norm);
+            let mutating = !shell_tool && (explicit_write || has_mutating_verb(raw_tool_name));
+            if mutating {
+                for path in extracted {
+                    if !direct_writes.contains(&path) {
+                        direct_writes.push(path);
+                    }
+                }
+            }
+            if explicit_write && direct_writes.is_empty() {
+                direct_writes.push(resolve_path(".", Some(&cwd)));
+            }
+        }
+        for path in &direct_writes {
+            if !candidate_paths.contains(path) {
+                candidate_paths.push(path.clone());
+            }
+        }
+
         Self {
             shell,
-            direct_write,
+            direct_writes,
+            candidate_paths,
+            analysis_incomplete,
             cwd,
-            tool_name: tool_name.into(),
+            tool_name: raw_tool_name.into(),
             tool_id: field(tool, &["id"])
                 .or_else(|| field(payload, &["tool_use_id"]))
                 .unwrap_or("")
@@ -224,7 +533,7 @@ impl Call {
     }
 
     pub(super) fn write_targets(&self) -> impl Iterator<Item = &PathBuf> {
-        self.direct_write
+        self.direct_writes
             .iter()
             .chain(&self.shell.shell_write_targets)
     }
@@ -238,38 +547,88 @@ impl Call {
         if self.shell.raw_worker_blocked {
             return Some("Use chain-home run (or ./bin/chain-home run) to launch a worker.");
         }
+        if self.shell.analysis_incomplete {
+            return Some("Shell command analysis exceeded safety bounds or could not resolve dynamic targets; refusing fail-closed.");
+        }
+        if self.analysis_incomplete {
+            return Some("Tool input exceeded inspection depth limit; refusing fail-closed.");
+        }
         let classify_target = |path: &Path| {
-            let mut c = classify_path(&path.to_string_lossy(), None, cfg, false);
-            c.worker_blocked_protected_path |=
-                [Some(base), Some(&self.cwd), c.repo_root.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|root| protected(path, Some(root), &cfg.protected_paths));
-            c
+            let raw = path.to_string_lossy();
+            let mut c = classify_path(&raw, None, cfg, false);
+            let roots = [Some(base), Some(&self.cwd), c.repo_root.as_deref()];
+            c.worker_blocked_protected_path |= roots
+                .into_iter()
+                .flatten()
+                .any(|root| protected(path, Some(root), &cfg.protected_paths));
+            let resolved_link = resolve_path_following_dangling_symlinks(&raw, Some(&self.cwd));
+            match &resolved_link {
+                Err(_) => {
+                    c.worker_blocked_protected_path = true;
+                    c.enforced = true;
+                }
+                Ok(target) => {
+                    c.worker_blocked_protected_path |= roots
+                        .into_iter()
+                        .flatten()
+                        .any(|root| protected(target, Some(root), &cfg.protected_paths));
+                    let lc = classify_path(&target.to_string_lossy(), None, cfg, false);
+                    c.worker_blocked_protected_path |= lc.worker_blocked_protected_path;
+                    c.enforced |= lc.enforced;
+                }
+            }
+            (c, resolved_link.ok())
         };
         for call in &self.shell.detected_worker_calls {
-            if classify_target(&call.workdir).worker_blocked_protected_path {
+            if classify_target(&call.workdir)
+                .0
+                .worker_blocked_protected_path
+            {
                 return Some("The worker directory is protected.");
             }
         }
         for path in self.write_targets() {
-            if classify_target(path).worker_blocked_protected_path {
+            if classify_target(path).0.worker_blocked_protected_path {
+                return Some("The write target is protected.");
+            }
+        }
+        for path in &self.candidate_paths {
+            if classify_target(path).0.worker_blocked_protected_path {
                 return Some("The write target is protected.");
             }
         }
         for path in &self.shell.shell_recursive_delete_targets {
-            let c = classify_path(&path.to_string_lossy(), None, cfg, false);
-            let hits_protected = [Some(base), Some(&self.cwd), c.repo_root.as_deref()]
+            let raw = path.to_string_lossy();
+            let c = classify_path(&raw, None, cfg, false);
+            let roots = [Some(base), Some(&self.cwd), c.repo_root.as_deref()];
+            let mut hits_protected = roots
                 .into_iter()
                 .flatten()
                 .any(|root| contains_protected_path(path, Some(root), &cfg.protected_paths));
+            if !hits_protected {
+                hits_protected =
+                    match resolve_path_following_dangling_symlinks(&raw, Some(&self.cwd)) {
+                        Err(_) => true,
+                        Ok(resolved_link) => roots.into_iter().flatten().any(|root| {
+                            contains_protected_path(
+                                &resolved_link,
+                                Some(root),
+                                &cfg.protected_paths,
+                            ) || protected(&resolved_link, Some(root), &cfg.protected_paths)
+                        }),
+                    };
+            }
             if hits_protected {
                 return Some("The recursive delete target contains a protected path.");
             }
         }
         for path in self.write_targets() {
-            let c = classify_target(path);
-            if cfg.direct_edit_guard && c.enforced && !is_verified_leaf_worker(dir, Some(path)) {
+            let (c, resolved_link) = classify_target(path);
+            let leaf_allowed = is_verified_leaf_worker(dir, Some(path))
+                && resolved_link
+                    .as_deref()
+                    .is_some_and(|target| is_verified_leaf_worker(dir, Some(target)));
+            if cfg.direct_edit_guard && c.enforced && !leaf_allowed {
                 return Some("Use chain-home run (or ./bin/chain-home run) with --mode write for changes in this project.");
             }
         }

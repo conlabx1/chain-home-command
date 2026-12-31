@@ -19,12 +19,41 @@ fn git_commit_all(f: &Sandbox, msg: &str) {
     );
 }
 
+fn seed_ledger_worker_run_mode(f: &Sandbox, run_id: &str, engine: &str, mode: &str) {
+    let state = f.0.join("state");
+    fs::create_dir_all(&state).unwrap();
+    chain_home_command::ledger::append_event(
+        &state,
+        &chain_home_command::ledger::LedgerEvent {
+            event: "worker_run".into(),
+            worker: chain_home_command::ledger::WorkerRunSummary {
+                run_id: run_id.into(),
+                engine: engine.into(),
+                mode: mode.into(),
+                workdir: f.repo().to_string_lossy().into_owned(),
+                change_verdict: "NO_CHANGES_DETECTED".into(),
+                exit_code: Some(0),
+                timestamp: chain_home_command::ledger::now(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn seed_ledger_worker_run(f: &Sandbox, run_id: &str, engine: &str) {
+    seed_ledger_worker_run_mode(f, run_id, engine, "readonly");
+}
+
 #[test]
 fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify() {
     let f = Sandbox::new();
     fs::create_dir_all(f.repo().join("src/auth")).unwrap();
     fs::write(f.repo().join("src/auth/login.rs"), "pub fn ok() {}\n").unwrap();
     git_commit_all(&f, "init auth");
+    seed_ledger_worker_run_mode(&f, "ORCH-IMPL-1", "codex", "write");
+    seed_ledger_worker_run(&f, "ORCH-AUDIT-1", "agy-deep");
     // Rename auth/login.rs -> src/moved.rs (old path must still trigger auth human gate).
     stdout(
         &f.isolated("git")
@@ -52,6 +81,44 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         .unwrap()
         .iter()
         .any(|g| g == "auth"));
+
+    // Legacy --approve-gate without signed pipeline approve MUST stay unverified.
+    let legacy_fail = f.run(&[
+        "pipeline",
+        "check",
+        "--workdir",
+        ".",
+        "--impl-pool",
+        "openai",
+        "--audit-pool",
+        "agy-gemini",
+        "--approve-gate",
+        "auth",
+        "--json",
+    ]);
+    assert_eq!(legacy_fail.status.code(), Some(1));
+    let legacy_body: Value = serde_json::from_slice(&legacy_fail.stdout).unwrap();
+    assert_eq!(legacy_body["stage"], "human_gate_wait");
+    assert!(legacy_body["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "human_gate_approval_unverified: run chain-home pipeline approve"));
+
+    // Signed human gate approval via pipeline approve.
+    stdout(
+        &f.run(&[
+            "pipeline",
+            "approve",
+            "--workdir",
+            ".",
+            "--gate",
+            "auth",
+            "--reason",
+            "owner reviewed",
+        ]),
+        0,
+    );
 
     // Unsigned attestation must be rejected when --require-attestation is passed.
     let state_att = f.0.join("state/attestations");
@@ -88,8 +155,6 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         "openai",
         "--audit-pool",
         "agy-gemini",
-        "--approve-gate",
-        "auth",
         "--require-attestation",
         "--json",
     ]);
@@ -107,8 +172,6 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         "openai",
         "--audit-pool",
         "agy-gemini",
-        "--approve-gate",
-        "auth",
         "--require-verify",
         "--json",
     ]);
@@ -394,6 +457,8 @@ fn pipeline_check_matches_login_but_not_author() {
         ("src/author.rs", 0, "signed_merge_ready", json!([])),
     ] {
         let f = Sandbox::new();
+        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-MATCH", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-MATCH", "agy-deep");
         fs::create_dir_all(f.repo().join("src")).unwrap();
         fs::write(f.repo().join(file), "pub fn example() {}\n").unwrap();
         let out = f.run(&[
@@ -410,6 +475,370 @@ fn pipeline_check_matches_login_but_not_author() {
         let result: Value = serde_json::from_str(&stdout(&out, code)).unwrap();
         assert_eq!(result["stage"], stage, "{file}");
         assert_eq!(result["missingHumanGates"], missing, "{file}");
+    }
+}
+
+#[test]
+fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions() {
+    // 1. Self-reported pool names without a ledger audit run -> ready=false, no receipt.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        let receipt_out = f.0.join("no-audit-receipt.json");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--emit-receipt",
+            &receipt_out.to_string_lossy(),
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "cross_vendor_audit");
+        assert_eq!(body["ready"], false);
+        assert!(body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "unverified_cross_vendor_audit: no matching ledger audit run found"));
+        assert!(!receipt_out.exists());
+
+        // Same-family run lied about via --audit-run-id -> halted.
+        seed_ledger_worker_run(&f, "ORCH-SAME-FAM", "codex");
+        let lied = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--audit-run-id",
+            "ORCH-SAME-FAM",
+            "--json",
+        ]);
+        let lied_body: Value = serde_json::from_str(&stdout(&lied, 1)).unwrap();
+        assert_eq!(lied_body["stage"], "halted");
+        assert_eq!(lied_body["ready"], false);
+    }
+
+    // 2. Auth file committed + clean tree + no --base -> ready=false and automerge eligible=false.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/login.rs"), "pub fn login() {}\n").unwrap();
+        git_commit_all(&f, "commit auth file");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-CLEAN", "agy-deep");
+        let receipt_out = f.0.join("clean-receipt.json");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--emit-receipt",
+            &receipt_out.to_string_lossy(),
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["ready"], false);
+        assert!(body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").starts_with("base_ref_required:")));
+        assert!(!receipt_out.exists());
+
+        let auto_res = f.run(&["check-automerge", "--json"]);
+        let auto_body: Value = serde_json::from_str(&stdout(&auto_res, 1)).unwrap();
+        assert_eq!(auto_body["eligible"], false);
+        assert!(auto_body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").starts_with("base_ref_required:")));
+    }
+
+    // 3. Binary-only change -> DeterministicGate halt (ready=false), no receipt.
+    {
+        let f = Sandbox::new();
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-BIN", "agy-deep");
+        fs::write(f.repo().join("blob.bin"), b"\x00\x01\x02binary").unwrap();
+        let receipt_out = f.0.join("bin-receipt.json");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--emit-receipt",
+            &receipt_out.to_string_lossy(),
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "deterministic_gate");
+        assert_eq!(body["ready"], false);
+        assert!(!receipt_out.exists());
+    }
+
+    // 4. Unsigned --approve-gate -> ready=false; pipeline approve (blocked inside worker) + ledger
+    //    audit run -> ready=true, signed MergeReceipt emitted and verified.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/login.rs"), "pub fn login() {}\n").unwrap();
+        seed_ledger_worker_run(&f, "ORCH-IMPL-4", "codex");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-4", "agy-deep");
+
+        // Worker cannot call pipeline approve.
+        let token = chain_home_command::ledger::issue_leaf_token_for(
+            &f.0.join("state"),
+            "ORCH-WORKER-BLOCK",
+            "write",
+            Some(&f.repo()),
+        )
+        .unwrap();
+        let worker_approve = f
+            .command()
+            .env("CHAIN_HOME_RUN_ID", "ORCH-WORKER-BLOCK")
+            .env("CHAIN_HOME_LEAF_TOKEN", &token)
+            .args(["pipeline", "approve", "--workdir", ".", "--gate", "auth"])
+            .output()
+            .unwrap();
+        assert!(!worker_approve.status.success());
+
+        // Unsigned --approve-gate fails and emits no receipt.
+        let receipt_out = f.0.join("merge-receipt.json");
+        let unsigned = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-IMPL-4",
+            "--audit-run-id",
+            "ORCH-AUDIT-4",
+            "--approve-gate",
+            "auth",
+            "--emit-receipt",
+            &receipt_out.to_string_lossy(),
+            "--json",
+        ]);
+        let unsigned_body: Value = serde_json::from_str(&stdout(&unsigned, 1)).unwrap();
+        assert_eq!(unsigned_body["ready"], false);
+        assert!(!receipt_out.exists());
+
+        // Owner approves -> ready=true and MergeReceipt verifies.
+        stdout(
+            &f.run(&[
+                "pipeline",
+                "approve",
+                "--workdir",
+                ".",
+                "--gate",
+                "auth",
+                "--reason",
+                "verified auth diff",
+            ]),
+            0,
+        );
+        let ready = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-IMPL-4",
+            "--audit-run-id",
+            "ORCH-AUDIT-4",
+            "--emit-receipt",
+            &receipt_out.to_string_lossy(),
+            "--json",
+        ]);
+        let ready_body: Value = serde_json::from_str(&stdout(&ready, 0)).unwrap();
+        assert_eq!(ready_body["stage"], "signed_merge_ready");
+        assert_eq!(ready_body["ready"], true);
+        assert!(receipt_out.is_file());
+
+        let receipt_json: Value = serde_json::from_slice(&fs::read(&receipt_out).unwrap()).unwrap();
+        assert_eq!(receipt_json["payload"]["implRunId"], "ORCH-IMPL-4");
+        assert_eq!(receipt_json["payload"]["auditRunId"], "ORCH-AUDIT-4");
+        assert_eq!(
+            receipt_json["payload"]["humanApprovalMode"],
+            "signed_approval"
+        );
+
+        let verify = f.run(&[
+            "receipt",
+            "verify",
+            &receipt_out.to_string_lossy(),
+            "--key",
+            &f.0.join("settings/receipt.key").to_string_lossy(),
+            "--json",
+        ]);
+        let verify_body: Value = serde_json::from_str(&stdout(&verify, 0)).unwrap();
+        assert_eq!(verify_body["valid"], true);
+    }
+}
+
+#[test]
+fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_hash() {
+    // 1. sanitize_gate_filename distinguishes "foo/bar" from "foo.bar".
+    assert_ne!(
+        chain_home_command::pipeline::sanitize_gate_filename("foo/bar"),
+        chain_home_command::pipeline::sanitize_gate_filename("foo.bar")
+    );
+
+    // 2. Missing impl run (even when --impl-run-id is omitted and audit run exists) -> ready=false.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-ONLY", "agy-deep");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "cross_vendor_audit");
+        assert_eq!(body["ready"], false);
+        assert!(body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").starts_with("unverified_impl_run:")));
+    }
+
+    // 3. Explicit --audit-run-id with mismatched pool (claude/anthropic vs requested agy-gemini) -> ready=false.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-MISMATCH", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-CLAUDE", "claude-opus");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-IMPL-MISMATCH",
+            "--audit-run-id",
+            "ORCH-AUDIT-CLAUDE",
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "cross_vendor_audit");
+        assert_eq!(body["ready"], false);
+    }
+
+    // 4. --base HEAD -> ready=false with base_ref_equals_head.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        git_commit_all(&f, "seed commit");
+        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-HEAD", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-HEAD", "agy-deep");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--base",
+            "HEAD",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "deterministic_gate");
+        assert_eq!(body["ready"], false);
+        assert!(body["reasons"].as_array().unwrap().iter().any(|r| r
+            .as_str()
+            .unwrap_or("")
+            .starts_with("base_ref_equals_head:")));
+    }
+
+    // 5. Receipt path inside repo is rejected; overwriting an existing receipt is also rejected.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-REC", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-REC", "agy-deep");
+
+        let inside_path = f.repo().join("merge-receipt.json");
+        let inside_res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--emit-receipt",
+            &inside_path.to_string_lossy(),
+            "--json",
+        ]);
+        assert!(!inside_res.status.success());
+        assert!(!inside_path.exists());
+
+        let outside_path = f.0.join("existing-receipt.json");
+        fs::write(&outside_path, "{\"existing\":true}\n").unwrap();
+        let overwrite_res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--emit-receipt",
+            &outside_path.to_string_lossy(),
+            "--json",
+        ]);
+        assert!(!overwrite_res.status.success());
+        assert_eq!(
+            fs::read_to_string(&outside_path).unwrap(),
+            "{\"existing\":true}\n"
+        );
     }
 }
 

@@ -1,11 +1,18 @@
-use crate::ledger::{atomic_json, with_lock};
+use crate::{
+    config::state_dir_path,
+    ledger::{atomic_json, with_lock},
+    paths::resolve_path,
+    receipt::{self, default_key_path, ensure_or_load_key, load_key_strict},
+    runner::attestation::repo_hash,
+};
 use chrono::{SecondsFormat, Utc};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -27,7 +34,30 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-const STATE: &str = "docs/verification/launch-checklist-state.json";
+const CHECKLIST_STATE_DOMAIN: &str = "chain-home-checklist-state:v1";
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+fn is_valid_hex_sha(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_attestation_timestamp(raw: &str) -> Option<i64> {
+    crate::ledger::parse_timestamp(raw.trim()).or_else(|| {
+        chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%dT%H:%M:%S%.f")
+            .ok()
+            .map(|v| v.and_utc().timestamp())
+    })
+}
+
+pub(crate) fn default_state_path_in(state_dir: &Path, root: &Path) -> PathBuf {
+    resolve_path(&state_dir.to_string_lossy(), None)
+        .join("checklist")
+        .join(format!("{}.json", repo_hash(root)))
+}
+
+pub(crate) fn default_state_path(root: &Path) -> PathBuf {
+    default_state_path_in(&state_dir_path(), root)
+}
 
 #[derive(Clone, Copy, PartialEq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,7 +121,12 @@ pub struct ChecklistArgs {
         help = "검증 또는 확인 근거 메모"
     )]
     evidence: String,
-    #[arg(long, default_value_t = 90, help = "오너 확인 유효 일수")]
+    #[arg(
+        long,
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u32).range(1..=365),
+        help = "오너 확인 유효 일수 (1~365)"
+    )]
     ttl_days: u32,
 }
 
@@ -124,13 +159,61 @@ fn catalog() -> io::Result<Vec<Item>> {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct State {
+pub(super) struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repo_hash: Option<String>,
     #[serde(default)]
-    items: BTreeMap<String, Value>,
+    pub(super) items: BTreeMap<String, Value>,
     #[serde(default)]
-    attestations: BTreeMap<String, Value>,
+    pub(super) attestations: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) state_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) state_key_id: Option<String>,
     #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
+    pub(super) extra: BTreeMap<String, Value>,
+}
+
+fn state_signing_payload(state: &State, expected_repo_hash: &str) -> Value {
+    json!({
+        "repo_hash": expected_repo_hash,
+        "items": &state.items,
+        "attestations": &state.attestations,
+    })
+}
+
+pub(super) fn sign_state(state: &mut State, root: &Path, key_path: &Path) -> io::Result<()> {
+    let rh = repo_hash(root);
+    state.repo_hash = Some(rh.clone());
+    let payload = state_signing_payload(state, &rh);
+    let key = ensure_or_load_key(key_path)?;
+    let (sig, kid) = receipt::sign_canonical_json(CHECKLIST_STATE_DOMAIN, &payload, &key)?;
+    state.state_sig = Some(sig);
+    state.state_key_id = Some(kid);
+    Ok(())
+}
+
+pub(super) fn verify_state_signature(state: &State, root: &Path, key_path: &Path) -> bool {
+    if state.items.is_empty() && state.attestations.is_empty() {
+        return true;
+    }
+    let (Some(sig), Some(kid), Some(rh)) = (
+        state.state_sig.as_deref(),
+        state.state_key_id.as_deref(),
+        state.repo_hash.as_deref(),
+    ) else {
+        return false;
+    };
+    let expected_rh = repo_hash(root);
+    if rh != expected_rh {
+        return false;
+    }
+    let Ok(key) = load_key_strict(key_path) else {
+        return false;
+    };
+    let payload = state_signing_payload(state, &expected_rh);
+    receipt::verify_canonical_json(CHECKLIST_STATE_DOMAIN, &payload, sig, kid, &key)
+        .unwrap_or(false)
 }
 
 fn validate_path(path: &Path) -> io::Result<()> {
@@ -153,11 +236,26 @@ fn validate_path(path: &Path) -> io::Result<()> {
 
 fn load(path: &Path) -> io::Result<State> {
     validate_path(path)?;
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
         Err(e) => return Err(e),
     };
+    if meta.len() > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
+        ));
+    }
     let state: State = serde_json::from_slice(&bytes)?;
     if state.extra.get("schema_version").is_some_and(|v| v != 1)
         || (!state.extra.is_empty()
@@ -176,11 +274,37 @@ pub(crate) struct ChecklistStateSummary {
     attestations: usize,
 }
 
-pub(crate) fn read_state_summary(workdir: &Path) -> Option<ChecklistStateSummary> {
-    let path = workdir.join(STATE);
+fn attestation_is_valid_now(entry: &Value, now: i64) -> bool {
+    let Some(raw_ts) = entry["attested_at"].as_str() else {
+        return false;
+    };
+    let Some(at) = parse_attestation_timestamp(raw_ts) else {
+        return false;
+    };
+    let Some(ttl) = entry.get("ttl_days").and_then(Value::as_i64) else {
+        return false;
+    };
+    if !(1..=365).contains(&ttl) {
+        return false;
+    }
+    let Some(age) = now.checked_sub(at) else {
+        return false;
+    };
+    if age < 0 || age >= ttl.saturating_mul(86400) {
+        return false;
+    }
+    entry["sha"].as_str().is_some_and(is_valid_hex_sha)
+}
+
+pub(crate) fn read_state_summary_with(
+    workdir: &Path,
+    state_dir: &Path,
+    key_path: &Path,
+) -> Option<ChecklistStateSummary> {
+    let path = default_state_path_in(state_dir, workdir);
     if !path
         .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_STATE_BYTES)
     {
         return None;
     }
@@ -197,15 +321,70 @@ pub(crate) fn read_state_summary(workdir: &Path) -> Option<ChecklistStateSummary
     {
         return None;
     }
+    if !verify_state_signature(&state, workdir, key_path) {
+        return None;
+    }
+    let now = Utc::now().timestamp();
+    let valid_attestations = state
+        .attestations
+        .values()
+        .filter(|entry| attestation_is_valid_now(entry, now))
+        .count();
     Some(ChecklistStateSummary {
         recorded: state.items.len(),
-        attestations: state.attestations.len(),
+        attestations: valid_attestations,
     })
 }
 
+pub(crate) fn read_state_summary(workdir: &Path) -> Option<ChecklistStateSummary> {
+    read_state_summary_with(workdir, &state_dir_path(), &default_key_path())
+}
+
+#[cfg(test)]
+pub(crate) fn write_signed_state_for_test(
+    workdir: &Path,
+    state_dir: &Path,
+    key_path: &Path,
+    items: BTreeMap<String, Value>,
+    attestations: BTreeMap<String, Value>,
+) -> io::Result<PathBuf> {
+    let path = default_state_path_in(state_dir, workdir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut state = State {
+        items,
+        attestations,
+        ..Default::default()
+    };
+    state.extra.insert("schema_version".into(), json!(1));
+    sign_state(&mut state, workdir, key_path)?;
+    atomic_json(&path, &state)?;
+    Ok(path)
+}
+
 fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
+    if crate::pipeline::evidence::is_inside_worker(&state_dir_path(), Some(root)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "체크리스트 상태 기록(--attest/--record-pass)은 워커 내부에서 실행할 수 없습니다",
+        ));
+    }
+    if args.attest.is_some() && !(1..=365).contains(&args.ttl_days) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ttl_days는 1~365 범위여야 합니다",
+        ));
+    }
     let items = catalog()?;
     let sha = repo::head(root);
+    let in_git_repo = crate::paths::find_git_root(root).is_some();
+    if args.attest.is_some() && in_git_repo && !sha.as_deref().is_some_and(is_valid_hex_sha) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--attest in a git repository requires a valid HEAD commit SHA",
+        ));
+    }
     let mut ids = Vec::new();
     if let Some(raw) = &args.record_pass {
         if sha.is_none() {
@@ -233,8 +412,17 @@ fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let key_path = default_key_path();
     let message = with_lock(&lock, || {
         let mut state = load(path)?;
+        if (!state.items.is_empty() || !state.attestations.is_empty())
+            && !verify_state_signature(&state, root, &key_path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "기존 상태 파일 서명 검증 실패: 변조된 상태 파일에 서명할 수 없습니다",
+            ));
+        }
         state.extra.insert("schema_version".into(), json!(1));
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let message = if let Some(id) = args.attest {
@@ -260,6 +448,7 @@ fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
             }
             format!("Recorded SHA {:.7} for items {ids:?}", sha)
         };
+        sign_state(&mut state, root, &key_path)?;
         atomic_json(path, &state)?;
         Ok(message)
     })?;
@@ -288,7 +477,7 @@ pub fn run(args: ChecklistArgs) -> io::Result<bool> {
             };
             absolute
         }
-        None => root.join(STATE),
+        None => default_state_path(&root),
     };
     if args.record_pass.is_some() || args.attest.is_some() {
         record(&args, &root, &path)?;

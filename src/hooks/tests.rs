@@ -976,3 +976,484 @@ fn claude_session_start_injects_ultracode_context_only_when_eligible() {
         assert!(ctx.contains("chain-home run --tier"));
     }
 }
+
+#[test]
+fn v35_lowercase_write_apply_patch_mcp_and_stringified_exit_code() {
+    let f = Fixture::new();
+    let secret = f.tmp.0.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    let mut cfg = f.cfg.clone();
+    cfg.protected_paths
+        .push(crate::config::ProtectedPathConfig {
+            path: secret.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        });
+    let state = TempDir::new();
+
+    // Lowercase `write` blocked on protected path and guarded repo
+    let lower_protected = json!({
+        "cwd": f.tmp.0,
+        "session_id": "v35-1",
+        "tool_name": "write",
+        "tool_input": {"file_path": secret.join("key.txt")}
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &lower_protected,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let lower_guarded = json!({
+        "cwd": f.tmp.0,
+        "session_id": "v35-1b",
+        "tool_name": "write",
+        "tool_input": {"file_path": f.tmp.0.join("src/app.rs")}
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &lower_guarded,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // apply_patch body referencing protected paths in update/add/unified headers
+    for patch_body in [
+        format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-old\n+new\n*** End Patch\n",
+            secret.join("u.txt").display()
+        ),
+        format!(
+            "*** Begin Patch\n*** Add File: {}\n+hi\n*** End Patch\n",
+            secret.join("a.txt").display()
+        ),
+        format!(
+            "diff --git a/x b/x\n--- /dev/null\n+++ b/{}\n@@ -0,0 +1 @@\n+hi\n",
+            secret.join("d.txt").display()
+        ),
+    ] {
+        let payload = json!({
+            "cwd": f.tmp.0,
+            "session_id": "v35-patch",
+            "tool_name": "apply_patch",
+            "tool_input": {"patch": patch_body}
+        });
+        let res = handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &payload,
+            &cfg,
+            &state.0,
+        )
+        .unwrap();
+        assert_eq!(
+            res["hookSpecificOutput"]["permissionDecision"], "deny",
+            "apply_patch body must be denied: {patch_body}"
+        );
+    }
+
+    // MCP write tool targeting a protected path is denied
+    let mcp = json!({
+        "cwd": f.tmp.0,
+        "session_id": "v35-mcp",
+        "tool_name": "mcp__filesystem__write_file",
+        "tool_input": {"path": secret.join("mcp.txt"), "content": "x"}
+    });
+    let res = handle_hook(HookEvent::PreToolUse, Host::Claude, &mcp, &cfg, &state.0).unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Stringified non-zero exit codes detected by failed()
+    assert!(super::parse::failed(&json!({"exitCode": "1"})));
+    assert!(super::parse::failed(
+        &json!({"tool_response": {"exit_code": " 2 "}})
+    ));
+    assert!(!super::parse::failed(&json!({"exitCode": "0"})));
+}
+
+#[cfg(unix)]
+#[test]
+fn v35_dangling_symlink_and_readonly_state_dir_still_deny() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let f = Fixture::new();
+    let secret = f.tmp.0.join("protected_dir");
+    std::fs::create_dir_all(&secret).unwrap();
+    let link = f.tmp.0.join("dangling_out.txt");
+    symlink(secret.join("does_not_exist_yet.txt"), &link).unwrap();
+
+    let mut cfg = f.cfg.clone();
+    cfg.direct_edit_guard = false;
+    cfg.protected_paths
+        .push(crate::config::ProtectedPathConfig {
+            path: secret.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        });
+    let state = TempDir::new();
+    let payload = json!({
+        "cwd": f.tmp.0,
+        "session_id": "v35-symlink",
+        "tool_name": "Write",
+        "tool_input": {"file_path": link}
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &payload,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Read-only state dir (0o500) must NOT swallow PreToolUse deny JSON
+    let ro_state = TempDir::new();
+    std::fs::set_permissions(&ro_state.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &payload,
+        &cfg,
+        &ro_state.0,
+    );
+    std::fs::set_permissions(&ro_state.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ro_val = ro_res.expect("read-only state dir must still return Ok(deny)");
+    assert_eq!(ro_val["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn wave4b_traversal_path_keys_applypatch_mcp_depth_and_plan_mode() {
+    let f = Fixture::new();
+    let secret = f.tmp.0.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    let mut cfg = f.cfg.clone();
+    cfg.protected_paths
+        .push(crate::config::ProtectedPathConfig {
+            path: secret.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        });
+    let state = TempDir::new();
+
+    // 1. session_id: "../evil" traversal blocked without reading outside sessions/
+    std::fs::create_dir_all(state.0.join("sessions")).unwrap();
+    std::fs::write(
+        state.0.join("evil.json"),
+        r#"{"conversationId":"../evil","needsAudit":true,"activity":1,"stopRetries":0}"#,
+    )
+    .unwrap();
+    let traversal_payload = json!({
+        "cwd": f.tmp.0,
+        "session_id": "../evil",
+        "last_assistant_message": "done"
+    });
+    let err = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &traversal_payload,
+        &cfg,
+        &state.0,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 2. Expanded path keys: filename, output_path, target_path denied on protected paths
+    for (key, name) in [
+        ("filename", "f.txt"),
+        ("output_path", "o.txt"),
+        ("target_path", "t.txt"),
+        ("dest_path", "d.txt"),
+        ("destination_path", "dp.txt"),
+        ("output", "out.txt"),
+    ] {
+        let payload = json!({
+            "cwd": f.tmp.0,
+            "session_id": "w4b-keys",
+            "tool_name": "custom_tool",
+            "tool_input": { key: secret.join(name) }
+        });
+        let res = handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &payload,
+            &cfg,
+            &state.0,
+        )
+        .unwrap();
+        assert_eq!(
+            res["hookSpecificOutput"]["permissionDecision"], "deny",
+            "path key `{key}` targeting protected path must be denied"
+        );
+    }
+
+    // 3. ApplyPatch + "command" key and raw unified diff headers denied
+    let apply_patch_cmd = json!({
+        "cwd": f.tmp.0,
+        "session_id": "w4b-applypatch",
+        "tool_name": "ApplyPatch",
+        "tool_input": {
+            "command": format!(
+                "*** Begin Patch\n*** Delete File: {}\n*** End Patch\n",
+                secret.join("gone.txt").display()
+            )
+        }
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &apply_patch_cmd,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let raw_unified = json!({
+        "cwd": f.tmp.0,
+        "session_id": "w4b-unified",
+        "tool_name": "custom_patch_tool",
+        "tool_input": {
+            "content": format!(
+                "--- a/{}\n+++ b/{}\n@@ -1 +1 @@\n-old\n+new\n",
+                secret.join("u.txt").display(),
+                secret.join("u.txt").display()
+            )
+        }
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &raw_unified,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // 4. Whole-token has_mutating_verb prevents false positives on read-like MCP tools under direct_edit_guard = true
+    let mut guarded_cfg = cfg.clone();
+    guarded_cfg.direct_edit_guard = true;
+    for tool in [
+        "mcp__fin__get_credit_status",
+        "mcp__eval__evaluate_output",
+        "mcp__ci__get_execution_log",
+    ] {
+        let payload = json!({
+            "cwd": f.tmp.0,
+            "session_id": "w4b-mcp-ro",
+            "tool_name": tool,
+            "tool_input": { "path": f.tmp.0.join("src/lib.rs") }
+        });
+        let res = handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &payload,
+            &guarded_cfg,
+            &state.0,
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            json!({}),
+            "read-like MCP tool `{tool}` must NOT be falsely denied under direct_edit_guard"
+        );
+    }
+
+    // 5. Deeply nested JSON (> depth 8) on non-read-only tool fails closed
+    let mut nested = json!({"file_path": f.tmp.0.join("ok.txt")});
+    for _ in 0..10 {
+        nested = json!({"wrap": nested});
+    }
+    let deep_payload = json!({
+        "cwd": f.tmp.0,
+        "session_id": "w4b-depth",
+        "tool_name": "custom_tool",
+        "tool_input": nested
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &deep_payload,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // 6. Shell analysis_incomplete fails closed in PreToolUse
+    let deep_shell = json!({
+        "cwd": f.tmp.0,
+        "session_id": "w4b-shell-incomplete",
+        "tool_name": "Bash",
+        "tool_input": {"command": "$CMD target.txt"}
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &deep_shell,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // 7. deletion_watch detects delete_file, remove_file, unlink_file, and apply_patch Delete File
+    let mut dw_cfg = cfg.clone();
+    dw_cfg.direct_edit_guard = false;
+    dw_cfg.deletion_watch.enabled = true;
+    dw_cfg.deletion_watch.mode = crate::config::DeletionWatchMode::Deny;
+    dw_cfg.deletion_watch.hosts = vec!["claude".into()];
+    for (tool, input) in [
+        ("delete_file", json!({"file_path": f.tmp.0.join("a.txt")})),
+        ("remove_file", json!({"path": f.tmp.0.join("b.txt")})),
+        ("unlink_file", json!({"filename": f.tmp.0.join("c.txt")})),
+        (
+            "apply_patch",
+            json!({"patch": format!("*** Begin Patch\n*** Delete File: {}\n*** End Patch\n", f.tmp.0.join("d.txt").display())}),
+        ),
+    ] {
+        let payload = json!({
+            "cwd": f.tmp.0,
+            "session_id": "w4b-dw-del",
+            "tool_name": tool,
+            "tool_input": input
+        });
+        let res = handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &payload,
+            &dw_cfg,
+            &state.0,
+        )
+        .unwrap();
+        assert_eq!(
+            res["hookSpecificOutput"]["permissionDecision"], "deny",
+            "deletion_watch must deny `{tool}`"
+        );
+    }
+
+    // 8. permission_mode: "plan" bypasses bug_fix_gate on Stop
+    let mut bug_cfg = cfg.clone();
+    bug_cfg.exempt_paths.clear();
+    bug_cfg.stop_gate_mode = "off".into();
+    bug_cfg.bug_fix_gate.enabled = true;
+    bug_cfg.bug_fix_gate.fail_on = crate::bug_check::FailOn::P1;
+    let plan_stop = json!({
+        "cwd": f.tmp.0,
+        "session_id": "w4b-plan-stop",
+        "permission_mode": "plan",
+        "last_assistant_message": "I left 2 bugs unfixed for follow-up."
+    });
+    let res = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &plan_stop,
+        &bug_cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res, json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn wave4b_readonly_state_dir_stop_with_deletion_watch_and_dangling_symlink_enforced() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let f = Fixture::new();
+    let state = TempDir::new();
+    let mut cfg = f.cfg.clone();
+    cfg.deletion_watch.enabled = true;
+    cfg.deletion_watch.mode = crate::config::DeletionWatchMode::Deny;
+    cfg.deletion_watch.hosts = vec!["claude".into()];
+    cfg.deletion_watch.stop_on_unreported = true;
+
+    // Seed session needing audit + deletion_watch baseline with tracked file, then delete file.
+    let victim = f.tmp.0.join("victim.txt");
+    std::fs::write(&victim, "important data\n").unwrap();
+    handle_hook(
+        HookEvent::SessionStart,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "ro-stop-dw"}),
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    std::fs::remove_file(&victim).unwrap();
+
+    // Freeze state dir (and deletion-watch subdir) read-only: Stop must STILL block unreported deletion.
+    let dw_dir = state.0.join("deletion-watch");
+    std::fs::set_permissions(&dw_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::set_permissions(&state.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let dw_res = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "ro-stop-dw", "last_assistant_message": "All done."}),
+        &cfg,
+        &state.0,
+    );
+    std::fs::set_permissions(&state.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&dw_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dw_val = dw_res.expect("read-only state dir must still block unreported deletion");
+    assert_eq!(dw_val["decision"], "block");
+
+    // Second scenario: fresh read-only state dir with session requiring audit (no deletion-watch state yet).
+    // check_stop_watch fails with PermissionDenied, hooks.rs warns and continues to evaluate_stop_readonly!
+    let state2 = TempDir::new();
+    let mut no_dw_cfg = f.cfg.clone();
+    no_dw_cfg.deletion_watch.enabled = false;
+    handle_hook(
+        HookEvent::PostToolUse,
+        Host::Claude,
+        &json!({
+            "cwd": f.tmp.0,
+            "session_id": "ro-stop-audit",
+            "tool_name": "Write",
+            "tool_input": {"file_path": f.tmp.0.join("src/edited.rs")}
+        }),
+        &no_dw_cfg,
+        &state2.0,
+    )
+    .unwrap();
+    let sessions2 = state2.0.join("sessions");
+    std::fs::set_permissions(&sessions2, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::set_permissions(&state2.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let fallback_res = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "ro-stop-audit", "last_assistant_message": "Done."}),
+        &cfg,
+        &state2.0,
+    );
+    std::fs::set_permissions(&state2.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&sessions2, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fallback_val =
+        fallback_res.expect("check_stop_watch IO error must continue to evaluate_stop_readonly");
+    assert_eq!(fallback_val["decision"], "block");
+
+    // Third scenario: dangling symlink from unmanaged dir pointing into enforced repo must be denied by direct_edit_guard.
+    let outside = TempDir::new();
+    let link = outside.0.join("escape_into_enforced.rs");
+    symlink(f.tmp.0.join("src/dangling_new.rs"), &link).unwrap();
+    let mut guard_cfg = f.cfg.clone();
+    guard_cfg.direct_edit_guard = true;
+    let payload = json!({
+        "cwd": outside.0,
+        "session_id": "w4b-dangling-enforced",
+        "tool_name": "Write",
+        "tool_input": {"file_path": link}
+    });
+    let res = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &payload,
+        &guard_cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+}

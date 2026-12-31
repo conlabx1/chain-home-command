@@ -1,7 +1,8 @@
-use super::{command_name, unwrap_command, Context, Inspector, PY_ARGV, PY_TARGET, PY_WRITE};
+use super::{
+    command_name, dynamic::unwrap_command, Context, Inspector, MAX_SHELL_DEPTH, PY_ARGV, PY_TARGET,
+    PY_WRITE,
+};
 use crate::paths::resolve_path;
-
-const MAX_FIND_EXEC_DEPTH: u8 = 4;
 
 fn find_predicate_operand_count(arg: &str) -> usize {
     match arg {
@@ -129,7 +130,7 @@ fn is_curl_value_long_option(opt: &str) -> bool {
     )
 }
 
-fn url_remote_filename(url: &str) -> Option<&str> {
+pub(super) fn url_remote_filename(url: &str) -> Option<&str> {
     let no_frag = url.split('#').next().unwrap_or(url);
     let no_query = no_frag.split('?').next().unwrap_or(no_frag);
     let after_scheme = no_query
@@ -168,13 +169,19 @@ fn parse_curl_short_flags<'a>(
 }
 
 impl Inspector<'_> {
-    pub(super) fn file_command(&mut self, cmd: &str, args: &[&str], ctx: &Context) {
+    pub(super) fn file_command(&mut self, cmd: &str, args: &[&str], ctx: &Context, depth: u8) {
         match cmd {
             "rm" => return self.rm_command(args, ctx),
             "truncate" => return self.truncate_command(args, ctx),
             "rsync" => return self.rsync_command(args, ctx),
             "curl" => return self.curl_command(args, ctx),
-            "find" => return self.find_command(args, ctx),
+            "find" => return self.find_command_depth(args, ctx, depth),
+            "install" => return self.install_command(args, ctx),
+            "ln" => return self.ln_command(args, ctx),
+            "wget" => return self.wget_command(args, ctx),
+            "chmod" | "chown" | "chgrp" => return self.perm_owner_command(cmd, args, ctx),
+            "tar" => return self.tar_command(args, ctx),
+            "unzip" => return self.unzip_command(args, ctx),
             _ => (),
         }
         let mut paths = Vec::new();
@@ -430,10 +437,6 @@ impl Inspector<'_> {
         }
     }
 
-    fn find_command(&mut self, args: &[&str], ctx: &Context) {
-        self.find_command_depth(args, ctx, 0);
-    }
-
     fn find_command_depth(&mut self, args: &[&str], ctx: &Context, depth: u8) {
         let mut roots = Vec::new();
         let mut idx = 0;
@@ -518,20 +521,34 @@ impl Inspector<'_> {
         let has_placeholder = embedded.iter().any(|tok| tok.contains("{}"));
         let run = |this: &mut Self, words: Vec<String>| {
             let mut exec_ctx = ctx.clone();
-            let (unwrapped, _) = unwrap_command(&words, &mut exec_ctx);
-            let Some((program, args)) = unwrapped.split_first() else {
+            if depth >= MAX_SHELL_DEPTH {
+                this.fail_closed_max_depth("find -exec", &exec_ctx);
                 return;
-            };
-            let name = command_name(program);
+            }
+            let (unwrapped, _, unwrap_info) = unwrap_command(&words, &mut exec_ctx);
             let prior_attest = this.attest;
             this.attest = false;
-            if name.eq_ignore_ascii_case("find") {
-                if depth < MAX_FIND_EXEC_DEPTH {
-                    let arg_refs: Vec<_> = args.iter().map(String::as_str).collect();
-                    this.find_command_depth(&arg_refs, &exec_ctx, depth + 1);
+            let prev_writes = this.result.shell_write_targets.len();
+            let prev_signals = this.result.deletion_signals.len();
+            for nested in &unwrap_info.nested_scripts {
+                this.inspect_nested(nested, &exec_ctx, depth);
+            }
+            if let Some((program, args)) = unwrapped.split_first() {
+                let mut caller_ctx = exec_ctx.clone();
+                let cmd = command_name(program);
+                this.dispatch(cmd, args, &[], &mut caller_ctx, exec_ctx.clone(), depth + 1);
+                if unwrap_info.from_xargs {
+                    this.fail_closed_xargs(cmd, args, &exec_ctx, prev_writes, prev_signals, false);
                 }
-            } else {
-                this.command(name, args, &exec_ctx, &[], depth);
+            } else if unwrap_info.from_xargs && !unwrap_info.nested_scripts.is_empty() {
+                this.fail_closed_xargs(
+                    "sh",
+                    &unwrap_info.nested_scripts,
+                    &exec_ctx,
+                    prev_writes,
+                    prev_signals,
+                    false,
+                );
             }
             this.attest = prior_attest;
         };
@@ -585,6 +602,7 @@ impl Inspector<'_> {
             Some(i) => (&args[..i], Some(&args[i + 1..])),
             None => (args, None),
         };
+        let is_help = options.iter().any(|s| matches!(*s, "--help" | "-h"));
         match action {
             "diff" | "status" => {
                 self.result.has_git_diff_or_status = true;
@@ -592,21 +610,56 @@ impl Inspector<'_> {
                 return;
             }
             "apply" => {
-                if !options
-                    .iter()
-                    .any(|s| matches!(*s, "--check" | "--stat" | "--summary" | "--numstat"))
+                if !is_help
+                    && !options
+                        .iter()
+                        .any(|s| matches!(*s, "--check" | "--stat" | "--summary" | "--numstat"))
                 {
                     self.write(".", git_ctx);
                 }
                 return;
             }
             "reset" => {
-                if options.contains(&"--hard") {
+                if !is_help && options.contains(&"--hard") {
                     self.write(".", git_ctx);
                 }
                 return;
             }
-            "checkout" | "restore" | "clean" | "rm" | "mv" | "switch" => (),
+            "switch" | "pull" | "merge" | "rebase" | "cherry-pick" | "am" | "revert" => {
+                if !is_help {
+                    self.write(".", git_ctx);
+                }
+                return;
+            }
+            "stash" => {
+                if !is_help {
+                    let sub = options.iter().copied().find(|s| !s.starts_with('-'));
+                    if matches!(
+                        sub,
+                        None | Some(
+                            "push" | "save" | "pop" | "apply" | "drop" | "clear" | "branch"
+                        )
+                    ) {
+                        self.write(".", git_ctx);
+                    }
+                }
+                return;
+            }
+            "worktree" => {
+                if !is_help {
+                    let mut pos = options.iter().copied().filter(|s| !s.starts_with('-'));
+                    if let Some(sub @ ("add" | "remove" | "move")) = pos.next() {
+                        self.write(".", git_ctx);
+                        for p in pos.chain(explicit_paths.unwrap_or_default().iter().copied()) {
+                            if sub == "add" || !p.starts_with('-') {
+                                self.write(p, git_ctx);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            "checkout" | "restore" | "clean" | "rm" | "mv" => (),
             _ => return,
         }
         let valued = match action {
@@ -656,7 +709,6 @@ impl Inspector<'_> {
                     return;
                 }
             }
-            "switch" if force || options.contains(&"--discard-changes") => paths.clear(),
             "restore" if !staged || worktree => (),
             "clean" if force && !dry_run => (),
             "rm" | "mv" if !dry_run => (),

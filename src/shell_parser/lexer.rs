@@ -1,7 +1,16 @@
+pub(super) const MAX_EXPANSION_DEPTH: u8 = 8;
+
 #[derive(Clone, Debug)]
 pub(super) enum Part {
     Literal(String),
     Var(String),
+    VarDefault {
+        name: String,
+        default: Word,
+        colon: bool,
+        assign: bool,
+    },
+    ExpansionOverflow(String),
     Command(String),
 }
 pub(super) type Word = Vec<Part>;
@@ -39,8 +48,16 @@ fn literal(w: &mut Word, c: char) {
 pub(super) struct Lexer {
     pub(super) chars: Vec<char>,
     pub(super) pos: usize,
+    pub(super) expansion_depth: u8,
 }
 impl Lexer {
+    pub(super) fn new(script: &str) -> Self {
+        Self {
+            chars: script.chars().collect(),
+            pos: 0,
+            expansion_depth: 0,
+        }
+    }
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -190,6 +207,127 @@ impl Lexer {
         Self::flush_raw_bytes(w, &mut raw_bytes);
     }
 
+    fn brace_default_word(&mut self) -> Option<Word> {
+        let mut raw = Vec::new();
+        let mut depth = 1usize;
+        let mut quote = None;
+        while let Some(c) = self.take() {
+            if c == '\\' && quote != Some('\'') {
+                raw.push(c);
+                if let Some(next) = self.take() {
+                    raw.push(next);
+                }
+                continue;
+            }
+            if quote == Some(c) {
+                quote = None;
+                raw.push(c);
+                continue;
+            }
+            if quote.is_some() {
+                raw.push(c);
+                continue;
+            }
+            if matches!(c, '\'' | '"' | '`') {
+                quote = Some(c);
+                raw.push(c);
+                continue;
+            }
+            if c == '{' {
+                depth += 1;
+                raw.push(c);
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    if self.expansion_depth >= MAX_EXPANSION_DEPTH {
+                        return Some(vec![Part::ExpansionOverflow(raw.into_iter().collect())]);
+                    }
+                    let mut sub = Lexer {
+                        chars: raw,
+                        pos: 0,
+                        expansion_depth: self.expansion_depth + 1,
+                    };
+                    return Some(sub.param_default_parts());
+                }
+                raw.push(c);
+            } else {
+                raw.push(c);
+            }
+        }
+        None
+    }
+
+    fn param_default_parts(&mut self) -> Word {
+        let mut w = Vec::new();
+        let mut quote = None;
+        while let Some(c) = self.take() {
+            if quote == Some(c) {
+                quote = None;
+                continue;
+            }
+            if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c);
+                continue;
+            }
+            if quote == Some('\'') {
+                literal(&mut w, c);
+                continue;
+            }
+            match c {
+                '\\' => match self.take() {
+                    Some('\n') => (),
+                    Some(next) => literal(&mut w, next),
+                    None => literal(&mut w, c),
+                },
+                '`' => w.push(Part::Command(self.substitution('`'))),
+                '$' if self.eat('(') => w.push(Part::Command(self.substitution(')'))),
+                '$' => self.parse_dollar_var(&mut w),
+                _ => literal(&mut w, c),
+            }
+        }
+        w
+    }
+
+    fn parse_dollar_var(&mut self, w: &mut Word) {
+        let brace = self.eat('{');
+        let start = self.pos;
+        if !self.eat('@') && !self.eat('*') {
+            while self.peek().is_some_and(variable_char) {
+                self.pos += 1;
+            }
+        }
+        if self.pos > start && (!brace || self.peek() == Some('}')) {
+            w.push(Part::Var(self.chars[start..self.pos].iter().collect()));
+            if brace {
+                self.pos += 1;
+            }
+            return;
+        }
+        if brace && self.pos > start {
+            let name: String = self.chars[start..self.pos].iter().collect();
+            let op_pos = self.pos;
+            let colon = self.eat(':');
+            if matches!(self.peek(), Some('-' | '=')) {
+                let assign = self.take() == Some('=');
+                if let Some(default) = self.brace_default_word() {
+                    w.push(Part::VarDefault {
+                        name,
+                        default,
+                        colon,
+                        assign,
+                    });
+                    return;
+                }
+            }
+            self.pos = op_pos;
+        }
+        literal(w, '$');
+        if brace {
+            literal(w, '{');
+        }
+        self.pos = start;
+    }
+
     fn word(&mut self) -> Word {
         let mut w = vec![];
         let mut quote = None;
@@ -226,27 +364,7 @@ impl Lexer {
                 '$' if quote.is_none() && self.eat('\'') => self.ansi_c_quote(&mut w),
                 '$' if quote.is_none() && self.eat('"') => quote = Some('"'),
                 '$' if self.eat('(') => w.push(Part::Command(self.substitution(')'))),
-                '$' => {
-                    let brace = self.eat('{');
-                    let start = self.pos;
-                    if !self.eat('@') && !self.eat('*') {
-                        while self.peek().is_some_and(variable_char) {
-                            self.pos += 1;
-                        }
-                    }
-                    if self.pos > start && (!brace || self.peek() == Some('}')) {
-                        w.push(Part::Var(self.chars[start..self.pos].iter().collect()));
-                        if brace {
-                            self.pos += 1;
-                        }
-                    } else {
-                        literal(&mut w, '$');
-                        if brace {
-                            literal(&mut w, '{');
-                        }
-                        self.pos = start;
-                    }
-                }
+                '$' => self.parse_dollar_var(&mut w),
                 _ => literal(&mut w, c),
             }
         }
@@ -384,6 +502,21 @@ pub(super) fn render_literal(word: &[Part]) -> String {
         .map(|p| match p {
             Part::Literal(s) => s.clone(),
             Part::Var(v) => format!("${v}"),
+            Part::VarDefault {
+                name,
+                default,
+                colon,
+                assign,
+            } => {
+                let op = match (*colon, *assign) {
+                    (true, true) => ":=",
+                    (false, true) => "=",
+                    (true, false) => ":-",
+                    (false, false) => "-",
+                };
+                format!("${{{name}{op}{}}}", render_literal(default))
+            }
+            Part::ExpansionOverflow(raw) => format!("${{{raw}}}"),
             Part::Command(c) => format!("$({c})"),
         })
         .collect()

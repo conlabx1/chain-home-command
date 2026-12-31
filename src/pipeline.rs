@@ -1,27 +1,21 @@
 mod blinded;
+pub mod evidence;
 pub use blinded::{
     build_blinded_plan_from_ranked, select_blinded_plan, BlindedPipelinePlan,
     BlindedReviewerContext, BlindedSlot,
 };
+pub use evidence::{
+    approve_human_gate, resolve_effective_base, sanitize_gate_filename, verify_ledger_runs,
+    verify_signed_human_approvals, EffectiveBase, HumanApprovalPayload, VerifiedRunEvidence,
+    HUMAN_APPROVAL_TTL_SEC,
+};
 
 use crate::{
-    automerge::evaluate_automerge,
     config::{load_config, state_dir_path, ChainHomeConfig},
     paths::{find_git_root, resolve_path},
-    policy::matched_human_gates,
     quota,
-    receipt::{self, ReceiptKind},
-    runner::{
-        self,
-        attestation::{
-            capture_tree_fingerprint, check_attestation_freshness_with_policy, repo_hash,
-            AttestationFreshness,
-        },
-        guard::resolve_excluded_pools,
-    },
-    static_audit::{evaluate_static_audit, DiffOptions},
+    runner::{self, guard::resolve_excluded_pools},
     status::{print_json, write_stdout},
-    verify::{self, VerifyArgs, VerifyTool},
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -29,7 +23,6 @@ use std::{
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +47,12 @@ pub struct MergeReceiptPayload {
     pub exclude_hash: String,
     pub implement_pool: String,
     pub implement_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_run_id: Option<String>,
     pub audit_pool: String,
     pub audit_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_run_id: Option<String>,
     pub static_audit_passed: bool,
     pub attestation_fresh: bool,
     pub formal_verify_passed: Option<bool>,
@@ -63,6 +60,16 @@ pub struct MergeReceiptPayload {
     pub human_gates_approved: Vec<String>,
     pub human_approval_mode: String,
     pub consecutive_empty_rounds: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PipelineEvidenceInput {
+    pub base_missing: bool,
+    pub base_reason: Option<String>,
+    pub impl_run_verified: bool,
+    pub audit_run_verified: bool,
+    pub audit_evidence_reasons: Vec<String>,
+    pub unverified_approved_gates: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +204,13 @@ fn halted_verdict(
 }
 
 pub fn evaluate_pipeline_readiness(input: &PipelineEvalInput) -> PipelineVerdict {
+    evaluate_pipeline_readiness_with_evidence(input, &PipelineEvidenceInput::default())
+}
+
+pub fn evaluate_pipeline_readiness_with_evidence(
+    input: &PipelineEvalInput,
+    evidence: &PipelineEvidenceInput,
+) -> PipelineVerdict {
     let impl_pool = input.implement_pool.trim().to_ascii_lowercase();
     let audit_pool = input.audit_pool.trim().to_ascii_lowercase();
     let impl_family = provider_family(&impl_pool);
@@ -225,6 +239,20 @@ pub fn evaluate_pipeline_readiness(input: &PipelineEvalInput) -> PipelineVerdict
             Some(0) => (),
         }
     }
+    if evidence.base_missing {
+        let reason = evidence.base_reason.clone().unwrap_or_else(|| {
+            "base_ref_required: clean working tree cannot certify committed changes without --base"
+                .into()
+        });
+        return PipelineVerdict {
+            stage: PipelineStage::DeterministicGate,
+            ready: false,
+            implement_family: impl_family,
+            audit_family,
+            missing_human_gates: Vec::new(),
+            reasons: vec![reason],
+        };
+    }
     if !input.static_audit_passed {
         return PipelineVerdict {
             stage: PipelineStage::DeterministicGate,
@@ -245,6 +273,30 @@ pub fn evaluate_pipeline_readiness(input: &PipelineEvalInput) -> PipelineVerdict
             reasons: vec!["official fresh signed attestation required".into()],
         };
     }
+    if !(evidence.impl_run_verified && evidence.audit_run_verified) {
+        let reasons = if evidence.audit_evidence_reasons.is_empty() {
+            let mut defaults = Vec::new();
+            if !evidence.impl_run_verified {
+                defaults.push("unverified_impl_run: no matching ledger impl run found".into());
+            }
+            if !evidence.audit_run_verified {
+                defaults.push(
+                    "unverified_cross_vendor_audit: no matching ledger audit run found".into(),
+                );
+            }
+            defaults
+        } else {
+            evidence.audit_evidence_reasons.clone()
+        };
+        return PipelineVerdict {
+            stage: PipelineStage::CrossVendorAudit,
+            ready: false,
+            implement_family: impl_family,
+            audit_family,
+            missing_human_gates: Vec::new(),
+            reasons,
+        };
+    }
     if input.require_formal_verify && !input.formal_verify_passed {
         return PipelineVerdict {
             stage: PipelineStage::FormalVerify,
@@ -258,18 +310,27 @@ pub fn evaluate_pipeline_readiness(input: &PipelineEvalInput) -> PipelineVerdict
     let missing_human_gates: Vec<String> = input
         .required_human_gates
         .iter()
-        .map(|g| g.trim().to_ascii_lowercase())
+        .map(|g| evidence::normalize_gate(g))
         .filter(|g| !input.approved_human_gates.contains(g))
         .collect();
     if !missing_human_gates.is_empty() {
-        let joined = missing_human_gates.join(", ");
+        let mut reasons = Vec::new();
+        if missing_human_gates
+            .iter()
+            .any(|g| evidence.unverified_approved_gates.contains(g))
+        {
+            reasons.push("human_gate_approval_unverified: run chain-home pipeline approve".into());
+        } else {
+            let joined = missing_human_gates.join(", ");
+            reasons.push(format!("human gate approval required: {joined}"));
+        }
         return PipelineVerdict {
             stage: PipelineStage::HumanGateWait,
             ready: false,
             implement_family: impl_family,
             audit_family,
             missing_human_gates,
-            reasons: vec![format!("human gate approval required: {joined}")],
+            reasons,
         };
     }
     PipelineVerdict {
@@ -335,105 +396,7 @@ pub fn select_cross_vendor_pair(
     })
 }
 
-fn parse_porcelain_z(data: &[u8]) -> (Vec<String>, bool) {
-    let mut paths = Vec::new();
-    let mut has_deletions = false;
-    let mut records = data.split(|&b| b == 0).filter(|b| !b.is_empty());
-    while let Some(rec) = records.next() {
-        if rec.len() <= 3 {
-            continue;
-        }
-        let code = &rec[..2];
-        if code.contains(&b'D') {
-            has_deletions = true;
-        }
-        if let Ok(rel) = std::str::from_utf8(&rec[3..]) {
-            paths.push(rel.to_owned());
-        }
-        // Rename/copy emits a second NUL-delimited record containing the full old path.
-        if code.contains(&b'R') || code.contains(&b'C') {
-            if let Some(old_rec) = records.next() {
-                if let Ok(old_rel) = std::str::from_utf8(old_rec) {
-                    paths.push(old_rel.to_owned());
-                }
-            }
-        }
-    }
-    (paths, has_deletions)
-}
-
-fn parse_name_status_z(data: &[u8], paths: &mut Vec<String>, has_deletions: &mut bool) {
-    let mut records = data.split(|&b| b == 0).filter(|b| !b.is_empty());
-    while let Some(status) = records.next() {
-        let code = status.first().copied().unwrap_or_default();
-        if code == b'D' {
-            *has_deletions = true;
-        }
-        if matches!(code, b'R' | b'C') {
-            if let Some(old_p) = records.next().and_then(|b| std::str::from_utf8(b).ok()) {
-                paths.push(old_p.to_owned());
-            }
-            if let Some(new_p) = records.next().and_then(|b| std::str::from_utf8(b).ok()) {
-                paths.push(new_p.to_owned());
-            }
-        } else if let Some(p) = records.next().and_then(|b| std::str::from_utf8(b).ok()) {
-            paths.push(p.to_owned());
-        }
-    }
-}
-
-fn changed_paths_for_gates(root: &Path, base: Option<&str>) -> io::Result<(Vec<String>, bool)> {
-    let status_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-        ])
-        .output()?;
-    if !status_out.status.success() {
-        return Err(io::Error::other(
-            "git status failed while checking human gates",
-        ));
-    }
-    let (mut paths, mut has_deletions) = parse_porcelain_z(&status_out.stdout);
-    if let Some(base_ref) = base.filter(|s| !s.trim().is_empty()) {
-        validate_base_ref(base_ref)?;
-        let range = format!("{base_ref}...HEAD");
-        let diff_out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--name-status",
-                "-z",
-                &range,
-                "--",
-            ])
-            .output()?;
-        if !diff_out.status.success() {
-            return Err(io::Error::other(format!(
-                "git diff {range} failed while checking human gates"
-            )));
-        }
-        parse_name_status_z(&diff_out.stdout, &mut paths, &mut has_deletions);
-    }
-    Ok((paths, has_deletions))
-}
-
-fn validate_base_ref(base_ref: &str) -> io::Result<()> {
+pub(super) fn validate_base_ref(base_ref: &str) -> io::Result<()> {
     if base_ref.is_empty()
         || base_ref.starts_with('-')
         || base_ref.contains(['\0', '\r', '\n', '='])
@@ -447,7 +410,7 @@ fn validate_base_ref(base_ref: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_registered_pool(pool: &str) -> io::Result<()> {
+pub(super) fn validate_registered_pool(pool: &str) -> io::Result<()> {
     const BUILTIN_POOLS: [&str; 6] = [
         "openai",
         "agy-gemini",
@@ -501,6 +464,19 @@ enum PipelineCommand {
         #[arg(long, help = "JSON으로 출력")]
         json: bool,
     },
+    #[command(
+        about = "현재 작업 트리 지문에 묶인 서명된 휴먼 게이트 승인 영수증 발급(워커 내부 실행 차단)"
+    )]
+    Approve {
+        #[arg(long, default_value = ".", help = "대상 Git 저장소 경로")]
+        workdir: PathBuf,
+        #[arg(long, help = "승인할 휴먼 게이트 이름(예: auth, billing, delete)")]
+        gate: String,
+        #[arg(long, help = "승인 사유 메모")]
+        reason: Option<String>,
+        #[arg(long, help = "JSON으로 출력")]
+        json: bool,
+    },
     #[command(about = "파이프라인 관문 통과 여부를 판정하고 준비 시 서명된 MergeReceipt 발급")]
     Check {
         #[arg(long, default_value = ".", help = "대상 Git 저장소 경로")]
@@ -513,13 +489,25 @@ enum PipelineCommand {
         impl_pool: String,
         #[arg(long, help = "교차 감사 단계 프로바이더 풀")]
         audit_pool: String,
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "구현 단계 장부 실행 ID(지정 시 정확한 runId와 풀 일치 검증)"
+        )]
+        impl_run_id: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "교차 감사 단계 장부 실행 ID(지정 시 정확한 runId와 풀 일치 검증)"
+        )]
+        audit_run_id: Option<String>,
         #[arg(long = "exclude-pool", help = "제외할 프로바이더 풀(반복 가능)")]
         exclude_pool: Vec<String>,
         #[arg(long, default_value_t = 0, help = "연속 무진전 라운드 수")]
         empty_rounds: u32,
         #[arg(
             long = "approve-gate",
-            help = "호출자가 승인 선언한 휴먼 게이트 이름(반복 가능)"
+            help = "레거시 플래그(서명된 pipeline approve 영수증 없이는 승인 불가)"
         )]
         approve_gate: Vec<String>,
         #[arg(long, help = "서명된 최신 공식 attestation 필수 여부")]
@@ -578,165 +566,23 @@ fn run_plan(
     Ok(0)
 }
 
-struct CheckOptions {
-    workdir: PathBuf,
-    tier: String,
-    base: Option<String>,
-    impl_pool: String,
-    audit_pool: String,
-    exclude_pool: Vec<String>,
-    empty_rounds: u32,
-    approve_gate: Vec<String>,
-    require_attestation: bool,
-    require_verify: bool,
-    require_live_repro: bool,
-    unverified_findings: Option<u32>,
-    emit_receipt: Option<PathBuf>,
-    json: bool,
-}
-
-struct MergeReceiptContext<'a> {
-    root: &'a Path,
-    opts: &'a CheckOptions,
-    verdict: &'a PipelineVerdict,
-    static_audit_passed: bool,
-    attestation_fresh: bool,
-    formal_verify_result: Option<bool>,
-    required_human_gates: Vec<String>,
-    approved_human_gates: BTreeSet<String>,
-    key_path: &'a Path,
-}
-
-fn maybe_emit_merge_receipt(
-    out_path: Option<PathBuf>,
-    ctx: MergeReceiptContext<'_>,
-) -> io::Result<()> {
-    let Some(path) = out_path.filter(|_| ctx.verdict.ready) else {
-        return Ok(());
-    };
-    let fp = capture_tree_fingerprint(ctx.root)?;
-    let approval_mode = if ctx.required_human_gates.is_empty() {
-        "none"
-    } else {
-        "cli_attested"
-    };
-    let payload = MergeReceiptPayload {
-        pipeline_id: format!("PIPE-{:08x}", rand::random::<u32>()),
-        repo_hash: repo_hash(ctx.root),
-        tree_hash: fp.tree_hash,
-        exclude_hash: fp.exclude_hash,
-        implement_pool: ctx.opts.impl_pool.clone(),
-        implement_family: ctx.verdict.implement_family.clone(),
-        audit_pool: ctx.opts.audit_pool.clone(),
-        audit_family: ctx.verdict.audit_family.clone(),
-        static_audit_passed: ctx.static_audit_passed,
-        attestation_fresh: ctx.attestation_fresh,
-        formal_verify_passed: ctx.formal_verify_result,
-        human_gates_required: ctx.required_human_gates,
-        human_gates_approved: ctx.approved_human_gates.into_iter().collect(),
-        human_approval_mode: approval_mode.into(),
-        consecutive_empty_rounds: ctx.opts.empty_rounds,
-    };
-    receipt::save_signed_receipt(&path, ReceiptKind::MergeReceipt, payload, ctx.key_path)?;
-    Ok(())
-}
-
-fn run_check(opts: CheckOptions) -> io::Result<i32> {
-    validate_registered_pool(&opts.impl_pool)?;
-    validate_registered_pool(&opts.audit_pool)?;
-    let dir = resolve_path(&opts.workdir.to_string_lossy(), None);
-    let root = find_git_root(&dir).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "pipeline check requires a git repository",
-        )
-    })?;
-    let cfg = load_config(Some(&root))?;
-    let project = crate::classifier::registered_match(&dir, None, &cfg)
-        .and_then(|(name, _)| cfg.registered_projects.get(name));
-    let excluded = resolve_excluded_pools(&cfg, project, &opts.exclude_pool);
-    let diff_opts = DiffOptions {
-        base_ref: opts.base.clone(),
-        cached: false,
-    };
-    let static_audit = evaluate_static_audit(&root, &diff_opts, &cfg.static_audit)?;
-    let auto = evaluate_automerge(&root, &diff_opts, &cfg)?;
-    let (changed, git_deletions) = changed_paths_for_gates(&root, opts.base.as_deref())?;
-    let caps = cfg.policy.capability_for(&opts.tier);
-    let required_human_gates =
-        matched_human_gates(&caps, &changed, git_deletions || auto.deleted_files > 0);
-    let approved_human_gates: BTreeSet<String> = opts
-        .approve_gate
-        .iter()
-        .map(|s| s.trim().replace('\\', "/").to_lowercase())
-        .collect();
-    let verify_cmd = project.and_then(|p| p.verify_cmd.as_deref());
-    let key_path = receipt::default_key_path();
-    let require_signed = opts.require_attestation || cfg.policy.require_signed_receipts;
-    let att_status = check_attestation_freshness_with_policy(
-        &state_dir_path(),
-        Some(&key_path),
-        &root,
-        verify_cmd,
-        require_signed,
-    )?;
-    let attestation_fresh = matches!(att_status, AttestationFreshness::FreshOfficial);
-    let formal_verify_result = if opts.require_verify {
-        Some(
-            verify::evaluate(&VerifyArgs {
-                path: root.clone(),
-                tool: VerifyTool::Auto,
-                strict: true,
-                json: false,
-            })?
-            .passed,
-        )
-    } else {
-        None
-    };
-    let verdict = evaluate_pipeline_readiness(&PipelineEvalInput {
-        implement_pool: opts.impl_pool.clone(),
-        audit_pool: opts.audit_pool.clone(),
-        excluded_pools: excluded,
-        static_audit_passed: static_audit.passed,
-        require_attestation: require_signed,
-        attestation_fresh,
-        require_formal_verify: opts.require_verify,
-        formal_verify_passed: formal_verify_result.unwrap_or(false),
-        required_human_gates: required_human_gates.clone(),
-        approved_human_gates: approved_human_gates.clone(),
-        consecutive_empty_rounds: opts.empty_rounds,
-        max_empty_rounds: cfg.policy.clamped_max_empty_rounds(),
-        require_live_repro: opts.require_live_repro,
-        unverified_findings: opts.unverified_findings,
-    });
-    maybe_emit_merge_receipt(
-        opts.emit_receipt.clone(),
-        MergeReceiptContext {
-            root: &root,
-            opts: &opts,
-            verdict: &verdict,
-            static_audit_passed: static_audit.passed,
-            attestation_fresh,
-            formal_verify_result,
-            required_human_gates,
-            approved_human_gates,
-            key_path: &key_path,
-        },
-    )?;
-    if opts.json {
-        print_json(&verdict)?;
-    } else {
-        let mut text = format!(
-            "[PIPELINE-CHECK] stage={:?} ready={} impl_family={} audit_family={}\n",
-            verdict.stage, verdict.ready, verdict.implement_family, verdict.audit_family
-        );
-        for reason in &verdict.reasons {
-            text.push_str(&format!("- {reason}\n"));
-        }
-        write_stdout(&text)?;
-    }
-    Ok(if verdict.ready { 0 } else { 1 })
+pub(super) struct CheckOptions {
+    pub workdir: PathBuf,
+    pub tier: String,
+    pub base: Option<String>,
+    pub impl_pool: String,
+    pub audit_pool: String,
+    pub impl_run_id: Option<String>,
+    pub audit_run_id: Option<String>,
+    pub exclude_pool: Vec<String>,
+    pub empty_rounds: u32,
+    pub approve_gate: Vec<String>,
+    pub require_attestation: bool,
+    pub require_verify: bool,
+    pub require_live_repro: bool,
+    pub unverified_findings: Option<u32>,
+    pub emit_receipt: Option<PathBuf>,
+    pub json: bool,
 }
 
 pub fn run(args: PipelineArgs) -> io::Result<i32> {
@@ -748,12 +594,20 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             blinded,
             json,
         } => run_plan(workdir, tier, exclude_pool, blinded, json),
+        PipelineCommand::Approve {
+            workdir,
+            gate,
+            reason,
+            json,
+        } => evidence::run_approve(workdir, gate, reason, json),
         PipelineCommand::Check {
             workdir,
             tier,
             base,
             impl_pool,
             audit_pool,
+            impl_run_id,
+            audit_run_id,
             exclude_pool,
             empty_rounds,
             approve_gate,
@@ -763,12 +617,14 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             unverified_findings,
             emit_receipt,
             json,
-        } => run_check(CheckOptions {
+        } => evidence::run_check(CheckOptions {
             workdir,
             tier,
             base,
             impl_pool,
             audit_pool,
+            impl_run_id,
+            audit_run_id,
             exclude_pool,
             empty_rounds,
             approve_gate,
@@ -805,6 +661,14 @@ mod tests {
         }
     }
 
+    fn verified_evidence() -> PipelineEvidenceInput {
+        PipelineEvidenceInput {
+            impl_run_verified: true,
+            audit_run_verified: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn enforces_cross_vendor_diversity_aliases_and_exclusions() {
         for (p1, p2) in [
@@ -817,7 +681,7 @@ mod tests {
             same.implement_pool = p1.into();
             same.audit_pool = p2.into();
             assert_eq!(
-                evaluate_pipeline_readiness(&same).stage,
+                evaluate_pipeline_readiness_with_evidence(&same, &verified_evidence()).stage,
                 PipelineStage::Halted
             );
         }
@@ -825,15 +689,26 @@ mod tests {
         excl.excluded_pools.insert("agy-gemini".into());
         excl.audit_pool = "google-pro".into();
         assert_eq!(
-            evaluate_pipeline_readiness(&excl).stage,
+            evaluate_pipeline_readiness_with_evidence(&excl, &verified_evidence()).stage,
             PipelineStage::Halted
         );
     }
 
     #[test]
+    fn fails_closed_without_verified_ledger_audit_run() {
+        let verdict = evaluate_pipeline_readiness(&base_input());
+        assert_eq!(verdict.stage, PipelineStage::CrossVendorAudit);
+        assert!(!verdict.ready);
+        assert!(verdict
+            .reasons
+            .iter()
+            .any(|r| r == "unverified_cross_vendor_audit: no matching ledger audit run found"));
+    }
+
+    #[test]
     fn parses_porcelain_z_rename_records_without_slicing_old_path() {
         let data = b"R  src/new.rs\0src/auth/login.rs\0";
-        let (paths, deleted) = parse_porcelain_z(data);
+        let (paths, deleted) = evidence::parse_porcelain_z(data);
         assert!(!deleted);
         assert_eq!(paths, vec!["src/new.rs", "src/auth/login.rs"]);
     }
@@ -843,19 +718,30 @@ mod tests {
         let mut stalled = base_input();
         stalled.consecutive_empty_rounds = 2;
         assert_eq!(
-            evaluate_pipeline_readiness(&stalled).stage,
+            evaluate_pipeline_readiness_with_evidence(&stalled, &verified_evidence()).stage,
             PipelineStage::Halted
         );
 
         let mut gated = base_input();
         gated.required_human_gates = vec!["billing".into(), "delete".into()];
-        let wait = evaluate_pipeline_readiness(&gated);
+        let wait = evaluate_pipeline_readiness_with_evidence(&gated, &verified_evidence());
         assert_eq!(wait.stage, PipelineStage::HumanGateWait);
         assert_eq!(wait.missing_human_gates, vec!["billing", "delete"]);
 
+        let mut unverified_ev = verified_evidence();
+        unverified_ev
+            .unverified_approved_gates
+            .insert("billing".into());
+        let unverified_wait = evaluate_pipeline_readiness_with_evidence(&gated, &unverified_ev);
+        assert_eq!(unverified_wait.stage, PipelineStage::HumanGateWait);
+        assert!(unverified_wait
+            .reasons
+            .iter()
+            .any(|r| r == "human_gate_approval_unverified: run chain-home pipeline approve"));
+
         gated.approved_human_gates.insert("billing".into());
         gated.approved_human_gates.insert("delete".into());
-        let ok = evaluate_pipeline_readiness(&gated);
+        let ok = evaluate_pipeline_readiness_with_evidence(&gated, &verified_evidence());
         assert_eq!(ok.stage, PipelineStage::SignedMergeReady);
         assert!(ok.ready);
     }
@@ -929,7 +815,7 @@ mod tests {
             .any(|r| r == "unverified_review_findings_without_live_repro"));
 
         unverified.unverified_findings = Some(0);
-        let ok = evaluate_pipeline_readiness(&unverified);
+        let ok = evaluate_pipeline_readiness_with_evidence(&unverified, &verified_evidence());
         assert_eq!(ok.stage, PipelineStage::SignedMergeReady);
         assert!(ok.ready);
     }

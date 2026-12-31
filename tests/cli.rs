@@ -604,7 +604,8 @@ fn repo_config_cannot_bypass_globally_protected_paths_in_hooks() {
 fn issued_token_is_limited_to_its_workdir_for_each_hook_target() {
     let f = Sandbox::new();
     let other = f.0.join("other");
-    fs::create_dir_all(other.join(".git")).unwrap();
+    fs::create_dir_all(other.join(".git/objects")).unwrap();
+    fs::write(other.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     for path in [f.repo(), other.clone()] {
         fs::write(path.join(".chain-home"), "").unwrap();
     }

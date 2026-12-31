@@ -80,8 +80,9 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 fn git(dir: &Path, args: &[&OsStr]) -> io::Result<Output> {
-    Command::new("git")
-        .arg("--literal-pathspecs")
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd.arg("--literal-pathspecs")
         .arg("-C")
         .arg(dir)
         .args([
@@ -805,7 +806,7 @@ pub(crate) fn audit_changes(
     }
     let coverage_complete = skipped_files.is_empty();
     Ok(AuditResult {
-        passed: findings.is_empty(),
+        passed: findings.is_empty() && coverage_complete,
         findings,
         scanned_files,
         skipped_files,

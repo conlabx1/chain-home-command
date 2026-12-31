@@ -87,6 +87,28 @@ fn fixture(files: &[(&str, &str)]) -> TempDir {
     commit(&dir);
     dir
 }
+fn evaluate_with_key(
+    dir: &TempDir,
+    mode: ChecklistMode,
+    base: Option<&str>,
+    state: &State,
+    days: i64,
+    strict: bool,
+    key_path: &Path,
+) -> Value {
+    let root = dir.0.canonicalize().unwrap();
+    let r = report::evaluate_with_key(
+        &root,
+        mode,
+        base,
+        state,
+        strict,
+        1_700_000_000 + days * 86400,
+        key_path,
+    )
+    .unwrap();
+    serde_json::to_value(r).unwrap()
+}
 fn evaluate(
     dir: &TempDir,
     mode: ChecklistMode,
@@ -95,17 +117,9 @@ fn evaluate(
     days: i64,
     strict: bool,
 ) -> Value {
-    let root = dir.0.canonicalize().unwrap();
-    let r = report::evaluate(
-        &root,
-        mode,
-        base,
-        state,
-        strict,
-        1_700_000_000 + days * 86400,
-    )
-    .unwrap();
-    serde_json::to_value(r).unwrap()
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
+    evaluate_with_key(dir, mode, base, state, days, strict, &key_path)
 }
 fn release(dir: &TempDir) -> Value {
     evaluate(dir, Release, None, &State::default(), 0, false)
@@ -148,6 +162,8 @@ fn web_saas_diff_cache_and_attestation_lifecycle() {
     );
     commit(&dir);
     assert!(diff(&dir)["counts"]["ai_needed"].as_u64().unwrap() <= 6);
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
     let mut state = State::default();
     let sha = repo::head(&dir.0).unwrap();
     for item in catalog().unwrap() {
@@ -161,7 +177,9 @@ fn web_saas_diff_cache_and_attestation_lifecycle() {
             state.items.insert(id, json!({"verified_sha":sha}));
         }
     }
-    let check = |days| evaluate(&dir, Release, None, &state, days, true);
+    let root = dir.0.canonicalize().unwrap();
+    sign_state(&mut state, &root, &key_path).unwrap();
+    let check = |days| evaluate_with_key(&dir, Release, None, &state, days, true, &key_path);
     let cached = check(89);
     assert_eq!(cached["counts"]["ai_needed"], 0);
     assert_eq!(cached["counts"]["attestation_pending"], 0);
@@ -187,6 +205,9 @@ fn release_diff_includes_worktree_and_index_in_cache_and_attestations() {
     let dir = fixture(WEB);
     write(&dir, "backup.sh", "initial");
     commit(&dir);
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
+    let root = dir.0.canonicalize().unwrap();
     let sha = repo::head(&dir.0).unwrap();
     let mut state = State::default();
     state.items.insert("19".into(), json!({"verified_sha":sha}));
@@ -194,26 +215,24 @@ fn release_diff_includes_worktree_and_index_in_cache_and_attestations() {
         "39".into(),
         json!({"attested_at":"2023-11-14T22:13:20Z","sha":sha}),
     );
-    let check = |base| evaluate(&dir, Release, base, &state, 1, false);
+    sign_state(&mut state, &root, &key_path).unwrap();
+    let check = |base| evaluate_with_key(&dir, Release, base, &state, 1, false, &key_path);
     let clean = check(Some("WORKTREE"));
     assert_eq!(status(&clean, 19), "CACHED_PASS");
     assert_eq!(status(&clean, 39), "ATTESTED_PASS");
 
     write(&dir, "app/api/webhooks/stripe/route.ts", "// verifyWebhook");
     write(&dir, "backup.sh", "changed");
-    let default = check(None);
-    assert_eq!(status(&default, 19), "CACHED_PASS");
-    assert_eq!(status(&default, 39), "ATTESTED_PASS");
     let assert_dirty = |dirty: Value| {
         assert_eq!(status(&dirty, 19), "AI_NEEDED");
         assert_eq!(status(&dirty, 39), "ATTESTATION_PENDING");
     };
+    // Release mode without --diff MUST also invalidate dirty worktree items and attestations.
+    assert_dirty(check(None));
     assert_dirty(check(Some("WORKTREE")));
     dir.git(&["add", "-A"]);
     assert_dirty(check(Some("worktree")));
-    let previous = check(Some("HEAD~1"));
-    assert_eq!(status(&previous, 19), "CACHED_PASS");
-    assert_eq!(status(&previous, 39), "ATTESTATION_PENDING");
+    assert_dirty(check(Some("HEAD~1")));
 
     commit(&dir);
     write(&dir, "backup.sh", "changed again");
@@ -548,4 +567,120 @@ fn quality_checks_ignore_own_source_comments_and_inline_tests() {
         let (status, reason) = checks::run(id, &repo);
         assert_eq!(status, "DET_PASS", "{reason}");
     }
+}
+
+#[test]
+fn rejects_forged_unsigned_tampered_null_sha_and_excessive_ttl_checklist_states() {
+    let dir = fixture(WEB);
+    let root = dir.0.canonicalize().unwrap();
+    let sha = repo::head(&dir.0).unwrap();
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
+
+    // 1. Unsigned state JSON -> rejected as untrusted
+    let mut unsigned = State::default();
+    unsigned
+        .items
+        .insert("19".into(), json!({"verified_sha": sha}));
+    unsigned.attestations.insert(
+        "39".into(),
+        json!({"attested_at":"2023-11-14T22:13:20Z","sha":sha,"ttl_days":30}),
+    );
+    let res = evaluate_with_key(&dir, Release, None, &unsigned, 1, false, &key_path);
+    assert_eq!(status(&res, 19), "AI_NEEDED");
+    assert_eq!(status(&res, 39), "ATTESTATION_PENDING");
+    assert_eq!(res["items"][38]["reason"], "상태 파일 서명 검증 실패");
+
+    // 2. Signed then tampered -> rejected as untrusted
+    let mut tampered = State::default();
+    tampered
+        .items
+        .insert("19".into(), json!({"verified_sha": sha}));
+    tampered.attestations.insert(
+        "39".into(),
+        json!({"attested_at":"2023-11-14T22:13:20Z","sha":sha,"ttl_days":30}),
+    );
+    sign_state(&mut tampered, &root, &key_path).unwrap();
+    tampered.attestations.insert(
+        "39".into(),
+        json!({"attested_at":"2023-11-14T22:13:20Z","sha":sha,"ttl_days":90}),
+    );
+    let res = evaluate_with_key(&dir, Release, None, &tampered, 1, false, &key_path);
+    assert_eq!(status(&res, 19), "AI_NEEDED");
+    assert_eq!(status(&res, 39), "ATTESTATION_PENDING");
+    assert_eq!(res["items"][38]["reason"], "상태 파일 서명 검증 실패");
+
+    // 3. Signed with ttl_days = 999999 or 0 -> rejected even with valid signature
+    for bad_ttl in [0_i64, 366, 999_999] {
+        let mut st = State::default();
+        st.attestations.insert(
+            "39".into(),
+            json!({"attested_at":"2023-11-14T22:13:20Z","sha":sha,"ttl_days":bad_ttl}),
+        );
+        sign_state(&mut st, &root, &key_path).unwrap();
+        let res = evaluate_with_key(&dir, Release, None, &st, 1, false, &key_path);
+        assert_eq!(status(&res, 39), "ATTESTATION_PENDING", "ttl={bad_ttl}");
+    }
+
+    // 4. Signed with sha: null on git repo -> NEVER ATTESTED_PASS
+    let mut null_sha = State::default();
+    null_sha.attestations.insert(
+        "39".into(),
+        json!({"attested_at":"2023-11-14T22:13:20Z","sha":Value::Null,"ttl_days":30}),
+    );
+    sign_state(&mut null_sha, &root, &key_path).unwrap();
+    let res = evaluate_with_key(&dir, Release, None, &null_sha, 1, false, &key_path);
+    assert_eq!(status(&res, 39), "ATTESTATION_PENDING");
+    assert_eq!(res["items"][38]["reason"], "오너 확인 커밋 SHA 누락");
+}
+
+#[test]
+fn load_rejects_oversized_state_file_and_summary_counts_only_valid_attestations() {
+    let dir = fixture(WEB);
+    let root = dir.0.canonicalize().unwrap();
+    let sha = repo::head(&dir.0).unwrap();
+    let state_dir = TempDir::new();
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
+
+    // 1. State file exceeding MAX_STATE_BYTES (1 MiB) is rejected by load().
+    let big_path = state_dir.0.canonicalize().unwrap().join("oversized.json");
+    let big_payload = format!(
+        "{{\"schema_version\":1,\"pad\":\"{}\"}}",
+        "a".repeat((MAX_STATE_BYTES as usize) + 64)
+    );
+    fs::write(&big_path, big_payload).unwrap();
+    let err = load(&big_path).err().expect("oversized state should fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("1 MiB"), "{err}");
+
+    // 2. read_state_summary_with counts only valid non-expired attestations with valid hex SHA.
+    let now = Utc::now().timestamp();
+    let fresh_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let expired_ts = chrono::DateTime::from_timestamp(now - 31 * 86400, 0)
+        .unwrap()
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut items = BTreeMap::new();
+    items.insert("19".into(), json!({"verified_sha": sha}));
+    let mut attestations = BTreeMap::new();
+    attestations.insert(
+        "39".into(),
+        json!({"attested_at": fresh_ts, "ttl_days": 30, "sha": sha}),
+    );
+    attestations.insert(
+        "40".into(),
+        json!({"attested_at": expired_ts, "ttl_days": 30, "sha": sha}),
+    );
+    attestations.insert(
+        "41".into(),
+        json!({"attested_at": fresh_ts, "ttl_days": 400, "sha": sha}),
+    );
+    attestations.insert(
+        "42".into(),
+        json!({"attested_at": fresh_ts, "ttl_days": 30, "sha": "not-a-hex-sha"}),
+    );
+    write_signed_state_for_test(&root, &state_dir.0, &key_path, items, attestations).unwrap();
+    let summary = read_state_summary_with(&root, &state_dir.0, &key_path).unwrap();
+    assert_eq!(summary.recorded, 1);
+    assert_eq!(summary.attestations, 1);
 }

@@ -459,8 +459,15 @@ fn format_stop_reason(
     lines.join("\n")
 }
 
+fn is_plan_mode(payload: &Value) -> bool {
+    ["permission_mode", "permissionMode"]
+        .iter()
+        .filter_map(|k| payload.get(k).and_then(Value::as_str))
+        .any(|mode| mode.trim().eq_ignore_ascii_case("plan"))
+}
+
 pub fn on_stop(ctx: &WatchContext<'_>, payload: &Value) -> io::Result<Option<String>> {
-    if !is_active_for_host(ctx.cfg, ctx.host) {
+    if !is_active_for_host(ctx.cfg, ctx.host) || is_plan_mode(payload) {
         return Ok(None);
     }
     let text = crate::hooks::response_text(payload)?;

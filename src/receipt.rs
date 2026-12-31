@@ -29,6 +29,8 @@ pub enum ReceiptKind {
     DiffAuditVerdict,
     TxCommit,
     MergeReceipt,
+    HumanApproval,
+    ChecklistState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +404,41 @@ fn attestation_signing_message(att: &VerificationAttestation) -> io::Result<Vec<
     Ok(msg)
 }
 
+pub fn sign_canonical_json(
+    domain: &str,
+    payload: &Value,
+    key: &[u8; KEY_LEN],
+) -> io::Result<(String, String)> {
+    let mut msg = Vec::with_capacity(domain.len() + 1);
+    msg.extend_from_slice(domain.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(&canonical_json_bytes(payload)?);
+    let sig = hex_encode(&hmac_sha256(key, &msg));
+    Ok((sig, key_id(key)))
+}
+
+pub fn verify_canonical_json(
+    domain: &str,
+    payload: &Value,
+    sig: &str,
+    kid: &str,
+    key: &[u8; KEY_LEN],
+) -> io::Result<bool> {
+    let expected_kid = key_id(key);
+    if kid.as_bytes().ct_eq(expected_kid.as_bytes()).unwrap_u8() != 1 {
+        return Ok(false);
+    }
+    let Ok(provided) = hex_decode_32_strict(sig) else {
+        return Ok(false);
+    };
+    let mut msg = Vec::with_capacity(domain.len() + 1);
+    msg.extend_from_slice(domain.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(&canonical_json_bytes(payload)?);
+    let expected_mac = hmac_sha256(key, &msg);
+    Ok(provided.ct_eq(&expected_mac).unwrap_u8() == 1)
+}
+
 pub fn sign_attestation_fields(
     att: &VerificationAttestation,
     key: &[u8; KEY_LEN],
@@ -455,7 +492,7 @@ enum ReceiptCommand {
     },
 }
 
-fn read_bounded_json(path: &Path) -> io::Result<Value> {
+pub(crate) fn read_bounded_json(path: &Path) -> io::Result<Value> {
     let bytes = read_regular_file_bounded(path, MAX_RECEIPT_FILE_BYTES, false)?;
     serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }

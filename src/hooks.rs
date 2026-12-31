@@ -295,10 +295,15 @@ fn handle_pre_tool_use(
         let raw = ctx.call.shell.raw_worker_blocked;
         let kind = if raw {
             "blocked_raw_worker"
-        } else if ctx.call.direct_write.is_some() {
+        } else if !ctx.call.direct_writes.is_empty() {
             "blocked_direct_edit"
-        } else {
+        } else if !ctx.call.shell.shell_write_targets.is_empty()
+            || !ctx.call.shell.shell_recursive_delete_targets.is_empty()
+            || !ctx.call.shell.detected_worker_calls.is_empty()
+        {
             "blocked_shell_edit"
+        } else {
+            "blocked_direct_edit"
         };
         if !ctx.id.is_empty() {
             let blocks_managed = raw
@@ -307,7 +312,7 @@ fn handle_pre_tool_use(
                     let c = classify_path(&p.to_string_lossy(), None, ctx.cfg, false);
                     c.enforced && !c.exempt
                 });
-            update_session(ctx.dir, ctx.id, |s| {
+            if let Err(e) = update_session(ctx.dir, ctx.id, |s| {
                 if blocks_managed {
                     s.activity += 1;
                 }
@@ -317,9 +322,11 @@ fn handle_pre_tool_use(
                     s.blocked_edits += 1;
                 }
                 Ok(())
-            })?;
+            }) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            }
         }
-        append_event(
+        if let Err(e) = append_event(
             ctx.dir,
             &LedgerEvent {
                 event: kind.into(),
@@ -330,7 +337,9 @@ fn handle_pre_tool_use(
                 },
                 detail: reason.into(),
             },
-        )?;
+        ) {
+            eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+        }
     }
     Ok(host.decision(HookEvent::PreToolUse, denial))
 }
@@ -365,6 +374,57 @@ fn handle_session_context(
     host.context(event, &with_turn0(MANAGED_CONTEXT.to_owned()))
 }
 
+fn session_record_path(dir: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty()
+        || id.len() > 200
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || id == "."
+        || id == ".."
+    {
+        return None;
+    }
+    Some(dir.join(format!("{id}.json")))
+}
+
+fn evaluate_stop_readonly(ctx: &HookContext<'_>, managed: bool) -> Option<&'static str> {
+    let path = session_record_path(&ctx.dir.join("sessions"), ctx.id)?;
+    let mut state = std::fs::File::open(path)
+        .ok()
+        .and_then(|f| serde_json::from_reader::<_, SessionState>(f).ok())
+        .unwrap_or_else(|| SessionState {
+            conversation_id: ctx.id.into(),
+            turn_started: now(),
+            ..Default::default()
+        });
+    if !managed
+        && state.activity == 0
+        && !state.needs_audit
+        && !state.pending_workers.iter().any(|p| p.mode == "write")
+    {
+        return None;
+    }
+    state.conversation_id = ctx.id.into();
+    let events = match read_events(ctx.dir) {
+        Ok(events) => events,
+        Err(e) => {
+            eprintln!("chain-home: warning: failed to read ledger events in stop fallback: {e}");
+            Vec::new()
+        }
+    };
+    sync_workers(&mut state, &events, now(), ctx.cfg);
+    reconcile_audit_workdirs(&mut state, ctx.cfg);
+    let text = response_text(ctx.payload).ok()?;
+    let (_, reason) = stop_gate(&state, &events, &text)?;
+    let max_retry = ctx.cfg.stop_gate_max_retry.min(1);
+    if state.stop_retries >= max_retry {
+        None
+    } else {
+        Some(reason)
+    }
+}
+
 fn handle_post_or_stop(
     event: HookEvent,
     host: Host,
@@ -377,7 +437,8 @@ fn handle_post_or_stop(
             "hook session identifier is required",
         ));
     }
-    update_session(ctx.dir, ctx.id, |s| {
+    let mut pending_block: Option<&'static str> = None;
+    let res = update_session(ctx.dir, ctx.id, |s| {
         if !managed
             && s.activity == 0
             && !s.needs_audit
@@ -386,7 +447,7 @@ fn handle_post_or_stop(
             return Ok(host.decision(event, None));
         }
         s.conversation_id = ctx.id.into();
-        let events = read_events(ctx.dir)?;
+        let events = read_events(ctx.dir).unwrap_or_default();
         if event == HookEvent::PostToolUse {
             if !ctx.call.tool_id.is_empty() {
                 if s.completed_tool_calls.contains(&ctx.call.tool_id) {
@@ -407,7 +468,11 @@ fn handle_post_or_stop(
         if let Some((kind, reason)) = stop_gate(s, &events, &text) {
             let max_retry = ctx.cfg.stop_gate_max_retry.min(1);
             let exhausted = s.stop_retries >= max_retry;
-            append_event(
+            if !exhausted {
+                pending_block = Some(reason);
+                s.stop_retries += 1;
+            }
+            if let Err(e) = append_event(
                 ctx.dir,
                 &LedgerEvent {
                     event: if exhausted {
@@ -423,9 +488,10 @@ fn handle_post_or_stop(
                     },
                     detail: reason.into(),
                 },
-            )?;
+            ) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            }
             if !exhausted {
-                s.stop_retries += 1;
                 return Ok(host.decision(event, Some(reason)));
             }
             s.stop_retries = 0;
@@ -442,7 +508,18 @@ fn handle_post_or_stop(
         }
         end_turn(s);
         Ok(host.decision(event, None))
-    })
+    });
+    match res {
+        Ok(val) => Ok(val),
+        Err(e) if event == HookEvent::Stop => {
+            if let Some(reason) = pending_block.or_else(|| evaluate_stop_readonly(ctx, managed)) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+                return Ok(host.decision(event, Some(reason)));
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn handle_hook(
@@ -588,8 +665,12 @@ fn handle_hook_with_modes(
         cfg,
     };
     if event == HookEvent::Stop {
-        if let Some(decision) = check_stop_watch(host, payload, &watch_ctx)? {
-            return Ok(decision);
+        match check_stop_watch(host, payload, &watch_ctx) {
+            Ok(Some(decision)) => return Ok(decision),
+            Ok(None) => (),
+            Err(e) => {
+                eprintln!("chain-home: warning: deletion_watch stop check failed: {e}");
+            }
         }
         let is_leaf = is_verified_leaf_worker(dir, Some(&base));
         if !is_leaf {

@@ -8,7 +8,9 @@ use std::{
 };
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(dir)
         .args([
@@ -265,7 +267,9 @@ impl Tree {
     pub(super) fn restore_clean_files(root: &Path, base: &str, paths: &[PathBuf]) -> RestoreReport {
         let mut report = RestoreReport::default();
         for chunk in paths.chunks(100) {
-            let result = Command::new("git")
+            let mut cmd = Command::new("git");
+            crate::child_env::scrub_git_env(&mut cmd);
+            let result = cmd
                 .arg("-C")
                 .arg(root)
                 .args([

@@ -137,6 +137,59 @@ fn stop_hook_blocks_dirty_diff_bugs_for_claude_and_antigravity_and_allows_after_
 }
 
 #[test]
+fn plan_permission_mode_bypasses_bug_fix_gate_on_stop() {
+    let repo = TempDir::new();
+    let state = TempDir::new();
+    init_git_repo(&repo);
+    write_buggy_rs(&repo.0);
+    let cfg = gate_cfg(2);
+
+    for payload in [
+        json!({
+            "cwd": repo.0,
+            "session_id": "plan-claude",
+            "permission_mode": "plan",
+            "last_assistant_message": "I left 2 bugs unfixed in this read-only audit report."
+        }),
+        json!({
+            "cwd": repo.0,
+            "session_id": "plan-claude-upper",
+            "permissionMode": " PLAN ",
+            "last_assistant_message": "버그 5건 중 3건만 수정하고 남은 2건은 추후 수정하겠습니다."
+        }),
+    ] {
+        let watch_ctx = WatchContext {
+            state_dir: &state.0,
+            session_id: payload["session_id"].as_str().unwrap(),
+            host: "claude",
+            model: "",
+            base: &repo.0,
+            cfg: &cfg,
+        };
+        assert_eq!(on_stop(&watch_ctx, &payload).unwrap(), None);
+        let decision =
+            handle_hook(HookEvent::Stop, Host::Claude, &payload, &cfg, &state.0).unwrap();
+        assert_eq!(decision, json!({}));
+    }
+
+    let agy_plan = json!({
+        "workspacePaths": [repo.0],
+        "conversationId": "plan-agy",
+        "permissionMode": "plan",
+        "lastAssistantMessage": "I left 2 bugs unfixed for later."
+    });
+    let agy_decision = handle_hook(
+        HookEvent::Stop,
+        Host::Antigravity,
+        &agy_plan,
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    assert_eq!(agy_decision, json!({"decision": ""}));
+}
+
+#[test]
 fn deferred_bug_claim_detects_korean_english_allows_negations_quotes_and_clean_review() {
     assert!(detect_deferred_bug_claim(
         "버그 5건 중 3건만 수정하고 남은 2건은 추후 수정하겠습니다.",

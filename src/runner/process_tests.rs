@@ -521,3 +521,143 @@ fn kill_tree_and_interrupt_tree_signal_isolated_process_groups() {
     let status = int_child.wait().unwrap();
     assert!(!status.success());
 }
+
+#[test]
+fn executable_ignores_relative_and_empty_path_entries() {
+    let tmp = crate::test_support::TempDir::new();
+    let work = tmp.0.join("work");
+    let abs_bin = tmp.0.join("abs-bin");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&abs_bin).unwrap();
+    #[cfg(unix)]
+    let name = "fake-cli";
+    #[cfg(windows)]
+    let name = "fake-cli.cmd";
+
+    let evil = work.join(name);
+    let real = abs_bin.join(name);
+    fs::write(&evil, "#!/bin/sh\necho evil\n").unwrap();
+    fs::write(&real, "#!/bin/sh\necho real\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let only_relative =
+        env::join_paths([Path::new("."), Path::new(""), Path::new("./bin")]).unwrap();
+    assert_eq!(executable_in_path(name, &work, Some(&only_relative)), None);
+
+    let mixed = env::join_paths([Path::new("."), Path::new(""), abs_bin.as_path()]).unwrap();
+    assert_eq!(executable_in_path(name, &work, Some(&mixed)), Some(real));
+}
+
+#[cfg(unix)]
+#[test]
+fn stall_and_zombie_paths_kill_surviving_background_descendant_holding_pipes() {
+    let tmp = crate::test_support::TempDir::new();
+
+    // 1) Stall path: leader is silent while background descendant holds stdout/stderr open.
+    let stall_pid_file = tmp.0.join("stall-desc.pid");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "sleep 30 & echo $! > \"$1\"; printf start; sleep 30",
+        "sh",
+        stall_pid_file.to_str().unwrap(),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    process_group(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let out = collect_output_with_idle(
+        &mut child,
+        None,
+        Some(Duration::from_secs(5)),
+        Some(Duration::from_millis(300)),
+        None,
+    )
+    .unwrap();
+    assert!(out.stalled);
+    assert!(!out.pipe_open_error);
+    assert_eq!(out.code, 124);
+    assert_eq!(out.stdout, b"start");
+    let desc_pid: u32 = fs::read_to_string(&stall_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let dead_deadline = Instant::now() + Duration::from_secs(3);
+    while crate::ledger::process_alive(desc_pid) && Instant::now() < dead_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!crate::ledger::process_alive(desc_pid));
+
+    // 2) Zombie path: leader exits immediately while background descendant holds stdout open.
+    let zombie_pid_file = tmp.0.join("zombie-desc.pid");
+    let mut zcmd = Command::new("/bin/sh");
+    zcmd.args([
+        "-c",
+        "sleep 30 & echo $! > \"$1\"; printf done; exit 0",
+        "sh",
+        zombie_pid_file.to_str().unwrap(),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    process_group(&mut zcmd);
+    let mut zchild = zcmd.spawn().unwrap();
+    let zout = collect_output_with_idle(
+        &mut zchild,
+        None,
+        Some(Duration::from_secs(5)),
+        Some(Duration::from_secs(5)),
+        None,
+    )
+    .unwrap();
+    assert!(!zout.stalled);
+    assert!(!zout.pipe_open_error);
+    assert_eq!(zout.code, 0);
+    assert_eq!(zout.stdout, b"done");
+    let zdesc_pid: u32 = fs::read_to_string(&zombie_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let zdead_deadline = Instant::now() + Duration::from_secs(3);
+    while crate::ledger::process_alive(zdesc_pid) && Instant::now() < zdead_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!crate::ledger::process_alive(zdesc_pid));
+}
+
+#[test]
+fn parse_proc_stat_is_zombie_handles_tricky_comm_names() {
+    assert!(parse_proc_stat_is_zombie("42 (worker) Z 1 42 42 0 -1"));
+    assert!(parse_proc_stat_is_zombie(
+        "42 (my (weird) proc)) Z 1 42 42 0 -1"
+    ));
+    assert!(!parse_proc_stat_is_zombie("42 (Z) S 1 42 42 0 -1"));
+    assert!(!parse_proc_stat_is_zombie("42 (sleep) R 1 42 42 0 -1"));
+    assert!(!parse_proc_stat_is_zombie(""));
+    assert!(!parse_proc_stat_is_zombie("42 malformed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_child_bounded_returns_none_before_hanging_and_reaps_after_kill() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    process_group(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let started = Instant::now();
+    let still_running = wait_child_bounded(&mut child, Duration::from_millis(80)).unwrap();
+    assert!(still_running.is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let reaped = stop_worker(&mut child, false, &|| false).unwrap();
+    assert!(reaped.is_some());
+}

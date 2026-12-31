@@ -240,6 +240,7 @@ impl Inspector<'_> {
         self.attest = false;
         if depth >= MAX_LOOP_DEPTH || self.loop_iterations >= MAX_LOOP_ITERATIONS {
             self.result.checks.clear();
+            self.result.analysis_incomplete = true;
             if depth == MAX_LOOP_DEPTH {
                 self.inspect_tokens(&tokens[body..done], ctx, depth + 1);
             }
@@ -255,6 +256,7 @@ impl Inspector<'_> {
             }
             if truncated {
                 self.result.checks.clear();
+                self.result.analysis_incomplete = true;
                 let mut fallback = ctx.clone();
                 fallback.vars.remove(name);
                 self.inspect_tokens(&tokens[body..done], &mut fallback, depth + 1);
@@ -264,7 +266,12 @@ impl Inspector<'_> {
         Some(prefix + done + 1)
     }
 
-    pub(super) fn expand_fields(&mut self, word: &[Part], ctx: &Context, depth: u8) -> Vec<String> {
+    pub(super) fn expand_fields(
+        &mut self,
+        word: &[Part],
+        ctx: &mut Context,
+        depth: u8,
+    ) -> Vec<String> {
         if !ctx.vars.contains_key("@") {
             return vec![self.expand(word, ctx, depth)];
         }
@@ -290,6 +297,7 @@ impl Inspector<'_> {
             for suffix in &suffix_fields {
                 if out.len() >= MAX_EXPANDED_FIELDS {
                     self.result.checks.clear();
+                    self.result.analysis_incomplete = true;
                     return out;
                 }
                 out.push(format!("{prefix}{arg}{suffix}"));
@@ -311,6 +319,7 @@ impl Inspector<'_> {
         };
         if self.fn_depth >= MAX_FN_DEPTH || self.fn_expansions >= MAX_FN_EXPANSIONS {
             self.result.checks.clear();
+            self.result.analysis_incomplete = true;
             return true;
         }
         let body = body.clone();

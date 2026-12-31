@@ -43,20 +43,27 @@ pub struct ShellCommandInspection {
     pub detected_worker_workdir: Option<PathBuf>,
     pub detected_worker_mode: Option<String>,
     pub detected_worker_calls: Vec<WorkerCallHint>,
+    pub analysis_incomplete: bool,
     #[serde(skip)]
     pub(crate) checks: Vec<(CheckKind, PathBuf)>,
 }
 
 mod commands;
 mod deletions;
+mod dynamic;
 mod functions;
 mod git_delete;
+mod interpreters;
 mod lexer;
 mod pipe;
+mod writers;
 pub(crate) use deletions::has_dynamic_pattern;
 pub use deletions::{DeletionCategory, DeletionSignal};
+use dynamic::unwrap_command;
 use functions::{assignment_statement, identifier, record_local_declarations};
-use lexer::{render_literal, variable_char, Lexer, Part, Separator, Token};
+use lexer::{render_literal, variable_char, Lexer, Part, Separator, Token, MAX_EXPANSION_DEPTH};
+
+pub(super) const MAX_SHELL_DEPTH: u8 = 8;
 
 #[derive(Clone)]
 pub(super) struct Context {
@@ -99,12 +106,12 @@ fn argument<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     None
 }
 
+fn is_test_builtin(cmd: &str) -> bool {
+    matches!(cmd, "[" | "[[" | "test")
+}
+
 fn substitution_value(command: &str, ctx: &Context) -> Option<String> {
-    let tokens = Lexer {
-        chars: command.chars().collect(),
-        pos: 0,
-    }
-    .tokens();
+    let tokens = Lexer::new(command).tokens();
     let mut words = Vec::new();
     for token in tokens {
         let Token::Word(w) = token else {
@@ -114,6 +121,24 @@ fn substitution_value(command: &str, ctx: &Context) -> Option<String> {
         for p in &w {
             match p {
                 Part::Var(k) => text.push_str(ctx.vars.get(k)?),
+                Part::VarDefault {
+                    name,
+                    default,
+                    colon,
+                    ..
+                } => match ctx.vars.get(name) {
+                    Some(v) if !*colon || !v.is_empty() => text.push_str(v),
+                    _ => {
+                        for dp in default {
+                            match dp {
+                                Part::Var(k) => text.push_str(ctx.vars.get(k)?),
+                                Part::ExpansionOverflow(_) => return None,
+                                _ => text.push_str(&render_literal(std::slice::from_ref(dp))),
+                            }
+                        }
+                    }
+                },
+                Part::ExpansionOverflow(_) => return None,
                 _ => text.push_str(&render_literal(std::slice::from_ref(p))),
             }
         }
@@ -202,97 +227,6 @@ fn control_prefix(word: &str) -> bool {
         word,
         "{" | "}" | "!" | "then" | "do" | "else" | "elif" | "if" | "while" | "until"
     )
-}
-
-fn unwrap_command<'a>(mut words: &'a [String], ctx: &mut Context) -> (&'a [String], bool) {
-    let mut bypassed_functions = false;
-    while let Some((first, args)) = words.split_first() {
-        if first == "&" || control_prefix(first) {
-            words = args;
-            continue;
-        }
-        if let Some((k, v)) = assignment(first) {
-            ctx.vars.insert(k.into(), v.into());
-            words = args;
-            continue;
-        }
-        let cmd = command_name(first);
-        if !matches!(
-            cmd,
-            "env"
-                | "nohup"
-                | "exec"
-                | "command"
-                | "time"
-                | "sudo"
-                | "caffeinate"
-                | "nice"
-                | "timeout"
-                | "gtimeout"
-                | "xargs"
-        ) {
-            break;
-        }
-        if cmd == "command"
-            && args
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "-v" | "-V"))
-        {
-            return (&[], true);
-        }
-        if !matches!(cmd, "time" | "caffeinate") {
-            bypassed_functions = true;
-        }
-        let mut i = 0;
-        while let Some(s) = args.get(i).filter(|s| s.starts_with('-')) {
-            i += 1;
-            if s == "--" {
-                break;
-            }
-            if matches!(
-                (cmd, s.as_str()),
-                ("env", "-u" | "--unset" | "-C" | "--chdir")
-                    | ("sudo", "-u" | "-g" | "-h" | "-p" | "-C")
-                    | ("nice", "-n" | "--adjustment")
-                    | (
-                        "timeout" | "gtimeout",
-                        "-k" | "--kill-after" | "-s" | "--signal"
-                    )
-                    | (
-                        "xargs",
-                        "-n" | "-I"
-                            | "-P"
-                            | "-L"
-                            | "-a"
-                            | "-d"
-                            | "-s"
-                            | "-E"
-                            | "--max-args"
-                            | "--max-procs"
-                            | "--max-lines"
-                            | "--arg-file"
-                            | "--delimiter"
-                            | "--max-chars"
-                            | "--process-slot-var"
-                    )
-                    | ("caffeinate", "-t" | "-w")
-                    | ("time", "-f" | "-o")
-                    | ("exec", "-a")
-            ) {
-                if cmd == "env" && matches!(s.as_str(), "-C" | "--chdir") {
-                    if let Some(p) = args.get(i) {
-                        ctx.cwd = resolve_path(p, Some(&ctx.cwd));
-                    }
-                }
-                i = (i + 1).min(args.len());
-            }
-        }
-        if matches!(cmd, "timeout" | "gtimeout") {
-            i = (i + 1).min(args.len());
-        }
-        words = &args[i..];
-    }
-    (words, bypassed_functions)
 }
 
 fn skips_verification(args: &[&str]) -> bool {
@@ -386,6 +320,40 @@ impl Inspector<'_> {
         }
     }
 
+    fn push_recursive_delete_target(&mut self, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        let resolved = resolve_path(path, Some(&ctx.cwd));
+        if !self
+            .result
+            .shell_recursive_delete_targets
+            .contains(&resolved)
+        {
+            self.result.shell_recursive_delete_targets.push(resolved);
+        }
+    }
+
+    fn write_single(&mut self, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        let resolved = resolve_path(path, Some(&ctx.cwd));
+        if !self.result.shell_write_targets.contains(&resolved) {
+            self.result.shell_write_targets.push(resolved);
+        }
+        if dynamic::has_glob_or_var(path) {
+            let parent = dynamic::static_parent_before_dynamic(path);
+            self.push_recursive_delete_target(&parent, ctx);
+        }
+    }
+
     pub(super) fn write(&mut self, path: &str, ctx: &Context) {
         if path.is_empty()
             || path == "/dev/null"
@@ -394,9 +362,25 @@ impl Inspector<'_> {
             return;
         }
         self.result.checks.clear();
-        let resolved = resolve_path(path, Some(&ctx.cwd));
-        if !self.result.shell_write_targets.contains(&resolved) {
-            self.result.shell_write_targets.push(resolved);
+        match dynamic::expand_braces(path) {
+            dynamic::BraceExpansion::Expanded(items) => {
+                for item in items {
+                    self.write_single(&item, ctx);
+                }
+            }
+            dynamic::BraceExpansion::Overflow { static_parent } => {
+                self.write_single(&static_parent, ctx);
+                self.push_recursive_delete_target(&static_parent, ctx);
+            }
+            dynamic::BraceExpansion::Plain => self.write_single(path, ctx),
+        }
+    }
+
+    fn recursive_delete_single(&mut self, path: &str, ctx: &Context) {
+        self.push_recursive_delete_target(path, ctx);
+        if dynamic::has_glob_or_var(path) {
+            let parent = dynamic::static_parent_before_dynamic(path);
+            self.push_recursive_delete_target(&parent, ctx);
         }
     }
 
@@ -408,20 +392,52 @@ impl Inspector<'_> {
             return;
         }
         self.result.checks.clear();
-        let resolved = resolve_path(path, Some(&ctx.cwd));
-        if !self
-            .result
-            .shell_recursive_delete_targets
-            .contains(&resolved)
-        {
-            self.result.shell_recursive_delete_targets.push(resolved);
+        match dynamic::expand_braces(path) {
+            dynamic::BraceExpansion::Expanded(items) => {
+                for item in items {
+                    self.recursive_delete_single(&item, ctx);
+                }
+            }
+            dynamic::BraceExpansion::Overflow { static_parent } => {
+                self.push_recursive_delete_target(&static_parent, ctx);
+            }
+            dynamic::BraceExpansion::Plain => self.recursive_delete_single(path, ctx),
         }
     }
-    fn expand(&mut self, w: &[Part], ctx: &Context, depth: u8) -> String {
+    fn expand_inner(
+        &mut self,
+        w: &[Part],
+        ctx: &mut Context,
+        depth: u8,
+        param_depth: u8,
+    ) -> String {
+        if param_depth > MAX_EXPANSION_DEPTH {
+            self.result.analysis_incomplete = true;
+            return render_literal(w);
+        }
         w.iter()
             .map(|part| match part {
                 Part::Literal(t) => t.clone(),
                 Part::Var(k) => ctx.vars.get(k).cloned().unwrap_or_else(|| format!("${k}")),
+                Part::VarDefault {
+                    name,
+                    default,
+                    colon,
+                    assign,
+                } => match ctx.vars.get(name) {
+                    Some(v) if !*colon || !v.is_empty() => v.clone(),
+                    _ => {
+                        let value = self.expand_inner(default, ctx, depth, param_depth + 1);
+                        if *assign {
+                            ctx.vars.insert(name.clone(), value.clone());
+                        }
+                        value
+                    }
+                },
+                Part::ExpansionOverflow(raw) => {
+                    self.result.analysis_incomplete = true;
+                    format!("${{{raw}}}")
+                }
                 Part::Command(command) => {
                     self.inspect_nested(command, ctx, depth);
                     substitution_value(command, ctx).unwrap_or_else(|| format!("$({command})"))
@@ -429,20 +445,24 @@ impl Inspector<'_> {
             })
             .collect()
     }
+    fn expand(&mut self, w: &[Part], ctx: &mut Context, depth: u8) -> String {
+        self.expand_inner(w, ctx, depth, 0)
+    }
     pub(super) fn inspect_nested(&mut self, script: &str, ctx: &Context, depth: u8) {
-        if depth < 4 && !script.trim().is_empty() {
-            let prior = self.attest;
-            self.attest = false;
-            self.inspect(script, &mut ctx.clone(), depth + 1);
-            self.attest = prior;
+        if script.trim().is_empty() {
+            return;
         }
+        if depth >= MAX_SHELL_DEPTH {
+            self.fail_closed_max_depth("nested-shell", ctx);
+            return;
+        }
+        let prior = self.attest;
+        self.attest = false;
+        self.inspect(script, &mut ctx.clone(), depth + 1);
+        self.attest = prior;
     }
     fn inspect(&mut self, script: &str, ctx: &mut Context, depth: u8) {
-        let tokens = Lexer {
-            chars: script.chars().collect(),
-            pos: 0,
-        }
-        .tokens();
+        let tokens = Lexer::new(script).tokens();
         self.inspect_tokens(&tokens, ctx, depth);
     }
 
@@ -457,12 +477,14 @@ impl Inspector<'_> {
             .iter()
             .rposition(|t| matches!(t, Token::Break(op) if *op != Separator::And));
         let mut conditional = false;
+        let mut from_pipe = false;
         let mut start = 0;
         while start < tokens.len() {
             let rest = &tokens[start..];
             if let Some(consumed) = self.compound(rest, ctx, depth) {
                 start += consumed;
                 piped_bodies.clear();
+                from_pipe = false;
                 continue;
             }
             let len = rest
@@ -472,13 +494,21 @@ impl Inspector<'_> {
             let prior = self.attest;
             self.attest &= !conditional && last_reset.is_none_or(|boundary| start > boundary);
             let incoming = std::mem::take(&mut piped_bodies);
-            let produced = self.segment(&rest[..len], ctx, depth, incoming);
+            let produced = self.segment(
+                rest.get(..len).unwrap_or(rest),
+                ctx,
+                depth,
+                incoming,
+                from_pipe,
+            );
             self.attest = prior;
+            from_pipe = false;
             match rest.get(len) {
                 Some(Token::Break(op)) => {
                     conditional = *op == Separator::Or;
                     if *op == Separator::Pipe {
                         piped_bodies = produced;
+                        from_pipe = true;
                     }
                 }
                 Some(Token::GroupStart) => stack.push(ctx.clone()),
@@ -499,19 +529,21 @@ impl Inspector<'_> {
         ctx: &mut Context,
         depth: u8,
         incoming_pipe: Vec<String>,
+        from_pipe: bool,
     ) -> Vec<String> {
         let mut words = vec![];
         let mut bodies = incoming_pipe;
         let mut trunc_redirects = vec![];
         let mut stream = None;
         let mut local = ctx.clone();
+        let mut prefix_assigned: HashSet<String> = HashSet::new();
         for token in tokens {
             match token {
                 Token::Redirect(op) => stream = Some(op.as_str()),
                 Token::HereDoc(body) => bodies.push(body.clone()),
                 Token::Word(w) => {
                     if let Some(op) = stream.take() {
-                        let s = self.expand(w, &local, depth);
+                        let s = self.expand(w, &mut local, depth);
                         if op.contains('>')
                             && !(op.ends_with('&')
                                 && (s == "-" || s.bytes().all(|b| b.is_ascii_digit())))
@@ -530,7 +562,7 @@ impl Inspector<'_> {
                         }
                         continue;
                     }
-                    for s in self.expand_fields(w, &local, depth) {
+                    for s in self.expand_fields(w, &mut local, depth) {
                         if words.is_empty() && control_prefix(&s) {
                             self.attest &= s != "!";
                             continue;
@@ -538,6 +570,7 @@ impl Inspector<'_> {
                         if let Some((k, v)) = assignment(&s) {
                             if words.is_empty() || assignment_statement(&words) {
                                 local.vars.insert(k.into(), v.into());
+                                prefix_assigned.insert(k.into());
                             }
                         }
                         words.push(s);
@@ -546,9 +579,15 @@ impl Inspector<'_> {
                 _ => (),
             }
         }
+        // Propagate `${VAR:=default}` assignments back to the caller shell environment.
+        for (k, v) in &local.vars {
+            if !prefix_assigned.contains(k) && ctx.vars.get(k) != Some(v) {
+                ctx.vars.insert(k.clone(), v.clone());
+            }
+        }
         if !trunc_redirects.is_empty() {
             let mut redir_ctx = local.clone();
-            let (unwrapped, _) = unwrap_command(&words, &mut redir_ctx);
+            let (unwrapped, _, _) = unwrap_command(&words, &mut redir_ctx);
             self.inspect_redirect_truncations(&trunc_redirects, unwrapped, ctx);
         }
         if !words.is_empty() && assignment_statement(&words) {
@@ -558,17 +597,44 @@ impl Inspector<'_> {
             ctx.vars = local.vars;
             return vec![];
         }
-        let (words, bypassed_functions) = unwrap_command(&words, &mut local);
+        let (words, bypassed_functions, unwrap_info) = unwrap_command(&words, &mut local);
+        let prev_writes = self.result.shell_write_targets.len();
+        let prev_signals = self.result.deletion_signals.len();
+        for nested in &unwrap_info.nested_scripts {
+            self.inspect_nested(nested, &local, depth);
+        }
         let Some((program, args)) = words.split_first() else {
+            if unwrap_info.from_xargs && !unwrap_info.nested_scripts.is_empty() {
+                self.fail_closed_xargs(
+                    "sh",
+                    &unwrap_info.nested_scripts,
+                    &local,
+                    prev_writes,
+                    prev_signals,
+                    from_pipe,
+                );
+            }
             return vec![];
         };
         if !bypassed_functions && self.call_function(program, args, &local, ctx, depth) {
             return vec![];
         }
-        self.dispatch(command_name(program), args, &bodies, ctx, local, depth)
+        if is_test_builtin(program) {
+            return vec![];
+        }
+        if has_dynamic_pattern(program) {
+            self.inspect_dynamic_command(program, args, &local);
+            return vec![];
+        }
+        let cmd = command_name(program);
+        let produced = self.dispatch(cmd, args, &bodies, ctx, local.clone(), depth);
+        if unwrap_info.from_xargs {
+            self.fail_closed_xargs(cmd, args, &local, prev_writes, prev_signals, from_pipe);
+        }
+        produced
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         cmd: &str,
         args: &[String],
@@ -577,6 +643,13 @@ impl Inspector<'_> {
         mut local: Context,
         depth: u8,
     ) -> Vec<String> {
+        if is_test_builtin(cmd) {
+            return vec![];
+        }
+        if has_dynamic_pattern(cmd) {
+            self.inspect_dynamic_command(cmd, args, &local);
+            return vec![];
+        }
         let produced = pipe::extract_pipe_payload(cmd, args, bodies);
         let bodies_ref: Vec<_> = bodies.iter().map(String::as_str).collect();
         if cmd == "cd" {
@@ -598,40 +671,57 @@ impl Inspector<'_> {
                 .insert("PWD".into(), ctx.cwd.to_string_lossy().into_owned());
             return vec![];
         }
-        if depth < 4 {
-            if is_shell(cmd) {
-                if let Some(i) = args
-                    .iter()
-                    .position(|s| s.starts_with('-') && !s.starts_with("--") && s.contains('c'))
-                {
-                    if let Some(script) = args.get(i + 1) {
+        if is_shell(cmd) {
+            if let Some(i) = args
+                .iter()
+                .position(|s| s.starts_with('-') && !s.starts_with("--") && s.contains('c'))
+            {
+                if let Some(script) = args.get(i + 1) {
+                    if depth >= MAX_SHELL_DEPTH {
+                        self.fail_closed_max_depth(cmd, &local);
+                    } else {
                         self.inspect(script, &mut local, depth + 1);
                     }
-                } else if args.is_empty() || args.iter().all(|s| s == "-" || s == "-s") {
-                    for script in &bodies_ref {
-                        self.inspect(script, &mut local, depth + 1);
-                    }
-                } else if let Some((script, rest)) = args
-                    .split_first()
-                    .filter(|(s, _)| command_name(s) == "run-worker.sh")
-                {
-                    self.command(command_name(script), rest, &local, &bodies_ref, depth);
                 }
+            } else if args.is_empty() || args.iter().all(|s| s == "-" || s == "-s") {
+                if !bodies_ref.is_empty() {
+                    if depth >= MAX_SHELL_DEPTH {
+                        self.fail_closed_max_depth(cmd, &local);
+                    } else {
+                        for script in &bodies_ref {
+                            self.inspect(script, &mut local, depth + 1);
+                        }
+                    }
+                }
+            } else if let Some((script, rest)) = args
+                .split_first()
+                .filter(|(s, _)| command_name(s) == "run-worker.sh")
+            {
+                self.command(command_name(script), rest, &local, &bodies_ref, depth);
             }
-            if is_powershell(cmd) {
-                if let Some(i) = args.iter().position(|s| {
-                    s.eq_ignore_ascii_case("-c") || s.eq_ignore_ascii_case("-command")
-                }) {
-                    let script = args[i + 1..].join(" ");
-                    if !script.is_empty() {
+        }
+        if is_powershell(cmd) {
+            if let Some(i) = args
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case("-c") || s.eq_ignore_ascii_case("-command"))
+            {
+                let script = args[i + 1..].join(" ");
+                if !script.is_empty() {
+                    if depth >= MAX_SHELL_DEPTH {
+                        self.fail_closed_max_depth(cmd, &local);
+                    } else {
                         self.inspect(&script, &mut local, depth + 1);
                     }
                 }
             }
-            if cmd == "eval" {
+        }
+        if cmd == "eval" {
+            if depth >= MAX_SHELL_DEPTH {
+                self.fail_closed_max_depth("eval", ctx);
+            } else {
                 self.inspect(&args.join(" "), ctx, depth + 1);
-                return vec![];
             }
+            return vec![];
         }
         if cmd == "uv" && args.first().is_some_and(|s| s == "run") {
             if let Some(i) = args[1..].iter().position(|s| !s.starts_with('-')) {
@@ -683,6 +773,25 @@ impl Inspector<'_> {
             self.result
                 .detected_worker_calls
                 .push(WorkerCallHint { mode, workdir });
+        }
+        if guard && !query {
+            let sub: Vec<&str> = names
+                .iter()
+                .copied()
+                .skip_while(|a| a.starts_with('-'))
+                .collect();
+            let is_pipeline_approve = matches!(sub.as_slice(), ["pipeline", "approve", ..]);
+            let is_checklist_attest = sub.first() == Some(&"checklist")
+                && sub.iter().any(|a| {
+                    *a == "--attest"
+                        || a.starts_with("--attest=")
+                        || *a == "--record-pass"
+                        || a.starts_with("--record-pass=")
+                });
+            if is_pipeline_approve || is_checklist_attest {
+                self.result.raw_worker_blocked = true;
+                self.result.checks.clear();
+            }
         }
         if guard
             && names.first() == Some(&"static-audit")
@@ -768,7 +877,8 @@ impl Inspector<'_> {
         }
         match cmd {
             "tee" | "touch" | "cp" | "mv" | "rm" | "unlink" | "patch" | "truncate" | "rsync"
-            | "curl" | "find" => self.file_command(cmd, &names, ctx),
+            | "curl" | "find" | "install" | "ln" | "wget" | "chmod" | "chown" | "chgrp" | "tar"
+            | "unzip" => self.file_command(cmd, &names, ctx, depth),
             "dd" => {
                 for path in names.iter().filter_map(|s| s.strip_prefix("of=")) {
                     self.write(path, ctx);
@@ -779,6 +889,9 @@ impl Inspector<'_> {
             "launchctl" => self.launchctl_command(&names, ctx),
             "sed" | "perl" => self.inplace_command(cmd, args, ctx),
             "python" | "python3" => self.python_command(args, bodies, ctx),
+            "node" | "deno" | "bun" | "ruby" | "php" | "lua" | "awk" | "gawk" | "mawk" => {
+                self.interpreter_command(cmd, args, bodies, ctx)
+            }
             _ => (),
         }
     }

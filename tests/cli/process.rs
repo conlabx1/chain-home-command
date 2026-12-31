@@ -57,7 +57,7 @@ leaf_token = true
     assert_eq!(events[1]["changedFiles"], json!(["report.txt"]));
     assert_eq!(f.0.join("state/leaf-tokens").read_dir().unwrap().count(), 0);
     let id = events[1]["runId"].as_str().unwrap();
-    assert!(regex::Regex::new(r"^ORCH-\d{8}-\d{6}-[0-9a-f]{4}$")
+    assert!(regex::Regex::new(r"^ORCH-\d{8}-\d{6}-[0-9a-f]{8}$")
         .unwrap()
         .is_match(id));
     assert_eq!(text.matches(id).count(), 2);

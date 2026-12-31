@@ -129,6 +129,7 @@ impl Drop for TempCheckoutDir {
 
 fn git_with_index_bytes(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<Vec<u8>> {
     let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
     cmd.arg("-C")
         .arg(root)
         .args([
@@ -316,10 +317,9 @@ fn verify_submodules_clean(root: &Path, index: &Path) -> io::Result<()> {
                 "unsafe submodule gitdir cannot be attested",
             ));
         }
-        let out = Command::new("git")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
+        let mut sub_cmd = Command::new("git");
+        crate::child_env::scrub_git_env(&mut sub_cmd);
+        let out = sub_cmd
             .arg("-C")
             .arg(&sub_path)
             .args([

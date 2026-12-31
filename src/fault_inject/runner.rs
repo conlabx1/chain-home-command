@@ -4,12 +4,12 @@ use super::{
     FaultInjectReport, MutantResult, MutantStatus,
 };
 use crate::{
-    child_env::clean_with_credentials,
+    child_env::{clean_with_credentials, sanitize_path_env, scrub_git_env},
     runner::{gate::detect_zero_work_output, process},
 };
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -62,42 +62,94 @@ impl Drop for TempWorkDir {
     }
 }
 
-struct FileRestoreGuard {
-    path: PathBuf,
-    original: Vec<u8>,
-    restored: bool,
-}
+const PROBE_SUBDIRS: [&str; 6] = [
+    "home",
+    "xdg-config",
+    "xdg-cache",
+    "xdg-data",
+    "xdg-state",
+    "cargo-home",
+];
 
-impl FileRestoreGuard {
-    fn new(path: PathBuf, original: Vec<u8>) -> Self {
-        Self {
-            path,
-            original,
-            restored: false,
-        }
+pub(super) fn prepare_probe_dirs(probe_tmp: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-
-    fn restore(&mut self) -> io::Result<()> {
-        if !self.restored {
-            fs::write(&self.path, &self.original)?;
-            self.restored = true;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for FileRestoreGuard {
-    fn drop(&mut self) {
-        if !self.restored {
-            if let Err(err) = fs::write(&self.path, &self.original) {
-                eprintln!(
-                    "chain-home: warning: failed to restore {}: {err}",
-                    self.path.display()
-                );
+    match fs::symlink_metadata(probe_tmp) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to use symlink or non-directory as probe temp dir",
+                ));
             }
-            self.restored = true;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => builder.create(probe_tmp)?,
+        Err(e) => return Err(e),
+    }
+    for sub in PROBE_SUBDIRS {
+        let dir = probe_tmp.join(sub);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to use symlink or non-directory for probe subdir {sub}"),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => builder.create(&dir)?,
+            Err(e) => return Err(e),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
     }
+    Ok(())
+}
+
+fn verify_regular_target_no_symlinks(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    if !is_safe_rel_path(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsafe mutant target path: {rel}"),
+        ));
+    }
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing to mutate through symlink: {rel}"),
+                    ));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe mutant target component: {rel}"),
+                ));
+            }
+        }
+    }
+    let final_meta = fs::symlink_metadata(&cur)?;
+    if !final_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("mutant target is not a regular file: {rel}"),
+        ));
+    }
+    Ok(cur)
 }
 
 pub(crate) fn copy_workspace_isolated(src: &Path, dst: &Path) -> io::Result<()> {
@@ -249,22 +301,6 @@ fn spawn_and_collect_shell(mut command: Command, timeout: Duration) -> io::Resul
     })
 }
 
-pub(crate) fn run_shell_command(dir: &Path, cmd: &str, timeout: Duration) -> io::Result<ShellRun> {
-    let mut command = build_shell_command(cmd);
-    command
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    clean_with_credentials(&mut command, &[], &[]);
-    crate::bisect::git::scrub_git_env(&mut command);
-    command
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR");
-    process::process_group(&mut command);
-    spawn_and_collect_shell(command, timeout)
-}
-
 pub(crate) fn build_isolated_probe_command(dir: &Path, probe_tmp: &Path, cmd: &str) -> Command {
     let mut command = build_shell_command(cmd);
     command
@@ -273,13 +309,29 @@ pub(crate) fn build_isolated_probe_command(dir: &Path, probe_tmp: &Path, cmd: &s
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     clean_with_credentials(&mut command, &[], &[]);
-    crate::bisect::git::scrub_git_env(&mut command);
+    scrub_git_env(&mut command);
+    if std::env::var_os("RUSTUP_HOME").is_none() {
+        let host_rustup = crate::paths::home_dir().join(".rustup");
+        if host_rustup.is_dir() {
+            command.env("RUSTUP_HOME", host_rustup);
+        }
+    }
+    let probe_home = probe_tmp.join("home");
     command
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .env("TMPDIR", probe_tmp)
         .env("TEMP", probe_tmp)
-        .env("TMP", probe_tmp);
+        .env("TMP", probe_tmp)
+        .env("HOME", &probe_home)
+        .env("XDG_CONFIG_HOME", probe_tmp.join("xdg-config"))
+        .env("XDG_CACHE_HOME", probe_tmp.join("xdg-cache"))
+        .env("XDG_DATA_HOME", probe_tmp.join("xdg-data"))
+        .env("XDG_STATE_HOME", probe_tmp.join("xdg-state"))
+        .env("CARGO_HOME", probe_tmp.join("cargo-home"));
+    #[cfg(windows)]
+    command.env("USERPROFILE", &probe_home);
+    sanitize_path_env(&mut command);
     process::process_group(&mut command);
     command
 }
@@ -290,7 +342,7 @@ pub(crate) fn run_isolated_probe_command(
     cmd: &str,
     timeout: Duration,
 ) -> io::Result<ShellRun> {
-    fs::create_dir_all(probe_tmp)?;
+    prepare_probe_dirs(probe_tmp)?;
     let command = build_isolated_probe_command(dir, probe_tmp, cmd);
     spawn_and_collect_shell(command, timeout)
 }
@@ -300,14 +352,16 @@ fn round_one_decimal(v: f64) -> f64 {
 }
 
 fn run_single_mutant(
-    temp_root: &Path,
+    snapshot_root: &Path,
     cmd: &str,
     timeout: Duration,
     candidate: &MutantCandidate,
 ) -> io::Result<MutantResult> {
-    let target_path = temp_root.join(&candidate.file);
+    let mutant_dir = TempWorkDir::new("chain-home-fault-mut")?;
+    copy_workspace_isolated(snapshot_root, mutant_dir.path())?;
+    let target_path = verify_regular_target_no_symlinks(mutant_dir.path(), &candidate.file)?;
     let original_bytes = fs::read(&target_path)?;
-    let original_str = String::from_utf8(original_bytes.clone())
+    let original_str = String::from_utf8(original_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mutant target is not UTF-8"))?;
     let mutated_str = apply_line_mutation(&original_str, candidate.line, &candidate.mutated_line)
         .ok_or_else(|| {
@@ -316,11 +370,11 @@ fn run_single_mutant(
             "mutant target line out of range",
         )
     })?;
-    let mut guard = FileRestoreGuard::new(target_path.clone(), original_bytes);
     fs::write(&target_path, mutated_str.as_bytes())?;
-    let run_res = run_shell_command(temp_root, cmd, timeout);
-    guard.restore()?;
-    let run = run_res?;
+    let env_tmp = TempWorkDir::new("chain-home-fault-env")?;
+    let run = run_isolated_probe_command(mutant_dir.path(), env_tmp.path(), cmd, timeout)?;
+    drop(env_tmp);
+    drop(mutant_dir);
     if run.pipe_open_error {
         return Err(io::Error::other(format!(
             "변이 테스트 출력 파이프 수집 실패(하위 프로세스 잔류): {}:{}",
@@ -352,13 +406,13 @@ pub(crate) fn execute_fault_injection(
     timeout_sec: u64,
     candidates: &[MutantCandidate],
 ) -> io::Result<FaultInjectReport> {
-    let temp = TempWorkDir::new("chain-home-fault")?;
-    copy_workspace_isolated(src_root, temp.path())?;
+    let snapshot = TempWorkDir::new("chain-home-fault-snap")?;
+    copy_workspace_isolated(src_root, snapshot.path())?;
     if cached {
-        apply_cached_overlay(src_root, temp.path())?;
+        apply_cached_overlay(src_root, snapshot.path())?;
         for candidate in candidates {
             if is_safe_rel_path(&candidate.file) {
-                let target = temp.path().join(&candidate.file);
+                let target = snapshot.path().join(&candidate.file);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -368,7 +422,13 @@ pub(crate) fn execute_fault_injection(
         }
     }
     let timeout = Duration::from_secs(timeout_sec);
-    let baseline = run_shell_command(temp.path(), cmd, timeout)?;
+    let baseline_dir = TempWorkDir::new("chain-home-fault-base")?;
+    copy_workspace_isolated(snapshot.path(), baseline_dir.path())?;
+    let baseline_env = TempWorkDir::new("chain-home-fault-env")?;
+    let baseline =
+        run_isolated_probe_command(baseline_dir.path(), baseline_env.path(), cmd, timeout)?;
+    drop(baseline_env);
+    drop(baseline_dir);
     let baseline_failure = if baseline.pipe_open_error {
         Some("기준선 출력 파이프 수집 실패(하위 프로세스 잔류)".to_owned())
     } else if baseline.timed_out {
@@ -398,7 +458,7 @@ pub(crate) fn execute_fault_injection(
     let mut timed_out = 0usize;
     let mut survived = 0usize;
     for candidate in candidates {
-        let res = run_single_mutant(temp.path(), cmd, timeout, candidate)?;
+        let res = run_single_mutant(snapshot.path(), cmd, timeout, candidate)?;
         match res.status {
             MutantStatus::Killed => killed += 1,
             MutantStatus::Timeout => timed_out += 1,

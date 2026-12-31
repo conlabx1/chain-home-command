@@ -269,26 +269,56 @@ fn server_returns_stale_orca_snapshot_immediately_during_refresh() {
 fn checklist_summary_skips_invalid_state_and_omits_evidence() {
     let tmp = TempDir::new();
     let root = tmp.0.canonicalize().unwrap();
-    let path = root.join("docs/verification/launch-checklist-state.json");
-    let snapshot = || {
-        serde_json::to_value(collect_snapshot(&root, &root, 0, snapshot_options(&root)).unwrap())
-            .unwrap()
-    };
-    assert!(snapshot().get("checklist").is_none());
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    for invalid in ["not json", r#"{"items":{"1":false}}"#] {
-        fs::write(&path, invalid).unwrap();
-        assert!(snapshot().get("checklist").is_none());
-    }
+    let state_dir = TempDir::new();
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
+    let trusted_path = crate::checklist::default_state_path_in(&state_dir.0, &root);
+
+    // Forged in-repo file must never be trusted by snapshot.
+    let legacy_in_repo = root.join("docs/verification/launch-checklist-state.json");
+    fs::create_dir_all(legacy_in_repo.parent().unwrap()).unwrap();
     fs::write(
-        &path,
-        json!({"items":{"1":{"verified_sha":"abc","evidence":"local note"}}}).to_string(),
+        &legacy_in_repo,
+        json!({"items":{"1":{"verified_sha":"abc","evidence":"forged"}}}).to_string(),
     )
     .unwrap();
-    assert_eq!(
-        snapshot()["checklist"],
-        json!({"recorded":1,"attestations":0})
+    let snapshot =
+        serde_json::to_value(collect_snapshot(&root, &root, 0, snapshot_options(&root)).unwrap())
+            .unwrap();
+    assert!(snapshot.get("checklist").is_none());
+
+    // Invalid or unsigned files at trusted path must be rejected.
+    fs::create_dir_all(trusted_path.parent().unwrap()).unwrap();
+    for invalid in [
+        "not json".to_owned(),
+        r#"{"items":{"1":false}}"#.to_owned(),
+        json!({"items":{"1":{"verified_sha":"abc","evidence":"unsigned"}}}).to_string(),
+    ] {
+        fs::write(&trusted_path, invalid).unwrap();
+        assert!(
+            crate::checklist::read_state_summary_with(&root, &state_dir.0, &key_path).is_none()
+        );
+    }
+
+    // Properly signed state returns counts and omits evidence.
+    let mut items = std::collections::BTreeMap::new();
+    items.insert(
+        "1".into(),
+        json!({"verified_sha":"abc","evidence":"local note"}),
     );
+    crate::checklist::write_signed_state_for_test(
+        &root,
+        &state_dir.0,
+        &key_path,
+        items,
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let summary = crate::checklist::read_state_summary_with(&root, &state_dir.0, &key_path)
+        .expect("signed checklist summary");
+    let value = serde_json::to_value(summary).unwrap();
+    assert_eq!(value, json!({"recorded":1,"attestations":0}));
+    assert!(!value.to_string().contains("local note"));
 }
 
 #[test]

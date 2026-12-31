@@ -509,7 +509,8 @@ fn skip_reasons_cover_large_binary_deleted_and_unreadable_entries() {
     std::os::unix::fs::symlink("missing-target", tmp.0.join("untracked-link")).unwrap();
 
     let result = evaluate_static_audit(&tmp.0, &Default::default(), &Default::default()).unwrap();
-    assert!(result.passed);
+    assert!(!result.passed);
+    assert!(result.findings.is_empty());
     assert_eq!(result.scanned_files, 2);
     assert!(!result.coverage_complete);
     assert!(result.skipped_files.contains(&SkippedFile {

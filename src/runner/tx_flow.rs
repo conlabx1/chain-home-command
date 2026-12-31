@@ -1,5 +1,9 @@
 use super::{attestation, guard::AttemptOutcome, RunContext};
-use crate::{config::state_dir_path, paths::resolve_path, policy};
+use crate::{
+    config::state_dir_path,
+    paths::{home_dir, resolve_path},
+    policy,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -16,6 +20,7 @@ pub(super) type TxSandboxSetup = (
 
 pub(super) fn prepare_tx_and_sandbox(
     ctx: &RunContext,
+    engine_name: &str,
     cli_sandbox: Option<policy::SandboxMode>,
     cli_tx: Option<policy::TxMode>,
     tier: &str,
@@ -62,7 +67,13 @@ pub(super) fn prepare_tx_and_sandbox(
     };
     let max_deletions_cap =
         (ctx.mode == "write").then_some(effective_caps.capabilities.max_deletions);
-    let sandbox_spec = build_sandbox_spec(ctx, exec_root.as_deref(), &exec_dir, effective_caps);
+    let sandbox_spec = build_sandbox_spec(
+        ctx,
+        engine_name,
+        exec_root.as_deref(),
+        &exec_dir,
+        effective_caps,
+    );
     Ok((
         tx,
         sandbox_mode,
@@ -73,14 +84,26 @@ pub(super) fn prepare_tx_and_sandbox(
     ))
 }
 
+fn default_deny_read_paths(
+    home: &Path,
+    state_dir: &Path,
+    exec_dir: &Path,
+    engine_name: &str,
+    pool: Option<&str>,
+) -> Vec<PathBuf> {
+    crate::sandbox::default_deny_read_paths(home, state_dir, exec_dir, Some(engine_name), pool)
+}
+
 fn build_sandbox_spec(
     ctx: &RunContext,
+    engine_name: &str,
     exec_root: Option<&Path>,
     exec_dir: &Path,
     capabilities: policy::EffectiveCapabilities,
 ) -> crate::sandbox::SandboxSpec {
     let base = exec_root.unwrap_or(exec_dir);
     let state_dir = state_dir_path();
+    let home = home_dir();
     let mut protected_paths = Vec::new();
     for entry in ctx.protected_paths.iter().filter(|p| !p.path.is_empty()) {
         let p = resolve_path(&entry.path, Some(base));
@@ -105,6 +128,13 @@ fn build_sandbox_spec(
             deny_write_paths.push(live_git);
         }
     }
+    let pool = ctx
+        .cfg
+        .engines
+        .get(engine_name)
+        .map(|cfg| cfg.effective_pool(engine_name));
+    let deny_read_paths =
+        default_deny_read_paths(&home, &state_dir, exec_dir, engine_name, pool.as_deref());
     crate::sandbox::SandboxSpec {
         workdir: exec_dir.to_owned(),
         allowed_paths: ctx
@@ -114,7 +144,7 @@ fn build_sandbox_spec(
             .collect(),
         protected_paths,
         deny_write_paths,
-        deny_read_paths: vec![state_dir.join("leaf-tokens")],
+        deny_read_paths,
         deny_ipc_dirs: vec![state_dir.join("run")],
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities,
@@ -236,5 +266,74 @@ pub(super) fn finish_workspace_tx(
             tx.rollback();
             other
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn default_deny_read_paths_respects_engine_and_skips_workdir_ancestors() {
+        let tmp = TempDir::new();
+        let home = tmp.0.join("home");
+        let state = tmp.0.join("state");
+        let work = tmp.0.join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let claude = default_deny_read_paths(&home, &state, &work, "claude-opus", None);
+        assert!(claude.contains(&resolve_path(".ssh", Some(&home))));
+        assert!(claude.contains(&resolve_path(".aws", Some(&home))));
+        assert!(claude.contains(&resolve_path("leaf-tokens", Some(&state))));
+        assert!(!claude.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(claude.contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(claude.contains(&resolve_path(".gemini", Some(&home))));
+
+        let anthropic_alias =
+            default_deny_read_paths(&home, &state, &work, "custom-writer", Some("anthropic"));
+        assert!(!anthropic_alias.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(anthropic_alias.contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(anthropic_alias.contains(&resolve_path(".gemini", Some(&home))));
+
+        let codex = default_deny_read_paths(&home, &state, &work, "codex", None);
+        assert!(codex.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(!codex.contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(codex.contains(&resolve_path(".gemini", Some(&home))));
+
+        let openai_alias =
+            default_deny_read_paths(&home, &state, &work, "openai-deep", Some("openai"));
+        assert!(openai_alias.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(!openai_alias.contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(openai_alias.contains(&resolve_path(".gemini", Some(&home))));
+
+        let agy = default_deny_read_paths(&home, &state, &work, "agy-pro", Some("agy-gemini"));
+        assert!(agy.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(agy.contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(!agy.contains(&resolve_path(".gemini", Some(&home))));
+
+        let agy_3p = default_deny_read_paths(&home, &state, &work, "agy-3p", Some("agy-3p"));
+        assert!(agy_3p.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(agy_3p.contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(!agy_3p.contains(&resolve_path(".gemini", Some(&home))));
+
+        for (eng, pool) in [("gemini", None), ("google-pro", Some("google"))] {
+            let gem = default_deny_read_paths(&home, &state, &work, eng, pool);
+            assert!(gem.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+            assert!(gem.contains(&resolve_path(".codex/auth.json", Some(&home))));
+            assert!(
+                !gem.contains(&resolve_path(".gemini", Some(&home))),
+                "{eng} must not be locked out of ~/.gemini"
+            );
+        }
+
+        // Working inside ~/.aws skips ~/.aws so the worker isn't locked out of its own workdir.
+        let inside_aws = home.join(".aws/project");
+        fs::create_dir_all(&inside_aws).unwrap();
+        let skipped = default_deny_read_paths(&home, &state, &inside_aws, "gemini", None);
+        assert!(!skipped.contains(&resolve_path(".aws", Some(&home))));
+        assert!(skipped.contains(&resolve_path(".ssh", Some(&home))));
     }
 }

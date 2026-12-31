@@ -93,7 +93,10 @@ pub struct BugCheckArgs {
     pub base: Option<String>,
     #[arg(long, help = "스테이징된 변경분만 스캔")]
     pub cached: bool,
-    #[arg(long, help = "설치된 언어별 읽기 전용 컴파일러 및 린터 실행")]
+    #[arg(
+        long,
+        help = "설치된 언어별 컴파일러 및 린터 실행(build.rs, Package.swift 등 저장소 빌드 스크립트를 실행할 수 있으므로 신뢰된 저장소에서만 사용)"
+    )]
     pub tools: bool,
     #[arg(long, value_enum, default_value_t = FailOn::None, help = "지정 심각도 이상 발견 시 비정상 종료")]
     pub fail_on: FailOn,

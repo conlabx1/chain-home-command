@@ -168,7 +168,7 @@ enum Commands {
         host: Host,
     },
     #[command(about = "모델 호출 없이(0토큰) Git 변경분의 6종 금지 패턴 검사")]
-    StaticAudit(AuditArgs),
+    StaticAudit(StaticAuditArgs),
     #[command(
         visible_alias = "automerge",
         about = "변경 규모·위험 경로·정적 감사를 묶어 자동 머지 가능 여부 판정"
@@ -351,6 +351,17 @@ enum TokenAction {
 }
 
 #[derive(Args)]
+struct StaticAuditArgs {
+    #[command(flatten)]
+    audit: AuditArgs,
+    #[arg(
+        long,
+        help = "미검사(바이너리·초대형·서브모듈) 파일이 있어도 위반이 없으면 종료 코드 0으로 허용(수동 CLI 점검 전용)"
+    )]
+    allow_skipped: bool,
+}
+
+#[derive(Args)]
 struct AuditArgs {
     #[arg(default_value = ".", help = "검사할 Git 저장소 또는 그 하위 경로")]
     path: String,
@@ -459,13 +470,22 @@ fn print_static_audit(
 }
 
 impl AuditArgs {
-    fn run(&self, automatic: bool) -> io::Result<bool> {
+    fn run(&self, automatic: bool, allow_skipped: bool) -> io::Result<bool> {
         let dir = resolve_path(&self.path, None);
         let repo = find_git_root(&dir);
-        let options = DiffOptions {
+        let mut options = DiffOptions {
             base_ref: self.base.clone(),
             cached: self.cached,
         };
+        if automatic && !options.cached && options.base_ref.is_none() {
+            if let Some(root) = repo.as_deref() {
+                if let pipeline::EffectiveBase::Ref(base_ref) =
+                    pipeline::resolve_effective_base(root, None)?
+                {
+                    options.base_ref = Some(base_ref);
+                }
+            }
+        }
         let mut cfg = match repo.as_deref() {
             Some(root) if self.cached || automatic => {
                 let toml = repo_toml_at(root, &options)?.unwrap_or_default();
@@ -486,7 +506,7 @@ impl AuditArgs {
         } else {
             let r = evaluate_static_audit(&root, &options, &cfg.static_audit)?;
             print_static_audit(&r, self.json)?;
-            Ok(r.passed)
+            Ok(r.findings.is_empty() && (r.coverage_complete || allow_skipped))
         }
     }
 }
@@ -516,8 +536,10 @@ fn dispatch_audits(command: Commands) -> io::Result<i32> {
         Commands::Garden(args) => garden::run_report(args)?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => report::run(args)?,
-        Commands::StaticAudit(args) => return Ok(i32::from(!args.run(false)?)),
-        Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true)?)),
+        Commands::StaticAudit(args) => {
+            return Ok(i32::from(!args.audit.run(false, args.allow_skipped)?))
+        }
+        Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true, false)?)),
         Commands::DeletionAudit {
             limit,
             blocked_only,

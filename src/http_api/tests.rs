@@ -450,3 +450,57 @@ rename to "\164hird"
     );
     assert!(!tmp.0.join("second").exists());
 }
+
+#[test]
+fn patch_rejects_symlink_gitlink_exec_modes_binary_and_dangling_symlinks() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    let protected = [ProtectedPathConfig {
+        path: "vault".into(),
+        ..Default::default()
+    }];
+    let check = |patch: &str| check_patch_paths(&tmp.0, patch, &protected);
+
+    for bad in [
+        "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd",
+        "diff --git a/file b/file\nold mode 100644\nnew mode 120000\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-a\n+/etc/passwd",
+        "diff --git a/sub b/sub\nnew file mode 160000\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit 1234",
+        "diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh",
+        "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-a\n+b",
+        "diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-a\n+b",
+        "diff --git a/run.sh b/run.sh\ndeleted file mode 100755\n--- a/run.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-a",
+        "diff --git a/run.sh b/run.sh\nindex abc1234..def5678 100755\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-a\n+b",
+        "diff --git a/link b/link\nindex abc1234..def5678 120000\n--- a/link\n+++ b/link\n@@ -1 +1 @@\n-a\n+b",
+        "diff --git a/sub b/sub\nindex abc1234..def5678 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-a\n+b",
+        "diff --git a/blob.bin b/blob.bin\nnew file mode 100644\nGIT binary patch\nliteral 0\nHcmV?d00001\n",
+        "diff --git a/blob.bin b/blob.bin\nBinary files /dev/null and b/blob.bin differ\n",
+    ] {
+        assert!(check(bad).is_err(), "expected rejection for:\n{bad}");
+    }
+
+    // Regular 100644 new file and index patches stay accepted.
+    check(
+        "diff --git a/ok.txt b/ok.txt\nnew file mode 100644\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1 @@\n+hello\n",
+    )
+    .unwrap();
+    check(
+        "diff --git a/ok.txt b/ok.txt\nindex abc1234..def5678 100644\n--- a/ok.txt\n+++ b/ok.txt\n@@ -1 +1 @@\n-old\n+new\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside-missing.txt", tmp.0.join("dangling_out")).unwrap();
+        std::os::unix::fs::symlink("vault/missing.txt", tmp.0.join("dangling_vault")).unwrap();
+        std::os::unix::fs::symlink(".git/hooks/pre-commit", tmp.0.join("dangling_git")).unwrap();
+        for name in ["dangling_out", "dangling_vault", "dangling_git"] {
+            let patch = format!(
+                "diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+evil\n"
+            );
+            assert!(
+                check(&patch).is_err(),
+                "expected dangling symlink rejection for {name}"
+            );
+        }
+    }
+}

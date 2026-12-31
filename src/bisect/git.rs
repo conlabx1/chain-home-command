@@ -29,34 +29,7 @@ fn ensure_hex_sha(sha: &str, kind: io::ErrorKind) -> io::Result<()> {
     }
 }
 
-const GIT_SCRUB_ENVS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_GRAFT_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_ATTR_SOURCE",
-    "GIT_QUARANTINE_PATH",
-];
-
-pub(crate) fn scrub_git_env(cmd: &mut Command) {
-    for var in GIT_SCRUB_ENVS {
-        cmd.env_remove(var);
-    }
-}
+pub(crate) use crate::child_env::scrub_git_env;
 
 fn git_base_cmd(dir: Option<&Path>) -> Command {
     let mut cmd = Command::new("git");
@@ -375,6 +348,7 @@ pub(super) fn remove_dir_recover_readonly(path: &Path) -> io::Result<()> {
 }
 
 pub(super) struct ProbeRepo {
+    probe_root: PathBuf,
     pub(super) probe_dir: PathBuf,
     pub(super) probe_tmp: PathBuf,
     cleaned: bool,
@@ -384,12 +358,28 @@ impl ProbeRepo {
     pub(super) fn create(
         bare_dir: &Path,
         parent: &Path,
-        seq: usize,
+        _seq: usize,
         sha: &str,
     ) -> io::Result<Self> {
         ensure_hex_sha(sha, io::ErrorKind::InvalidInput)?;
-        let probe_dir = parent.join(format!("probe-{seq}"));
-        let probe_tmp = parent.join(format!("tmp-{seq}"));
+        let token = rand::random::<u128>();
+        let probe_root = parent.join(format!("probe-{token:032x}"));
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(&probe_root)?;
+        let probe_dir = probe_root.join("repo");
+        let probe_tmp = probe_root.join("tmp");
+        if let Err(err) = builder.create(&probe_tmp) {
+            let _ = remove_dir_recover_readonly(&probe_root);
+            return Err(err);
+        }
         let out = git_base_cmd(None)
             .args([
                 "clone",
@@ -408,7 +398,7 @@ impl ProbeRepo {
                 &out,
                 "git clone failed",
             );
-            if let Err(clean_err) = remove_dir_recover_readonly(&probe_dir) {
+            if let Err(clean_err) = remove_dir_recover_readonly(&probe_root) {
                 err = io::Error::new(
                     err.kind(),
                     format!("{err}; cleanup also failed: {clean_err}"),
@@ -417,6 +407,7 @@ impl ProbeRepo {
             return Err(err);
         }
         let repo = Self {
+            probe_root,
             probe_dir,
             probe_tmp,
             cleaned: false,
@@ -449,11 +440,9 @@ impl ProbeRepo {
     }
 
     pub(super) fn cleanup(mut self) -> io::Result<()> {
-        let dir_res = remove_dir_recover_readonly(&self.probe_dir);
-        let tmp_res = remove_dir_recover_readonly(&self.probe_tmp);
+        let root_res = remove_dir_recover_readonly(&self.probe_root);
         self.cleaned = true;
-        dir_res?;
-        tmp_res
+        root_res
     }
 }
 
@@ -462,13 +451,11 @@ impl Drop for ProbeRepo {
         if self.cleaned {
             return;
         }
-        for path in [&self.probe_dir, &self.probe_tmp] {
-            if let Err(err) = remove_dir_recover_readonly(path) {
-                eprintln!(
-                    "chain-home: warning: failed to remove probe path {}: {err}",
-                    path.display()
-                );
-            }
+        if let Err(err) = remove_dir_recover_readonly(&self.probe_root) {
+            eprintln!(
+                "chain-home: warning: failed to remove probe path {}: {err}",
+                self.probe_root.display()
+            );
         }
         self.cleaned = true;
     }

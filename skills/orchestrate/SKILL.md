@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 3.4.2
+# Chain Home Command 3.5.0
 
 파일 3개 이하의 국소 변경은 직접 처리하고 정적 검사와 프로젝트 테스트를 실행한다. 파일 4개 이상을 수정하거나 교차 검토할 때는 다음 순서로 진행한다.
 
@@ -124,3 +124,9 @@ Orca CLI가 있으면 `orca account list --json`에서 Claude 사용량만 반�
 2. 실증 회귀 도구: `chain-home fault-inject --cmd <CMD>`(CI 차단은 `--fail-on-survived`)로 격리 사본에서 변경 줄 변이 방어력을 측정하고, `chain-home bench-gate`로 교차 반복 ABBA 지연·최대 메모리 회귀를 점검하며, `chain-home bisect --good <REF> --bad <REF> --cmd <CMD>`로 라이브 작업트리를 건드리지 않고 프로브별 격리 worktree와 선형 first-parent 검증으로 fail-closed O(log N) 이분 탐색을 수행한다(exit 125 스킵, 행 회귀 시 `--timeout-is-bad`, `1..=1800s`).
 3. 블라인드 교차 리뷰: `chain-home pipeline plan --blinded`는 구현자 식별자(`implementEngine`, `implementModel`)를 제외한 `blindedReviewerContext`와 함께 최대 2개 구현 슬롯 및 이종 벤더 블라인드 리뷰어 슬롯을 계획한다(자가 리뷰 금지, 최대 2라운드). `chain-home pipeline check --require-live-repro --unverified-findings <N>`은 실행 재현 없는 지적 사항이 남으면 `Halted`로 차단한다.
 4. 판단 스킬과 스킬 위생: `chain-home scaffold --judgment-skills`로 `.agents/skills/{design-principles,project-goals,empirical-research}/SKILL.md`를 생성한다. `chain-home skill-audit .`(0토큰 리포트 전용, `garden` 통합)으로 스킬 비대화·산문 속 기계 규칙·중복 지침을 점검하고, `chain-home skill-eval --baseline <A> (--candidate <B> | --ablate-line <N>) --cases <JSON> [--dry-run]`으로 이종 벤더 블라인드 심사를 실행한다.
+
+## 3.5 증거·서명·격리 강화
+
+1. 장부 검증 파이프라인과 서명 승인: `chain-home pipeline check`는 `--impl-run-id`, `--audit-run-id`와 로컬 장부로 실제 이종 벤더 실행을 검증하며 클린 트리에서 `--base`가 없으면 fail-closed로 차단한다. 휴먼 게이트 승인은 워커 외부에서 `chain-home pipeline approve --gate <NAME>`으로 HMAC 서명 영수증을 발급한다.
+2. 엄격 커버리지와 외부 서명 체크리스트: `chain-home static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본 실패(명시 허용은 `--allow-skipped`)하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장된다.
+3. 도구 실행 및 훅 경계: `chain-home bug-check --tools`는 로컬 컴파일러·린터(`cargo clippy`, `swift build` 등)를 실행하므로 신뢰 저장소에서만 사용한다. `PreToolUse` 훅은 자가 승인(`pipeline approve`, `checklist --attest`), `apply_patch` 본문, MCP 경로, 끊어진 심볼릭 링크, 인라인 인터프리터와 동적·글롭 명령을 fail-closed로 차단한다.

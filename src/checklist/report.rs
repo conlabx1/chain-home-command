@@ -6,7 +6,7 @@ use super::{
     ChecklistFormat, ChecklistMode, Item, State,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io, path::Path, process::Command};
 
 #[derive(Serialize, Clone)]
 pub(super) struct Row {
@@ -58,8 +58,58 @@ struct Review<'a> {
     mode: ChecklistMode,
     base: Option<&'a str>,
     now: i64,
+    state_sig_invalid: bool,
+    dirty: Option<Vec<String>>,
     changes: BTreeMap<String, Option<Vec<String>>>,
 }
+
+fn parse_porcelain_paths(data: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut records = data.split(|&b| b == 0).filter(|b| !b.is_empty());
+    while let Some(rec) = records.next() {
+        let (Some(code), Some(path_bytes)) = (rec.get(..2), rec.get(3..)) else {
+            continue;
+        };
+        if path_bytes.is_empty() {
+            continue;
+        }
+        if let Ok(rel) = std::str::from_utf8(path_bytes) {
+            paths.push(rel.to_owned());
+        }
+        if code.contains(&b'R') || code.contains(&b'C') {
+            if let Some(old_rec) = records.next() {
+                if let Ok(old_rel) = std::str::from_utf8(old_rec) {
+                    paths.push(old_rel.to_owned());
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn dirty_worktree_paths(root: &Path) -> Option<Vec<String>> {
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    let out = cmd
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_porcelain_paths(&out.stdout))
+}
+
 impl Review<'_> {
     fn since(&mut self, sha: Option<&str>, id: u8, patterns: &[Pattern]) -> Option<Vec<String>> {
         let committed: &[String] = match sha {
@@ -80,12 +130,24 @@ impl Review<'_> {
         } else {
             &[]
         };
+        let dirty = if self.repo.sha.is_some() {
+            self.dirty.as_deref()?
+        } else {
+            &[]
+        };
         let mut files = matches_item_paths(
             id,
             patterns,
-            committed.iter().chain(requested).map(String::as_str),
+            committed
+                .iter()
+                .chain(requested)
+                .chain(dirty)
+                .map(String::as_str),
         );
-        if !committed.is_empty() && !requested.is_empty() {
+        let non_empty_sources = usize::from(!committed.is_empty())
+            + usize::from(!requested.is_empty())
+            + usize::from(!dirty.is_empty());
+        if non_empty_sources > 1 {
             files.sort_unstable();
             files.dedup();
         }
@@ -94,6 +156,10 @@ impl Review<'_> {
 
     fn attest(&mut self, row: &mut Row, patterns: &[Pattern], state: &State, default: u32) {
         row.status = "ATTESTATION_PENDING";
+        if self.state_sig_invalid {
+            row.reason = "상태 파일 서명 검증 실패".into();
+            return;
+        }
         row.reason = "오너 확인 이력 없음(--attest로 90일 주기 확인 등록 가능)".into();
         let Some(att) = state.attestations.get(&row.id.to_string()) else {
             return;
@@ -108,12 +174,32 @@ impl Review<'_> {
         }) else {
             return;
         };
-        let ttl = att["ttl_days"].as_i64().unwrap_or(i64::from(default));
+        let ttl = match att.get("ttl_days") {
+            Some(v) => match v.as_i64() {
+                Some(days) if (1..=365).contains(&days) => days,
+                _ => {
+                    row.reason =
+                        "오너 확인 유효 일수(ttl_days)가 허용 범위(1~365일)를 벗어났습니다".into();
+                    return;
+                }
+            },
+            None => i64::from(default.clamp(1, 365)),
+        };
         let age = self.now.saturating_sub(at);
         if age < 0 || age >= ttl.saturating_mul(86400) {
             return;
         }
         let sha = att["sha"].as_str().filter(|s| !s.is_empty());
+        if let Some(head) = self.repo.sha.as_deref() {
+            let Some(att_sha) = sha else {
+                row.reason = "오너 확인 커밋 SHA 누락".into();
+                return;
+            };
+            if att_sha.len() != head.len() || !att_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                row.reason = "오너 확인 커밋 SHA 누락".into();
+                return;
+            }
+        }
         let Some(files) = self.since(sha, row.id, patterns) else {
             row.reason = "오너 확인 이후 Git 이력 확인 불가".into();
             return;
@@ -252,15 +338,50 @@ pub(super) fn evaluate<'a>(
     strict: bool,
     now: i64,
 ) -> io::Result<Report<'a>> {
+    evaluate_with_key(
+        root,
+        mode,
+        base,
+        state,
+        strict,
+        now,
+        &crate::receipt::default_key_path(),
+    )
+}
+
+pub(super) fn evaluate_with_key<'a>(
+    root: &'a Path,
+    mode: ChecklistMode,
+    base: Option<&'a str>,
+    state: &State,
+    strict: bool,
+    now: i64,
+    key_path: &Path,
+) -> io::Result<Report<'a>> {
     let catalog = catalog()?;
     let repo = Repo::load(root, base)?;
     let (profile, capabilities) = profile::detect(&repo);
+    let has_entries = !state.items.is_empty() || !state.attestations.is_empty();
+    let state_sig_invalid = has_entries && !super::verify_state_signature(state, root, key_path);
+    let empty_state = State::default();
+    let trusted_state = if state_sig_invalid {
+        &empty_state
+    } else {
+        state
+    };
+    let dirty = repo
+        .sha
+        .is_some()
+        .then(|| dirty_worktree_paths(root))
+        .flatten();
     let mut review = Review {
         root,
         repo: &repo,
         mode,
         base,
         now,
+        state_sig_invalid,
+        dirty,
         changes: BTreeMap::new(),
     };
     let mut counts: BTreeMap<String, usize> = [
@@ -285,7 +406,7 @@ pub(super) fn evaluate<'a>(
     let mut p0_blockers = Vec::new();
     let mut ai_brief = Vec::new();
     for item in catalog {
-        let row = review.row(item, &capabilities, state)?;
+        let row = review.row(item, &capabilities, trusted_state)?;
         *counts.entry(row.status.to_ascii_lowercase()).or_default() += 1;
         if row.status == "AI_NEEDED" {
             if let Some(count) = tier_counts.get_mut(&row.tier) {

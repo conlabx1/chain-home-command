@@ -182,6 +182,9 @@ impl Default for AutoMergeConfig {
                 "purchase",
                 "autopilot",
                 "auth",
+                "login",
+                "password",
+                "token",
                 "security",
                 "keychain",
                 "secret",
@@ -859,6 +862,15 @@ pub fn load_config(repo: Option<&Path>) -> io::Result<ChainHomeConfig> {
 
 pub fn load_global_config() -> io::Result<ChainHomeConfig> {
     load_config(None)
+}
+
+pub(crate) fn merge_repo_toml(
+    cfg: &mut ChainHomeConfig,
+    repo: &Path,
+    data: &str,
+) -> io::Result<()> {
+    let path = repo.join(".chain-home.toml");
+    merge_repo(cfg, &path, data)
 }
 
 /// Pass an empty string for a missing snapshot file. None reads the working tree.

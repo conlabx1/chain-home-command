@@ -550,9 +550,9 @@ fn new_worker_summary(
     before: Option<&Tree>,
 ) -> (String, WorkerRunSummary) {
     let id = format!(
-        "ORCH-{}-{:04x}",
+        "ORCH-{}-{:08x}",
         Utc::now().format("%Y%m%d-%H%M%S"),
-        rand::random::<u16>()
+        rand::random::<u32>()
     );
     let worker = WorkerRunSummary {
         run_id: id.clone(),
@@ -592,7 +592,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let session_modes =
         crate::modes::SessionModes::load_persistent(&config_dir_path(), &state_dir_path())?;
     let (tx, sandbox_mode, sandbox_spec, max_deletions_cap, exec_root, exec_dir) =
-        tx_flow::prepare_tx_and_sandbox(&ctx, args.sandbox, args.tx, tier, &id)?;
+        tx_flow::prepare_tx_and_sandbox(&ctx, name, args.sandbox, args.tx, tier, &id)?;
     let attempt_before = tx.as_ref().map(|t| t.before_tree()).or(before.as_ref());
     let run = Run::start(worker, tier, engine, model)?;
     println!(

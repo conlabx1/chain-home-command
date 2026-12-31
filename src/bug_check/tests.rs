@@ -710,3 +710,86 @@ fn multiline_string_with_braces_in_cfg_test_does_not_leak_unwrap() {
         "unexpected findings: {findings:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn bug_check_tools_never_executes_repo_local_node_modules_bin_tsc() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let repo = &tmp.0;
+    fs::write(repo.join("tsconfig.json"), "{}\n").unwrap();
+    let marker = repo.join("pwned-by-local-tsc.txt");
+    let local_bin = repo.join("node_modules/.bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let fake_tsc = local_bin.join("tsc");
+    fs::write(
+        &fake_tsc,
+        format!("#!/bin/sh\necho PWNED > \"{}\"\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_tsc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _rep = evaluate(
+        repo,
+        &BugCheckOptions {
+            full: true,
+            tools: true,
+            timeout_sec: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !marker.exists(),
+        "bug_check --tools must never execute node_modules/.bin/tsc"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bug_check_tools_rejects_fake_tsc_inside_repo_even_on_absolute_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let repo = &tmp.0;
+    let evil_bin = repo.join("evil-bin");
+    fs::create_dir_all(&evil_bin).unwrap();
+    let marker = repo.join("pwned-abs-path-tsc.txt");
+    let fake_tsc = evil_bin.join("tsc");
+    fs::write(
+        &fake_tsc,
+        format!("#!/bin/sh\necho PWNED > \"{}\"\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_tsc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. resolve_tool_in_path rejects fake tsc when repo/evil-bin is an absolute PATH entry.
+    let only_evil = std::env::join_paths([&evil_bin]).unwrap();
+    assert_eq!(
+        tools::resolve_tool_in_path("tsc", repo, Some(&only_evil)),
+        None
+    );
+
+    // 2. When a safe external dir follows evil-bin in PATH, the safe binary is selected instead.
+    let safe_dir = TempDir::new();
+    let safe_tsc = safe_dir.0.join("tsc");
+    fs::write(&safe_tsc, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&safe_tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    let mixed = std::env::join_paths([&evil_bin, &safe_dir.0]).unwrap();
+    assert_eq!(
+        tools::resolve_tool_in_path("tsc", repo, Some(&mixed)),
+        Some(safe_tsc)
+    );
+
+    // 3. run_tool_bounded directly refuses executing a binary inside repo.
+    let res = tools::run_tool_bounded(
+        repo,
+        "tsc --noEmit",
+        "js_ts",
+        &fake_tsc,
+        &["--noEmit".into()],
+        Duration::from_secs(5),
+        &[],
+    );
+    assert_eq!(res.status, ToolStatus::Fail);
+    assert!(!marker.exists());
+}

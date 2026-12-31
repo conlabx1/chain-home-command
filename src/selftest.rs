@@ -498,6 +498,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     )?;
     check_v3_bug_check(tmp)?;
     check_v34(tmp)?;
+    check_v35(tmp)?;
     Ok(())
 }
 
@@ -796,6 +797,157 @@ fn check_v3_bug_check(tmp: &Path) -> io::Result<()> {
             && clean_rep.summary.total_findings == 0
             && blocked
             && allowed,
+    )
+}
+
+fn check_v35(tmp: &Path) -> io::Result<()> {
+    let v35_root = tmp.join("v35");
+    fs::create_dir_all(&v35_root)?;
+
+    // 1. find_git_root skips fake .git directory and finds real parent repo
+    let real_repo = v35_root.join("real-repo");
+    fs::create_dir_all(&real_repo)?;
+    if !Command::new("git")
+        .arg("-C")
+        .arg(&real_repo)
+        .args(["init", "-q"])
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("selftest v35 git init failed"));
+    }
+    let fake_nested = real_repo.join("nested/sub");
+    fs::create_dir_all(real_repo.join("nested/.git"))?;
+    fs::create_dir_all(&fake_nested)?;
+    let expected_root = resolve_path(".", Some(&real_repo));
+    let git_root_ok = crate::paths::find_git_root(&fake_nested) == Some(expected_root);
+
+    // 2. static_audit fails closed on binary/skipped file
+    fs::write(real_repo.join("blob.bin"), [0u8, 1, 2, 3])?;
+    let sa = evaluate_static_audit(
+        &real_repo,
+        &Default::default(),
+        &ChainHomeConfig::default().static_audit,
+    )?;
+    let static_fail_closed = !sa.passed && !sa.coverage_complete && !sa.skipped_files.is_empty();
+
+    // 3. pipeline rejects self-reported audit pool without ledger record
+    let empty_state = v35_root.join("empty-state");
+    fs::create_dir_all(&empty_state)?;
+    let ledger_ev = crate::pipeline::verify_ledger_runs(
+        &empty_state,
+        &real_repo,
+        "openai",
+        "agy-gemini",
+        None,
+        None,
+    )?;
+    let pipe_verdict = crate::pipeline::evaluate_pipeline_readiness_with_evidence(
+        &crate::pipeline::PipelineEvalInput {
+            implement_pool: "openai".into(),
+            audit_pool: "agy-gemini".into(),
+            excluded_pools: Default::default(),
+            static_audit_passed: true,
+            require_attestation: false,
+            attestation_fresh: true,
+            require_formal_verify: false,
+            formal_verify_passed: true,
+            required_human_gates: vec![],
+            approved_human_gates: Default::default(),
+            consecutive_empty_rounds: 0,
+            max_empty_rounds: 2,
+            require_live_repro: false,
+            unverified_findings: None,
+        },
+        &crate::pipeline::PipelineEvidenceInput {
+            audit_run_verified: ledger_ev.audit_verified,
+            audit_evidence_reasons: ledger_ev.reasons,
+            ..Default::default()
+        },
+    );
+    let pipeline_ok = !ledger_ev.audit_verified
+        && !pipe_verdict.ready
+        && pipe_verdict.stage == crate::pipeline::PipelineStage::CrossVendorAudit;
+
+    // 4. hooks denies apply_patch body & dangling symlink targeting protected path
+    let secret_dir = v35_root.join("protected");
+    fs::create_dir_all(&secret_dir)?;
+    let mut cfg = ChainHomeConfig {
+        exempt_paths: vec![],
+        ..Default::default()
+    };
+    cfg.protected_paths
+        .push(crate::config::ProtectedPathConfig {
+            path: secret_dir.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        });
+    let patch_body = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch\n",
+        secret_dir.join("cfg.toml").display()
+    );
+    let patch_denied = handle_hook(
+        HookEvent::PreToolUse,
+        Host::Claude,
+        &json!({
+            "cwd": real_repo,
+            "session_id": "v35-selftest",
+            "tool_name": "apply_patch",
+            "tool_input": {"patch": patch_body}
+        }),
+        &cfg,
+        &empty_state,
+    )?["hookSpecificOutput"]["permissionDecision"]
+        == "deny";
+
+    #[cfg(unix)]
+    let symlink_denied = {
+        let link = real_repo.join("dangling-link");
+        std::os::unix::fs::symlink(secret_dir.join("future-secret.txt"), &link)?;
+        handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &json!({
+                "cwd": real_repo,
+                "session_id": "v35-selftest-link",
+                "tool_name": "Write",
+                "tool_input": {"file_path": link}
+            }),
+            &cfg,
+            &empty_state,
+        )?["hookSpecificOutput"]["permissionDecision"]
+            == "deny"
+    };
+    #[cfg(not(unix))]
+    let symlink_denied = true;
+
+    // 5. shell_parser catches node -e, $(echo rm), and ~/.gem*
+    let node_r = inspect_shell_command(
+        r#"node -e "require('fs').writeFileSync('out.txt', '1')""#,
+        &real_repo,
+        &cfg,
+    );
+    let dyn_r = inspect_shell_command("$(echo rm) target.txt", &real_repo, &cfg);
+    let glob_r = inspect_shell_command("rm ~/.gem*", &real_repo, &cfg);
+    let home_resolved = resolve_path(".", Some(&crate::paths::home_dir()));
+    let shell_ok = node_r
+        .shell_write_targets
+        .contains(&resolve_path("out.txt", Some(&real_repo)))
+        && dyn_r
+            .deletion_signals
+            .iter()
+            .any(|s| s.tool == "<dynamic>" && !s.allow_if_all_temp)
+        && glob_r
+            .shell_recursive_delete_targets
+            .contains(&home_resolved);
+
+    verify(
+        "v35 hardening",
+        git_root_ok
+            && static_fail_closed
+            && pipeline_ok
+            && patch_denied
+            && symlink_denied
+            && shell_ok,
     )
 }
 

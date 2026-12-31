@@ -1,10 +1,14 @@
 use super::{ToolCheckResult, ToolStatus};
 use crate::{
-    child_env::clean_with_credentials,
-    runner::{collect_output, executable, process_group},
+    child_env::{clean_with_credentials, scrub_git_env},
+    fault_inject::runner::TempWorkDir,
+    paths::{is_path_equal_or_inside, resolve_path, strip_verbatim_prefix},
+    runner::{collect_output, process_group},
 };
 use std::{
-    env, fs,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -39,6 +43,100 @@ fn entry(
     }
 }
 
+fn is_inside_root(candidate: &Path, canon_root: &Path) -> bool {
+    let resolved = resolve_path(&candidate.to_string_lossy(), None);
+    if is_path_equal_or_inside(&resolved, canon_root) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(candidate) {
+        let canon = strip_verbatim_prefix(canon);
+        if is_path_equal_or_inside(&canon, canon_root) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn filtered_path_outside_root(
+    root: &Path,
+    raw_path: Option<&OsStr>,
+) -> Option<OsString> {
+    let raw = raw_path?;
+    let canon_root = resolve_path(&root.to_string_lossy(), None);
+    let kept: Vec<PathBuf> = env::split_paths(raw)
+        .filter(|entry| {
+            !entry.as_os_str().is_empty()
+                && entry.is_absolute()
+                && !is_inside_root(entry, &canon_root)
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        env::join_paths(kept).ok()
+    }
+}
+
+#[cfg(windows)]
+fn windows_tool_candidates(path: PathBuf, extensions: &str) -> Vec<PathBuf> {
+    if path.extension().is_some() {
+        return vec![path];
+    }
+    extensions
+        .split(';')
+        .map(|ext| ext.trim().to_ascii_uppercase())
+        .filter(|ext| matches!(ext.as_str(), ".EXE" | ".COM" | ".CMD" | ".BAT"))
+        .map(|ext| path.with_extension(&ext[1..]))
+        .collect()
+}
+
+pub(super) fn resolve_tool_in_path(
+    cmd: &str,
+    root: &Path,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if cmd.is_empty() {
+        return None;
+    }
+    let canon_root = resolve_path(&root.to_string_lossy(), None);
+    let path = Path::new(cmd);
+    let candidates: Vec<PathBuf> = if path.components().count() > 1 || path.is_absolute() {
+        vec![root.join(path)]
+    } else {
+        let safe_path = filtered_path_outside_root(root, path_env)?;
+        env::split_paths(&safe_path)
+            .map(|dir| dir.join(path))
+            .collect()
+    };
+    #[cfg(windows)]
+    let extensions = env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.COM;.CMD;.BAT".into());
+    #[cfg(windows)]
+    let candidates: Vec<PathBuf> = candidates
+        .into_iter()
+        .flat_map(|p| windows_tool_candidates(p, &extensions))
+        .collect();
+    candidates.into_iter().find(|p| {
+        if is_inside_root(p, &canon_root) {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(p) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        meta.is_file()
+    })
+}
+
+fn resolve_tool_outside_root(cmd: &str, root: &Path) -> Option<PathBuf> {
+    resolve_tool_in_path(cmd, root, env::var_os("PATH").as_deref())
+}
+
 pub(crate) fn run_tool_bounded(
     root: &Path,
     tool: &str,
@@ -48,19 +146,44 @@ pub(crate) fn run_tool_bounded(
     timeout: Duration,
     extra_env: &[(&str, &str)],
 ) -> ToolCheckResult {
-    let mut cmd = Command::new(program);
+    let fail = |msg: String| entry(tool, lang, ToolStatus::Fail, None, msg, String::new());
+    let canon_root = resolve_path(&root.to_string_lossy(), None);
+    let program_path = if program.is_absolute() {
+        program.to_owned()
+    } else {
+        root.join(program)
+    };
+    if is_inside_root(&program_path, &canon_root) {
+        return fail("저장소 내부 실행 파일은 보안상 실행할 수 없습니다".into());
+    }
+    let mut cmd = Command::new(&program_path);
     cmd.args(args)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     clean_with_credentials(&mut cmd, &[], &[]);
+    scrub_git_env(&mut cmd);
+    cmd.env_remove("CARGO_BUILD_TARGET_DIR");
+    let mut path_override: Option<OsString> = None;
     for (k, v) in extra_env {
-        cmd.env(k, v);
+        if *k == "PATH" || (cfg!(windows) && k.eq_ignore_ascii_case("PATH")) {
+            path_override = Some(OsString::from(v));
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    let effective_path = path_override.or_else(|| env::var_os("PATH"));
+    match filtered_path_outside_root(root, effective_path.as_deref()) {
+        Some(safe_path) => {
+            cmd.env("PATH", safe_path);
+        }
+        None => {
+            cmd.env_remove("PATH");
+        }
     }
     process_group(&mut cmd);
     let started = Instant::now();
-    let fail = |msg: String| entry(tool, lang, ToolStatus::Fail, None, msg, String::new());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return fail(format!("도구 실행 실패: {e}")),
@@ -149,9 +272,8 @@ impl<'a> ToolRunner<'a> {
 
     fn check_compiled_and_js(&mut self) {
         let r = self.root;
-        let tmp = env::temp_dir().join(format!("ch-bc-{:016x}", rand::random::<u64>()));
+        let tmp = TempWorkDir::new("ch-bc").ok();
         if r.join("Cargo.toml").is_file() {
-            let td = tmp.join("cargo").to_string_lossy().into_owned();
             let args = [
                 "clippy",
                 "--locked",
@@ -161,41 +283,47 @@ impl<'a> ToolRunner<'a> {
                 "warnings",
             ]
             .map(String::from);
-            match executable("cargo", r) {
-                Some(b) => self.run_vec(
-                    b,
-                    "cargo clippy",
-                    "rust",
-                    &args,
-                    &[("CARGO_TARGET_DIR", &td)],
-                ),
-                None => self.skip("cargo clippy", "rust", "cargo 미설치"),
+            match (resolve_tool_outside_root("cargo", r), tmp.as_ref()) {
+                (Some(b), Some(t)) => {
+                    let td = t.path().join("cargo").to_string_lossy().into_owned();
+                    self.run_vec(
+                        b,
+                        "cargo clippy",
+                        "rust",
+                        &args,
+                        &[("CARGO_TARGET_DIR", &td)],
+                    );
+                }
+                (None, _) => self.skip("cargo clippy", "rust", "cargo 미설치"),
+                (Some(_), None) => self.skip("cargo clippy", "rust", "임시 디렉터리 생성 실패"),
             }
         }
         if r.join("Package.swift").is_file() {
-            let bp = tmp.join("swift").to_string_lossy().into_owned();
-            self.run_or_skip(
-                executable("swift", r),
-                "swift build",
-                "swift",
-                &["build", "--build-path", &bp],
-                "swift 미설치",
-            );
+            if let Some(t) = tmp.as_ref() {
+                let bp = t.path().join("swift").to_string_lossy().into_owned();
+                self.run_or_skip(
+                    resolve_tool_outside_root("swift", r),
+                    "swift build",
+                    "swift",
+                    &["build", "--build-path", &bp],
+                    "swift 미설치",
+                );
+            } else {
+                self.skip("swift build", "swift", "임시 디렉터리 생성 실패");
+            }
         }
         if r.join("go.mod").is_file() {
             self.run_or_skip(
-                executable("go", r),
+                resolve_tool_outside_root("go", r),
                 "go vet",
                 "go",
                 &["vet", "./..."],
                 "go 미설치",
             );
         }
-        let local_bin =
-            |n: &str| executable(&format!("node_modules/.bin/{n}"), r).or_else(|| executable(n, r));
         if r.join("tsconfig.json").is_file() {
             self.run_or_skip(
-                local_bin("tsc"),
+                resolve_tool_outside_root("tsc", r),
                 "tsc --noEmit",
                 "js_ts",
                 &["--noEmit"],
@@ -203,9 +331,19 @@ impl<'a> ToolRunner<'a> {
             );
         }
         if r.join("package.json").is_file() || r.join("tsconfig.json").is_file() {
-            self.run_if(local_bin("oxlint"), "oxlint", "js_ts", &[]);
+            self.run_if(
+                resolve_tool_outside_root("oxlint", r),
+                "oxlint",
+                "js_ts",
+                &[],
+            );
             if r.join("biome.json").is_file() || r.join("biome.jsonc").is_file() {
-                self.run_if(local_bin("biome"), "biome check", "js_ts", &["check", "."]);
+                self.run_if(
+                    resolve_tool_outside_root("biome", r),
+                    "biome check",
+                    "js_ts",
+                    &["check", "."],
+                );
             }
             let eslint = [
                 ".eslintrc",
@@ -218,11 +356,13 @@ impl<'a> ToolRunner<'a> {
                 "eslint.config.cjs",
             ];
             if eslint.iter().any(|n| r.join(n).is_file()) {
-                self.run_if(local_bin("eslint"), "eslint", "js_ts", &["."]);
+                self.run_if(
+                    resolve_tool_outside_root("eslint", r),
+                    "eslint",
+                    "js_ts",
+                    &["."],
+                );
             }
-        }
-        if let Err(e) = fs::remove_dir_all(&tmp) {
-            eprintln!("chain-home: bug-check cleanup failed: {e}");
         }
     }
 
@@ -252,20 +392,20 @@ impl<'a> ToolRunner<'a> {
             return;
         }
         if !py.is_empty() {
-            if let Some(bin) = executable("python3", r) {
-                let cache = env::temp_dir().join(format!("ch-pyc-{:016x}", rand::random::<u64>()));
-                let cache_s = cache.to_string_lossy().into_owned();
-                let mut args = vec!["-m".into(), "py_compile".into()];
-                args.extend(py);
-                self.run_vec(
-                    bin,
-                    "python3 -m py_compile",
-                    "python",
-                    &args,
-                    &[("PYTHONPYCACHEPREFIX", &cache_s)],
-                );
-                if let Err(e) = fs::remove_dir_all(&cache) {
-                    eprintln!("chain-home: bug-check cleanup failed: {e}");
+            if let Some(bin) = resolve_tool_outside_root("python3", r) {
+                if let Ok(cache) = TempWorkDir::new("ch-pyc") {
+                    let cache_s = cache.path().to_string_lossy().into_owned();
+                    let mut args = vec!["-m".into(), "py_compile".into()];
+                    args.extend(py);
+                    self.run_vec(
+                        bin,
+                        "python3 -m py_compile",
+                        "python",
+                        &args,
+                        &[("PYTHONPYCACHEPREFIX", &cache_s)],
+                    );
+                } else {
+                    self.skip("python3 -m py_compile", "python", "임시 디렉터리 생성 실패");
                 }
             } else {
                 self.skip("python3 -m py_compile", "python", "python3 미설치");
@@ -288,7 +428,7 @@ impl<'a> ToolRunner<'a> {
             ),
             ("bandit", "bandit", &["-q", "-r", "."][..]),
         ] {
-            self.run_if(executable(b, r), n, "python", a);
+            self.run_if(resolve_tool_outside_root(b, r), n, "python", a);
         }
     }
 
@@ -306,11 +446,11 @@ impl<'a> ToolRunner<'a> {
         if !sh.is_empty() {
             let mut args = vec!["-n".into(), "--".into()];
             args.extend(sh.iter().cloned());
-            match executable("bash", r) {
+            match resolve_tool_outside_root("bash", r) {
                 Some(b) => self.run_vec(b, "bash -n", "shell", &args, &[]),
                 None => self.skip("bash -n", "shell", "bash 미설치"),
             }
-            if let Some(b) = executable("shellcheck", r) {
+            if let Some(b) = resolve_tool_outside_root("shellcheck", r) {
                 let mut sc_args = vec!["--".into()];
                 sc_args.extend(sh);
                 self.run_vec(b, "shellcheck", "shell", &sc_args, &[]);
@@ -325,7 +465,7 @@ impl<'a> ToolRunner<'a> {
         }
         if r.join("sgconfig.yml").is_file() {
             self.run_or_skip(
-                executable("ast-grep", r),
+                resolve_tool_outside_root("ast-grep", r),
                 "ast-grep",
                 "multi",
                 &["scan"],
@@ -339,7 +479,7 @@ impl<'a> ToolRunner<'a> {
             .find(|p| r.join(p).exists());
         match cfg {
             Some(c) => self.run_or_skip(
-                executable("semgrep", r),
+                resolve_tool_outside_root("semgrep", r),
                 "semgrep",
                 "multi",
                 &["--config", c, "--quiet"],

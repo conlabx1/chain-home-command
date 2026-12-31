@@ -317,13 +317,13 @@ fn untracked_binary_and_oversized_files_each_require_manual_review() {
         assert!(report.contains(&format!(
             "unscanned file (binary or exceeds size limit): {name}"
         )));
-        let text = stdout(&f.run(&["static-audit"]), 0);
-        assert!(text.contains("[STATIC-DIFF-AUDIT] PASS"));
+        let text = stdout(&f.run(&["static-audit"]), 1);
+        assert!(text.contains("[STATIC-DIFF-AUDIT] FAIL"));
         assert!(text.contains("검사 범위: 스캔 0건, 제외 1건"));
         assert!(text.contains(&format!("- {name} ({reason})")));
         let data: Value =
-            serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 0)).unwrap();
-        assert_eq!(data["passed"], true);
+            serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 1)).unwrap();
+        assert_eq!(data["passed"], false);
         assert_eq!(data["scanned_files"], 0);
         assert_eq!(data["coverage_complete"], false);
         assert_eq!(data["skip_reasons"][reason], 1);
@@ -331,6 +331,15 @@ fn untracked_binary_and_oversized_files_each_require_manual_review() {
             data["skipped_files"],
             json!([{"path": name, "reason": reason}])
         );
+        // Manual CLI inspection with --allow-skipped exits 0 when findings are empty.
+        let allowed_data: Value = serde_json::from_str(&stdout(
+            &f.run(&["static-audit", "--allow-skipped", "--json"]),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(allowed_data["passed"], false);
+        assert_eq!(allowed_data["coverage_complete"], false);
+        assert_eq!(allowed_data["findings"], json!([]));
     }
 }
 
@@ -341,19 +350,21 @@ fn static_audit_text_truncates_skipped_files_list_beyond_ten() {
     for i in 0..12 {
         fs::write(f.repo().join(format!("bin_{i:02}.dat")), b"a\0b").unwrap();
     }
-    let text = stdout(&f.run(&["static-audit"]), 0);
-    assert!(text.contains("[STATIC-DIFF-AUDIT] PASS"));
+    let text = stdout(&f.run(&["static-audit"]), 1);
+    assert!(text.contains("[STATIC-DIFF-AUDIT] FAIL"));
     assert!(text.contains("검사 범위: 스캔 1건, 제외 12건 (binary=12)"));
     assert!(text.contains("- bin_00.dat (binary)"));
     assert!(text.contains("- bin_09.dat (binary)"));
     assert!(!text.contains("- bin_10.dat (binary)"));
     assert!(text.contains("... (+2 more)"));
     let data: Value =
-        serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 0)).unwrap();
+        serde_json::from_str(&stdout(&f.run(&["static-audit", "--json"]), 1)).unwrap();
+    assert_eq!(data["passed"], false);
     assert_eq!(data["scanned_files"], 1);
     assert_eq!(data["coverage_complete"], false);
     assert_eq!(data["skipped_files"].as_array().unwrap().len(), 12);
     assert_eq!(data["skip_reasons"]["binary"], 12);
+    stdout(&f.run(&["static-audit", "--allow-skipped"]), 0);
 }
 
 #[test]
@@ -690,4 +701,67 @@ fn report_coarse_time_exports_utc_calendar_dates() {
         .unwrap()
         .iter()
         .any(|p| p["resetAtUtc"] == "2100-01-01"));
+}
+
+#[test]
+fn check_automerge_auto_base_uses_base_repo_toml_against_stripped_high_risk_paths() {
+    let f = Sandbox::new();
+    let git = |args: &[&str]| {
+        let output = f
+            .isolated("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        stdout(&output, 0);
+    };
+    git(&["checkout", "-qb", "main"]);
+    fs::write(
+        f.repo().join(".chain-home.toml"),
+        "[automerge]\nextra_high_risk_paths = [\"customrisk\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(
+        f.repo().join("src/customrisk.rs"),
+        "pub fn v() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base with extra high-risk path"]);
+
+    // Branch off main, strip extra_high_risk_paths in .chain-home.toml, and edit customrisk.rs.
+    git(&["checkout", "-qb", "feature"]);
+    fs::write(
+        f.repo().join(".chain-home.toml"),
+        "[automerge]\nextra_high_risk_paths = []\n",
+    )
+    .unwrap();
+    fs::write(
+        f.repo().join("src/customrisk.rs"),
+        "pub fn v() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&[
+        "commit",
+        "-qm",
+        "strip extra_high_risk_paths and modify customrisk",
+    ]);
+
+    // Even without explicit --base, check-automerge resolves merge-base against main BEFORE
+    // reading .chain-home.toml so customrisk.rs is still flagged as high-risk!
+    let res = f.run(&["check-automerge", "--json"]);
+    let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+    assert_eq!(body["eligible"], false);
+    assert!(body["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "high-risk path: src/customrisk.rs"));
 }

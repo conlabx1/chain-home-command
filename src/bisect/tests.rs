@@ -369,6 +369,21 @@ fn scrub_git_env_and_isolated_probe_command_strip_git_and_cargo_env() {
     for key in ["TMPDIR", "TEMP", "TMP"] {
         assert_eq!(probe_envs.get(OsStr::new(key)), Some(&expected), "{key}");
     }
+    for (key, sub) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "xdg-config"),
+        ("XDG_CACHE_HOME", "xdg-cache"),
+        ("XDG_DATA_HOME", "xdg-data"),
+        ("XDG_STATE_HOME", "xdg-state"),
+        ("CARGO_HOME", "cargo-home"),
+    ] {
+        let sub_expected = Some(probe_tmp.join(sub).as_os_str().to_os_string());
+        assert_eq!(
+            probe_envs.get(OsStr::new(key)),
+            Some(&sub_expected),
+            "{key}"
+        );
+    }
 }
 
 #[test]
@@ -478,4 +493,74 @@ fn probe_repo_cleanup_recovers_readonly_files_and_dirs() {
     repo.cleanup().unwrap();
     assert!(!probe_dir.exists());
     assert!(!probe_tmp.exists());
+}
+
+fn check_home_xdg_poison_isolation_cmd() -> &'static str {
+    #[cfg(unix)]
+    {
+        "if [ -e \"$HOME/.probe-poison\" ] || [ -e \"$XDG_CACHE_HOME/poison\" ]; then exit 1; elif grep -Fq 'REGRESSION' state.txt; then printf x > \"$HOME/.probe-poison\" && printf x > \"$XDG_CACHE_HOME/poison\" && exit 1; else exit 0; fi"
+    }
+    #[cfg(windows)]
+    {
+        "if exist \"%HOME%\\.probe-poison\" (exit 1) else if exist \"%XDG_CACHE_HOME%\\poison\" (exit 1) else (findstr /L /C:\"REGRESSION\" state.txt >NUL && (echo x>\"%HOME%\\.probe-poison\" & echo x>\"%XDG_CACHE_HOME%\\poison\" & exit 1) || exit 0)"
+    }
+}
+
+#[test]
+fn bisect_isolates_home_and_xdg_cache_across_probes() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    let mut shas = Vec::new();
+    for i in 0..6 {
+        let content = if i <= 3 {
+            format!("GOOD {i}\n")
+        } else {
+            format!("REGRESSION {i}\n")
+        };
+        shas.push(commit_step(&tmp, &content, &format!("home-{i}")));
+    }
+
+    let report = eval_bisect(
+        &tmp.0,
+        &shas[0],
+        &shas[5],
+        check_home_xdg_poison_isolation_cmd(),
+        15,
+        false,
+    )
+    .unwrap();
+    assert!(!report.already_clean);
+    assert!(!report.ambiguous);
+    assert_eq!(report.first_bad_commit.as_deref(), Some(shas[4].as_str()));
+    assert_eq!(report.clean_commits, 3);
+}
+
+#[test]
+fn probe_repo_uses_unique_randomized_directories_per_creation() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    let c0 = commit_step(&tmp, "OK 0\n", "c0");
+
+    let scratch = TempDir::new();
+    let bare_dir = scratch.0.join("bare.git");
+    git::clone_bare_isolated(&tmp.0, &bare_dir, &c0, &c0).unwrap();
+
+    let first = git::ProbeRepo::create(&bare_dir, &scratch.0, 1, &c0).unwrap();
+    let second = git::ProbeRepo::create(&bare_dir, &scratch.0, 1, &c0).unwrap();
+    assert_ne!(first.probe_dir, second.probe_dir);
+    assert_ne!(first.probe_tmp, second.probe_tmp);
+    assert!(!first.probe_dir.ends_with("probe-1"));
+    assert!(!first.probe_tmp.ends_with("tmp-1"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = fs::metadata(first.probe_dir.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(root_mode, 0o700);
+    }
+    first.cleanup().unwrap();
+    second.cleanup().unwrap();
 }

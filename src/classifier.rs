@@ -118,6 +118,79 @@ pub(crate) fn registered_match<'a>(
     None
 }
 
+fn repo_root_is_enforced(root: &Path, config: &ChainHomeConfig) -> Option<&'static str> {
+    let auto = &config.auto_detect;
+    if auto
+        .marker_files
+        .iter()
+        .any(|marker| root.join(marker).is_file())
+    {
+        return Some("marker_file");
+    }
+    if auto.enabled {
+        let mut cmd = Command::new("git");
+        crate::child_env::scrub_git_env(&mut cmd);
+        if let Ok(out) = cmd.arg("-C").arg(root).args(["ls-files", "-z"]).output() {
+            if out.status.success()
+                && out.stdout.iter().filter(|&&b| b == 0).count() >= auto.min_git_tracked_files
+            {
+                return Some("git_tracked_files");
+            }
+        }
+    }
+    None
+}
+
+fn enforced_ancestor(
+    root: &Path,
+    base: Option<&Path>,
+    config: &ChainHomeConfig,
+) -> Option<(Option<String>, &'static str)> {
+    let home = resolve_path(&crate::paths::home_dir().to_string_lossy(), None);
+    let is_exempt = |p: &Path| {
+        config
+            .exempt_paths
+            .iter()
+            .any(|dir| !dir.is_empty() && is_path_equal_or_inside(p, &resolve_path(dir, base)))
+    };
+    let mut next = root.parent().map(Path::to_path_buf);
+    while let Some(anc) = next {
+        if let Some((name, reason)) = registered_match(&anc, base, config) {
+            return Some((Some(name.to_owned()), reason));
+        }
+        if let Some(anc_root) = find_git_root(&anc) {
+            if anc_root != root && !is_exempt(&anc_root) {
+                if let Some((name, reason)) = registered_match(&anc_root, base, config) {
+                    return Some((Some(name.to_owned()), reason));
+                }
+                let opted_out = config
+                    .auto_detect
+                    .opt_out_marker_files
+                    .iter()
+                    .any(|marker| anc_root.join(marker).is_file());
+                if !opted_out {
+                    if let Some(reason) = repo_root_is_enforced(&anc_root, config) {
+                        let project = anc_root
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned());
+                        return Some((project, reason));
+                    }
+                }
+            }
+            if anc_root == home {
+                break;
+            }
+            next = anc_root.parent().map(Path::to_path_buf);
+            continue;
+        }
+        if anc == home {
+            break;
+        }
+        next = anc.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
 pub fn classify_path(
     raw: &str,
     base: Option<&Path>,
@@ -157,33 +230,20 @@ pub fn classify_path(
     if let Some(root) = root {
         let auto = &config.auto_detect;
         let project = root.file_name().map(|s| s.to_string_lossy().into_owned());
-        if auto
-            .opt_out_marker_files
-            .iter()
-            .any(|marker| root.join(marker).is_file())
+        let ancestor = enforced_ancestor(&root, base, config);
+        if ancestor.is_none()
+            && auto
+                .opt_out_marker_files
+                .iter()
+                .any(|marker| root.join(marker).is_file())
         {
             return result.matched("opt_out_marker", project, true);
         }
-        if auto
-            .marker_files
-            .iter()
-            .any(|marker| root.join(marker).is_file())
-        {
-            return result.matched("marker_file", project, false);
+        if let Some(reason) = repo_root_is_enforced(&root, config) {
+            return result.matched(reason, project, false);
         }
-        if auto.enabled {
-            if let Ok(out) = Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(["ls-files", "-z"])
-                .output()
-            {
-                if out.status.success()
-                    && out.stdout.iter().filter(|&&b| b == 0).count() >= auto.min_git_tracked_files
-                {
-                    return result.matched("git_tracked_files", project, false);
-                }
-            }
+        if let Some((anc_project, anc_reason)) = ancestor {
+            return result.matched(anc_reason, anc_project, false);
         }
     }
     result
@@ -265,6 +325,59 @@ mod tests {
         assert!(check(&config).enforced);
         fs::write(tmp.0.join(".no-chain-home"), "").unwrap();
         assert!(check(&config).exempt);
+    }
+
+    #[test]
+    fn nested_git_and_opt_out_marker_cannot_exempt_enforced_parent_repo() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::write(tmp.0.join("tracked.rs"), "fn main() {}\n").unwrap();
+        tmp.git(&["add", "tracked.rs"]);
+
+        let mut config = ChainHomeConfig {
+            exempt_paths: vec![],
+            ..Default::default()
+        };
+        config.auto_detect.min_git_tracked_files = 1;
+
+        // 1. Fake empty sub/.git + sub/.no-chain-home
+        let fake_sub = tmp.0.join("fake_sub");
+        fs::create_dir_all(fake_sub.join(".git")).unwrap();
+        fs::write(fake_sub.join(".no-chain-home"), "").unwrap();
+        fs::write(fake_sub.join("file.rs"), "fn a() {}\n").unwrap();
+        let fake_res = classify_path("fake_sub/file.rs", Some(&tmp.0), &config, false);
+        assert!(fake_res.enforced);
+        assert!(!fake_res.exempt);
+
+        // 2. Real git init in sub/ + sub/.no-chain-home
+        let real_sub = tmp.0.join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&real_sub)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        fs::write(real_sub.join(".no-chain-home"), "").unwrap();
+        fs::write(real_sub.join("file.rs"), "fn b() {}\n").unwrap();
+        let real_res = classify_path("real_sub/file.rs", Some(&tmp.0), &config, false);
+        assert!(real_res.enforced);
+        assert!(!real_res.exempt);
+
+        // 3. When parent repo is NOT enforced (auto_detect disabled, no marker, not registered),
+        //    a nested git repo must NOT be falsely enforced merely because parent has .git.
+        let mut disabled_cfg = ChainHomeConfig {
+            exempt_paths: vec![],
+            ..Default::default()
+        };
+        disabled_cfg.auto_detect.enabled = false;
+        let nested_unmanaged =
+            classify_path("real_sub/file.rs", Some(&tmp.0), &disabled_cfg, false);
+        assert!(
+            !nested_unmanaged.enforced,
+            "unenforced parent repo should not enforce nested repo: {nested_unmanaged:?}"
+        );
     }
 
     #[cfg(any(windows, target_os = "macos"))]

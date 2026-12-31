@@ -811,6 +811,25 @@ fn handle_guards_and_finish(
     handle_completed_attempt(env, st, canonical, engine, output, policy)
 }
 
+fn sandbox_spec_for_attempt(
+    base_spec: &crate::sandbox::SandboxSpec,
+    home: &Path,
+    state_dir: &Path,
+    exec_dir: &Path,
+    canonical: &str,
+    pool: &str,
+) -> crate::sandbox::SandboxSpec {
+    let mut spec = base_spec.clone();
+    spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
+        home,
+        state_dir,
+        exec_dir,
+        Some(canonical),
+        Some(pool),
+    );
+    spec
+}
+
 pub(super) fn attempts(
     registry: &Engines,
     tier_queue: &[TierCandidate],
@@ -845,11 +864,25 @@ pub(super) fn attempts(
         st.seen.insert(canonical.clone());
         let model = selected_model(engine, request.model);
         let pool = engine.effective_pool(&canonical);
+        let attempt_sandbox = request.sandbox.map(|(base_spec, mode)| {
+            (
+                sandbox_spec_for_attempt(
+                    base_spec,
+                    &crate::paths::home_dir(),
+                    &env.state_dir,
+                    request.dir,
+                    &canonical,
+                    &pool,
+                ),
+                mode,
+            )
+        });
         let attempt = Invocation {
             engine: &canonical,
             idle_timeout: policy.effective_idle_timeout(engine),
             prompt: &st.current_prompt,
             prompt_file: st.current_prompt_file.as_deref(),
+            sandbox: attempt_sandbox.as_ref().map(|(s, m)| (s, *m)),
             ..*request
         };
         let attempt_started = Instant::now();
@@ -891,5 +924,68 @@ pub(super) fn attempts(
             }
             return Ok(outcome);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        paths::resolve_path,
+        policy::{resolve_capabilities, PolicyConfig},
+        sandbox::SandboxSpec,
+        test_support::TempDir,
+    };
+    use std::fs;
+
+    #[test]
+    fn fallback_attempt_recomputes_sandbox_deny_read_paths_per_engine() {
+        let tmp = TempDir::new();
+        let home = tmp.0.join("home");
+        let state = tmp.0.join("state");
+        let work = tmp.0.join("work");
+        for d in [&home, &state, &work] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let base = SandboxSpec {
+            workdir: work.clone(),
+            allowed_paths: vec![],
+            protected_paths: vec![],
+            deny_write_paths: vec![state.clone()],
+            deny_read_paths: crate::sandbox::default_deny_read_paths(
+                &home,
+                &state,
+                &work,
+                Some("codex"),
+                Some("openai"),
+            ),
+            deny_ipc_dirs: vec![],
+            receipt_key_path: tmp.0.join("receipt.key"),
+            capabilities: resolve_capabilities(
+                &PolicyConfig::default(),
+                Some("fast"),
+                "write",
+                false,
+            ),
+            temp_dir: None,
+        };
+        let codex_auth = resolve_path(".codex/auth.json", Some(&home));
+        let claude_cred = resolve_path(".claude/.credentials.json", Some(&home));
+        let gemini_dir = resolve_path(".gemini", Some(&home));
+
+        assert!(!base.deny_read_paths.contains(&codex_auth));
+        assert!(base.deny_read_paths.contains(&claude_cred));
+
+        let fallback_claude =
+            sandbox_spec_for_attempt(&base, &home, &state, &work, "claude", "anthropic");
+        assert!(fallback_claude.deny_read_paths.contains(&codex_auth));
+        assert!(!fallback_claude.deny_read_paths.contains(&claude_cred));
+        assert!(fallback_claude.deny_read_paths.contains(&gemini_dir));
+
+        let fallback_gemini =
+            sandbox_spec_for_attempt(&base, &home, &state, &work, "gemini", "google");
+        assert!(fallback_gemini.deny_read_paths.contains(&codex_auth));
+        assert!(fallback_gemini.deny_read_paths.contains(&claude_cred));
+        assert!(!fallback_gemini.deny_read_paths.contains(&gemini_dir));
     }
 }

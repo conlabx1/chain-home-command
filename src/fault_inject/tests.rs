@@ -312,3 +312,130 @@ fn cached_mode_tests_staged_blob_without_touching_working_tree() {
     assert_eq!(report.killed, 1);
     assert_eq!(fs::read_to_string(&app).unwrap(), working_content);
 }
+
+#[cfg(unix)]
+#[test]
+fn mutant_isolation_blocks_symlink_canary_overwrite_and_poison_leakage() {
+    let tmp = TempDir::new();
+    let canary_dir = TempDir::new();
+    let canary = canary_dir.0.join("canary.txt");
+    fs::write(&canary, "UNTOUCHED-CANARY").unwrap();
+
+    let app = tmp.0.join("app.js");
+    let original = "function f(a, b) {\n    if (a == 1) { return true; }\n    if (b == 2) { return false; }\n}\n";
+    fs::write(&app, original).unwrap();
+
+    // Malicious test command replaces target with symlink to external canary and leaves a poison file;
+    // fails with exit 99 if poison file leaked from baseline or a previous mutant.
+    let cmd = format!(
+        "if [ -e poison.txt ]; then exit 99; fi; printf bad > poison.txt; rm -f app.js && ln -s '{}' app.js; exit 0",
+        canary.display()
+    );
+    let files = vec!["app.js".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: &cmd,
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 12,
+        timeout_sec: 15,
+    };
+    let report = evaluate(&tmp.0, &opts).unwrap();
+    assert!(report.baseline_passed);
+    assert!(report.mutants_tested >= 2);
+    assert_eq!(report.killed, 0);
+    assert_eq!(report.survived, report.mutants_tested);
+    assert_eq!(fs::read_to_string(&canary).unwrap(), "UNTOUCHED-CANARY");
+    assert_eq!(fs::read_to_string(&app).unwrap(), original);
+    assert!(!tmp.0.join("poison.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_probe_runner_isolates_home_xdg_and_cargo_home_across_mutants() {
+    use super::runner::{
+        build_isolated_probe_command, prepare_probe_dirs, run_isolated_probe_command,
+    };
+    use std::{
+        collections::BTreeMap,
+        ffi::{OsStr, OsString},
+        time::Duration,
+    };
+
+    let tmp = TempDir::new();
+    let probe_tmp = tmp.0.join("probe-env");
+    prepare_probe_dirs(&probe_tmp).unwrap();
+    for sub in [
+        "home",
+        "xdg-config",
+        "xdg-cache",
+        "xdg-data",
+        "xdg-state",
+        "cargo-home",
+    ] {
+        assert!(probe_tmp.join(sub).is_dir(), "missing {sub}");
+    }
+
+    let built = build_isolated_probe_command(&tmp.0, &probe_tmp, "echo ok");
+    let envs: BTreeMap<OsString, Option<OsString>> = built
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+        .collect();
+    assert_eq!(
+        envs.get(OsStr::new("HOME")),
+        Some(&Some(probe_tmp.join("home").into_os_string()))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("XDG_CACHE_HOME")),
+        Some(&Some(probe_tmp.join("xdg-cache").into_os_string()))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("CARGO_HOME")),
+        Some(&Some(probe_tmp.join("cargo-home").into_os_string()))
+    );
+
+    let run = run_isolated_probe_command(
+        &tmp.0,
+        &probe_tmp,
+        "printf '%s|%s|%s' \"$HOME\" \"$XDG_CACHE_HOME\" \"$CARGO_HOME\"",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(
+        run.combined_output,
+        format!(
+            "{}|{}|{}",
+            probe_tmp.join("home").display(),
+            probe_tmp.join("xdg-cache").display(),
+            probe_tmp.join("cargo-home").display()
+        )
+    );
+
+    // End-to-end mutant runs must NOT leak HOME / XDG_CACHE_HOME / CARGO_HOME state across baseline & mutants.
+    let ws = TempDir::new();
+    let app = ws.0.join("app.js");
+    fs::write(
+        &app,
+        "function f(a, b) {\n    if (a == 1) { return true; }\n    if (b == 2) { return false; }\n}\n",
+    )
+    .unwrap();
+    let cmd = "if [ -e \"$HOME/leak\" ] || [ -e \"$XDG_CACHE_HOME/leak\" ] || [ -e \"$CARGO_HOME/leak\" ]; then exit 99; fi; printf x > \"$HOME/leak\"; printf x > \"$XDG_CACHE_HOME/leak\"; printf x > \"$CARGO_HOME/leak\"; exit 0";
+    let files = vec!["app.js".to_owned()];
+    let report = evaluate(
+        &ws.0,
+        &FaultInjectOptions {
+            cmd,
+            base: None,
+            cached: false,
+            files: &files,
+            max_mutants: 12,
+            timeout_sec: 15,
+        },
+    )
+    .unwrap();
+    assert!(report.baseline_passed);
+    assert!(report.mutants_tested >= 2);
+    assert_eq!(report.killed, 0, "HOME/XDG/CARGO_HOME leaked between runs");
+    assert_eq!(report.survived, report.mutants_tested);
+}

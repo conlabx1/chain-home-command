@@ -62,6 +62,107 @@ fn compile_high_risk_symbols(rules: &AutoMergeConfig) -> io::Result<Vec<Regex>> 
         .collect()
 }
 
+fn push_risk_token(tokens: &mut Vec<String>, word: &str) {
+    let word = word.to_lowercase();
+    let stem = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    let stem = (stem.len() != word.len() && stem.chars().count() >= 2).then(|| stem.to_owned());
+    tokens.push(word);
+    tokens.extend(stem);
+}
+
+fn path_risk_tokens(path: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for part in path
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        let whole = part.to_lowercase();
+        let mut start = 0;
+        let mut chars = part.char_indices().peekable();
+        let mut prev_upper = false;
+        let mut prev_digit = false;
+        let mut split_any = false;
+        while let Some((i, c)) = chars.next() {
+            let next_lower = chars.peek().is_some_and(|(_, next)| next.is_lowercase());
+            if i > 0
+                && ((c.is_uppercase() && (!prev_upper || next_lower))
+                    || (prev_digit && c.is_alphabetic()))
+            {
+                if let Some(slice) = part.get(start..i) {
+                    push_risk_token(&mut tokens, slice);
+                }
+                start = i;
+                split_any = true;
+            }
+            prev_upper = c.is_uppercase();
+            prev_digit = c.is_ascii_digit();
+        }
+        if let Some(slice) = part.get(start..) {
+            push_risk_token(&mut tokens, slice);
+        }
+        if split_any && !tokens.contains(&whole) {
+            tokens.push(whole);
+        }
+    }
+    tokens
+}
+
+fn contains_path_segments(lower_path: &str, pattern: &str) -> bool {
+    let segments: Vec<_> = lower_path.split('/').filter(|s| !s.is_empty()).collect();
+    let required: Vec<_> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    !required.is_empty() && segments.windows(required.len()).any(|w| w == required)
+}
+
+fn contains_token_seq(tokens: &[String], required: &[String]) -> bool {
+    !required.is_empty()
+        && tokens
+            .windows(required.len())
+            .any(|w| w.iter().eq(required.iter()))
+}
+
+fn high_risk_path_matches(path: &str, pattern: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_lowercase();
+    let pat = pattern.trim().replace('\\', "/").to_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('/') {
+        let trimmed = pat.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return false;
+        }
+        return lower.starts_with(trimmed)
+            || lower.contains(&format!("/{trimmed}"))
+            || contains_path_segments(&lower, trimmed);
+    }
+    let segments: Vec<_> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if pat.starts_with('.') {
+        let dot_prefix = format!("{pat}.");
+        return segments
+            .iter()
+            .any(|seg| *seg == pat || seg.starts_with(&dot_prefix));
+    }
+    if pat.starts_with('-') {
+        return segments.iter().any(|seg| {
+            seg.match_indices(&pat).any(|(idx, _)| {
+                seg.get(idx + pat.len()..)
+                    .is_some_and(|after| after.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+            })
+        });
+    }
+    let tokens = path_risk_tokens(&normalized);
+    if pat.chars().any(|c| !c.is_alphanumeric()) {
+        if segments.iter().any(|seg| *seg == pat) {
+            return true;
+        }
+        let pat_tokens = path_risk_tokens(&pat);
+        return contains_token_seq(&tokens, &pat_tokens);
+    }
+    let plural = format!("{pat}s");
+    tokens.iter().any(|tok| *tok == pat || *tok == plural)
+}
+
 fn check_change_risks(
     changes: &[Change],
     resolved_dir: &Path,
@@ -90,8 +191,7 @@ fn check_change_risks(
             {
                 reasons.push(format!("protected path: {path}"));
             }
-            let lower = path.replace('\\', "/").to_lowercase();
-            if risk_paths.iter().any(|p| lower.contains(p)) {
+            if risk_paths.iter().any(|p| high_risk_path_matches(path, p)) {
                 reasons.push(format!("high-risk path: {path}"));
             }
         }
@@ -141,9 +241,65 @@ pub fn evaluate_automerge(
     options: &DiffOptions,
     config: &ChainHomeConfig,
 ) -> io::Result<AutoMergeResult> {
-    let changes = changes(dir, options)?;
-    let audit = audit_changes(&changes, &config.static_audit)?;
-    let rules = &config.automerge;
+    let resolved_dir = resolve_path(&dir.to_string_lossy(), None);
+    let root = find_git_root(&resolved_dir);
+    let mut base_block_reason: Option<String> = None;
+    let effective_options = if !options.cached {
+        if let Some(repo_root) = root.as_deref() {
+            if options.base_ref.is_none() {
+                match crate::pipeline::resolve_effective_base(repo_root, None)? {
+                    crate::pipeline::EffectiveBase::Ref(base_ref) => DiffOptions {
+                        base_ref: Some(base_ref),
+                        cached: false,
+                    },
+                    crate::pipeline::EffectiveBase::WorktreeOnly => options.clone(),
+                    crate::pipeline::EffectiveBase::MissingBaseCleanTree => {
+                        base_block_reason = Some(
+                            "base_ref_required: clean working tree without --base cannot certify committed changes"
+                                .into(),
+                        );
+                        options.clone()
+                    }
+                    crate::pipeline::EffectiveBase::BaseEqualsHead => {
+                        base_block_reason = Some(
+                            "base_ref_equals_head: --base resolves to HEAD and cannot certify committed changes"
+                                .into(),
+                        );
+                        options.clone()
+                    }
+                }
+            } else {
+                options.clone()
+            }
+        } else {
+            options.clone()
+        }
+    } else {
+        options.clone()
+    };
+    let mut owned_cfg;
+    let effective_config = if let (Some(repo_root), Some(_)) =
+        (root.as_deref(), effective_options.base_ref.as_deref())
+    {
+        if !effective_options.cached {
+            if let Some(base_toml) =
+                crate::static_audit::repo_toml_at(repo_root, &effective_options)?
+            {
+                owned_cfg = config.clone();
+                crate::config::merge_repo_toml(&mut owned_cfg, repo_root, &base_toml)?;
+                &owned_cfg
+            } else {
+                config
+            }
+        } else {
+            config
+        }
+    } else {
+        config
+    };
+    let changes = changes(dir, &effective_options)?;
+    let audit = audit_changes(&changes, &effective_config.static_audit)?;
+    let rules = &effective_config.automerge;
     let files = changes
         .iter()
         .map(|c| &c.path)
@@ -153,6 +309,9 @@ pub fn evaluate_automerge(
     let deleted_files = changes.iter().filter(|c| c.deleted_file).count();
     let deleted_lines: usize = changes.iter().map(|c| c.removed).sum();
     let mut reasons = vec![];
+    if let Some(reason) = base_block_reason {
+        reasons.push(reason);
+    }
     if !audit.passed {
         reasons.push("static audit failed".into());
     }
@@ -162,9 +321,9 @@ pub fn evaluate_automerge(
     if lines > rules.max_lines {
         reasons.push(format!("{lines} lines exceed limit {}", rules.max_lines));
     }
-    if config.deletion_guard.enabled
-        && (deleted_files > config.deletion_guard.max_deleted_files
-            || deleted_lines > config.deletion_guard.max_deleted_lines)
+    if effective_config.deletion_guard.enabled
+        && (deleted_files > effective_config.deletion_guard.max_deleted_files
+            || deleted_lines > effective_config.deletion_guard.max_deleted_lines)
     {
         reasons.push(format!(
             "mass deletion requires manual review ({deleted_files} deleted files, {deleted_lines} deleted lines)"
@@ -186,21 +345,19 @@ pub fn evaluate_automerge(
         .map(|p| p.to_lowercase())
         .collect();
     let symbols = compile_high_risk_symbols(rules)?;
-    let resolved_dir = resolve_path(&dir.to_string_lossy(), None);
-    let root = find_git_root(&resolved_dir);
     check_change_risks(
         &changes,
         &resolved_dir,
         root.as_deref(),
-        &config.protected_paths,
+        &effective_config.protected_paths,
         &risk_paths,
         &symbols,
         &mut reasons,
     );
     check_bug_fix_gate(
         root.as_deref().unwrap_or(&resolved_dir),
-        options,
-        config,
+        &effective_options,
+        effective_config,
         &mut reasons,
     )?;
     let eligible = crate::contracts::automerge_eligible(
@@ -290,15 +447,43 @@ mod tests {
             evaluate_automerge(&tmp.0, &DiffOptions::default(), &ChainHomeConfig::default())
                 .unwrap();
         assert_eq!((report.files, report.lines), (1, 0));
-        assert!(report.audit.passed);
+        assert!(!report.audit.passed);
+        assert!(!report.audit.coverage_complete);
         assert!(!report.eligible);
         assert_eq!(
             report.reasons,
             [
+                "static audit failed",
                 "unscanned file (binary or exceeds size limit): credential.bin",
                 "high-risk path: credential.bin",
             ]
         );
+    }
+
+    #[test]
+    fn clean_committed_tree_without_base_ref_fails_closed() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::create_dir_all(tmp.0.join("src")).unwrap();
+        fs::write(tmp.0.join("src/login.rs"), "pub fn login() {}\n").unwrap();
+        tmp.git(&["add", "-A"]);
+        tmp.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "add login",
+        ]);
+        let report =
+            evaluate_automerge(&tmp.0, &DiffOptions::default(), &ChainHomeConfig::default())
+                .unwrap();
+        assert!(!report.eligible);
+        assert!(report
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("base_ref_required:")));
     }
 
     #[test]
@@ -466,5 +651,51 @@ mod tests {
             by_lines.reasons,
             ["mass deletion requires manual review (0 deleted files, 11 deleted lines)"]
         );
+    }
+
+    #[test]
+    fn high_risk_path_matching_uses_identifier_boundaries_without_false_positives() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::create_dir_all(tmp.0.join("src/auth")).unwrap();
+        fs::write(tmp.0.join("src/tokenizer.rs"), "pub fn lex() {}\n").unwrap();
+        let clean = evaluate_automerge(&tmp.0, &Default::default(), &Default::default()).unwrap();
+        assert!(
+            clean.eligible,
+            "src/tokenizer.rs should not be flagged as high-risk: {:?}",
+            clean.reasons
+        );
+
+        fs::write(tmp.0.join("src/token.rs"), "pub fn issue() {}\n").unwrap();
+        let token_file =
+            evaluate_automerge(&tmp.0, &Default::default(), &Default::default()).unwrap();
+        assert!(!token_file.eligible);
+        assert!(token_file
+            .reasons
+            .iter()
+            .any(|r| r == "high-risk path: src/token.rs"));
+
+        fs::remove_file(tmp.0.join("src/token.rs")).unwrap();
+        fs::write(tmp.0.join("src/auth/token.rs"), "pub fn verify() {}\n").unwrap();
+        let auth_token =
+            evaluate_automerge(&tmp.0, &Default::default(), &Default::default()).unwrap();
+        assert!(!auth_token.eligible);
+        assert!(auth_token
+            .reasons
+            .iter()
+            .any(|r| r == "high-risk path: src/auth/token.rs"));
+
+        assert!(high_risk_path_matches(
+            ".github/workflows/ci.yml",
+            ".github/"
+        ));
+        assert!(high_risk_path_matches(
+            "pkg/.github/workflows/ci.yml",
+            ".github/"
+        ));
+        assert!(high_risk_path_matches("src/auth/login.rs", "src/auth"));
+        assert!(!high_risk_path_matches("src/tokenizer.rs", "token"));
+        assert!(high_risk_path_matches("src/token.rs", "token"));
+        assert!(high_risk_path_matches("src/auth/token.rs", "token"));
     }
 }

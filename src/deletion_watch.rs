@@ -5,14 +5,17 @@ use crate::{
     classifier::{contains_protected_path, protected},
     config::{state_dir_path, ChainHomeConfig, DeletionWatchMode},
     ledger::{append_event, now, private_options, with_lock, LedgerEvent},
-    paths::{absolute_path, is_path_equal_or_inside, resolve_path, same_path},
+    paths::{
+        absolute_path, is_path_equal_or_inside, resolve_path,
+        resolve_path_following_dangling_symlinks, same_path,
+    },
     runner::redact::redact_text,
     shell_parser::{has_dynamic_pattern, DeletionCategory, DeletionSignal, ShellCommandInspection},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
     env,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -24,7 +27,6 @@ pub use snapshot::{
     WorkspaceBaseline,
 };
 
-const MAX_SYMLINK_HOPS: usize = 16;
 const MAX_AUDIT_TARGETS: usize = 20;
 const MAX_AUDIT_FIELD_CHARS: usize = 256;
 const MAX_AUDIT_REASON_CHARS: usize = 512;
@@ -71,68 +73,8 @@ pub fn is_active_for_host(cfg: &ChainHomeConfig, host: &str) -> bool {
             .any(|h| h.eq_ignore_ascii_case(host))
 }
 
-fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
-    for prefix in path.ancestors() {
-        if let Ok(real) = fs::canonicalize(prefix) {
-            let real = crate::paths::strip_verbatim_prefix(real);
-            if let Ok(tail) = path.strip_prefix(prefix) {
-                return if tail.as_os_str().is_empty() {
-                    real
-                } else {
-                    real.join(tail)
-                };
-            }
-        }
-    }
-    path.to_owned()
-}
-
 pub(crate) fn canonicalize_with_symlinks(path: &Path, base: &Path) -> Option<PathBuf> {
-    let abs = absolute_path(&path.to_string_lossy(), Some(base));
-    let mut queue: VecDeque<PathBuf> = abs
-        .components()
-        .map(|c| PathBuf::from(c.as_os_str()))
-        .collect();
-    let mut cur = PathBuf::new();
-    let mut hops = 0usize;
-    while let Some(seg) = queue.pop_front() {
-        let Some(comp) = seg.components().next() else {
-            continue;
-        };
-        match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
-            Component::CurDir => (),
-            Component::ParentDir => {
-                cur = canonicalize_existing_ancestor(&cur);
-                cur.pop();
-            }
-            Component::Normal(name) => {
-                let next = cur.join(name);
-                if let Ok(meta) = fs::symlink_metadata(&next) {
-                    if meta.file_type().is_symlink() {
-                        hops += 1;
-                        if hops > MAX_SYMLINK_HOPS {
-                            return None;
-                        }
-                        let target = fs::read_link(&next).ok()?;
-                        if target.is_absolute() {
-                            cur.clear();
-                        }
-                        let target_parts: Vec<PathBuf> = target
-                            .components()
-                            .map(|c| PathBuf::from(c.as_os_str()))
-                            .collect();
-                        for part in target_parts.into_iter().rev() {
-                            queue.push_front(part);
-                        }
-                        continue;
-                    }
-                }
-                cur = next;
-            }
-        }
-    }
-    Some(canonicalize_existing_ancestor(&cur))
+    resolve_path_following_dangling_symlinks(&path.to_string_lossy(), Some(base)).ok()
 }
 
 fn is_strict_descendant(candidate: &Path, root: &Path) -> bool {
@@ -287,16 +229,57 @@ pub fn is_allowed_temp_or_cache(path: &Path, cwd: &Path, cfg: &ChainHomeConfig) 
     )
 }
 
-fn str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| obj.get(k).and_then(Value::as_str))
+fn str_field<'a>(obj: &'a Value, keys: &str) -> Option<&'a str> {
+    keys.split(' ')
+        .find_map(|k| obj.get(k).and_then(Value::as_str))
 }
 
-fn line_count(s: &str) -> usize {
-    if s.is_empty() {
-        0
-    } else {
-        s.lines().count()
+fn inspect_patch_deletes(
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+    base: &Path,
+    cfg: &ChainHomeConfig,
+) -> Option<DeletionSignal> {
+    let mut targets = Vec::new();
+    let mut labels = Vec::new();
+    let mut scan = |body: &str| {
+        for line in body.lines() {
+            let Some(rest) = line.trim_end_matches('\r').strip_prefix("*** Delete File:") else {
+                continue;
+            };
+            let raw = rest.trim();
+            let raw = raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw);
+            if raw.is_empty() || raw == "/dev/null" {
+                continue;
+            }
+            let resolved = resolve_path(raw, Some(cwd));
+            if !is_allowed_temp_or_cache(&resolved, base, cfg) && !targets.contains(&resolved) {
+                targets.push(resolved);
+                labels.push(raw.to_owned());
+            }
+        }
+    };
+    if let Some(raw) = tool_input.as_str() {
+        scan(raw);
+    } else if let Some(map) = tool_input.as_object() {
+        for s in "patch diff input patchText patch_text content command"
+            .split(' ')
+            .filter_map(|k| map.get(k).and_then(Value::as_str))
+        {
+            scan(s);
+        }
     }
+    (!targets.is_empty()).then(|| DeletionSignal {
+        category: DeletionCategory::FsDelete,
+        tool: tool_name.to_owned(),
+        targets,
+        target_label: labels.join(", "),
+        allow_if_all_temp: true,
+    })
 }
 
 fn inspect_direct_write_edit(
@@ -306,28 +289,45 @@ fn inspect_direct_write_edit(
     base: &Path,
     cfg: &ChainHomeConfig,
 ) -> Option<DeletionSignal> {
-    let is_write = matches!(tool_name, "Write" | "write_to_file" | "write_file");
+    let norm = tool_name.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), "apply_patch" | "applypatch") {
+        return inspect_patch_deletes(tool_name, tool_input, cwd, base, cfg);
+    }
+    const WRITE_PATH_KEYS: &str =
+        "file_path TargetFile target_file path Path filePath AbsolutePath notebook_path";
+    const DELETE_PATH_KEYS: &str =
+        "file_path TargetFile target_file path Path filePath AbsolutePath notebook_path filename file_name target target_path file";
+    if matches!(norm.as_str(), "delete_file" | "remove_file" | "unlink_file") {
+        return match str_field(tool_input, DELETE_PATH_KEYS) {
+            Some(raw) => {
+                let target = resolve_path(raw, Some(cwd));
+                (!is_allowed_temp_or_cache(&target, base, cfg)).then(|| DeletionSignal {
+                    category: DeletionCategory::FsDelete,
+                    tool: tool_name.to_owned(),
+                    targets: vec![target],
+                    target_label: raw.to_owned(),
+                    allow_if_all_temp: true,
+                })
+            }
+            None => Some(DeletionSignal {
+                category: DeletionCategory::FsDelete,
+                tool: tool_name.to_owned(),
+                targets: vec![],
+                target_label: tool_name.to_owned(),
+                allow_if_all_temp: false,
+            }),
+        };
+    }
+    let is_write = matches!(norm.as_str(), "write" | "write_to_file" | "write_file");
     let is_edit = matches!(
-        tool_name,
-        "Edit" | "MultiEdit" | "replace_file_content" | "multi_replace_file_content" | "edit_file"
+        norm.as_str(),
+        "edit" | "multiedit" | "replace_file_content" | "multi_replace_file_content" | "edit_file"
     );
-    let is_notebook = tool_name == "NotebookEdit";
+    let is_notebook = norm == "notebookedit";
     if !is_write && !is_edit && !is_notebook {
         return None;
     }
-    let raw_target = str_field(
-        tool_input,
-        &[
-            "file_path",
-            "TargetFile",
-            "target_file",
-            "path",
-            "Path",
-            "filePath",
-            "AbsolutePath",
-            "notebook_path",
-        ],
-    )?;
+    let raw_target = str_field(tool_input, WRITE_PATH_KEYS)?;
     let target = resolve_path(raw_target, Some(cwd));
     if is_allowed_temp_or_cache(&target, base, cfg) {
         return None;
@@ -338,18 +338,14 @@ fn inspect_direct_write_edit(
     }
     let file_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     let triggered = if is_write {
-        let new_content = str_field(
-            tool_input,
-            &["content", "Content", "file_text", "CodeContent"],
-        )?;
-        let new_bytes = new_content.len();
+        let new_content = str_field(tool_input, "content Content file_text CodeContent")?;
         (file_bytes > 0 && new_content.trim().is_empty())
             || (file_bytes >= cfg.deletion_watch.truncate_min_bytes
-                && (file_bytes.saturating_sub(new_bytes) as u128) * 100
+                && (file_bytes.saturating_sub(new_content.len()) as u128) * 100
                     >= (file_bytes as u128) * (cfg.deletion_watch.truncate_min_percent as u128))
     } else if is_notebook {
         tool_input.get("edit_mode").and_then(Value::as_str) == Some("delete")
-            || str_field(tool_input, &["new_source"])
+            || str_field(tool_input, "new_source")
                 .is_some_and(|s| file_bytes > 0 && s.trim().is_empty())
     } else {
         check_edit_truncation(tool_input, file_bytes, cfg)
@@ -365,11 +361,13 @@ fn inspect_direct_write_edit(
 
 fn check_edit_truncation(tool_input: &Value, file_bytes: usize, cfg: &ChainHomeConfig) -> bool {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
-    let old_keys = ["old_string", "Target", "TargetContent"];
-    let new_keys = ["new_string", "Replacement", "ReplacementContent"];
+    let (old_keys, new_keys) = (
+        "old_string Target TargetContent",
+        "new_string Replacement ReplacementContent",
+    );
     if let (Some(old), Some(new)) = (
-        str_field(tool_input, &old_keys),
-        str_field(tool_input, &new_keys),
+        str_field(tool_input, old_keys),
+        str_field(tool_input, new_keys),
     ) {
         pairs.push((old, new));
     }
@@ -377,7 +375,7 @@ fn check_edit_truncation(tool_input: &Value, file_bytes: usize, cfg: &ChainHomeC
         if let Some(arr) = tool_input.get(array_key).and_then(Value::as_array) {
             for item in arr {
                 if let (Some(old), Some(new)) =
-                    (str_field(item, &old_keys), str_field(item, &new_keys))
+                    (str_field(item, old_keys), str_field(item, new_keys))
                 {
                     pairs.push((old, new));
                 }
@@ -389,8 +387,8 @@ fn check_edit_truncation(tool_input: &Value, file_bytes: usize, cfg: &ChainHomeC
     }
     let old_bytes: usize = pairs.iter().map(|(o, _)| o.len()).sum();
     let new_bytes: usize = pairs.iter().map(|(_, n)| n.len()).sum();
-    let old_lines: usize = pairs.iter().map(|(o, _)| line_count(o)).sum();
-    let new_lines: usize = pairs.iter().map(|(_, n)| line_count(n)).sum();
+    let old_lines: usize = pairs.iter().map(|(o, _)| o.lines().count()).sum();
+    let new_lines: usize = pairs.iter().map(|(_, n)| n.lines().count()).sum();
     let net_removed = old_bytes.saturating_sub(new_bytes);
     let pct = cfg.deletion_watch.truncate_min_percent as u128;
     let block_hit = old_lines.saturating_sub(new_lines) >= cfg.deletion_watch.truncate_min_lines
@@ -432,50 +430,28 @@ fn split_identifier_tokens(segment: &str) -> Vec<String> {
 }
 
 fn inspect_mcp_delete(tool_name: &str, cfg: &ChainHomeConfig) -> Option<DeletionSignal> {
-    if !tool_name.starts_with("mcp__") {
-        return None;
-    }
-    if cfg
-        .deletion_watch
-        .allowed_mcp_tools
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(tool_name))
+    let trimmed = tool_name.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("mcp__")
+        || cfg
+            .deletion_watch
+            .allowed_mcp_tools
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
     {
         return None;
     }
-    let action = tool_name.rsplit("__").next().unwrap_or("");
-    let tokens = split_identifier_tokens(action);
-    let destructive = tokens.iter().any(|tok| {
-        matches!(
-            tok.as_str(),
-            "delete"
-                | "remove"
-                | "drop"
-                | "purge"
-                | "trash"
-                | "destroy"
-                | "wipe"
-                | "truncate"
-                | "erase"
-                | "nuke"
-                | "clear"
-                | "archive"
-                | "reset"
-                | "revoke"
-                | "uninstall"
-                | "rm"
-                | "rmdir"
-                | "unlink"
-                | "del"
-        )
-    });
-    destructive.then(|| DeletionSignal {
-        category: DeletionCategory::McpDelete,
-        tool: tool_name.to_owned(),
-        targets: vec![],
-        target_label: tool_name.to_owned(),
-        allow_if_all_temp: false,
-    })
+    const DESTRUCTIVE: &str = "delete remove drop purge trash destroy wipe truncate erase nuke clear archive reset revoke uninstall rm rmdir unlink del";
+    let action = trimmed.rsplit("__").next().unwrap_or("");
+    split_identifier_tokens(action)
+        .iter()
+        .any(|tok| DESTRUCTIVE.split(' ').any(|d| d == tok))
+        .then(|| DeletionSignal {
+            category: DeletionCategory::McpDelete,
+            tool: tool_name.to_owned(),
+            targets: vec![],
+            target_label: tool_name.to_owned(),
+            allow_if_all_temp: false,
+        })
 }
 
 pub fn inspect_tool_call(
@@ -498,12 +474,13 @@ pub fn inspect_tool_call(
             signals.push(sig.clone());
         }
     }
-    if let Some(sig) = inspect_direct_write_edit(tool_name, tool_input, cwd, base, cfg) {
-        if !signals.contains(&sig) {
-            signals.push(sig);
-        }
-    }
-    if let Some(sig) = inspect_mcp_delete(tool_name, cfg) {
+    for sig in [
+        inspect_direct_write_edit(tool_name, tool_input, cwd, base, cfg),
+        inspect_mcp_delete(tool_name, cfg),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if !signals.contains(&sig) {
             signals.push(sig);
         }
@@ -701,6 +678,34 @@ pub fn on_session_start(
     snapshot::reset_watch_state(state_dir, session_id, base, cfg)
 }
 
+fn make_audit_entry(
+    ctx: &WatchContext<'_>,
+    hook_event: &str,
+    action: &str,
+    category: &str,
+    tool: &str,
+    targets: Vec<String>,
+    reason: String,
+) -> DeletionAuditEntry {
+    DeletionAuditEntry {
+        timestamp: now(),
+        session_id: if ctx.session_id.is_empty() {
+            "unknown".into()
+        } else {
+            ctx.session_id.to_owned()
+        },
+        host: ctx.host.to_owned(),
+        model: ctx.model.to_owned(),
+        hook_event: hook_event.into(),
+        action: action.into(),
+        category: category.into(),
+        tool: tool.into(),
+        targets,
+        workdir: ctx.base.to_string_lossy().into_owned(),
+        reason,
+    }
+}
+
 pub fn on_pre_tool_use(
     ctx: &WatchContext<'_>,
     tool_name: &str,
@@ -711,11 +716,11 @@ pub fn on_pre_tool_use(
     if !is_active_for_host(ctx.cfg, ctx.host) {
         return Ok(None);
     }
-    if !ctx.session_id.is_empty() {
-        snapshot::ensure_watch_state(ctx.state_dir, ctx.session_id, ctx.base, ctx.cfg)?;
-    }
     let signals = inspect_tool_call(tool_name, tool_input, shell, cwd, ctx.base, ctx.cfg);
     if signals.is_empty() {
+        if !ctx.session_id.is_empty() {
+            snapshot::ensure_watch_state(ctx.state_dir, ctx.session_id, ctx.base, ctx.cfg)?;
+        }
         return Ok(None);
     }
     let (action, ledger_event) = match ctx.cfg.deletion_watch.mode {
@@ -724,11 +729,10 @@ pub fn on_pre_tool_use(
         DeletionWatchMode::Audit => ("audited", "claude_deletion_audited"),
         DeletionWatchMode::Off => return Ok(None),
     };
-    let audit_sid = if ctx.session_id.is_empty() {
-        "unknown"
-    } else {
-        ctx.session_id
-    };
+    let blocking = matches!(
+        ctx.cfg.deletion_watch.mode,
+        DeletionWatchMode::Deny | DeletionWatchMode::Ask
+    );
     let primary = &signals[0];
     let targets: Vec<String> = signals
         .iter()
@@ -742,26 +746,36 @@ pub fn on_pre_tool_use(
         primary.tool,
         targets.join("; ")
     );
-    let entry = DeletionAuditEntry {
-        timestamp: now(),
-        session_id: audit_sid.to_owned(),
-        host: ctx.host.to_owned(),
-        model: ctx.model.to_owned(),
-        hook_event: "PreToolUse".into(),
-        action: action.into(),
-        category: category_name(primary.category).into(),
-        tool: primary.tool.clone(),
+    let entry = make_audit_entry(
+        ctx,
+        "PreToolUse",
+        action,
+        category_name(primary.category),
+        &primary.tool,
         targets,
-        workdir: ctx.base.to_string_lossy().into_owned(),
-        reason: reason.clone(),
-    };
-    log_watch_event(ctx.state_dir, ledger_event, &entry)?;
-    match ctx.cfg.deletion_watch.mode {
-        DeletionWatchMode::Deny | DeletionWatchMode::Ask => {
-            Ok(Some((ctx.cfg.deletion_watch.mode, reason)))
+        reason.clone(),
+    );
+    let record_state = |strict: bool| -> io::Result<()> {
+        if !ctx.session_id.is_empty() {
+            if let Err(e) =
+                snapshot::ensure_watch_state(ctx.state_dir, ctx.session_id, ctx.base, ctx.cfg)
+            {
+                if strict {
+                    return Err(e);
+                }
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            }
         }
-        DeletionWatchMode::Audit | DeletionWatchMode::Off => Ok(None),
-    }
+        if let Err(e) = log_watch_event(ctx.state_dir, ledger_event, &entry) {
+            if strict {
+                return Err(e);
+            }
+            eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+        }
+        Ok(())
+    };
+    record_state(!blocking)?;
+    Ok(blocking.then_some((ctx.cfg.deletion_watch.mode, reason)))
 }
 
 pub fn on_post_tool_use(
@@ -775,22 +789,19 @@ pub fn on_post_tool_use(
         snapshot::record_post_tool_changes(ctx.state_dir, ctx.session_id, ctx.base, ctx.cfg)?;
     if !newly_observed.is_empty() {
         let targets: Vec<String> = newly_observed.iter().map(|o| o.target.clone()).collect();
-        let entry = DeletionAuditEntry {
-            timestamp: now(),
-            session_id: ctx.session_id.to_owned(),
-            host: ctx.host.to_owned(),
-            model: ctx.model.to_owned(),
-            hook_event: "PostToolUse".into(),
-            action: "silent_detected".into(),
-            category: category_name(DeletionCategory::SilentFsChange).into(),
-            tool: tool_name.to_owned(),
-            targets: targets.clone(),
-            workdir: ctx.base.to_string_lossy().into_owned(),
-            reason: format!(
-                "silent workspace deletion/truncation observed: {}",
-                targets.join(", ")
-            ),
-        };
+        let reason = format!(
+            "silent workspace deletion/truncation observed: {}",
+            targets.join(", ")
+        );
+        let entry = make_audit_entry(
+            ctx,
+            "PostToolUse",
+            "silent_detected",
+            category_name(DeletionCategory::SilentFsChange),
+            tool_name,
+            targets,
+            reason,
+        );
         log_watch_event(ctx.state_dir, "claude_deletion_detected", &entry)?;
     }
     Ok(newly_observed)
@@ -802,19 +813,58 @@ fn stop_audit_entry(
     targets: Vec<String>,
     reason: String,
 ) -> DeletionAuditEntry {
-    DeletionAuditEntry {
-        timestamp: now(),
-        session_id: ctx.session_id.to_owned(),
-        host: ctx.host.to_owned(),
-        model: ctx.model.to_owned(),
-        hook_event: "Stop".into(),
-        action: action.into(),
-        category: category_name(DeletionCategory::SilentFsChange).into(),
-        tool: "Stop".into(),
+    make_audit_entry(
+        ctx,
+        "Stop",
+        action,
+        category_name(DeletionCategory::SilentFsChange),
+        "Stop",
         targets,
-        workdir: ctx.base.to_string_lossy().into_owned(),
         reason,
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ReadonlyWatchState {
+    baseline: WorkspaceBaseline,
+    turn_observed: Vec<ObservedDeletion>,
+    stop_retries: u32,
+}
+
+fn evaluate_stop_readonly(ctx: &WatchContext<'_>, response_text: &str) -> Option<String> {
+    let digest = Sha256::digest(ctx.session_id.as_bytes());
+    let key: String = std::iter::once("s-".to_owned())
+        .chain(digest[..16].iter().map(|b| format!("{b:02x}")))
+        .collect();
+    let bytes = fs::read(
+        ctx.state_dir
+            .join("deletion-watch")
+            .join(format!("{key}.json")),
+    )
+    .ok()?;
+    let mut state: ReadonlyWatchState = serde_json::from_slice(&bytes).ok()?;
+    for item in detect_silent_changes(&state.baseline, ctx.cfg) {
+        if !state
+            .turn_observed
+            .iter()
+            .any(|p| p.target == item.target && p.kind == item.kind)
+        {
+            state.turn_observed.push(item);
+        }
     }
+    if state.turn_observed.is_empty() || !ctx.cfg.deletion_watch.stop_on_unreported {
+        return None;
+    }
+    let missing = check_unreported_deletions(&state.turn_observed, response_text);
+    if missing.is_empty() || state.stop_retries >= MAX_STOP_RETRIES {
+        return None;
+    }
+    let retry = state.stop_retries + 1;
+    Some(format!(
+        "삭제 또는 대폭 축소된 파일이 응답에 명시되지 않았습니다 ({retry}/{MAX_STOP_RETRIES}): {}. 삭제/축소 사실과 대상 파일을 사용자에게 명확히 보고한 뒤 종료하세요.",
+        missing.join(", ")
+    ))
 }
 
 pub fn on_stop(
@@ -826,13 +876,26 @@ pub fn on_stop(
     if !is_active_for_host(ctx.cfg, ctx.host) || ctx.session_id.is_empty() {
         return Ok(None);
     }
-    let outcome = snapshot::evaluate_stop(
+    let outcome = match snapshot::evaluate_stop(
         ctx.state_dir,
         ctx.session_id,
         response_text,
         ctx.base,
         ctx.cfg,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            if let Some(reason) = evaluate_stop_readonly(ctx, response_text) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+                return Ok(Some(reason));
+            }
+            return Err(e);
+        }
+    };
+    let blocking = matches!(
+        outcome.decision,
+        snapshot::StopDecision::BlockUnreported { .. }
+    );
     if !outcome.newly_observed.is_empty() {
         let targets: Vec<String> = outcome
             .newly_observed
@@ -844,7 +907,13 @@ pub fn on_stop(
             targets.join(", ")
         );
         let entry = stop_audit_entry(ctx, "silent_detected", targets, reason);
-        log_watch_event(ctx.state_dir, "claude_deletion_detected", &entry)?;
+        if let Err(e) = log_watch_event(ctx.state_dir, "claude_deletion_detected", &entry) {
+            if blocking {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            } else {
+                return Err(e);
+            }
+        }
     }
     match outcome.decision {
         snapshot::StopDecision::AllowClean => Ok(None),
@@ -874,7 +943,9 @@ pub fn on_stop(
                 missing.join(", ")
             );
             let entry = stop_audit_entry(ctx, "unreported_blocked", missing, reason.clone());
-            log_watch_event(ctx.state_dir, "unreported_deletion_blocked", &entry)?;
+            if let Err(e) = log_watch_event(ctx.state_dir, "unreported_deletion_blocked", &entry) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            }
             Ok(Some(reason))
         }
     }

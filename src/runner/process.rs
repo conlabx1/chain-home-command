@@ -3,7 +3,7 @@ mod stream;
 
 use super::Run;
 use crate::{
-    child_env::{clean_with_credentials, PROVIDER_KEYS},
+    child_env::{clean_with_credentials, sanitize_path_env, PROVIDER_KEYS},
     config::EngineConfig,
     http_api::credential,
     ledger::{issue_leaf_token_for, revoke_leaf_token},
@@ -41,7 +41,11 @@ fn windows_candidates(path: PathBuf, extensions: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
+fn executable_in_path(
+    cmd: &str,
+    dir: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     if cmd.is_empty() {
         return None;
     }
@@ -49,8 +53,9 @@ pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
     let candidates = if path.components().count() > 1 || path.is_absolute() {
         vec![dir.join(path)]
     } else {
-        env::split_paths(&env::var_os("PATH")?)
-            .map(|p| dir.join(p).join(path))
+        env::split_paths(path_env?)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .map(|p| p.join(path))
             .collect()
     };
     #[cfg(windows)]
@@ -73,6 +78,10 @@ pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
         }
         meta.is_file()
     })
+}
+
+pub(crate) fn executable(cmd: &str, dir: &Path) -> Option<PathBuf> {
+    executable_in_path(cmd, dir, env::var_os("PATH").as_deref())
 }
 
 #[cfg(any(unix, test))]
@@ -311,7 +320,11 @@ fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[Strin
 }
 
 fn prepare_masked_dirs(spec: &crate::sandbox::SandboxSpec) {
+    let state_dir = crate::config::state_dir_path();
     for dir in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
+        if !crate::paths::is_path_equal_or_inside(dir, &state_dir) {
+            continue;
+        }
         if !dir.exists() {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
@@ -322,6 +335,33 @@ fn prepare_masked_dirs(spec: &crate::sandbox::SandboxSpec) {
             }
             if let Err(e) = builder.create(dir) {
                 eprintln!("chain-home: warning: failed to prepare masked sandbox dir: {e}");
+            }
+        }
+    }
+}
+
+struct LeafTokenGuard {
+    dir: PathBuf,
+    run_id: String,
+    active: bool,
+}
+
+impl LeafTokenGuard {
+    fn revoke_now(&mut self) -> io::Result<()> {
+        if self.active {
+            self.active = false;
+            revoke_leaf_token(&self.dir, &self.run_id)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LeafTokenGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Err(e) = revoke_leaf_token(&self.dir, &self.run_id) {
+                eprintln!("chain-home: warning: failed to revoke leaf token: {e}");
             }
         }
     }
@@ -370,6 +410,7 @@ impl Invocation<'_> {
                 command.env(k, v);
             }
         }
+        sanitize_path_env(&mut command);
         Ok((command, secrets))
     }
 
@@ -408,12 +449,19 @@ impl Invocation<'_> {
                     .file_stem()
                     .is_some_and(|s| s.eq_ignore_ascii_case("agy")));
         let mut state = run.lock();
-        if leaf {
+        let mut leaf_guard = if leaf {
             command.env("CHAIN_HOME_STATE_DIR", &state.dir);
             let token = issue_leaf_token_for(&state.dir, &id, self.mode, Some(self.dir))?;
             command.env("CHAIN_HOME_LEAF_TOKEN", &token);
             secrets.push(token);
-        }
+            Some(LeafTokenGuard {
+                dir: state.dir.clone(),
+                run_id: id.clone(),
+                active: true,
+            })
+        } else {
+            None
+        };
         process_group(&mut command);
         let mut child = command
             .stdin(if prepared.stdin.is_some() {
@@ -427,7 +475,7 @@ impl Invocation<'_> {
         state.track_child(Some(child.id()));
         drop(state);
         let active = Arc::clone(&run.0);
-        let collected = collect_output_with_idle(
+        let collected_res = collect_output_with_idle(
             &mut child,
             prepared.stdin.take(),
             engine.timeout_sec.map(Duration::from_secs),
@@ -438,13 +486,12 @@ impl Invocation<'_> {
                     .unwrap_or_else(|p| p.into_inner())
                     .touch_activity()
             })),
-        )?;
-        let mut state = run.lock();
-        state.track_child(None);
-        if leaf {
-            revoke_leaf_token(&state.dir, &id)?;
+        );
+        run.lock().track_child(None);
+        let collected = collected_res?;
+        if let Some(guard) = leaf_guard.as_mut() {
+            guard.revoke_now()?;
         }
-        drop(state);
         drop(wrapped);
         let redact = redactor(secrets);
         let mut stdout = String::from_utf8_lossy(&collected.stdout).into_owned();
@@ -512,25 +559,74 @@ fn interrupt_tree(pid: u32) {
     let _ = pid;
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_is_zombie(stat: &str) -> bool {
+    stat.rfind(')')
+        .and_then(|idx| stat.get(idx + 1..))
+        .is_some_and(|rest| rest.trim_start().as_bytes().first() == Some(&b'Z'))
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie_unix(pid: u32) -> bool {
+    if pid <= 1 || i32::try_from(pid).is_err() {
+        return false;
+    }
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|stat| parse_proc_stat_is_zombie(&stat))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_zombie_unix(pid: u32) -> bool {
+    if pid <= 1 || i32::try_from(pid).is_err() {
+        return false;
+    }
+    Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim().starts_with('Z'))
+}
+
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if start.elapsed() >= limit {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn stop_worker(
     child: &mut std::process::Child,
     stalled: bool,
-) -> io::Result<std::process::ExitStatus> {
+    finished: &impl Fn() -> bool,
+) -> io::Result<Option<std::process::ExitStatus>> {
     if stalled {
         interrupt_tree(child.id());
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(500) {
-            if let Some(status) = child.try_wait()? {
-                return Ok(status);
-            }
+        while !finished() && start.elapsed() < Duration::from_millis(500) {
             thread::sleep(Duration::from_millis(20));
         }
     }
     kill_tree(child.id());
     if let Err(e) = child.kill() {
-        eprintln!("chain-home: could not terminate worker: {e}");
+        let esrch = cfg!(unix) && e.raw_os_error() == Some(3);
+        if !esrch && e.kind() != io::ErrorKind::NotFound {
+            eprintln!("chain-home: could not terminate worker: {e}");
+        }
     }
-    child.wait()
+    wait_child_bounded(child, Duration::from_secs(2))
 }
 
 const MAX_PIPE_BYTES: usize = 16 * 1024 * 1024;
@@ -609,7 +705,7 @@ fn wait_for_pipes_drained(
 }
 
 fn finalize_collected_output(
-    exit: std::process::ExitStatus,
+    exit: Option<std::process::ExitStatus>,
     timed_out: bool,
     outcome: CollectOutcome,
     pipes_drained: bool,
@@ -630,7 +726,7 @@ fn finalize_collected_output(
     let code = if timed_out {
         124
     } else {
-        exit.code().unwrap_or(130)
+        exit.and_then(|s| s.code()).unwrap_or(130)
     };
     if let Some(input) = input {
         finish_input(input)?;
@@ -670,16 +766,42 @@ pub(crate) fn collect_output_with_idle(
             && errors.is_finished()
             && input.as_ref().is_none_or(thread::JoinHandle::is_finished)
     };
+    #[cfg(unix)]
+    let mut last_zombie_check = Instant::now()
+        .checked_sub(Duration::from_millis(100))
+        .unwrap_or_else(Instant::now);
     let mut timed_out = false;
     let exit = loop {
-        if let Some(status) = child.try_wait()? {
-            if !wait_for_pipes_drained(&finished, &expired, true) {
-                kill_tree(child.id());
+        if finished() {
+            if let Some(status) = child.try_wait()? {
+                if expired() {
+                    timed_out = true;
+                }
+                break Some(status);
             }
-            if expired() {
-                timed_out = true;
+        } else {
+            #[cfg(unix)]
+            if last_zombie_check.elapsed() >= Duration::from_millis(100) {
+                last_zombie_check = Instant::now();
+                if is_zombie_unix(child.id()) {
+                    if !wait_for_pipes_drained(&finished, &expired, true) {
+                        kill_tree(child.id());
+                    }
+                    let status = wait_child_bounded(child, Duration::from_secs(2))?;
+                    if expired() {
+                        timed_out = true;
+                    }
+                    break status;
+                }
             }
-            break status;
+            #[cfg(not(unix))]
+            if let Some(status) = child.try_wait()? {
+                let _ = wait_for_pipes_drained(&finished, &expired, true);
+                if expired() {
+                    timed_out = true;
+                }
+                break Some(status);
+            }
         }
         let activity = last_activity_ms.load(Ordering::Relaxed);
         let idle_elapsed = started
@@ -695,11 +817,7 @@ pub(crate) fn collect_output_with_idle(
         if outcome.stalled || expired() {
             timed_out = true;
             outcome.idle_sec = idle_elapsed.as_secs();
-            let status = stop_worker(child, outcome.stalled)?;
-            if outcome.stalled && !wait_for_pipes_drained(&finished, &expired, false) {
-                kill_tree(child.id());
-            }
-            break status;
+            break stop_worker(child, outcome.stalled, &finished)?;
         }
         thread::sleep(Duration::from_millis(20));
     };

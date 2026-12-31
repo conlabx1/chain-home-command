@@ -237,15 +237,27 @@ fn check_patch_paths(dir: &Path, patch: &str, paths: &[ProtectedPathConfig]) -> 
         }
         let full = root.join(path);
         let resolved = resolve_path(&full.to_string_lossy(), None);
-        if !is_path_equal_or_inside(&resolved, &root)
-            || resolved
-                .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
-            || protected(&resolved, Some(dir), paths)
-            || protected(&resolved, Some(&root), paths)
-            || protected(&resolved, None, paths)
-            || protected(&full, Some(&root), paths)
-        {
+        let dangling_resolved = crate::paths::resolve_path_following_dangling_symlinks(
+            &full.to_string_lossy(),
+            None,
+        )
+        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "protected patch path"))?;
+        for candidate in [&resolved, &dangling_resolved] {
+            if !is_path_equal_or_inside(candidate, &root)
+                || candidate
+                    .components()
+                    .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+                || protected(candidate, Some(dir), paths)
+                || protected(candidate, Some(&root), paths)
+                || protected(candidate, None, paths)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "protected patch path",
+                ));
+            }
+        }
+        if protected(&full, Some(&root), paths) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "protected patch path",
@@ -280,6 +292,55 @@ fn check_patch_paths(dir: &Path, patch: &str, paths: &[ProtectedPathConfig]) -> 
         }
         if line.starts_with("\\ ") {
             continue;
+        }
+        if line == "GIT binary patch"
+            || line.starts_with("GIT binary patch ")
+            || line.starts_with("Binary files ")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "binary patches are rejected",
+            ));
+        }
+        if let Some(mode) = [
+            "new file mode ",
+            "old mode ",
+            "new mode ",
+            "deleted file mode ",
+        ]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        {
+            let mode = mode.trim();
+            if mode == "120000" || mode == "160000" {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "symlink or gitlink mode rejected in patch",
+                ));
+            }
+            if mode != "100644" {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "only 100644 file mode is allowed in patch",
+                ));
+            }
+            continue;
+        }
+        if let Some(index_rest) = line.strip_prefix("index ") {
+            if let Some(mode) = index_rest.split_whitespace().nth(1) {
+                if mode == "120000" || mode == "160000" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "symlink or gitlink mode rejected in patch",
+                    ));
+                }
+                if mode != "100644" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "only 100644 file mode is allowed in patch",
+                    ));
+                }
+            }
         }
         hunks_allowed = line.starts_with("+++ ");
         if let Some(pair) = line.strip_prefix("diff --git ") {
@@ -319,7 +380,17 @@ fn check_patch_paths(dir: &Path, patch: &str, paths: &[ProtectedPathConfig]) -> 
 
 fn apply(dir: &Path, patch: &str, check: bool) -> io::Result<()> {
     let mut cmd = Command::new("git");
-    cmd.env("LC_ALL", "C").arg("-C").arg(dir).arg("apply");
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd.env("LC_ALL", "C").arg("-C").arg(dir).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.symlinks=false",
+        "--no-replace-objects",
+        "apply",
+    ]);
     if check {
         cmd.args(["--check", "--verbose"]);
     }

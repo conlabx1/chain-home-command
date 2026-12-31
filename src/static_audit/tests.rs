@@ -82,6 +82,7 @@ fn all_rules_and_binary_size_limits_on_unborn_repository() {
             "custom"
         ]
     );
+    assert!(!result.passed);
     assert_eq!(result.scanned_files, 2);
     assert!(!result.coverage_complete);
     assert_eq!(
@@ -97,4 +98,16 @@ fn all_rules_and_binary_size_limits_on_unborn_repository() {
         &cfg
     )
     .is_err());
+}
+
+#[test]
+fn incomplete_coverage_fails_closed_even_when_findings_are_empty() {
+    let tmp = TempDir::new();
+    tmp.git(&["init", "-q"]);
+    fs::write(tmp.0.join("clean.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(tmp.0.join("payload.bin"), b"abc\0def").unwrap();
+    let result = evaluate_static_audit(&tmp.0, &Default::default(), &Default::default()).unwrap();
+    assert!(result.findings.is_empty());
+    assert!(!result.coverage_complete);
+    assert!(!result.passed);
 }

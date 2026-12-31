@@ -399,6 +399,7 @@ fn git_mutations_follow_the_worktree_and_explicit_paths() {
         ("checkout -- src/a", "src/a"),
         ("checkout src/a", "src/a"),
         ("checkout -f", "."),
+        ("switch topic", "."),
         ("switch --discard-changes branch", "."),
         ("restore -s HEAD -- src/a", "src/a"),
         ("restore -sSOURCE src/a", "src/a"),
@@ -424,7 +425,6 @@ fn git_mutations_follow_the_worktree_and_explicit_paths() {
         "checkout -b newbranch",
         "checkout -bfeature",
         "checkout -b newbranch main",
-        "switch topic",
         "branch",
         "restore --staged -- f",
         "restore -S f",
@@ -766,3 +766,4 @@ fn find_expression_walker_rsync_del_rm_abbrev_and_curl_output_dir() {
 }
 
 mod functions;
+mod v35;
