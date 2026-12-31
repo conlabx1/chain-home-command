@@ -769,7 +769,7 @@ fn find_expression_walker_rsync_del_rm_abbrev_and_curl_output_dir() {
 fn powershell_preserves_windows_backslashes_and_normalizes_backticks() {
     let tmp = TempDir::new();
     let cfg = ChainHomeConfig::default();
-    let target = r"C:\Users\victim\outer\vault";
+    let target = r"C:\Users\example\outer\vault";
     let direct = inspect_powershell_command(
         &format!("Remove-Item -Recurse -Force {target}"),
         &tmp.0,
@@ -779,7 +779,7 @@ fn powershell_preserves_windows_backslashes_and_normalizes_backticks() {
         direct
             .shell_write_targets
             .iter()
-            .any(|p| p.to_string_lossy().contains(r"Users\victim\outer\vault")),
+            .any(|p| p.to_string_lossy().contains(r"Users\example\outer\vault")),
         "expected backslashes preserved in write targets: {:?}",
         direct.shell_write_targets
     );
@@ -787,7 +787,7 @@ fn powershell_preserves_windows_backslashes_and_normalizes_backticks() {
         direct.deletion_signals.iter().any(|s| s
             .targets
             .iter()
-            .any(|t| t.to_string_lossy().contains(r"Users\victim\outer\vault"))),
+            .any(|t| t.to_string_lossy().contains(r"Users\example\outer\vault"))),
         "expected backslashes preserved in deletion signals: {:?}",
         direct.deletion_signals
     );
@@ -800,7 +800,7 @@ fn powershell_preserves_windows_backslashes_and_normalizes_backticks() {
         unwrapped
             .shell_write_targets
             .iter()
-            .any(|p| p.to_string_lossy().contains(r"Users\victim\outer\vault")),
+            .any(|p| p.to_string_lossy().contains(r"Users\example\outer\vault")),
         "expected backslashes preserved after pwsh unwrap: {:?}",
         unwrapped.shell_write_targets
     );
@@ -809,7 +809,7 @@ fn powershell_preserves_windows_backslashes_and_normalizes_backticks() {
     assert!(
         obf.shell_write_targets
             .iter()
-            .any(|p| p.to_string_lossy().contains(r"Users\victim\outer\vault")),
+            .any(|p| p.to_string_lossy().contains(r"Users\example\outer\vault")),
         "expected backtick-obfuscated Remove-Item detected: {:?}",
         obf.shell_write_targets
     );
