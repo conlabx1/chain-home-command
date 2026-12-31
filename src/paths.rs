@@ -195,6 +195,11 @@ fn component_matches(c: Component<'_>, p: Component<'_>) -> bool {
 }
 
 pub fn is_path_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    let (candidate, parent) = (
+        ordinary_path(candidate.to_path_buf()),
+        ordinary_path(parent.to_path_buf()),
+    );
     let mut parts = candidate.components();
     parent
         .components()
@@ -202,6 +207,11 @@ pub fn is_path_equal_or_inside(candidate: &Path, parent: &Path) -> bool {
 }
 
 pub(crate) fn strip_path_prefix(candidate: &Path, parent: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let (candidate, parent) = (
+        ordinary_path(candidate.to_path_buf()),
+        ordinary_path(parent.to_path_buf()),
+    );
     let mut parts = candidate.components();
     for p in parent.components() {
         let c = parts.next()?;
@@ -569,6 +579,19 @@ mod tests {
             Path::new("C:\\Tree\\Cafe\u{301}\\item"),
             Path::new(r"c:\tree\café")
         ));
+        assert!(is_path_equal_or_inside(
+            Path::new(r"\\?\C:\repo\vault\priv.log"),
+            Path::new(r"C:\repo\vault")
+        ));
+        assert!(is_path_equal_or_inside(
+            Path::new(r"C:\repo\vault\priv.log"),
+            Path::new(r"\\?\C:\repo\vault")
+        ));
+        assert_eq!(
+            strip_path_prefix(Path::new(r"\\?\C:\repo\a\b"), Path::new(r"C:\repo")),
+            Some(PathBuf::from(r"a\b"))
+        );
+        assert!(same_path(Path::new(r"\\?\C:\repo"), Path::new(r"C:\repo")));
     }
 
     #[cfg(unix)]

@@ -435,7 +435,7 @@ fn collect_regular_files_strict(
                 path.display()
             )));
         }
-        let canonical = fs::canonicalize(&path)?;
+        let canonical = crate::paths::strip_verbatim_prefix(fs::canonicalize(&path)?);
         if !canonical.starts_with(candidate_root) {
             return Err(perm_err(format!(
                 "path escapes arena candidate directory: {}",
@@ -528,7 +528,7 @@ pub(crate) fn scan_arena_candidates(
             arena_dir.display()
         )));
     }
-    let canonical_root = fs::canonicalize(arena_dir)?;
+    let canonical_root = crate::paths::strip_verbatim_prefix(fs::canonicalize(arena_dir)?);
     let mut discovered = Vec::new();
     for entry in fs::read_dir(&canonical_root)? {
         let entry = entry?;
@@ -613,7 +613,7 @@ pub(crate) fn scan_arena_candidates(
                 path.display()
             )));
         }
-        let canonical_cand = fs::canonicalize(&path)?;
+        let canonical_cand = crate::paths::strip_verbatim_prefix(fs::canonicalize(&path)?);
         if !canonical_cand.starts_with(&canonical_root) {
             return Err(perm_err(format!(
                 "candidate path escapes arena directory: {}",

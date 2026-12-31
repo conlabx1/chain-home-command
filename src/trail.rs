@@ -7,7 +7,9 @@ use crate::{
         check_regular_pre, read_events, verify_opened_regular, verify_worker_summary, with_lock,
         LedgerEvent,
     },
-    paths::{find_git_root, is_path_equal_or_inside, resolve_path, same_path},
+    paths::{
+        find_git_root, is_path_equal_or_inside, resolve_path, same_path, strip_verbatim_prefix,
+    },
     receipt::{default_key_path, load_key_strict},
     status::{print_json, write_stdout},
 };
@@ -180,15 +182,14 @@ pub fn log_decision(args: &TrailLogArgs) -> io::Result<()> {
     }
     check_regular_pre(&lock_path, true)?;
     let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let row = format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\n",
-        ts,
-        sanitize_cell(&args.phase),
-        sanitize_cell(&args.decision),
-        sanitize_cell(&args.why),
-        sanitize_cell(&args.evidence),
-        sanitize_cell(&args.result),
-    );
+    let cols = [
+        &args.phase,
+        &args.decision,
+        &args.why,
+        &args.evidence,
+        &args.result,
+    ];
+    let row = format!("{ts}\t{}\n", cols.map(|c| sanitize_cell(c)).join("\t"));
     with_lock(&lock_path, || {
         let pre = check_regular_pre(path, true)?;
         let mut opts = OpenOptions::new();
@@ -222,13 +223,11 @@ fn read_regular_text(path: &Path) -> io::Result<String> {
     let file = opts.open(path)?;
     let meta = verify_opened_regular(path, &file, pre.as_ref())?;
     let too_big = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "trail file exceeds maximum size ({MAX_TRAIL_FILE_BYTES} bytes): {}",
-                path.display()
-            ),
-        )
+        let msg = format!(
+            "trail file exceeds maximum size ({MAX_TRAIL_FILE_BYTES} bytes): {}",
+            path.display()
+        );
+        io::Error::new(io::ErrorKind::InvalidData, msg)
     };
     if meta.len() > MAX_TRAIL_FILE_BYTES {
         return Err(too_big());
@@ -300,7 +299,9 @@ fn verify_relative_file(workdir_real: &Path, rel: &str) -> Result<(), &'static s
     if fs::symlink_metadata(&candidate).is_err() {
         return Err("referenced file does not exist");
     }
-    let canon = fs::canonicalize(&candidate).map_err(|_| "referenced file cannot be resolved")?;
+    let canon = strip_verbatim_prefix(
+        fs::canonicalize(&candidate).map_err(|_| "referenced file cannot be resolved")?,
+    );
     if !is_path_equal_or_inside(&canon, workdir_real) {
         return Err("symlink escapes workdir");
     }
@@ -408,12 +409,12 @@ impl LedgerIndex {
 }
 
 pub fn verify_trail(args: &TrailVerifyArgs) -> io::Result<TrailVerifyReport> {
-    let workdir_real = fs::canonicalize(&args.workdir).map_err(|e| {
+    let workdir_real = strip_verbatim_prefix(fs::canonicalize(&args.workdir).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid workdir {}: {e}", args.workdir.display()),
         )
-    })?;
+    })?);
     let cfg = load_config(find_git_root(&workdir_real).as_deref())?;
     verify_trail_with_policy(
         args,

@@ -14,7 +14,7 @@ use crate::{
     config::{load_config, state_dir_path, ChainHomeConfig, EngineConfig},
     fault_inject::runner::TempWorkDir,
     ledger::private_options,
-    paths::{find_git_root, resolve_path},
+    paths::{find_git_root, resolve_path, strip_verbatim_prefix},
     policy::{repo_rule_denies_engine, RepoModelRule},
     quota::{self, PoolStatus},
     receipt,
@@ -267,7 +267,7 @@ fn build_plan_with_pools_and_key(
             format!("workdir is not a directory: {}", dir.display()),
         ));
     }
-    let canonical_workdir = fs::canonicalize(&dir)?;
+    let canonical_workdir = strip_verbatim_prefix(fs::canonicalize(&dir)?);
     let out_dir = resolve_out_dir(&canonical_workdir, args.out_dir.as_ref())?;
     let registry = Engines::new(&cfg.engines)?;
     let excluded = runner::excluded_pools(cfg, &canonical_workdir, &args.exclude_pool);

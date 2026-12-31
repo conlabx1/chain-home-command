@@ -6,7 +6,10 @@ use crate::{
     },
     hooks::prompt_guard::scan_prompt_text,
     modes::is_claude_cli,
-    paths::{find_git_root, is_path_equal_or_inside, resolve_path, strip_path_prefix},
+    paths::{
+        find_git_root, is_path_equal_or_inside, resolve_path, strip_path_prefix,
+        strip_verbatim_prefix,
+    },
     pipeline::effective_model_family,
     quota::{self, PoolStatus},
     receipt,
@@ -370,7 +373,7 @@ fn resolve_confined_error_log(
     {
         return Err(perm_err("--error-log path is disallowed or protected"));
     }
-    let canon_work = fs::canonicalize(resolved_workdir)?;
+    let canon_work = strip_verbatim_prefix(fs::canonicalize(resolved_workdir)?);
     let rel = if raw_path.is_absolute() {
         strip_path_prefix(raw_path, &canon_work)
             .or_else(|| strip_path_prefix(raw_path, resolved_workdir))
@@ -400,7 +403,7 @@ fn resolve_confined_error_log(
         }
     }
     let canon_target = if saw_normal {
-        fs::canonicalize(&cursor)?
+        strip_verbatim_prefix(fs::canonicalize(&cursor)?)
     } else {
         return Err(perm_err("--error-log must point to a regular file"));
     };
@@ -833,7 +836,7 @@ fn snapshot_non_git_dir(
         }
         Ok(())
     }
-    let canon = fs::canonicalize(root)?;
+    let canon = strip_verbatim_prefix(fs::canonicalize(root)?);
     let mut entries = BTreeMap::new();
     let mut total_bytes = 0u64;
     walk(

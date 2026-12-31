@@ -848,10 +848,14 @@ mod tests {
             );
         }
 
+        #[cfg(unix)]
+        let go_pass_cmd = "echo \"--- PASS: TestOk (0.00s)\"";
+        #[cfg(windows)]
+        let go_pass_cmd = "echo --- PASS: TestOk";
         for good_cmd in [
             "echo \"Ran 3 tests in 0.01s\"",
             "echo \"Tests: 4 passed, 4 total\"",
-            "echo \"--- PASS: TestOk (0.00s)\"",
+            go_pass_cmd,
             "echo \"5 passed in 0.10s\"",
         ] {
             let report = full(&tmp.0, good_cmd, None).unwrap();
