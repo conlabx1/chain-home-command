@@ -1,4 +1,6 @@
+pub mod advise;
 pub mod allocate;
+pub mod arena;
 pub mod automerge;
 pub mod bench_gate;
 pub mod bisect;
@@ -22,6 +24,7 @@ pub mod paths;
 pub mod pipeline;
 pub mod policy;
 pub mod quota;
+pub mod readiness;
 pub mod receipt;
 pub mod report;
 pub mod sandbox;
@@ -32,6 +35,7 @@ pub mod slop;
 pub mod static_audit;
 pub mod status;
 pub mod test_audit;
+pub mod trail;
 pub mod tx;
 
 pub mod http_api;

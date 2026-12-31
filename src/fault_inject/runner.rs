@@ -351,6 +351,77 @@ fn round_one_decimal(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+pub(crate) fn is_compile_or_syntax_error(output: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "error[E",
+        "could not compile",
+        "aborting due to",
+        "error TS",
+        "build failed",
+        "cannot use ",
+        "undefined:",
+        "SyntaxError:",
+        "IndentationError:",
+        "Compilation failure",
+        "error: cannot find symbol",
+        "error CS",
+    ];
+    MARKERS.iter().any(|marker| output.contains(marker))
+}
+
+fn canary_syntax_snippet(rel: Option<&str>) -> &'static str {
+    let ext = rel
+        .and_then(|r| Path::new(r).extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("rs") => "\nfn __chain_home_canary_invalid_( {\n",
+        Some("py" | "pyi") => "\ndef __chain_home_canary_invalid_(:\n",
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") => {
+            "\nfunction __chain_home_canary_invalid_( {\n"
+        }
+        Some("go") => "\nfunc __chain_home_canary_invalid_( {\n",
+        _ => "\nCHAIN_HOME_CANARY_INVALID_SYNTAX {{{{\n",
+    }
+}
+
+fn run_canary_probe(
+    snapshot_root: &Path,
+    canary_cmd: &str,
+    canary_target: Option<&str>,
+    timeout: Duration,
+) -> io::Result<Result<(), String>> {
+    let canary_dir = TempWorkDir::new("chain-home-fault-canary")?;
+    copy_workspace_isolated(snapshot_root, canary_dir.path())?;
+    let snippet = canary_syntax_snippet(canary_target);
+    if let Some(rel) = canary_target {
+        let target_path = verify_regular_target_no_symlinks(canary_dir.path(), rel)?;
+        let mut bytes = fs::read(&target_path)?;
+        bytes.extend_from_slice(snippet.as_bytes());
+        fs::write(&target_path, bytes)?;
+    } else {
+        fs::write(
+            canary_dir.path().join("__chain_home_canary_probe.txt"),
+            snippet.as_bytes(),
+        )?;
+    }
+    let env_tmp = TempWorkDir::new("chain-home-fault-env")?;
+    let run = run_isolated_probe_command(canary_dir.path(), env_tmp.path(), canary_cmd, timeout)?;
+    drop(env_tmp);
+    drop(canary_dir);
+    if run.pipe_open_error {
+        return Ok(Err(
+            "카나리 검사 출력 파이프 수집 실패(하위 프로세스 잔류)".to_owned()
+        ));
+    }
+    if run.exit_code == 0 && !run.timed_out {
+        return Ok(Err(
+            "카나리 검사가 결함 입력에서 통과(exit 0)했습니다".to_owned()
+        ));
+    }
+    Ok(Ok(()))
+}
+
 fn run_single_mutant(
     snapshot_root: &Path,
     cmd: &str,
@@ -384,7 +455,11 @@ fn run_single_mutant(
     let status = if run.timed_out {
         MutantStatus::Timeout
     } else if run.exit_code != 0 {
-        MutantStatus::Killed
+        if is_compile_or_syntax_error(&run.combined_output) {
+            MutantStatus::CompileError
+        } else {
+            MutantStatus::Killed
+        }
     } else {
         MutantStatus::Survived
     };
@@ -405,6 +480,8 @@ pub(crate) fn execute_fault_injection(
     cmd: &str,
     timeout_sec: u64,
     candidates: &[MutantCandidate],
+    canary_cmd: Option<&str>,
+    canary_target: Option<&str>,
 ) -> io::Result<FaultInjectReport> {
     let snapshot = TempWorkDir::new("chain-home-fault-snap")?;
     copy_workspace_isolated(src_root, snapshot.path())?;
@@ -448,29 +525,61 @@ pub(crate) fn execute_fault_injection(
             killed: 0,
             timed_out: 0,
             survived: 0,
+            compile_errors: 0,
             mutation_score_pct: 0.0,
+            canary_passed: None,
+            seed_used: None,
+            fresh_salt_count: None,
             results: Vec::new(),
             failure_reason: Some(reason),
         });
     }
+    let canary_passed = if let Some(canary) = canary_cmd {
+        match run_canary_probe(snapshot.path(), canary, canary_target, timeout)? {
+            Ok(()) => Some(true),
+            Err(reason) => {
+                return Ok(FaultInjectReport {
+                    report_only: false,
+                    isolated: true,
+                    baseline_passed: true,
+                    mutants_tested: 0,
+                    killed: 0,
+                    timed_out: 0,
+                    survived: 0,
+                    compile_errors: 0,
+                    mutation_score_pct: 0.0,
+                    canary_passed: Some(false),
+                    seed_used: None,
+                    fresh_salt_count: None,
+                    results: Vec::new(),
+                    failure_reason: Some(reason),
+                });
+            }
+        }
+    } else {
+        None
+    };
     let mut results = Vec::with_capacity(candidates.len());
     let mut killed = 0usize;
     let mut timed_out = 0usize;
     let mut survived = 0usize;
+    let mut compile_errors = 0usize;
     for candidate in candidates {
         let res = run_single_mutant(snapshot.path(), cmd, timeout, candidate)?;
         match res.status {
             MutantStatus::Killed => killed += 1,
             MutantStatus::Timeout => timed_out += 1,
             MutantStatus::Survived => survived += 1,
+            MutantStatus::CompileError => compile_errors += 1,
         }
         results.push(res);
     }
     let total = results.len();
-    let score = if total == 0 {
+    let decided = killed + timed_out + survived;
+    let score = if decided == 0 {
         0.0
     } else {
-        round_one_decimal(((killed + timed_out) as f64 / total as f64) * 100.0)
+        round_one_decimal(((killed + timed_out) as f64 / decided as f64) * 100.0)
     };
     Ok(FaultInjectReport {
         report_only: false,
@@ -480,7 +589,11 @@ pub(crate) fn execute_fault_injection(
         killed,
         timed_out,
         survived,
+        compile_errors,
         mutation_score_pct: score,
+        canary_passed,
+        seed_used: None,
+        fresh_salt_count: None,
         results,
         failure_reason: None,
     })

@@ -1,7 +1,8 @@
 use super::{
-    evaluate, exit_code_for_report, format_human_report,
+    evaluate, evaluate_calibrated, exit_code_for_report, format_human_report,
     mutators::{apply_line_mutation, generate_mutants_for_file},
-    FaultInjectOptions, MutantStatus,
+    runner::is_compile_or_syntax_error,
+    FaultInjectCalibration, FaultInjectOptions, MutantStatus,
 };
 use crate::{runner::gate::detect_zero_work_output, test_support::TempDir};
 use std::fs;
@@ -438,4 +439,244 @@ fn isolated_probe_runner_isolates_home_xdg_and_cargo_home_across_mutants() {
     assert!(report.mutants_tested >= 2);
     assert_eq!(report.killed, 0, "HOME/XDG/CARGO_HOME leaked between runs");
     assert_eq!(report.survived, report.mutants_tested);
+}
+
+#[test]
+fn compile_error_detection_across_languages_and_denominator_exclusion() {
+    let positive_samples = [
+        "error[E0308]: mismatched types",
+        "error: could not compile `demo`",
+        "error: aborting due to 2 previous errors",
+        "src/app.ts(10,5): error TS2322: Type 'string' is not assignable",
+        "# demo/pkg\nbuild failed",
+        "cannot use x (variable of type int) as string value",
+        "main.go:4:2: undefined: missingSym",
+        "SyntaxError: invalid syntax",
+        "IndentationError: unexpected indent",
+        "[ERROR] Compilation failure",
+        "Main.java:8: error: cannot find symbol",
+        "Program.cs(12,9): error CS1002: ; expected",
+    ];
+    for sample in positive_samples {
+        assert!(
+            is_compile_or_syntax_error(sample),
+            "expected compile error match for: {sample}"
+        );
+    }
+    assert!(!is_compile_or_syntax_error(
+        "test auth::rejects_invalid ... FAILED\nassertion left == right failed"
+    ));
+
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new();
+        let file = tmp.0.join("app.rs");
+        fs::write(
+            &file,
+            "pub fn f(a: i32, b: i32) -> bool {\n    if a == 1 { return true; }\n    b == 2\n}\n",
+        )
+        .unwrap();
+        let files = vec!["app.rs".to_owned()];
+        // Mutant 1 flips `a == 1` -> `a != 1` (compile error);
+        // Mutant 2 flips `true` -> `false` (killed assertion failure);
+        // Mutant 3 flips `b == 2` -> `b != 2` (survived).
+        let cmd = "if grep -Fq 'a != 1' app.rs; then echo 'error[E0308]: mismatched types' >&2; exit 101; \
+                   elif grep -Fq 'return false' app.rs; then echo 'assertion failed' >&2; exit 1; \
+                   else exit 0; fi";
+        let report = evaluate(
+            &tmp.0,
+            &FaultInjectOptions {
+                cmd,
+                base: None,
+                cached: false,
+                files: &files,
+                max_mutants: 12,
+                timeout_sec: 15,
+            },
+        )
+        .unwrap();
+        assert!(report.baseline_passed);
+        assert_eq!(report.mutants_tested, 3);
+        assert_eq!(report.compile_errors, 1);
+        assert_eq!(report.killed, 1);
+        assert_eq!(report.survived, 1);
+        // CompileError is excluded from denominator: 1 / (1 + 0 + 1) = 50.0%
+        assert_eq!(report.mutation_score_pct, 50.0);
+        assert!(report
+            .results
+            .iter()
+            .any(|r| r.status == MutantStatus::CompileError));
+        let human = format_human_report(&report);
+        assert!(human.contains("컴파일오류 1"));
+        assert!(human.contains("[컴파일오류]"));
+
+        // All compile errors -> decided == 0, score must be 0.0% (never 100%) with human note.
+        let all_ce_cmd =
+            "if grep -Fq 'a == 1' app.rs && grep -Fq 'return true' app.rs && grep -Fq 'b == 2' app.rs; then exit 0; \
+             else echo 'error: could not compile `demo`' >&2; exit 101; fi";
+        let all_ce = evaluate(
+            &tmp.0,
+            &FaultInjectOptions {
+                cmd: all_ce_cmd,
+                base: None,
+                cached: false,
+                files: &files,
+                max_mutants: 12,
+                timeout_sec: 15,
+            },
+        )
+        .unwrap();
+        assert!(all_ce.baseline_passed);
+        assert_eq!(all_ce.mutants_tested, 3);
+        assert_eq!(all_ce.compile_errors, 3);
+        assert_eq!(all_ce.killed, 0);
+        assert_eq!(all_ce.mutation_score_pct, 0.0);
+        assert!(format_human_report(&all_ce).contains("유효 판정(decided)이 0건"));
+    }
+}
+
+#[test]
+fn stratified_sampling_prioritizes_high_risk_paths_over_plain_paths() {
+    let tmp = TempDir::new();
+    let multi = "pub fn f(x: i32) -> bool {\n    let a = x == 1;\n    let b = x == 2;\n    let c = x == 3;\n    a && b && c\n}\n";
+    fs::write(tmp.0.join("notes.rs"), multi).unwrap();
+    fs::write(tmp.0.join("auth.rs"), multi).unwrap();
+    fs::write(tmp.0.join("policy.rs"), multi).unwrap();
+    let files = vec![
+        "notes.rs".to_owned(),
+        "auth.rs".to_owned(),
+        "policy.rs".to_owned(),
+    ];
+    let opts = FaultInjectOptions {
+        cmd: "exit 0",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 2,
+        timeout_sec: 15,
+    };
+    let cal = FaultInjectCalibration {
+        stratified: true,
+        seed: Some(7),
+        fresh_salt_pct: 0,
+        canary_cmd: None,
+    };
+    let report = evaluate_calibrated(&tmp.0, &opts, &cal).unwrap();
+    assert_eq!(report.mutants_tested, 2);
+    let selected_files: Vec<&str> = report.results.iter().map(|r| r.file.as_str()).collect();
+    assert!(
+        selected_files.contains(&"auth.rs"),
+        "expected auth.rs in {selected_files:?}"
+    );
+    assert!(
+        selected_files.contains(&"policy.rs"),
+        "expected policy.rs in {selected_files:?}"
+    );
+    assert!(
+        !selected_files.contains(&"notes.rs"),
+        "notes.rs should not displace auth.rs/policy.rs: {selected_files:?}"
+    );
+}
+
+#[test]
+fn seed_determinism_and_fresh_salt_slice_count() {
+    let tmp = TempDir::new();
+    let body = "pub fn check(a: i32, b: i32, c: i32) -> bool {\n\
+        if a == 1 && b == 2 && c == 3 { return true; }\n\
+        if a <= 4 || b >= 5 { return false; }\n\
+        a != b && b < c\n\
+    }\n";
+    fs::write(tmp.0.join("auth.rs"), body).unwrap();
+    fs::write(tmp.0.join("notes.rs"), body).unwrap();
+    let files = vec!["auth.rs".to_owned(), "notes.rs".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: "exit 0",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 8,
+        timeout_sec: 15,
+    };
+    let cal = FaultInjectCalibration {
+        stratified: true,
+        seed: Some(12345),
+        fresh_salt_pct: 25,
+        canary_cmd: None,
+    };
+    let r1 = evaluate_calibrated(&tmp.0, &opts, &cal).unwrap();
+    let r2 = evaluate_calibrated(&tmp.0, &opts, &cal).unwrap();
+    assert_eq!(r1.seed_used, Some(12345));
+    assert_eq!(r1.fresh_salt_count, Some(2));
+    assert_eq!(r1.mutants_tested, 8);
+    let sig1: Vec<(&str, usize, &str, &str)> = r1
+        .results
+        .iter()
+        .map(|r| {
+            (
+                r.file.as_str(),
+                r.line,
+                r.operator.as_str(),
+                r.mutated.as_str(),
+            )
+        })
+        .collect();
+    let sig2: Vec<(&str, usize, &str, &str)> = r2
+        .results
+        .iter()
+        .map(|r| {
+            (
+                r.file.as_str(),
+                r.line,
+                r.operator.as_str(),
+                r.mutated.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(sig1, sig2);
+}
+
+#[cfg(unix)]
+#[test]
+fn canary_cmd_passes_on_nonzero_and_fails_closed_on_zero() {
+    let tmp = TempDir::new();
+    let original = "pub fn ok(x: i32) -> bool {\n    x == 1\n}\n";
+    let file = tmp.0.join("lib.rs");
+    fs::write(&file, original).unwrap();
+    let files = vec!["lib.rs".to_owned()];
+    let opts = FaultInjectOptions {
+        cmd: "grep -Fq 'x == 1' lib.rs",
+        base: None,
+        cached: false,
+        files: &files,
+        max_mutants: 4,
+        timeout_sec: 15,
+    };
+
+    // Canary command detects the injected syntax marker and exits non-zero -> canary_passed = Some(true).
+    let good_canary = FaultInjectCalibration {
+        stratified: false,
+        seed: None,
+        fresh_salt_pct: 0,
+        canary_cmd: Some("! grep -Fq '__chain_home_canary_invalid_' lib.rs"),
+    };
+    let passed = evaluate_calibrated(&tmp.0, &opts, &good_canary).unwrap();
+    assert_eq!(passed.canary_passed, Some(true));
+    assert_eq!(passed.killed, 1);
+    assert_eq!(exit_code_for_report(&passed, true, false), 0);
+    assert!(format_human_report(&passed).contains("카나리 통과"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+    // Canary command returns exit 0 despite invalid syntax -> fail-closed with exit 2!
+    let weak_canary = FaultInjectCalibration {
+        stratified: false,
+        seed: None,
+        fresh_salt_pct: 0,
+        canary_cmd: Some("exit 0"),
+    };
+    let failed = evaluate_calibrated(&tmp.0, &opts, &weak_canary).unwrap();
+    assert_eq!(failed.canary_passed, Some(false));
+    assert_eq!(failed.mutants_tested, 0);
+    assert_eq!(exit_code_for_report(&failed, false, true), 2);
+    assert!(format_human_report(&failed).contains("FAIL-CLOSED"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }

@@ -1,4 +1,5 @@
 mod parse;
+mod prompt_guard;
 
 use crate::{
     classifier::classify_path,
@@ -83,6 +84,12 @@ impl Host {
     }
     fn decision(self, event: HookEvent, reason: Option<&str>) -> Value {
         match (self, event, reason) {
+            (Self::Claude, HookEvent::PreInvocation, Some(r)) => {
+                json!({"decision":"block","reason":r})
+            }
+            (Self::Antigravity, HookEvent::PreInvocation, Some(r)) => {
+                json!({"decision":"deny","reason":r})
+            }
             (Self::Claude, HookEvent::PreToolUse, Some(r)) => {
                 json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":r}})
             }
@@ -643,6 +650,64 @@ fn handle_session_event(
     ))
 }
 
+fn check_pre_invocation_guards(
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    dir: &Path,
+    id: &str,
+    model: &str,
+    base: &Path,
+) -> Option<Value> {
+    if cfg.prompt_guard.enabled {
+        let categories = prompt_guard::scan_prompt(payload, &cfg.prompt_guard);
+        if !categories.is_empty() {
+            let reason = format!(
+                "Sensitive prompt blocked (categories: {}). Remove secret values before retrying.",
+                categories.join(", ")
+            );
+            if let Err(e) = append_event(
+                dir,
+                &LedgerEvent {
+                    event: "blocked_sensitive_prompt".into(),
+                    worker: WorkerRunSummary {
+                        conversation_id: id.into(),
+                        timestamp: now(),
+                        ..Default::default()
+                    },
+                    detail: json!({"categories": categories}),
+                },
+            ) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            }
+            return Some(host.decision(HookEvent::PreInvocation, Some(&reason)));
+        }
+    }
+    if !model.is_empty() {
+        if let Some(reason) =
+            crate::policy::repo_rule_denies_model(base, &cfg.policy.repo_model_rules, model)
+        {
+            if let Err(e) = append_event(
+                dir,
+                &LedgerEvent {
+                    event: "blocked_repo_model_policy".into(),
+                    worker: WorkerRunSummary {
+                        conversation_id: id.into(),
+                        workdir: base.to_string_lossy().into_owned(),
+                        timestamp: now(),
+                        ..Default::default()
+                    },
+                    detail: json!({"model": model, "reason": reason}),
+                },
+            ) {
+                eprintln!("chain-home: warning: hook audit/state write failed: {e}");
+            }
+            return Some(host.decision(HookEvent::PreInvocation, Some(&reason)));
+        }
+    }
+    None
+}
+
 fn handle_hook_with_modes(
     event: HookEvent,
     host: Host,
@@ -665,6 +730,23 @@ fn handle_hook_with_modes(
             guarded.to_mut().protected_paths.push(entry.clone());
         }
     }
+    if global.prompt_guard.enabled && !guarded.prompt_guard.enabled {
+        guarded.to_mut().prompt_guard.enabled = true;
+    }
+    for pattern in &global.prompt_guard.extra_patterns {
+        if !guarded.prompt_guard.extra_patterns.contains(pattern) {
+            guarded
+                .to_mut()
+                .prompt_guard
+                .extra_patterns
+                .push(pattern.clone());
+        }
+    }
+    for rule in &global.policy.repo_model_rules {
+        if !guarded.policy.repo_model_rules.contains(rule) {
+            guarded.to_mut().policy.repo_model_rules.push(rule.clone());
+        }
+    }
     for own_path in [
         dir.to_path_buf(),
         state_dir_path(),
@@ -685,6 +767,13 @@ fn handle_hook_with_modes(
     let cfg = guarded.as_ref();
     let id = field(payload, &["conversationId", "session_id"]).unwrap_or("");
     let model = field(payload, &["model"]).unwrap_or("");
+    if event == HookEvent::PreInvocation {
+        if let Some(decision) =
+            check_pre_invocation_guards(host, payload, cfg, dir, id, model, &base)
+        {
+            return Ok(decision);
+        }
+    }
     let watch_ctx = WatchContext {
         state_dir: dir,
         session_id: id,

@@ -361,6 +361,7 @@ pub struct ChainHomeConfig {
     pub deletion_guard: DeletionGuardConfig,
     pub deletion_watch: DeletionWatchConfig,
     pub bug_fix_gate: BugFixGateConfig,
+    pub prompt_guard: PromptGuardConfig,
     pub bot_home_projects: BTreeMap<String, String>,
     pub workspaces_roots: Vec<String>,
     pub exempt_paths: Vec<String>,
@@ -387,6 +388,7 @@ impl Default for ChainHomeConfig {
             deletion_guard: Default::default(),
             deletion_watch: Default::default(),
             bug_fix_gate: Default::default(),
+            prompt_guard: PromptGuardConfig::default(),
             bot_home_projects: Default::default(),
             workspaces_roots: vec![],
             exempt_paths: strings(&["/tmp", "/private/tmp", "/var/folders"]),
@@ -826,6 +828,7 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     }
     watch::validate_watch(&cfg.deletion_watch)?;
     watch::validate_bug_fix_gate(&cfg.bug_fix_gate)?;
+    watch::validate_prompt_guard(&cfg.prompt_guard)?;
     if cfg.allocation.reservation_ttl_sec == 0 {
         return Err(invalid("reservation_ttl_sec must be greater than 0"));
     }

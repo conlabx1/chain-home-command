@@ -1,7 +1,7 @@
 use super::{
-    build_abba_schedule, delta_pct, evaluate, format_human_report, median,
+    build_abba_schedule, delta_pct, evaluate, finalize_report, format_human_report, median,
     parse_linux_time_v_rss_kib, parse_macos_time_l_rss_kib, run, Arm, BenchGateArgs,
-    BenchGateOptions, BenchMode,
+    BenchGateOptions, BenchMode, BenchVerdict, MeasuredSamples,
 };
 use crate::test_support::TempDir;
 use std::fs;
@@ -160,8 +160,13 @@ fn detects_latency_regression_and_enforces_exit_code() {
     assert_eq!(report.baseline_latency_ms.len(), 2);
     assert_eq!(report.candidate_latency_ms.len(), 2);
     assert!(report.latency_regressed);
+    assert_eq!(report.verdict, BenchVerdict::NotVerified);
+    assert_eq!(report.probe_errors, 0);
     assert!(!report.passed);
-    assert!(format_human_report(&report).contains("REGRESSION"));
+    let human = format_human_report(&report);
+    assert!(human.contains("[BENCH-GATE] NOT_VERIFIED"));
+    assert!(human.contains("REGRESSION"));
+    assert!(human.contains("probe_errors: 0"));
 
     let fail_args = BenchGateArgs {
         workdir: tmp.0.clone(),
@@ -210,5 +215,97 @@ fn git_ref_mode_isolates_baseline_and_candidate_without_mutating_repo() {
     assert_eq!(report.mode, "git_ref");
     assert_eq!(report.schedule.len(), 4);
     assert!(report.passed);
+    assert_eq!(report.verdict, BenchVerdict::Verified);
+    assert_eq!(report.probe_errors, 0);
     assert_eq!(fs::read_to_string(&marker).unwrap(), dirty);
+}
+
+#[test]
+fn verdicts_classify_verified_not_verified_and_inconclusive() {
+    let base_samples =
+        |base_lat: Vec<f64>, cand_lat: Vec<f64>, probe_errors: usize| MeasuredSamples {
+            mode: "commands".into(),
+            pairs: 2,
+            warmup: 1,
+            schedule: build_abba_schedule(2),
+            baseline_latency_ms: base_lat,
+            candidate_latency_ms: cand_lat,
+            rss_ok: false,
+            baseline_rss_kib: Vec::new(),
+            candidate_rss_kib: Vec::new(),
+            probe_errors,
+        };
+
+    let verified = finalize_report(
+        base_samples(
+            vec![100.0, 102.0, 101.0, 103.0],
+            vec![101.0, 102.0, 100.0, 103.0],
+            0,
+        ),
+        15.0,
+        20.0,
+    )
+    .unwrap();
+    assert_eq!(verified.verdict, BenchVerdict::Verified);
+    assert!(verified.passed);
+    assert_eq!(verified.probe_errors, 0);
+    assert!(format_human_report(&verified).contains("[BENCH-GATE] VERIFIED"));
+    let v_json = serde_json::to_value(&verified).unwrap();
+    assert_eq!(v_json["verdict"], "verified");
+    assert_eq!(v_json["probeErrors"], 0);
+
+    let not_verified = finalize_report(
+        base_samples(
+            vec![100.0, 102.0, 101.0, 103.0],
+            vec![140.0, 145.0, 142.0, 144.0],
+            0,
+        ),
+        15.0,
+        20.0,
+    )
+    .unwrap();
+    assert_eq!(not_verified.verdict, BenchVerdict::NotVerified);
+    assert!(!not_verified.passed);
+    assert!(not_verified.latency_regressed);
+    assert!(format_human_report(&not_verified).contains("[BENCH-GATE] NOT_VERIFIED"));
+    assert_eq!(
+        serde_json::to_value(&not_verified).unwrap()["verdict"],
+        "not_verified"
+    );
+
+    let noisy = finalize_report(
+        base_samples(
+            vec![50.0, 150.0, 90.0, 110.0],
+            vec![60.0, 180.0, 110.0, 130.0],
+            0,
+        ),
+        15.0,
+        20.0,
+    )
+    .unwrap();
+    assert_eq!(noisy.verdict, BenchVerdict::Inconclusive);
+    assert!(!noisy.passed);
+    assert_eq!(noisy.probe_errors, 0);
+    let noisy_human = format_human_report(&noisy);
+    assert!(noisy_human.contains("[BENCH-GATE] INCONCLUSIVE"));
+    assert!(noisy_human.contains("probe_errors: 0"));
+    assert_eq!(
+        serde_json::to_value(&noisy).unwrap()["verdict"],
+        "inconclusive"
+    );
+
+    let probe_err = finalize_report(
+        base_samples(vec![100.0, 101.0], vec![100.0, 101.0], 2),
+        15.0,
+        20.0,
+    )
+    .unwrap();
+    assert_eq!(probe_err.verdict, BenchVerdict::Inconclusive);
+    assert!(!probe_err.passed);
+    assert_eq!(probe_err.probe_errors, 2);
+    assert!(format_human_report(&probe_err).contains("probe_errors: 2"));
+
+    let empty = finalize_report(base_samples(vec![], vec![100.0], 0), 15.0, 20.0).unwrap();
+    assert_eq!(empty.verdict, BenchVerdict::Inconclusive);
+    assert!(!empty.passed);
 }

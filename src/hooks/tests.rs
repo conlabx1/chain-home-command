@@ -1668,3 +1668,198 @@ fn wave5b_stop_hook_active_prevents_infinite_loop_on_readonly_state_dir() {
     assert_eq!(first_sg.unwrap()["decision"], "block");
     assert_eq!(second_sg.unwrap(), json!({}));
 }
+
+#[test]
+fn prompt_guard_detects_all_secret_categories_without_leaking_values() {
+    let gh_pat = format!("{}_{}", "ghp", "a".repeat(36));
+    let gh_fine = format!("{}_{}", "github_pat", "b".repeat(36));
+    let slack = format!("{}-{}", "xoxb", "123456789012345678901234");
+    let api_sk = format!("{}-{}-{}", "sk", "proj", "c".repeat(36));
+    let aws_akia = format!("{}{}1234567890ABCDEF", "AK", "IA");
+    let aws_asia = format!("{}{}1234567890ABCDEF", "AS", "IA");
+    let pem = format!("{}BEGIN RSA {}KEY{}", "-----", "PRIVATE ", "-----");
+    let jwt = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+    );
+    let valid_card = format!("{}-{}-{}-{}", "4111", "1111", "1111", "1111");
+    let valid_card_space = format!("{} {} {} {}", "4111", "1111", "1111", "1111");
+    let invalid_card = format!("{}-{}-{}-{}", "4111", "1111", "1111", "1112");
+    let custom_secret = format!("{}-{}", "CORPSECRET", "987654321");
+
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("prompt", &gh_pat, "GitHub token"),
+        ("user_prompt", &gh_fine, "GitHub token"),
+        ("message", &slack, "Slack token"),
+        ("input", &api_sk, "API secret key"),
+        ("text", &aws_akia, "AWS access key ID"),
+        ("prompt", &aws_asia, "AWS access key ID"),
+        ("prompt", &pem, "PEM private key"),
+        ("prompt", &jwt, "JWT token"),
+        ("prompt", &valid_card, "Credit card number"),
+        ("prompt", &valid_card_space, "Credit card number"),
+        ("prompt", &custom_secret, "Custom secret pattern #1"),
+    ];
+
+    for (key, secret, expected_cat) in cases {
+        let mut f = Fixture::new();
+        f.cfg.prompt_guard.extra_patterns = vec![r"CORPSECRET-[0-9]{9}".into()];
+        let claude_payload = json!({
+            "cwd": f.tmp.0,
+            "session_id": "pg-claude",
+            key: format!("Please check {secret} right now"),
+        });
+        let claude_res = handle_hook(
+            HookEvent::PreInvocation,
+            Host::Claude,
+            &claude_payload,
+            &f.cfg,
+            &f.state.0,
+        )
+        .unwrap();
+        assert_eq!(claude_res["decision"], "block", "{expected_cat}");
+        let claude_str = claude_res.to_string();
+        assert!(
+            claude_str.contains(expected_cat),
+            "missing category {expected_cat} in {claude_str}"
+        );
+        assert!(
+            !claude_str.contains(secret),
+            "leaked secret in Claude response for {expected_cat}"
+        );
+
+        let agy_payload = json!({
+            "cwd": f.tmp.0,
+            "conversationId": "pg-agy",
+            key: format!("Please check {secret} right now"),
+        });
+        let agy_res = handle_hook(
+            HookEvent::PreInvocation,
+            Host::Antigravity,
+            &agy_payload,
+            &f.cfg,
+            &f.state.0,
+        )
+        .unwrap();
+        assert_eq!(agy_res["decision"], "deny", "{expected_cat}");
+        let agy_str = agy_res.to_string();
+        assert!(agy_str.contains(expected_cat));
+        assert!(
+            !agy_str.contains(secret),
+            "leaked secret in Antigravity response for {expected_cat}"
+        );
+
+        let events = read_events(&f.state.0).unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.event, "blocked_sensitive_prompt");
+        let detail_str = last.detail.to_string();
+        assert!(detail_str.contains(expected_cat));
+        assert!(
+            !detail_str.contains(secret),
+            "leaked secret in ledger event for {expected_cat}"
+        );
+        assert!(!detail_str.contains("Please check"));
+    }
+
+    // Invalid Luhn digits and clean prompts must NOT be blocked.
+    let mut f = Fixture::new();
+    for benign in [
+        format!("Order reference {invalid_card} is ready"),
+        "Please summarize the architecture of src/policy.rs".to_owned(),
+    ] {
+        let res = handle_hook(
+            HookEvent::PreInvocation,
+            Host::Claude,
+            &json!({"cwd": f.tmp.0, "session_id": "pg-clean", "prompt": benign}),
+            &f.cfg,
+            &f.state.0,
+        )
+        .unwrap();
+        assert_ne!(res["decision"], "block", "unexpected block for: {benign}");
+    }
+
+    // Disabling prompt_guard allows prompts through.
+    f.cfg.prompt_guard.enabled = false;
+    let res = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "pg-off", "prompt": format!("token {gh_pat}")}),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_ne!(res["decision"], "block");
+}
+
+#[test]
+fn pre_invocation_blocks_denied_repo_model_policy() {
+    let mut f = Fixture::new();
+    let repo_dir = f.tmp.0.join("secret-client-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    f.cfg
+        .policy
+        .repo_model_rules
+        .push(crate::policy::RepoModelRule {
+            repo_pattern: "*secret-client*".into(),
+            deny_pools: vec![],
+            deny_models: vec!["claude-opus-*".into()],
+            allow_engines: vec![],
+            allow_modes: vec![],
+        });
+
+    let blocked_claude = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Claude,
+        &json!({
+            "cwd": repo_dir,
+            "session_id": "rmp-1",
+            "model": "claude-opus-4-6",
+            "prompt": "review confidential code"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(blocked_claude["decision"], "block");
+    assert!(blocked_claude["reason"]
+        .as_str()
+        .unwrap()
+        .contains("*secret-client*"));
+
+    let blocked_agy = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Antigravity,
+        &json!({
+            "cwd": repo_dir,
+            "conversationId": "rmp-2",
+            "model": "claude-opus-4-6",
+            "prompt": "review confidential code"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_eq!(blocked_agy["decision"], "deny");
+
+    let events = read_events(&f.state.0).unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.event, "blocked_repo_model_policy");
+    let detail_str = last.detail.to_string();
+    assert!(detail_str.contains("claude-opus-4-6"));
+    assert!(!detail_str.contains("review confidential code"));
+
+    let allowed = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Claude,
+        &json!({
+            "cwd": repo_dir,
+            "session_id": "rmp-3",
+            "model": "gpt-5.4",
+            "prompt": "review code"
+        }),
+        &f.cfg,
+        &f.state.0,
+    )
+    .unwrap();
+    assert_ne!(allowed["decision"], "block");
+}

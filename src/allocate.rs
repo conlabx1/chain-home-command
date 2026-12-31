@@ -695,6 +695,15 @@ fn plan_allocations(
         }
         if pools.contains_key(&tier.pool)
             && !excluded.contains(&tier.pool)
+            && crate::policy::repo_rule_denies_engine(
+                ctx.workdir,
+                &ctx.cfg.policy.repo_model_rules,
+                name,
+                &tier.pool,
+                engine.model.as_deref(),
+                &args.mode,
+            )
+            .is_none()
             && runner::Engines::ready(engine, ctx.workdir)
         {
             let base = tier.base_score(pools.get(&tier.pool));

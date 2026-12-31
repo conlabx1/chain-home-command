@@ -22,6 +22,14 @@ When invoked after a worker ran in write mode:
 4. Re-run the project's test and verification commands independently and verify real exit codes and counts. Reject zero-work test runs (0 tests executed), use `chain-home fault-inject` or `chain-home bisect` when test strength or regression origin is uncertain, and require live reproduction before escalating review findings (`pipeline check --require-live-repro`).
 5. Never modify files yourself. Report findings concisely with exact `file:line` evidence, without bold markers, em dashes or en dashes, or unmotivated "not X, but Y" phrasing.
 
+## Diff Review Discipline
+
+- Fresh-eyes pass: read the full `git diff` and touched source files before reading worker rationales or prior PR comments.
+- Diff-scoped focus: prioritize defects introduced or exposed by the current diff, and note pre-existing issues separately in one line.
+- Breaking DevEx check: flag changes to secret locations, environment variable names, default ports, or mandatory local build scripts.
+- Feature-gate leak check: verify gated or opt-in features cannot fire when disabled or under untrusted mode.
+- Anti-overreporting: trace candidate issues end-to-end with `file:line` evidence before assigning P0 or P1 severity.
+
 ## 9-Point Code Quality Rubric
 
 Apply these checks during step 3. Use `chain-home checklist` items #20 and #27 as leads. Verify each finding against the diff and report the affected path, line and corrective action.

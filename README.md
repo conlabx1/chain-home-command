@@ -1,4 +1,4 @@
-# Chain Home Command 3.5.0
+# Chain Home Command 3.6.0
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -18,6 +18,7 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 - 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
 - 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하고 `--cached` 실행 시 부분 스테이징 커밋을 위해 `GIT_INDEX_FILE`을 보존하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
+- 프롬프트 가드, 저장소별 모델 규칙, Cursor 호스트 및 v3.6.0 워크플로 명령: 신뢰 설정의 `prompt_guard`가 프롬프트 인젝션 및 비신뢰 입력 지시를 사전 차단하고, `policy.repo_model_rules`가 저장소별 모델 허용·제한 규칙을 강제합니다. `init --host cursor`로 Cursor 호스트 규칙·스킬·훅을 설치하며, `readiness`, `advise`, `arena`, `trail` 명령, 보정된 `fault-inject`(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), 주요 CLI `--help` 사용 예시를 제공합니다.
 
 ### Web UI 버튼과 Unix 소켓 제어 채널
 
@@ -34,8 +35,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.5.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.5.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.6.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.6.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -87,6 +88,10 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | --- | --- |
 | `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
 | `chain-home preflight` | 작업 디렉터리와 엔진 바이너리 상태를 사전 점검하고 Turn-0 스냅샷을 출력합니다. |
+| `chain-home readiness` | 저장소, 호스트 연동, 검증 도구의 작업 준비 상태를 점검합니다. |
+| `chain-home advise` | 작업 범위와 장부 이력을 바탕으로 실행 전략과 적정 등급을 권고합니다. |
+| `chain-home arena` | 복수 워커 후보 구현을 격리 환경에서 비교하고 결과를 평가합니다. |
+| `chain-home trail` | 실행, 감사, 승인 증거 사슬을 시계열로 조회합니다. |
 | `chain-home handoff [RUN_ID]` | 저장된 증거 중심 인계 번들을 조회합니다(생략 시 최신 실행). |
 | `chain-home allocate` | 잔여 한도, 페이스, 가동 워커, 예약을 반영해 병렬 작업을 배정하고 `--reserve --path <dir>`로 예약합니다. |
 | `chain-home ui` (별칭 `dashboard`) | 로컬 Web UI와 Unix 소켓(`ch.sock`) 제어 채널을 열거나 `--json`/`--snapshot <FILE>`로 내보냅니다. |
@@ -101,7 +106,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 | 명령 | 용도 |
 | --- | --- |
-| `chain-home policy show` | 신뢰 설정 `[policy]`의 등급, 모드, 비신뢰 유효 권한과 `sandboxMode`/`txMode`를 확인합니다. |
+| `chain-home policy show` | 신뢰 설정 `[policy]`의 등급, 모드, 비신뢰 유효 권한과 `sandboxMode`/`txMode`, `policy.repo_model_rules` 및 `prompt_guard` 적용 상태를 확인합니다. |
 | `chain-home sandbox check` | macOS Seatbelt / Linux `bwrap` 지원 여부와 생성 프로파일(`--print-profile`)을 점검합니다. |
 | `chain-home receipt key-id` | 서명 키 식별자(`keyId`)만 출력합니다(키 원문 미노출). |
 | `chain-home receipt verify <FILE>` | HMAC-SHA256 서명 영수증과 `VerificationAttestation` 무결성을 검증합니다. |
@@ -123,8 +128,8 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사(내장 Defender 참조 검증, boolean 4개 이상 `implicit_state_machine` 탐지 포함)를 실행합니다. |
 | `chain-home test-audit [PATH]` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출을 리포트 전용으로 수행합니다. |
 | `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 네이티브 도구(`--tools`, 빌드 스크립트나 린터가 실행되므로 신뢰 저장소에서만 사용)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
-| `chain-home fault-inject [PATH]` | 변이별 독립 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다(CI 차단은 `--fail-on-survived`). |
-| `chain-home bench-gate` | 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정합니다. |
+| `chain-home fault-inject [PATH]` | 변이별 독립 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`, CI 차단 `--fail-on-survived`). |
+| `chain-home bench-gate` | 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정하고 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`)을 출력합니다. |
 | `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 베어 클론과 프로브별 독립 로컬 클론(Git·`CARGO_TARGET_DIR`·임시 디렉터리 격리, `refs/replace` 및 모호한 짧은 참조 거부, 선형 first-parent 검증)으로 fail-closed O(log N) 이분 탐색을 수행합니다(exit 125 스킵·모호 구간 `BrokenPipe` 시에도 종료 코드 1 보존, `--timeout-is-bad`, `1..=1800s`). |
 | `chain-home skill-audit [PATH]` | 0토큰 리포트 전용으로 스킬·규칙 파일의 비대화, 산문 속 기계 규칙, 파일 간 중복 지침을 감사한다. |
 | `chain-home skill-eval` | 이종 벤더 블라인드 심사로 스킬 변경 또는 단일 줄 제거(`--ablate-line`)의 품질 효용성을 평가합니다(`--dry-run` 지원). |
@@ -134,7 +139,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 | 명령 | 용도 |
 | --- | --- |
-| `chain-home init` | 저장소와 호스트(Claude, Antigravity, Codex)에 스킬, 훅, 검증 템플릿, `--pre-commit`, `--provider-neutral`을 설치합니다. |
+| `chain-home init` | 저장소와 호스트(Claude, Antigravity, Codex, Cursor `--host cursor`)에 스킬, 훅, 검증 템플릿, `--pre-commit`, `--provider-neutral`을 설치합니다. 주요 명령의 `--help`에는 바로 실행할 수 있는 사용 예시가 포함됩니다. |
 | `chain-home scaffold [DIR]` | `docs/verification/` 검증 표준 템플릿 5종 또는 `--judgment-skills` 핵심 판단 스킬 3종을 생성합니다. |
 | `chain-home check [PATH]` | 지정한 경로에 가드가 적용되는지와 판정 이유를 확인합니다. |
 | `chain-home --self-test` | 임시 저장소에서 기본/엄격 모드, 감사, 라우팅, v3 정책/서명/IPC/샌드박스/파이프라인/감사를 자체 점검합니다. |
@@ -152,11 +157,12 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 - 형식 검증 범위: TLA+ 모델(`RunnerGuard`, `TxPipelineGuard`)은 프로토콜 상태 머신을, Kani는 `src/contracts.rs`의 순수 결정 함수를 검증합니다. 임의의 운영체제 런타임이나 하위 프로세스 동작 전체를 자동 증명하지는 않습니다.
 - `chain-home bisect` 전제와 한계: 프로브마다 독립 로컬 클론(`.git/config`, 참조, 인덱스, `.gitignore` 파일 분리)과 정화된 Git/`CARGO_TARGET_DIR`/임시 디렉터리 환경을 사용하며 `refs/replace`와 모호한 짧은 참조를 거부합니다. O(log N) 이분 탐색은 선형 first-parent 구간에서 단조 통과->실패 이력을 가정하고, `alreadyClean`은 `--good`/`--bad` 양 끝단만 확인하며, 프로브 stdout/stderr는 스트림당 16 MiB로 제한됩니다(Zero-Work 가드는 Gradle `10 tests completed` 오탐 방지와 Windows `.exe`/`.cmd`/`.bat` 러너명을 지원).
 - 휴리스틱 추정치와 비안전 증명: `checklist`의 토큰 절감 수치는 고정 기준선 `22,500`토큰 대비 휴리스틱 추정치이며 실측 절감값이 아닙니다. `check-automerge`의 `ELIGIBLE`도 정적 규모 및 위험 규칙 통과만 뜻하며 테스트 통과나 안전 증명이 아닙니다.
+- 의도적으로 채택하지 않은 패턴: Cursor 생태계 패턴 중 `continual-learning`은 Chain Home의 Claude 세션 이력 및 프로젝트 메모리 비활성 규칙(`autoMemoryEnabled: false`, `--no-session-persistence`)과 충돌해 제외했고, 무한 반복형 `ralph-loop` 대신 상한이 고정된 유계 재시도(`--gate-retries`, `max_retries`, `max_empty_rounds = 2`)를 유지합니다.
 
 ## 상세 레퍼런스
 
 <details>
-<summary>1. 설치 세부 옵션, 호스트별 연결(Claude, Antigravity, Codex), GitHub Actions</summary>
+<summary>1. 설치 세부 옵션, 호스트별 연결(Claude, Antigravity, Codex, Cursor), GitHub Actions</summary>
 
 두 설치 스크립트는 기본으로 최신 릴리스를 받아 SHA-256을 확인합니다. macOS와 GNU/Linux에서는 `CHAIN_HOME_INSTALL_DIR`로 설치 경로를 바꿀 수 있고, Windows 설치기는 `$env:LOCALAPPDATA\ChainHome\bin`을 현재 세션과 사용자 `PATH`에 추가합니다.
 
@@ -189,7 +195,13 @@ chain-home check .
 chain-home init --mode full --host codex
 chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
+
+# E. Cursor (규칙·스킬·훅 연동 설치)
+chain-home init --mode full --host cursor
+chain-home readiness
 ```
+
+주요 하위 명령은 `chain-home <명령> --help`에서 실행 예시를 확인할 수 있습니다.
 
 `init --mode full`이 Claude에 병합하는 기본 훅은 `PreToolUse`와 `SessionStart`이며 Antigravity에는 `PreToolUse`와 `Stop`을 설치합니다. 3계층 삭제 감시나 Claude 종료 검증을 쓰려면 호스트 설정에서 필요한 `PostToolUse`와 `Stop` 이벤트에 각각 `chain-home hook PostToolUse`, `chain-home hook Stop`을 연결하세요(Antigravity에서 `PostToolUse` 삭제 감시가 필요한 경우에도 별도 연결). `--pre-commit`은 기존 사용자 훅을 보존하므로 기존 훅에 직접 연결할 때는 `chain-home static-audit --cached . || exit $?`를 추가합니다.
 
@@ -219,7 +231,7 @@ jobs:
 <details>
 <summary>2. 선언적 정책([policy]), OS 샌드박스, CoW 트랜잭션, 서명 영수증</summary>
 
-`[policy]`는 사용자 `config.toml` 또는 `local.toml`에서만 읽는 신뢰 전용 설정입니다. 비신뢰 저장소의 `.chain-home.toml`로는 완화하거나 확장할 수 없습니다. `readonly`와 `untrusted` 상한은 항상 fail-closed 교집합으로 계산합니다.
+`[policy]`는 사용자 `config.toml` 또는 `local.toml`에서만 읽는 신뢰 전용 설정입니다. 비신뢰 저장소의 `.chain-home.toml`로는 완화하거나 확장할 수 없습니다. `readonly`와 `untrusted` 상한은 항상 fail-closed 교집합으로 계산하며, 저장소별 모델 허용·제한 규칙(`policy.repo_model_rules`)과 프롬프트 인젝션 가드(`prompt_guard`)도 신뢰 설정 경계 안에서 적용됩니다.
 
 ```toml
 [policy]

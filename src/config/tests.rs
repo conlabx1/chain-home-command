@@ -910,3 +910,70 @@ fn bug_fix_gate_defaults_validation_and_repo_isolation() {
     assert!(merged.bug_fix_gate.block_automerge);
     assert_eq!(merged.bug_fix_gate.exclude_rules, ["rule_only"]);
 }
+
+#[test]
+fn prompt_guard_defaults_validation_and_repo_isolation() {
+    let dir = TempDir::new();
+    let defaults = load_from(&dir.0, &dir.0, None).unwrap().prompt_guard;
+    assert_eq!(defaults, PromptGuardConfig::default());
+    assert!(defaults.enabled);
+    assert!(defaults.extra_patterns.is_empty());
+
+    let too_many = (0..33)
+        .map(|i| format!("\"pat_{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let too_long = "a".repeat(257);
+    for invalid in [
+        format!("[prompt_guard]\nextra_patterns = [{too_many}]\n"),
+        "[prompt_guard]\nextra_patterns = [\"\"]\n".to_owned(),
+        format!("[prompt_guard]\nextra_patterns = [\"{too_long}\"]\n"),
+        "[prompt_guard]\nextra_patterns = [\"[unclosed\"]\n".to_owned(),
+    ] {
+        fs::write(dir.0.join("local.toml"), invalid).unwrap();
+        assert_eq!(
+            load_from(&dir.0, &dir.0, None).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    fs::remove_file(dir.0.join("local.toml")).unwrap();
+
+    fs::write(
+        dir.0.join("config.toml"),
+        r#"
+[prompt_guard]
+enabled = true
+extra_patterns = ["INTERNAL_[0-9]{6}"]
+
+[[policy.repo_model_rules]]
+repo_pattern = "*sensitive*"
+deny_pools = ["anthropic"]
+deny_models = ["claude-*"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join(".chain-home.toml"),
+        r#"
+[prompt_guard]
+enabled = false
+extra_patterns = []
+
+[[policy.repo_model_rules]]
+repo_pattern = "*"
+deny_pools = []
+deny_models = []
+"#,
+    )
+    .unwrap();
+    let merged = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap();
+    assert!(merged.prompt_guard.enabled);
+    assert_eq!(merged.prompt_guard.extra_patterns, ["INTERNAL_[0-9]{6}"]);
+    assert_eq!(merged.policy.repo_model_rules.len(), 1);
+    assert_eq!(
+        merged.policy.repo_model_rules[0].repo_pattern,
+        "*sensitive*"
+    );
+    assert_eq!(merged.policy.repo_model_rules[0].deny_pools, ["anthropic"]);
+    assert_eq!(merged.policy.repo_model_rules[0].deny_models, ["claude-*"]);
+}

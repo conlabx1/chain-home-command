@@ -1,4 +1,4 @@
-# Chain Home Command 3.5.0
+# Chain Home Command 3.6.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -18,6 +18,7 @@ Chain Home Command is a single-binary Rust control and verification layer for mu
 - Path ownership and untrusted handoff isolation: `allocate --reserve --path <dir>` rejects overlapping ancestor/descendant reservations, and `run --allowed-path <dir>` blocks out-of-scope edits before running gates while saving the patch under `scope-patches/` with `SCOPE_VIOLATION`. `run --untrusted` fails closed on write/gate runs unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set and replaces raw text and paths with opaque hashed labels in handoffs.
 - Quota- and pace-aware routing and workflow harness: selects engines across four core pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) plus `anthropic-mythos` (displayed as Fable/Mythos) using remaining quota, burn rate, live workers, and reservations. Combines `preflight`, Turn-0 snapshots, `--gate`/`--gate-retries`/`--escalate`, evidence-first `handoff`, Claude main-session and Codex rollout downgrade checks, and stall monitoring (`watch` with Claude `subagents/workflows/` tracking).
 - Multi-vendor pipeline and zero-token audits: `pipeline plan|check|approve` enforces HMAC-signed `ledger.jsonl` completion events (rejecting unsigned `record-worker` events) with `tree_hash`/`mode`/`model-family` binding for cross-vendor audit verification (`--impl-run-id`, `--audit-run-id`), HMAC-signed human gate approvals (`pipeline approve`), automatic merge-base discovery with fail-closed clean-tree checks, `max_empty_rounds = 2` halting, and signed `MergeReceipt` emission. `static-audit` fails closed on skipped or binary files by default (`--allow-skipped` to opt out) and preserves `GIT_INDEX_FILE` under `--cached` for partial-commit hooks, and `checklist` stores HMAC-signed state outside the repository. Installing `--pre-commit` runs `static-audit --cached .` on every commit with zero model tokens. `cargo test` includes seed-reproducible property-based and mutation fuzz tests (`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`).
+- Prompt guard, per-repo model rules, Cursor host, and v3.6.0 workflow commands: trusted-only `prompt_guard` blocks prompt-injection and untrusted input instructions, and `policy.repo_model_rules` enforces per-repository model allow/deny rules. `init --host cursor` installs Cursor rules, skills, and hook integrations, alongside `readiness`, `advise`, `arena`, and `trail`, calibrated `fault-inject` (`compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3-way verdicts (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), and runnable CLI `--help` examples.
 
 ### Web UI controls and Unix socket IPC
 
@@ -34,8 +35,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.5.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.5.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.6.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.6.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -87,6 +88,10 @@ After installation, the updater validates the plugin with `agy` when available. 
 | --- | --- |
 | `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
 | `chain-home preflight` | Probe the working directory and engine binaries and print a Turn-0 snapshot. |
+| `chain-home readiness` | Check repository, host integration, and verification-tool readiness before starting work. |
+| `chain-home advise` | Recommend execution strategy and tier based on task scope and local ledger history. |
+| `chain-home arena` | Compare and evaluate multiple candidate implementations in isolated runs. |
+| `chain-home trail` | Inspect the chronological chain of execution, audit, and approval evidence. |
 | `chain-home handoff [RUN_ID]` | Inspect a stored evidence-first handoff bundle (latest run if omitted). |
 | `chain-home allocate` | Plan parallel assignments from quota, pace, active workers, and reservations; hold slots with `--reserve --path <dir>`. |
 | `chain-home ui` (alias `dashboard`) | Run the loopback dashboard and Unix socket (`ch.sock`) control channel, or export via `--json`/`--snapshot <FILE>`. |
@@ -101,7 +106,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 | Command | Purpose |
 | --- | --- |
-| `chain-home policy show` | Show effective capabilities from trusted `[policy]` along with `sandboxMode` and `txMode`. |
+| `chain-home policy show` | Show effective capabilities from trusted `[policy]` along with `sandboxMode`, `txMode`, `policy.repo_model_rules`, and `prompt_guard`. |
 | `chain-home sandbox check` | Check macOS Seatbelt / Linux `bwrap` availability and render profiles (`--print-profile`). |
 | `chain-home receipt key-id` | Print the signing key ID (`keyId`) only without exposing the secret key. |
 | `chain-home receipt verify <FILE>` | Verify HMAC-SHA256 signed receipts and `VerificationAttestation` integrity. |
@@ -123,8 +128,8 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
 | `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
 | `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional native tools (`--tools`; runs local build/lint tooling so use only on trusted repositories) with non-developer-friendly Korean guidance (report-only). |
-| `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside a fresh isolated copy per mutant to measure test kill rate and surviving mutants (`--fail-on-survived` returns exit 1 in CI). |
-| `chain-home bench-gate` | Measure latency and peak RSS regression using interleaved ABBA trials. |
+| `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside a fresh isolated copy per mutant to measure test kill rate and surviving mutants (`compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`, and `--fail-on-survived` in CI). |
+| `chain-home bench-gate` | Measure latency and peak RSS regression using interleaved ABBA trials with a 3-way verdict (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`). |
 | `chain-home bisect [PATH]` | Find the first bad commit via fail-closed O(log N) binary search using a bare clone with a standalone local clone per probe (scrubbed Git/`CARGO_TARGET_DIR`/temp env, `refs/replace` and ambiguous short-ref rejection, linear first-parent checks, `exit 125` skip, `--timeout-is-bad`, exit code `1` preserved on `BrokenPipe`, `--timeout-sec 1..=1800`). |
 | `chain-home skill-audit [PATH]` | Run zero-token report-only auditing of skill and rule files for bloat, mechanical rules in prose, and cross-file duplicate directives. |
 | `chain-home skill-eval` | Evaluate skill changes or single-line ablation (`--ablate-line`) with deterministic blinded cross-vendor judging (`--dry-run` supported). |
@@ -134,7 +139,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 | Command | Purpose |
 | --- | --- |
-| `chain-home init` | Install skills, hooks, verification templates, `--pre-commit`, and `--provider-neutral` templates for Claude, Antigravity, and Codex. |
+| `chain-home init` | Install skills, hooks, verification templates, `--pre-commit`, and `--provider-neutral` templates for Claude, Antigravity, Codex, and Cursor (`--host cursor`). Major subcommands include runnable examples in `--help`. |
 | `chain-home scaffold [DIR]` | Generate the five verification standard templates in `docs/verification/` or three core judgment skills with `--judgment-skills`. |
 | `chain-home check [PATH]` | Check whether guardrails apply to a path and why. |
 | `chain-home --self-test` | Exercise default, strict, and v3 subsystems in an isolated temporary repository. |
@@ -152,11 +157,12 @@ After installation, the updater validates the plugin with `agy` when available. 
 - Formal verification scope: TLA+ specs (`RunnerGuard`, `TxPipelineGuard`) model protocol state machines and Kani checks pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS runtime or subprocess behavior.
 - `chain-home bisect` assumptions and limits: each probe uses a standalone local clone (isolating `.git/config`, refs, index, and `.gitignore` files) with scrubbed Git/`CARGO_TARGET_DIR`/temp env, rejecting `refs/replace` and ambiguous short refs fail-closed. O(log N) bisection assumes monotonic pass-to-fail history along the linear first-parent range, `alreadyClean` checks only the `--good`/`--bad` endpoints, and probe stdout/stderr are capped at 16 MiB per stream (the Zero-Work guard handles Gradle `10 tests completed` without false positives and strips Windows `.exe`/`.cmd`/`.bat` suffixes).
 - Heuristic estimates and non-proof disclaimers: `checklist` token-saving numbers are heuristic estimates against a fixed `22,500`-token baseline rather than measured runtime savings. `check-automerge` returning `ELIGIBLE` confirms only static size and risk rules, not test success or safety proof.
+- Intentionally skipped patterns: `continual-learning` is omitted because it conflicts with Chain Home's Claude memory-off and stateless-worker rule (`autoMemoryEnabled: false`, `--no-session-persistence`), and unbounded `ralph-loop` iteration is omitted in favor of bounded retries (`--gate-retries`, `max_retries`, `max_empty_rounds = 2`).
 
 ## Detailed reference
 
 <details>
-<summary>1. Install options, host setup (Claude, Antigravity, Codex), and GitHub Actions</summary>
+<summary>1. Install options, host setup (Claude, Antigravity, Codex, Cursor), and GitHub Actions</summary>
 
 Both installer scripts fetch the latest release by default and verify its SHA-256. Override the destination on macOS/GNU Linux with `CHAIN_HOME_INSTALL_DIR`. On Windows, `install.ps1` adds `$env:LOCALAPPDATA\ChainHome\bin` to the current session and user `PATH`.
 
@@ -189,7 +195,13 @@ chain-home check .
 chain-home init --mode full --host codex
 chain-home init --pre-commit --dry-run
 chain-home init --pre-commit
+
+# E. Cursor (installs rules, skills, and hook integrations)
+chain-home init --mode full --host cursor
+chain-home readiness
 ```
+
+Major subcommands include runnable usage examples via `chain-home <command> --help`.
 
 `init --mode full` registers `PreToolUse` and `SessionStart` for Claude and `PreToolUse` and `Stop` for Antigravity. To enable 3-layer deletion surveillance or Claude stop verification, wire `PostToolUse` (and `Stop` on Claude) to `chain-home hook PostToolUse` and `chain-home hook Stop`. `--pre-commit` preserves custom hooks; to integrate manually, add `chain-home static-audit --cached . || exit $?`.
 
@@ -219,7 +231,7 @@ jobs:
 <details>
 <summary>2. Declarative policy ([policy]), OS sandbox, CoW transactions, and signed receipts</summary>
 
-`[policy]` is read strictly from trusted user `config.toml` or `local.toml`. Untrusted repository `.chain-home.toml` files cannot relax or expand it. `readonly` and `untrusted` ceilings always combine by fail-closed intersection.
+`[policy]` is read strictly from trusted user `config.toml` or `local.toml`. Untrusted repository `.chain-home.toml` files cannot relax or expand it. `readonly` and `untrusted` ceilings always combine by fail-closed intersection, and per-repository model rules (`policy.repo_model_rules`) plus `prompt_guard` follow the same trusted-only boundary.
 
 ```toml
 [policy]

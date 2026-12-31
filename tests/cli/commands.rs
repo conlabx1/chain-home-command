@@ -834,3 +834,328 @@ fn static_audit_cached_preserves_custom_git_index_file() {
     let non_cached_body: Value = serde_json::from_str(&stdout(&non_cached, 0)).unwrap();
     assert_eq!(non_cached_body["passed"], true);
 }
+
+#[test]
+fn init_cursor_host_dry_run_and_real_install() {
+    let f = Sandbox::new();
+    let home = f.0.join("home");
+    let dry_out = stdout(
+        &f.run(&[
+            "init",
+            "--host",
+            "cursor",
+            "--no-scaffold",
+            "--dry-run",
+            "--target-dir",
+            ".",
+        ]),
+        0,
+    );
+    assert!(dry_out.contains(".cursor"));
+    assert!(dry_out.contains("hooks.json"));
+    assert!(dry_out.contains("failClosed: true"));
+    assert!(dry_out.contains("orchestrate"));
+    assert!(dry_out.contains("launch-checklist"));
+    assert!(!f.repo().join(".cursor").exists());
+    assert!(!home.join(".cursor").exists());
+
+    // Seed an existing custom hook to verify preservation on real install.
+    let hooks_path = f.repo().join(".cursor").join("hooks.json");
+    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+    fs::write(
+        &hooks_path,
+        r#"{"version":1,"hooks":{"beforeShellExecution":[{"command":"echo custom"}]}}"#,
+    )
+    .unwrap();
+
+    stdout(
+        &f.run(&[
+            "init",
+            "--host",
+            "cursor",
+            "--no-scaffold",
+            "--target-dir",
+            ".",
+        ]),
+        0,
+    );
+    assert!(home
+        .join(".cursor")
+        .join("skills")
+        .join("orchestrate")
+        .join("SKILL.md")
+        .is_file());
+    assert!(home
+        .join(".cursor")
+        .join("skills")
+        .join("launch-checklist")
+        .join("SKILL.md")
+        .is_file());
+    let hooks: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    assert_eq!(hooks["version"], 1);
+    assert_eq!(hooks["hooks"]["beforeSubmitPrompt"][0]["failClosed"], true);
+    assert!(hooks["hooks"]["beforeSubmitPrompt"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(" hook PreInvocation --host claude"));
+    assert_eq!(
+        hooks["hooks"]["beforeShellExecution"][0]["command"],
+        "echo custom"
+    );
+    assert_eq!(
+        hooks["hooks"]["beforeShellExecution"][1]["failClosed"],
+        true
+    );
+    assert!(hooks["hooks"]["beforeShellExecution"][1]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(" hook PreToolUse --host claude"));
+    assert!(hooks["hooks"]["afterFileEdit"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(" hook PostToolUse --host claude"));
+    assert!(hooks["hooks"]["stop"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with(" hook Stop --host claude"));
+}
+
+#[test]
+fn policy_show_json_includes_repo_model_rules_and_matches() {
+    let f = Sandbox::new();
+    let target = f.0.join("secret-vault-service");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(
+        f.0.join("settings").join("config.toml"),
+        r#"
+[[policy.repo_model_rules]]
+repo_pattern = "*vault*"
+deny_pools = ["anthropic"]
+deny_models = ["claude-*"]
+allow_engines = ["claude-audit"]
+allow_modes = ["readonly"]
+
+[[policy.repo_model_rules]]
+repo_pattern = "*other*"
+deny_pools = ["openai"]
+"#,
+    )
+    .unwrap();
+
+    let out = stdout(
+        &f.run(&[
+            "policy",
+            "show",
+            "--workdir",
+            target.to_str().unwrap(),
+            "--json",
+        ]),
+        0,
+    );
+    let body: Value = serde_json::from_str(&out).unwrap();
+    let all_rules = body["repoModelRules"].as_array().unwrap();
+    let matched_rules = body["matchedRepoModelRules"].as_array().unwrap();
+    assert_eq!(all_rules.len(), 2);
+    assert_eq!(matched_rules.len(), 1);
+    assert_eq!(matched_rules[0]["repo_pattern"], "*vault*");
+    assert_eq!(matched_rules[0]["deny_pools"], json!(["anthropic"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn fault_inject_cli_supports_stratified_seed_salt_and_canary_fail_closed() {
+    let f = Sandbox::new();
+    let body = "pub fn check(a: i32, b: i32) -> bool {\n    a == 1 && b == 2\n}\n";
+    fs::write(f.repo().join("auth.rs"), body).unwrap();
+    fs::write(f.repo().join("notes.rs"), body).unwrap();
+
+    let ok_out = f.run(&[
+        "fault-inject",
+        ".",
+        "--file",
+        "auth.rs",
+        "--file",
+        "notes.rs",
+        "--cmd",
+        "exit 0",
+        "--max-mutants",
+        "4",
+        "--stratified",
+        "--seed",
+        "42",
+        "--fresh-salt-pct",
+        "25",
+        "--canary-cmd",
+        "exit 1",
+        "--json",
+    ]);
+    let ok_json: Value = serde_json::from_str(&stdout(&ok_out, 0)).unwrap();
+    assert_eq!(ok_json["canaryPassed"], true);
+    assert_eq!(ok_json["seedUsed"], 42);
+    assert_eq!(ok_json["freshSaltCount"], 1);
+    assert_eq!(ok_json["compileErrors"], 0);
+
+    let bad_canary = f.run(&[
+        "fault-inject",
+        ".",
+        "--file",
+        "auth.rs",
+        "--cmd",
+        "exit 0",
+        "--canary-cmd",
+        "exit 0",
+        "--json",
+    ]);
+    let bad_json: Value = serde_json::from_str(&stdout(&bad_canary, 2)).unwrap();
+    assert_eq!(bad_json["canaryPassed"], false);
+}
+
+#[test]
+fn garden_cli_json_includes_fast_readiness_summary() {
+    let f = Sandbox::new();
+    fs::write(f.repo().join("README.md"), "# Demo\n").unwrap();
+    let out = f.run(&["garden", ".", "--days", "7", "--json"]);
+    let body: Value = serde_json::from_str(&stdout(&out, 0)).unwrap();
+    assert_eq!(body["summary"]["readinessLevel"], 0);
+    assert_eq!(body["readiness"]["provenLevel"], 0);
+    assert!(body["readiness"]["notProven"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn v36_readiness_advise_arena_trail_and_help_examples_cli() {
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(f.repo().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = f
+            .isolated("git")
+            .args([
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        stdout(&out, 0)
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "initial"]);
+    let sha = git(&["rev-parse", "--short", "HEAD"]);
+    let short_sha = sha.trim();
+
+    // 1. readiness <tmp_repo> --mode fast --seal --json
+    let rd_out = f.run(&[
+        "readiness",
+        f.repo().to_str().unwrap(),
+        "--mode",
+        "fast",
+        "--seal",
+        "--json",
+    ]);
+    let rd: Value = serde_json::from_str(&stdout(&rd_out, 0)).unwrap();
+    assert_eq!(rd["mode"], "fast");
+    assert_eq!(rd["provenLevel"], 0);
+    assert!(rd["seal"]["signature"].as_str().is_some());
+    assert!(rd["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "verify.isolated_replay" && c["verdict"] == "not_proven"));
+
+    // Configure both openai and agy-gemini deep engines in temp config.
+    fs::write(
+        f.0.join("settings/config.toml"),
+        r#"
+[engines.codex-deep]
+kind = "cli"
+tier = "deep"
+provider_pool = "openai"
+command = "codex"
+priority = 0
+
+[engines.agy-deep]
+kind = "cli"
+tier = "deep"
+provider_pool = "agy-gemini"
+command = "agy"
+priority = 1
+"#,
+    )
+    .unwrap();
+
+    // 2. advise --question 'check design' --caller-pool openai --dry-run --json
+    let adv_out = f.run(&[
+        "advise",
+        "--question",
+        "check design",
+        "--caller-pool",
+        "openai",
+        "--dry-run",
+        "--json",
+    ]);
+    let adv: Value = serde_json::from_str(&stdout(&adv_out, 0)).unwrap();
+    assert_eq!(adv["vendorDiverse"], true);
+    assert_eq!(adv["callerFamily"], "openai");
+    assert_eq!(adv["vendorFamily"], "google");
+    assert_eq!(adv["engine"], "agy-deep");
+
+    // 3. arena plan --task 'compare designs' --candidates 2 --json
+    let ar_out = f.run(&[
+        "arena",
+        "plan",
+        "--task",
+        "compare designs",
+        "--candidates",
+        "2",
+        "--json",
+    ]);
+    let ar: Value = serde_json::from_str(&stdout(&ar_out, 0)).unwrap();
+    let cands = ar["candidates"].as_array().unwrap();
+    assert_eq!(cands.len(), 2);
+    assert_ne!(cands[0]["vendorFamily"], cands[1]["vendorFamily"]);
+    assert_eq!(ar["judge"]["vendorDiverse"], true);
+
+    // 4. trail log + trail verify --json (formula neutralization + real commit/file ref)
+    let ev = format!("commit {short_sha} file:src/lib.rs");
+    stdout(
+        &f.run(&[
+            "trail",
+            "log",
+            "--file",
+            "decisions.tsv",
+            "--phase",
+            "implement",
+            "--decision",
+            "=cmd()",
+            "--why",
+            "audit trail",
+            "--evidence",
+            &ev,
+            "--result",
+            "ok",
+        ]),
+        0,
+    );
+    let tsv = fs::read_to_string(f.repo().join("decisions.tsv")).unwrap();
+    assert!(tsv.contains("'=cmd()"), "expected formula neutralization");
+    let tv_out = f.run(&[
+        "trail",
+        "verify",
+        "--file",
+        "decisions.tsv",
+        "--workdir",
+        ".",
+        "--json",
+    ]);
+    let tv: Value = serde_json::from_str(&stdout(&tv_out, 0)).unwrap();
+    assert_eq!(tv["passed"], true);
+    assert_eq!(tv["rowsChecked"], 1);
+    assert_eq!(tv["issues"], json!([]));
+    assert_eq!(tv["unverifiedRefs"], json!([]));
+
+    // 5. readiness --help and advise --help contain 예시:
+    assert!(stdout(&f.run(&["readiness", "--help"]), 0).contains("예시:"));
+    assert!(stdout(&f.run(&["advise", "--help"]), 0).contains("예시:"));
+}

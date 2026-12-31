@@ -1,3 +1,5 @@
+mod cursor;
+
 use crate::{
     classifier::classify_path,
     config::{config_dir_path, load_from},
@@ -99,6 +101,7 @@ pub enum TargetHost {
     Claude,
     Antigravity,
     Codex,
+    Cursor,
     All,
 }
 
@@ -418,10 +421,16 @@ impl Layout {
         options: InitOptions,
     ) -> io::Result<()> {
         let apply = || self.install_hosts(mode, host, target, options);
-        if options.dry || (mode == Mode::Lite && !options.provider_neutral) {
+        if options.dry
+            || (mode == Mode::Lite && !options.provider_neutral && host != TargetHost::Cursor)
+        {
             return apply();
         }
         fs::create_dir_all(&self.config)?;
+        if host == TargetHost::Cursor {
+            let cursor_lock = self.config.join("init-cursor.lock");
+            return with_lock(&cursor_lock, apply);
+        }
         let claude = self.config.join("init-claude.lock");
         let agents = self.config.join("init-agents.lock");
         let lock_claude =
@@ -515,6 +524,9 @@ impl Layout {
         }
         self.install_templates(target, options)?;
         self.install_skills(host, force, dry)?;
+        if host == TargetHost::Cursor {
+            cursor::install_cursor(&self.home, target, &self.executable, force, dry)?;
+        }
         if let Some(data) = settings_data {
             install(&claude_bin, &fs::read(&self.executable)?, true, dry, true)?;
             if install(&settings, &data, true, dry, false)? && dry {

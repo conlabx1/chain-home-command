@@ -92,6 +92,14 @@ pub enum Arm {
     Candidate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchVerdict {
+    Verified,
+    NotVerified,
+    Inconclusive,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BenchGateReport {
@@ -115,6 +123,9 @@ pub struct BenchGateReport {
     pub rss_delta_pct: Option<f64>,
     pub max_rss_regression_pct: f64,
     pub rss_regressed: bool,
+    pub verdict: BenchVerdict,
+    pub probe_errors: usize,
+    pub verdict_reason: String,
     pub passed: bool,
 }
 
@@ -234,6 +245,7 @@ fn detect_time_wrapper() -> TimeWrapper {
 struct Sample {
     latency_ms: f64,
     peak_rss_kib: Option<f64>,
+    pipe_open_error: bool,
 }
 
 fn measure_once(
@@ -289,6 +301,7 @@ fn measure_once(
     Ok(Sample {
         latency_ms,
         peak_rss_kib,
+        pipe_open_error: outcome.pipe_open_error,
     })
 }
 
@@ -455,9 +468,16 @@ pub fn evaluate(opts: &BenchGateOptions<'_>) -> io::Result<BenchGateReport> {
     let warmup = opts.warmup.clamp(0, 5);
     let timeout = Duration::from_secs(opts.timeout_sec.clamp(1, 600));
     let wrapper = detect_time_wrapper();
+    let mut probe_errors = 0usize;
     for _ in 0..warmup {
-        measure_once(&arms.baseline_dir, &arms.baseline_cmd, timeout, wrapper)?;
-        measure_once(&arms.candidate_dir, &arms.candidate_cmd, timeout, wrapper)?;
+        let base_w = measure_once(&arms.baseline_dir, &arms.baseline_cmd, timeout, wrapper)?;
+        if base_w.pipe_open_error {
+            probe_errors += 1;
+        }
+        let cand_w = measure_once(&arms.candidate_dir, &arms.candidate_cmd, timeout, wrapper)?;
+        if cand_w.pipe_open_error {
+            probe_errors += 1;
+        }
     }
     let schedule = build_abba_schedule(pairs);
     let mut base_lat = Vec::with_capacity(pairs * 2);
@@ -474,6 +494,9 @@ pub fn evaluate(opts: &BenchGateOptions<'_>) -> io::Result<BenchGateReport> {
                 measure_once(&arms.candidate_dir, &arms.candidate_cmd, timeout, wrapper)?
             }
         };
+        if sample.pipe_open_error {
+            probe_errors += 1;
+        }
         let lat = round2(sample.latency_ms);
         match arm {
             Arm::Baseline => base_lat.push(lat),
@@ -498,39 +521,71 @@ pub fn evaluate(opts: &BenchGateOptions<'_>) -> io::Result<BenchGateReport> {
             rss_ok,
             baseline_rss_kib: base_rss,
             candidate_rss_kib: cand_rss,
+            probe_errors,
         },
         opts.max_latency_regression_pct,
         opts.max_rss_regression_pct,
     )
 }
 
-struct MeasuredSamples {
-    mode: String,
-    pairs: usize,
-    warmup: usize,
-    schedule: Vec<Arm>,
-    baseline_latency_ms: Vec<f64>,
-    candidate_latency_ms: Vec<f64>,
-    rss_ok: bool,
-    baseline_rss_kib: Vec<f64>,
-    candidate_rss_kib: Vec<f64>,
+pub(crate) struct MeasuredSamples {
+    pub(crate) mode: String,
+    pub(crate) pairs: usize,
+    pub(crate) warmup: usize,
+    pub(crate) schedule: Vec<Arm>,
+    pub(crate) baseline_latency_ms: Vec<f64>,
+    pub(crate) candidate_latency_ms: Vec<f64>,
+    pub(crate) rss_ok: bool,
+    pub(crate) baseline_rss_kib: Vec<f64>,
+    pub(crate) candidate_rss_kib: Vec<f64>,
+    pub(crate) probe_errors: usize,
 }
 
-fn finalize_report(
+fn relative_spread_pct(values: &[f64], med: f64) -> f64 {
+    let (Some(min), Some(max)) = (
+        values.iter().copied().reduce(f64::min),
+        values.iter().copied().reduce(f64::max),
+    ) else {
+        return 0.0;
+    };
+    (max - min) / med.max(0.001) * 100.0
+}
+
+fn ranges_overlap(a: &[f64], b: &[f64]) -> bool {
+    let (Some(a_min), Some(a_max)) = (
+        a.iter().copied().reduce(f64::min),
+        a.iter().copied().reduce(f64::max),
+    ) else {
+        return false;
+    };
+    let (Some(b_min), Some(b_max)) = (
+        b.iter().copied().reduce(f64::min),
+        b.iter().copied().reduce(f64::max),
+    ) else {
+        return false;
+    };
+    a_min <= b_max && b_min <= a_max
+}
+
+pub(crate) fn finalize_report(
     samples: MeasuredSamples,
     max_latency_regression_pct: f64,
     max_rss_regression_pct: f64,
 ) -> io::Result<BenchGateReport> {
-    let baseline_median_ms = round2(
-        median(&samples.baseline_latency_ms)
-            .ok_or_else(|| io::Error::other("missing baseline latency samples"))?,
-    );
-    let candidate_median_ms = round2(
-        median(&samples.candidate_latency_ms)
-            .ok_or_else(|| io::Error::other("missing candidate latency samples"))?,
-    );
-    let latency_delta_pct = round2(delta_pct(baseline_median_ms, candidate_median_ms));
-    let latency_regressed = latency_delta_pct > max_latency_regression_pct;
+    let empty_samples =
+        samples.baseline_latency_ms.is_empty() || samples.candidate_latency_ms.is_empty();
+    let baseline_median_ms = median(&samples.baseline_latency_ms)
+        .map(round2)
+        .unwrap_or(0.0);
+    let candidate_median_ms = median(&samples.candidate_latency_ms)
+        .map(round2)
+        .unwrap_or(0.0);
+    let latency_delta_pct = if empty_samples {
+        0.0
+    } else {
+        round2(delta_pct(baseline_median_ms, candidate_median_ms))
+    };
+    let latency_regressed = !empty_samples && latency_delta_pct > max_latency_regression_pct;
     let rss_supported = samples.rss_ok
         && !samples.baseline_rss_kib.is_empty()
         && !samples.candidate_rss_kib.is_empty();
@@ -543,7 +598,55 @@ fn finalize_report(
         } else {
             (None, None, None, false)
         };
-    let passed = !latency_regressed && !rss_regressed;
+
+    let base_spread_pct = relative_spread_pct(&samples.baseline_latency_ms, baseline_median_ms);
+    let cand_spread_pct = relative_spread_pct(&samples.candidate_latency_ms, candidate_median_ms);
+    let noise_band_pct = round2(base_spread_pct.max(cand_spread_pct));
+    let noisy_overlap = !empty_samples
+        && noise_band_pct > max_latency_regression_pct
+        && latency_delta_pct.abs() <= noise_band_pct
+        && ranges_overlap(&samples.baseline_latency_ms, &samples.candidate_latency_ms);
+
+    let (verdict, verdict_reason) = if samples.probe_errors > 0 {
+        (
+            BenchVerdict::Inconclusive,
+            format!("probe errors detected ({})", samples.probe_errors),
+        )
+    } else if empty_samples {
+        (
+            BenchVerdict::Inconclusive,
+            "insufficient latency samples".into(),
+        )
+    } else if noisy_overlap {
+        (
+            BenchVerdict::Inconclusive,
+            format!(
+                "latency spread ({noise_band_pct:.2}%) exceeds threshold (+{max_latency_regression_pct:.1}%) with overlapping ranges and delta ({latency_delta_pct:+.2}%) within noise floor"
+            ),
+        )
+    } else if latency_regressed || rss_regressed {
+        let mut reasons = Vec::new();
+        if latency_regressed {
+            reasons.push(format!(
+                "latency {latency_delta_pct:+.2}% > +{max_latency_regression_pct:.1}%"
+            ));
+        }
+        if rss_regressed {
+            if let Some(d) = rss_delta_pct {
+                reasons.push(format!("rss {d:+.2}% > +{max_rss_regression_pct:.1}%"));
+            }
+        }
+        (
+            BenchVerdict::NotVerified,
+            format!("REGRESSION: {}", reasons.join(", ")),
+        )
+    } else {
+        (
+            BenchVerdict::Verified,
+            "latency and RSS within thresholds with zero probe errors".into(),
+        )
+    };
+    let passed = verdict == BenchVerdict::Verified;
     Ok(BenchGateReport {
         report_only: true,
         mode: samples.mode,
@@ -573,19 +676,30 @@ fn finalize_report(
         rss_delta_pct,
         max_rss_regression_pct,
         rss_regressed,
+        verdict,
+        probe_errors: samples.probe_errors,
+        verdict_reason,
         passed,
     })
 }
 
 pub fn format_human_report(report: &BenchGateReport) -> String {
-    let verdict = if report.passed { "PASS" } else { "REGRESSION" };
+    let verdict = match report.verdict {
+        BenchVerdict::Verified => "VERIFIED",
+        BenchVerdict::NotVerified => "NOT_VERIFIED",
+        BenchVerdict::Inconclusive => "INCONCLUSIVE",
+    };
     let mut out = format!(
-        "[BENCH-GATE] {verdict} (모드: {}, ABBA {}쌍 = 각 {}회, 워밍업 {}쌍)\n",
+        "[BENCH-GATE] {verdict} (모드: {}, ABBA {}쌍 = 각 {}회, 워밍업 {}쌍, probe_errors: {})\n",
         report.mode,
         report.pairs,
         report.pairs * 2,
-        report.warmup
+        report.warmup,
+        report.probe_errors
     );
+    if !report.verdict_reason.is_empty() {
+        out.push_str(&format!("  판정 근거: {}\n", report.verdict_reason));
+    }
     out.push_str(&format!(
         "  지연 중앙값: 기준 {:.2}ms -> 후보 {:.2}ms ({:+.2}%, 허용 +{:.1}%){}\n",
         report.baseline_median_ms,

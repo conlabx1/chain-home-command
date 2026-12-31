@@ -197,7 +197,12 @@ pub(crate) fn excluded_pools(
     dir: &Path,
     cli: &[String],
 ) -> BTreeSet<String> {
-    resolve_excluded_pools(cfg, matched_project(cfg, dir), cli)
+    let mut pools = resolve_excluded_pools(cfg, matched_project(cfg, dir), cli);
+    pools.extend(crate::policy::repo_rule_denied_pools(
+        dir,
+        &cfg.policy.repo_model_rules,
+    ));
+    pools
 }
 
 fn check_untrusted_isolation(
@@ -279,7 +284,11 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
     let project = matched_project(&cfg, &dir);
     let verify_cmd = project.and_then(|p| p.verify_cmd.clone());
     check_untrusted_isolation(args, &mode, verify_cmd.as_deref())?;
-    let excluded = resolve_excluded_pools(&cfg, project, &args.exclude_pool);
+    let mut excluded = resolve_excluded_pools(&cfg, project, &args.exclude_pool);
+    excluded.extend(crate::policy::repo_rule_denied_pools(
+        &dir,
+        &cfg.policy.repo_model_rules,
+    ));
     let protected_paths = combined_protected_paths(&cfg)?;
     let blocked = |path: &Path| is_protected_path(path, &dir, root.as_deref(), &protected_paths);
     if blocked(&dir) {
@@ -347,6 +356,52 @@ pub(super) fn filter_queue_preflight(
     Err(io::Error::other("all candidate engines failed preflight"))
 }
 
+fn effective_engine_model<'a>(args: &'a RunArgs, engine: &'a EngineConfig) -> Option<&'a str> {
+    args.model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(engine.model.as_deref())
+}
+
+fn filter_queue_repo_policy(
+    ctx: &RunContext,
+    registry: &Engines,
+    queue: Vec<TierCandidate>,
+    args: &RunArgs,
+) -> io::Result<Vec<TierCandidate>> {
+    if ctx.cfg.policy.repo_model_rules.is_empty() || queue.is_empty() {
+        return Ok(queue);
+    }
+    let mut allowed = Vec::with_capacity(queue.len());
+    let mut first_denial: Option<String> = None;
+    for cand in queue {
+        let model = registry
+            .entries
+            .get(&cand.engine)
+            .and_then(|e| effective_engine_model(args, e));
+        if let Some(reason) = crate::policy::repo_rule_denies_engine(
+            &ctx.dir,
+            &ctx.cfg.policy.repo_model_rules,
+            &cand.engine,
+            &cand.pool,
+            model,
+            &ctx.mode,
+        ) {
+            if first_denial.is_none() {
+                first_denial = Some(reason);
+            }
+            continue;
+        }
+        allowed.push(cand);
+    }
+    if allowed.is_empty() {
+        return Err(io::Error::other(first_denial.unwrap_or_else(|| {
+            "all candidate engines are denied by repo policy".into()
+        })));
+    }
+    Ok(allowed)
+}
+
 fn select_engine<'a>(
     ctx: &RunContext,
     registry: &'a Engines,
@@ -392,10 +447,25 @@ fn select_engine<'a>(
     };
     let (name, engine) = registry.resolve(name)?;
     let pool = engine.effective_pool(name);
-    if ctx.excluded.contains(&pool.trim().to_ascii_lowercase()) {
+    let base_excluded = resolve_excluded_pools(
+        &ctx.cfg,
+        matched_project(&ctx.cfg, &ctx.dir),
+        &args.exclude_pool,
+    );
+    if base_excluded.contains(&pool.trim().to_ascii_lowercase()) {
         return Err(io::Error::other(format!(
             "engine '{name}' uses excluded pool '{pool}'"
         )));
+    }
+    if let Some(reason) = crate::policy::repo_rule_denies_engine(
+        &ctx.dir,
+        &ctx.cfg.policy.repo_model_rules,
+        name,
+        &pool,
+        effective_engine_model(args, engine),
+        &ctx.mode,
+    ) {
+        return Err(io::Error::other(reason));
     }
     if !engine.supports_mode(&ctx.mode, args.apply_patch) {
         return Err(io::Error::other(
@@ -580,6 +650,9 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         .map(|tier| registry.route(tier, &ctx, args.apply_patch))
         .transpose()?
         .unwrap_or_default();
+    if !tier_queue.is_empty() {
+        tier_queue = filter_queue_repo_policy(&ctx, &registry, tier_queue, &args)?;
+    }
     if !tier_queue.is_empty() && preflight_enabled {
         tier_queue = filter_queue_preflight(&ctx, &registry, tier_queue)?;
     }

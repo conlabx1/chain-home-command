@@ -1,5 +1,21 @@
 # Changelog
 
+## [3.6.0] - 2027-01-01
+
+### 변경 사항
+
+1. 프롬프트 가드, 저장소별 모델 규칙, Cursor 호스트 연동 및 CLI `--help` 예시: 신뢰 설정 전용 `prompt_guard`로 프롬프트 인젝션 및 비신뢰 입력 지시를 사전 차단하고, `policy.repo_model_rules`로 저장소별 모델 허용·제한 규칙을 강제하며, `chain-home init --host cursor`로 Cursor 호스트 규칙·스킬·훅 연동을 추가했습니다. 주요 하위 명령의 `--help` 출력에 바로 실행할 수 있는 사용 예시를 보강했습니다.
+2. 워크플로 준비도·전략 권고·후보 비교·증거 사슬 명령(`chain-home readiness`, `chain-home advise`, `chain-home arena`, `chain-home trail`): 저장소 및 검증 도구 준비 상태 점검(`readiness`), 장부 이력 기반 전략·등급 권고(`advise`), 격리 환경 다중 후보 비교(`arena`), 실행·감사·승인 증거 사슬 조회(`trail`)를 추가했습니다.
+3. 보정된 결함 주입(`fault-inject`)과 `bench-gate` 3종 판정: `chain-home fault-inject`에 `compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd` 보정 옵션을 추가하고, `chain-home bench-gate`에 `VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE` 3종 판정을 도입했습니다.
+4. 에이전트·검증 템플릿·판단 스킬·스킬 경량화 및 문서 갱신(`agents/diff-auditor.md`, `agents/security-auditor.md`, `templates/verification-standard/feature-map.template.md`, `templates/verification-standard/verify-cli.contract.md`, `templates/judgment-skills/empirical-research.md`, `skills/orchestrate/SKILL.md`, `README.md`, `README.en.md`, `CHANGELOG.md`): `diff-auditor`와 `security-auditor`에 신선한 시각 검토, diff 범위 집중, DevEx 파괴 점검, 기능 게이트 누출 점검, `file:line` 기반 과잉 보고 방지 규율을 추가했습니다. `feature-map.template.md`를 사용자 시점 4절(`Sub-features`, `How to get to it`, `Driving it`, `Gotchas`)과 실패 여정 약화 금지 원칙으로 개편하고, `verify-cli.contract.md`에 시작 PID만 종료·증명 아티팩트 보존 불변식과 3종 판정 출력 규격을 추가했으며, `empirical-research.md`에 7개 벤치마크 체크리스트를 통합했습니다. `skills/orchestrate/SKILL.md`를 경량화하고 v3.6.0 명령 참조를 추가했으며, `README.md`와 `README.en.md`에 v3.6.0 기능 및 의도적 미채택 패턴(`continual-learning`, `ralph-loop`)을 반영했습니다.
+
+### English
+
+1. Prompt guard, per-repository model rules, Cursor host integration, and CLI `--help` examples: added trusted-only `prompt_guard` to block prompt-injection and untrusted input instructions, `policy.repo_model_rules` to enforce per-repository model allow/deny policies, `chain-home init --host cursor` for Cursor rules/skills/hooks setup, and runnable usage examples in major CLI `--help` screens.
+2. Workflow readiness, advisory, candidate comparison, and evidence-trail commands (`chain-home readiness`, `chain-home advise`, `chain-home arena`, `chain-home trail`): added pre-work readiness checks (`readiness`), ledger-informed execution advice (`advise`), isolated multi-candidate comparison (`arena`), and chronological execution/audit/approval evidence lookup (`trail`).
+3. Calibrated fault injection (`fault-inject`) and 3-way `bench-gate` verdicts: extended `chain-home fault-inject` with `compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, and `--canary-cmd`, and added 3-way verdicts (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`) to `chain-home bench-gate`.
+4. Agents, verification templates, judgment skills, skill compaction, and documentation (`agents/diff-auditor.md`, `agents/security-auditor.md`, `templates/verification-standard/feature-map.template.md`, `templates/verification-standard/verify-cli.contract.md`, `templates/judgment-skills/empirical-research.md`, `skills/orchestrate/SKILL.md`, `README.md`, `README.en.md`, `CHANGELOG.md`): added fresh-eyes review, diff-scoped focus, breaking DevEx checks, feature-gate leak checks, and end-to-end `file:line` anti-overreporting rules to both auditors; upgraded `feature-map.template.md` to the 4 user-POV sections (`Sub-features`, `How to get to it`, `Driving it`, `Gotchas`) with an explicit ban on weakening failing journeys; added started-PID-only cleanup and proof-artifact preservation invariants plus the 3-way verdict format to `verify-cli.contract.md`; folded the 7 benchmark checks into `empirical-research.md`; compacted `skills/orchestrate/SKILL.md` with v3.6.0 references; and updated `README.md` and `README.en.md` to `3.6.0` including intentionally omitted patterns (`continual-learning`, `ralph-loop`).
+
 ## [3.5.0] - 2026-12-31
 
 ### 변경 사항

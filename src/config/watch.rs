@@ -177,3 +177,42 @@ pub(super) fn validate_bug_fix_gate(cfg: &BugFixGateConfig) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptGuardConfig {
+    pub enabled: bool,
+    pub extra_patterns: Vec<String>,
+}
+
+impl Default for PromptGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            extra_patterns: vec![],
+        }
+    }
+}
+
+pub(super) fn validate_prompt_guard(cfg: &PromptGuardConfig) -> io::Result<()> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    if cfg.extra_patterns.len() > 32 {
+        return Err(invalid(
+            "prompt_guard.extra_patterns must have at most 32 entries".into(),
+        ));
+    }
+    for (idx, pattern) in cfg.extra_patterns.iter().enumerate() {
+        let one_based = idx + 1;
+        if pattern.is_empty() || pattern.len() > 256 {
+            return Err(invalid(format!(
+                "prompt_guard.extra_patterns[{one_based}] length must be between 1 and 256"
+            )));
+        }
+        if let Err(err) = regex::Regex::new(pattern) {
+            return Err(invalid(format!(
+                "prompt_guard.extra_patterns[{one_based}] is not a valid regex: {err}"
+            )));
+        }
+    }
+    Ok(())
+}

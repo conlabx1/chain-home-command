@@ -36,15 +36,34 @@ impl Drop for Scratch {
     }
 }
 
+fn git_ok(dir: &Path, args: &[&str]) -> io::Result<bool> {
+    Ok(Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()?
+        .success())
+}
+
+fn git_commit(dir: &Path, msg: &str) -> io::Result<bool> {
+    git_ok(
+        dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            msg,
+        ],
+    )
+}
+
 fn suite(tmp: &Path) -> io::Result<()> {
     let repo = tmp.join("repo");
     fs::create_dir(&repo)?;
-    let git = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["init", "-q"])
-        .status()?;
-    verify("git", git.success())?;
+    verify("git", git_ok(&repo, &["init", "-q"])?)?;
     let cfg = ChainHomeConfig {
         exempt_paths: vec![],
         ..Default::default()
@@ -90,21 +109,14 @@ fn suite(tmp: &Path) -> io::Result<()> {
         stop_gate_mode: "once".into(),
         ..cfg.clone()
     };
+    let done = json!({"cwd":repo, "session_id":"defaults","last_assistant_message":"done"});
+    let sh = |ev, p| handle_hook(ev, Host::Claude, p, &strict, &dir);
     verify(
         "strict guard",
-        handle_hook(HookEvent::PreToolUse, Host::Claude, &edit, &strict, &dir)?
-            ["hookSpecificOutput"]["permissionDecision"]
-            == "deny"
-            && handle_hook(
-                HookEvent::Stop,
-                Host::Claude,
-                &json!({"cwd":repo, "session_id":"defaults","last_assistant_message":"done"}),
-                &strict,
-                &dir,
-            )? == json!({})
-            && handle_hook(HookEvent::Stop, Host::Claude, &stop, &strict, &dir)?["decision"]
-                == "block"
-            && handle_hook(HookEvent::Stop, Host::Claude, &stop, &strict, &dir)? == json!({}),
+        sh(HookEvent::PreToolUse, &edit)?["hookSpecificOutput"]["permissionDecision"] == "deny"
+            && sh(HookEvent::Stop, &done)? == json!({})
+            && sh(HookEvent::Stop, &stop)?["decision"] == "block"
+            && sh(HookEvent::Stop, &stop)? == json!({}),
     )?;
     let payload = json!({"cwd":repo,"conversationId":"selftest"});
     let start = |host| handle_hook(HookEvent::SessionStart, host, &payload, &cfg, &dir);
@@ -183,12 +195,10 @@ fn check_install(repo: &Path, tmp: &Path) -> io::Result<()> {
         config: tmp.join("config"),
         executable: env::current_exe()?,
     };
-    let hooks = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["config", "--local", "core.hooksPath", ".git/hooks"])
-        .status()?;
-    verify("local hooks directory", hooks.success())?;
+    verify(
+        "local hooks directory",
+        git_ok(repo, &["config", "--local", "core.hooksPath", ".git/hooks"])?,
+    )?;
     let install = || {
         layout.init_with_options(
             Mode::Lite,
@@ -226,17 +236,17 @@ fn check_install(repo: &Path, tmp: &Path) -> io::Result<()> {
 
 fn check_allocate(repo: &Path, tmp: &Path) -> io::Result<()> {
     let isolated = tmp.join("allocation-check");
-    let output = Command::new(env::current_exe()?)
-        .current_dir(repo)
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.current_dir(repo)
         .args(["allocate", "--tier", "deep", "--no-orca", "--json"])
         .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
-        .env("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE", "1")
-        .env("CHAIN_HOME_PLUGIN_ROOT", &isolated)
-        .env("CHAIN_HOME_STATE_DIR", &isolated)
-        .env("CHAIN_HOME_CONFIG_DIR", &isolated)
-        .env("CHAIN_HOME_CODEX_HOME", &isolated)
-        .env("CHAIN_HOME_CLAUDE_HOME", &isolated)
-        .output()?;
+        .env("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE", "1");
+    for k in "CHAIN_HOME_PLUGIN_ROOT CHAIN_HOME_STATE_DIR CHAIN_HOME_CONFIG_DIR CHAIN_HOME_CODEX_HOME CHAIN_HOME_CLAUDE_HOME"
+        .split_whitespace()
+    {
+        cmd.env(k, &isolated);
+    }
+    let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -382,10 +392,9 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
     ] {
         fs::write(repo.join(name), content)?;
     }
-    let tracked = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args([
+    let tracked = git_ok(
+        &repo,
+        &[
             "add",
             "-f",
             "--",
@@ -394,14 +403,35 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
             "dashboard.html",
             "tests.rs",
             ".env",
-        ])
-        .status()?;
-    verify(
-        "checklist",
-        tracked.success() && crate::checklist::self_check(&repo)?,
+        ],
     )?;
+    verify("checklist", tracked && crate::checklist::self_check(&repo)?)?;
     verify_v3(dir.parent().unwrap_or(&dir), &repo, &dir)?;
     Ok(())
+}
+
+fn pipe_input(
+    implement_pool: &str,
+    audit_pool: &str,
+    require_live_repro: bool,
+    unverified_findings: Option<u32>,
+) -> crate::pipeline::PipelineEvalInput {
+    crate::pipeline::PipelineEvalInput {
+        implement_pool: implement_pool.into(),
+        audit_pool: audit_pool.into(),
+        excluded_pools: Default::default(),
+        static_audit_passed: true,
+        require_attestation: false,
+        attestation_fresh: true,
+        require_formal_verify: false,
+        formal_verify_passed: true,
+        required_human_gates: vec![],
+        approved_human_gates: Default::default(),
+        consecutive_empty_rounds: 0,
+        max_empty_rounds: 2,
+        require_live_repro,
+        unverified_findings,
+    }
 }
 
 fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
@@ -451,22 +481,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     )?;
 
     let pipe_verdict =
-        crate::pipeline::evaluate_pipeline_readiness(&crate::pipeline::PipelineEvalInput {
-            implement_pool: "openai".into(),
-            audit_pool: "openai".into(),
-            excluded_pools: Default::default(),
-            static_audit_passed: true,
-            require_attestation: false,
-            attestation_fresh: true,
-            require_formal_verify: false,
-            formal_verify_passed: true,
-            required_human_gates: vec![],
-            approved_human_gates: Default::default(),
-            consecutive_empty_rounds: 0,
-            max_empty_rounds: 2,
-            require_live_repro: false,
-            unverified_findings: None,
-        });
+        crate::pipeline::evaluate_pipeline_readiness(&pipe_input("openai", "openai", false, None));
     verify(
         "v3 pipeline diversity",
         pipe_verdict.stage == crate::pipeline::PipelineStage::Halted,
@@ -499,6 +514,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     check_v3_bug_check(tmp)?;
     check_v34(tmp)?;
     check_v35(tmp)?;
+    check_v36(tmp, &key)?;
     Ok(())
 }
 
@@ -539,23 +555,12 @@ fn check_v34(tmp: &Path) -> io::Result<()> {
         &Default::default(),
     )?;
     let ctx_json = serde_json::to_string(&blinded.blinded_reviewer_context)?;
-    let repro_halt =
-        crate::pipeline::evaluate_pipeline_readiness(&crate::pipeline::PipelineEvalInput {
-            implement_pool: "openai".into(),
-            audit_pool: "agy-gemini".into(),
-            excluded_pools: Default::default(),
-            static_audit_passed: true,
-            require_attestation: false,
-            attestation_fresh: true,
-            require_formal_verify: false,
-            formal_verify_passed: true,
-            required_human_gates: vec![],
-            approved_human_gates: Default::default(),
-            consecutive_empty_rounds: 0,
-            max_empty_rounds: 2,
-            require_live_repro: true,
-            unverified_findings: Some(1),
-        });
+    let repro_halt = crate::pipeline::evaluate_pipeline_readiness(&pipe_input(
+        "openai",
+        "agy-gemini",
+        true,
+        Some(1),
+    ));
     verify(
         "v34 blinded review",
         blinded.blinded
@@ -612,32 +617,15 @@ fn check_v34_empirical(tmp: &Path) -> io::Result<()> {
 fn check_v34_bisect(tmp: &Path) -> io::Result<()> {
     let bs_dir = tmp.join("v34-bisect");
     fs::create_dir_all(&bs_dir)?;
-    let run_git = |args: &[&str]| -> io::Result<()> {
-        if !Command::new("git")
-            .arg("-C")
-            .arg(&bs_dir)
-            .args(args)
-            .status()?
-            .success()
-        {
-            return Err(io::Error::other("selftest bisect git failed"));
-        }
-        Ok(())
-    };
-    run_git(&["init", "-q"])?;
+    if !git_ok(&bs_dir, &["init", "-q"])? {
+        return Err(io::Error::other("selftest bisect git init failed"));
+    }
     let mut shas = Vec::new();
     for (idx, body) in [(0, "OK 0\n"), (1, "OK 1\n"), (2, "BAD 2\n")] {
         fs::write(bs_dir.join("v.txt"), body)?;
-        run_git(&["add", "v.txt"])?;
-        run_git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            &format!("c{idx}"),
-        ])?;
+        if !(git_ok(&bs_dir, &["add", "v.txt"])? && git_commit(&bs_dir, &format!("c{idx}"))?) {
+            return Err(io::Error::other("selftest bisect git commit failed"));
+        }
         let out = Command::new("git")
             .arg("-C")
             .arg(&bs_dir)
@@ -714,55 +702,31 @@ fn check_v3_bug_check(tmp: &Path) -> io::Result<()> {
     fs::create_dir_all(buggy.join("src"))?;
     fs::write(
         buggy.join("src/bad.rs"),
-        [
-            "pub fn bad(b: Vec<u8>, opt: Option<i32>) -> i32 {",
-            "    let _s = unsafe { String::from_utf8_unchecked(b) };",
-            "    opt.unwrap()",
-            "}",
-        ]
-        .join("\n"),
+        "pub fn bad(b: Vec<u8>, opt: Option<i32>) -> i32 {\n    let _s = unsafe { String::from_utf8_unchecked(b) };\n    opt.unwrap()\n}\n",
     )?;
     let dirty_rep = crate::bug_check::evaluate(&buggy, &opts)?;
-
     let clean = tmp.join("bug-check-clean");
     fs::create_dir_all(clean.join("src"))?;
     fs::write(
         clean.join("src/good.rs"),
-        "pub fn good(opt: Option<i32>) -> i32 {\n\
-         opt.unwrap_or(0)\n\
-         }\n",
+        "pub fn good(opt: Option<i32>) -> i32 { opt.unwrap_or(0) }\n",
     )?;
     let clean_rep = crate::bug_check::evaluate(&clean, &opts)?;
 
-    let gate_repo = tmp.join("bug-fix-gate-repo");
-    let gate_state = tmp.join("bug-fix-gate-state");
+    let (gate_repo, gate_state) = (
+        tmp.join("bug-fix-gate-repo"),
+        tmp.join("bug-fix-gate-state"),
+    );
     fs::create_dir_all(gate_repo.join("src"))?;
     fs::write(
         gate_repo.join("src/lib.rs"),
         "pub fn safe(opt: Option<i32>) -> i32 { opt.unwrap_or(0) }\n",
     )?;
-    for args in [
-        &["init", "-q"][..],
-        &["add", "-A"][..],
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "seed",
-        ][..],
-    ] {
-        if !Command::new("git")
-            .arg("-C")
-            .arg(&gate_repo)
-            .args(args)
-            .status()?
-            .success()
-        {
-            return Err(io::Error::other("selftest bug-fix-gate git setup failed"));
-        }
+    if !(git_ok(&gate_repo, &["init", "-q"])?
+        && git_ok(&gate_repo, &["add", "-A"])?
+        && git_commit(&gate_repo, "seed")?)
+    {
+        return Err(io::Error::other("selftest bug-fix-gate git setup failed"));
     }
     fs::write(
         gate_repo.join("src/lib.rs"),
@@ -803,17 +767,9 @@ fn check_v3_bug_check(tmp: &Path) -> io::Result<()> {
 fn check_v35(tmp: &Path) -> io::Result<()> {
     let v35_root = tmp.join("v35");
     fs::create_dir_all(&v35_root)?;
-
-    // 1. find_git_root skips fake .git directory and finds real parent repo
     let real_repo = v35_root.join("real-repo");
     fs::create_dir_all(&real_repo)?;
-    if !Command::new("git")
-        .arg("-C")
-        .arg(&real_repo)
-        .args(["init", "-q"])
-        .status()?
-        .success()
-    {
+    if !git_ok(&real_repo, &["init", "-q"])? {
         return Err(io::Error::other("selftest v35 git init failed"));
     }
     let fake_nested = real_repo.join("nested/sub");
@@ -821,8 +777,6 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
     fs::create_dir_all(&fake_nested)?;
     let expected_root = resolve_path(".", Some(&real_repo));
     let git_root_ok = crate::paths::find_git_root(&fake_nested) == Some(expected_root);
-
-    // 2. static_audit fails closed on binary/skipped file
     fs::write(real_repo.join("blob.bin"), [0u8, 1, 2, 3])?;
     let sa = evaluate_static_audit(
         &real_repo,
@@ -830,8 +784,6 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
         &ChainHomeConfig::default().static_audit,
     )?;
     let static_fail_closed = !sa.passed && !sa.coverage_complete && !sa.skipped_files.is_empty();
-
-    // 3. pipeline rejects self-reported audit pool without ledger record
     let empty_state = v35_root.join("empty-state");
     fs::create_dir_all(&empty_state)?;
     let ledger_ev = crate::pipeline::verify_ledger_runs(
@@ -843,22 +795,7 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
         None,
     )?;
     let pipe_verdict = crate::pipeline::evaluate_pipeline_readiness_with_evidence(
-        &crate::pipeline::PipelineEvalInput {
-            implement_pool: "openai".into(),
-            audit_pool: "agy-gemini".into(),
-            excluded_pools: Default::default(),
-            static_audit_passed: true,
-            require_attestation: false,
-            attestation_fresh: true,
-            require_formal_verify: false,
-            formal_verify_passed: true,
-            required_human_gates: vec![],
-            approved_human_gates: Default::default(),
-            consecutive_empty_rounds: 0,
-            max_empty_rounds: 2,
-            require_live_repro: false,
-            unverified_findings: None,
-        },
+        &pipe_input("openai", "agy-gemini", false, None),
         &crate::pipeline::PipelineEvidenceInput {
             audit_run_verified: ledger_ev.audit_verified,
             audit_evidence_reasons: ledger_ev.reasons,
@@ -868,8 +805,6 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
     let pipeline_ok = !ledger_ev.audit_verified
         && !pipe_verdict.ready
         && pipe_verdict.stage == crate::pipeline::PipelineStage::CrossVendorAudit;
-
-    // 4. hooks denies apply_patch body & dangling symlink targeting protected path
     let secret_dir = v35_root.join("protected");
     fs::create_dir_all(&secret_dir)?;
     let mut cfg = ChainHomeConfig {
@@ -885,42 +820,25 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
         "*** Begin Patch\n*** Update File: {}\n@@\n-a\n+b\n*** End Patch\n",
         secret_dir.join("cfg.toml").display()
     );
-    let patch_denied = handle_hook(
-        HookEvent::PreToolUse,
-        Host::Claude,
-        &json!({
-            "cwd": real_repo,
-            "session_id": "v35-selftest",
-            "tool_name": "apply_patch",
-            "tool_input": {"patch": patch_body}
-        }),
-        &cfg,
-        &empty_state,
-    )?["hookSpecificOutput"]["permissionDecision"]
-        == "deny";
-
+    let pre_deny = |sid: &str, tool: &str, input: serde_json::Value| -> io::Result<bool> {
+        let p =
+            json!({"cwd": real_repo, "session_id": sid, "tool_name": tool, "tool_input": input});
+        Ok(
+            handle_hook(HookEvent::PreToolUse, Host::Claude, &p, &cfg, &empty_state)?
+                ["hookSpecificOutput"]["permissionDecision"]
+                == "deny",
+        )
+    };
+    let patch_denied = pre_deny("v35-selftest", "apply_patch", json!({"patch": patch_body}))?;
     #[cfg(unix)]
     let symlink_denied = {
         let link = real_repo.join("dangling-link");
         std::os::unix::fs::symlink(secret_dir.join("future-secret.txt"), &link)?;
-        handle_hook(
-            HookEvent::PreToolUse,
-            Host::Claude,
-            &json!({
-                "cwd": real_repo,
-                "session_id": "v35-selftest-link",
-                "tool_name": "Write",
-                "tool_input": {"file_path": link}
-            }),
-            &cfg,
-            &empty_state,
-        )?["hookSpecificOutput"]["permissionDecision"]
-            == "deny"
+        pre_deny("v35-selftest-link", "Write", json!({"file_path": link}))?
     };
     #[cfg(not(unix))]
     let symlink_denied = true;
 
-    // 5. shell_parser catches node -e, $(echo rm), and ~/.gem*
     let node_r = inspect_shell_command(
         r#"node -e "require('fs').writeFileSync('out.txt', '1')""#,
         &real_repo,
@@ -928,18 +846,14 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
     );
     let dyn_r = inspect_shell_command("$(echo rm) target.txt", &real_repo, &cfg);
     let glob_r = inspect_shell_command("rm ~/.gem*", &real_repo, &cfg);
-    let home_resolved = resolve_path(".", Some(&crate::paths::home_dir()));
-    let shell_ok = node_r
-        .shell_write_targets
-        .contains(&resolve_path("out.txt", Some(&real_repo)))
+    let home = resolve_path(".", Some(&crate::paths::home_dir()));
+    let out_p = resolve_path("out.txt", Some(&real_repo));
+    let shell_ok = node_r.shell_write_targets.contains(&out_p)
         && dyn_r
             .deletion_signals
             .iter()
             .any(|s| s.tool == "<dynamic>" && !s.allow_if_all_temp)
-        && glob_r
-            .shell_recursive_delete_targets
-            .contains(&home_resolved);
-
+        && glob_r.shell_recursive_delete_targets.contains(&home);
     verify(
         "v35 hardening",
         git_root_ok
@@ -948,6 +862,123 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
             && patch_denied
             && symlink_denied
             && shell_ok,
+    )
+}
+
+fn check_v36(tmp: &Path, key: &[u8; 32]) -> io::Result<()> {
+    use crate::{advise, arena, fault_inject::runner, policy, readiness, trail};
+    let (dir, state) = (tmp.join("v36-secret-app"), tmp.join("v36-state"));
+    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&state)?;
+    fs::write(dir.join("ok.txt"), "ok\n")?;
+    let mut cfg = ChainHomeConfig::default();
+    cfg.prompt_guard.enabled = true;
+    for (name, pool, cmd, priority) in [
+        ("codex-deep", "openai", "codex", 0),
+        ("agy-deep", "agy-gemini", "agy", 1),
+    ] {
+        cfg.engines.insert(
+            name.into(),
+            EngineConfig {
+                kind: "cli".into(),
+                tier: "deep".into(),
+                provider_pool: pool.into(),
+                command: cmd.into(),
+                priority,
+                ..Default::default()
+            },
+        );
+    }
+    let gh = format!("{}_{}", "ghp", "A".repeat(36));
+    let hit = |p: &str| {
+        let payload = json!({"cwd": dir, "session_id": "v36", "prompt": p});
+        handle_hook(
+            HookEvent::PreInvocation,
+            Host::Claude,
+            &payload,
+            &cfg,
+            &state,
+        )
+    };
+    let (r_gh, r_cc, r_ok) = (
+        hit(&format!("tok {gh}"))?,
+        hit("card 4532-0151-1283-0366")?,
+        hit("num 4532-0151-1283-0367")?,
+    );
+    let pg_ok = r_gh["decision"] == "block"
+        && !r_gh.to_string().contains(&gh)
+        && r_cc["decision"] == "block"
+        && !r_cc.to_string().contains("4532-0151-1283-0366")
+        && r_ok["decision"] != "block";
+    let rule = policy::RepoModelRule {
+        repo_pattern: "*secret*".into(),
+        deny_models: vec!["claude-*".into()],
+        ..Default::default()
+    };
+    let pol_ok = policy::repo_rule_denies_model(&dir, &[rule], "claude-opus-4").is_some();
+    let fi_ok = runner::is_compile_or_syntax_error("error[E0425]: cannot find value");
+    let rd = readiness::evaluate_with_key(&dir, readiness::ReadinessMode::Fast, None, Some(key))?;
+    let rd_ok = rd.seal.is_some()
+        && readiness::verify_report_seal(&rd, key)?
+        && rd.proven_level == 0
+        && rd.checks.iter().any(|c| {
+            c.id == "verify.isolated_replay" && c.verdict == readiness::CheckVerdict::NotProven
+        });
+    let adv = advise::build_plan(
+        &advise::AdviseArgs {
+            workdir: dir.clone(),
+            question: "check".into(),
+            checkpoint: advise::AdviseCheckpoint::Decision,
+            caller_pool: Some("openai".into()),
+            diff_base: "HEAD".into(),
+            error_log: None,
+            tier: "deep".into(),
+            exclude_pool: vec![],
+            dry_run: true,
+            json: true,
+        },
+        &cfg,
+    )?;
+    let ar = arena::build_plan(
+        &arena::ArenaPlanArgs {
+            task: "compare".into(),
+            candidates: 2,
+            tier: "deep".into(),
+            workdir: dir.clone(),
+            out_dir: None,
+            rubric: None,
+            exclude_pool: vec![],
+            json: true,
+        },
+        &cfg,
+    )?;
+    let tr = dir.join("decisions.tsv");
+    trail::log_decision(&trail::TrailLogArgs {
+        file: tr.clone(),
+        phase: "verify".into(),
+        decision: "=cmd()".into(),
+        why: "audit".into(),
+        evidence: "file:ok.txt".into(),
+        result: "ok".into(),
+    })?;
+    let tv = trail::verify_trail(&trail::TrailVerifyArgs {
+        file: tr.clone(),
+        workdir: dir,
+        state_dir: Some(state),
+        json: false,
+    })?;
+    verify(
+        "v36 cursor distillation",
+        pg_ok
+            && pol_ok
+            && fi_ok
+            && rd_ok
+            && adv.vendor_diverse
+            && adv.vendor_family != "openai"
+            && ar.candidates.len() == 2
+            && ar.candidates[0].vendor_family != ar.candidates[1].vendor_family
+            && fs::read_to_string(&tr)?.contains("'=cmd()")
+            && tv.passed,
     )
 }
 
