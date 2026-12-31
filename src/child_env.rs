@@ -29,6 +29,21 @@ pub(crate) const GIT_SCRUB_ENVS: &[&str] = &[
     "GIT_IMPLICIT_WORK_TREE",
     "GIT_ATTR_SOURCE",
     "GIT_QUARANTINE_PATH",
+    "GIT_EXEC_PATH",
+    "GIT_SSH_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_TRACE",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_SETUP",
+    "GIT_TRACE2",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+    "GIT_TRACE2_CONFIG_PARAMS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_ASKPASS",
 ];
 
 const ALWAYS_STRIP_EXACT: &[&str] = &[
@@ -104,6 +119,14 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
 pub(crate) fn scrub_git_env(cmd: &mut Command) {
     for var in GIT_SCRUB_ENVS {
         cmd.env_remove(var);
+    }
+}
+
+pub(crate) fn scrub_git_env_preserving_index(cmd: &mut Command) {
+    for var in GIT_SCRUB_ENVS {
+        if *var != "GIT_INDEX_FILE" {
+            cmd.env_remove(var);
+        }
     }
 }
 
@@ -328,5 +351,34 @@ mod tests {
         only_rel.env("PATH", r".;.\bin;;");
         sanitize_path_env(&mut only_rel);
         assert!(only_rel.get_envs().any(|(k, v)| k == "PATH" && v.is_none()));
+    }
+
+    #[test]
+    fn scrub_git_env_strips_all_while_preserving_index_keeps_only_git_index_file() {
+        let mut strict = Command::new("git");
+        let mut preserve = Command::new("git");
+        for var in GIT_SCRUB_ENVS {
+            strict.env(var, "val");
+            preserve.env(var, "val");
+        }
+        scrub_git_env(&mut strict);
+        scrub_git_env_preserving_index(&mut preserve);
+
+        let present = |cmd: &Command, name: &str| {
+            cmd.get_envs()
+                .any(|(key, value)| key == name && value.is_some())
+        };
+        for var in GIT_SCRUB_ENVS {
+            assert!(!present(&strict, var), "strict must remove {var}");
+            assert_eq!(
+                present(&preserve, var),
+                *var == "GIT_INDEX_FILE",
+                "preserving_index mismatch for {var}"
+            );
+        }
+        assert!(GIT_SCRUB_ENVS.contains(&"GIT_EXEC_PATH"));
+        assert!(GIT_SCRUB_ENVS.contains(&"GIT_SSH_COMMAND"));
+        assert!(GIT_SCRUB_ENVS.contains(&"GIT_TRACE2_CONFIG_PARAMS"));
+        assert!(GIT_SCRUB_ENVS.contains(&"GIT_ASKPASS"));
     }
 }

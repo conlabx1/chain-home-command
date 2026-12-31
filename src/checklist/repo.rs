@@ -37,9 +37,17 @@ pub(super) fn example(name: &str) -> bool {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    let out = cmd
         .arg("-C")
         .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .output()
         .ok()?;

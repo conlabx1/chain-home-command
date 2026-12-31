@@ -63,7 +63,7 @@ struct Review<'a> {
     changes: BTreeMap<String, Option<Vec<String>>>,
 }
 
-fn parse_porcelain_paths(data: &[u8]) -> Vec<String> {
+pub(super) fn parse_porcelain_paths(data: &[u8]) -> io::Result<Vec<String>> {
     let mut paths = Vec::new();
     let mut records = data.split(|&b| b == 0).filter(|b| !b.is_empty());
     while let Some(rec) = records.next() {
@@ -73,24 +73,26 @@ fn parse_porcelain_paths(data: &[u8]) -> Vec<String> {
         if path_bytes.is_empty() {
             continue;
         }
-        if let Ok(rel) = std::str::from_utf8(path_bytes) {
-            paths.push(rel.to_owned());
-        }
+        let rel = std::str::from_utf8(path_bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 path in git output")
+        })?;
+        paths.push(rel.to_owned());
         if code.contains(&b'R') || code.contains(&b'C') {
             if let Some(old_rec) = records.next() {
-                if let Ok(old_rel) = std::str::from_utf8(old_rec) {
-                    paths.push(old_rel.to_owned());
-                }
+                let old_rel = std::str::from_utf8(old_rec).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 path in git output")
+                })?;
+                paths.push(old_rel.to_owned());
             }
         }
     }
-    paths
+    Ok(paths)
 }
 
-fn dirty_worktree_paths(root: &Path) -> Option<Vec<String>> {
+pub(super) fn dirty_worktree_paths(root: &Path) -> io::Result<Option<Vec<String>>> {
     let mut cmd = Command::new("git");
     crate::child_env::scrub_git_env(&mut cmd);
-    let out = cmd
+    let Ok(out) = cmd
         .arg("-C")
         .arg(root)
         .args([
@@ -104,10 +106,13 @@ fn dirty_worktree_paths(root: &Path) -> Option<Vec<String>> {
             "-uall",
         ])
         .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| parse_porcelain_paths(&out.stdout))
+    else {
+        return Ok(None);
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    parse_porcelain_paths(&out.stdout).map(Some)
 }
 
 impl Review<'_> {
@@ -369,11 +374,11 @@ pub(super) fn evaluate_with_key<'a>(
     } else {
         state
     };
-    let dirty = repo
-        .sha
-        .is_some()
-        .then(|| dirty_worktree_paths(root))
-        .flatten();
+    let dirty = if repo.sha.is_some() {
+        dirty_worktree_paths(root)?
+    } else {
+        None
+    };
     let mut review = Review {
         root,
         repo: &repo,

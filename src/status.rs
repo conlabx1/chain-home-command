@@ -262,6 +262,9 @@ pub fn run_record_worker(event_name: &str, mut worker: WorkerRunSummary) -> io::
             .into_owned();
     }
     worker.timestamp = now();
+    // Manual CLI records must never carry a trusted ledger signature.
+    worker.event_sig.clear();
+    worker.event_key_id.clear();
     let event = LedgerEvent {
         event: event_name.into(),
         worker,

@@ -239,6 +239,43 @@ fn stat_entry(path: &Path) -> Option<fs::Metadata> {
     }
 }
 
+fn has_valid_commondir(git_dir: &Path) -> bool {
+    let commondir_path = git_dir.join("commondir");
+    let Some(meta) = stat_entry(&commondir_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_GITDIR_POINTER_BYTES {
+        return false;
+    }
+    let Ok(file) = fs::File::open(&commondir_path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_GITDIR_POINTER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_GITDIR_POINTER_BYTES
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    let target_raw = text.trim();
+    if target_raw.is_empty() || target_raw.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let target_path = Path::new(target_raw);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_owned()
+    } else {
+        git_dir.join(target_path)
+    };
+    fs::metadata(&resolved).is_ok_and(|m| m.is_dir())
+        && stat_entry(&resolved.join("objects")).is_some_and(|m| m.file_type().is_dir())
+}
+
 fn has_valid_git_layout(git_dir: &Path) -> bool {
     let head_ok =
         stat_entry(&git_dir.join("HEAD")).is_some_and(|m| m.file_type().is_file() && m.len() > 0);
@@ -246,9 +283,7 @@ fn has_valid_git_layout(git_dir: &Path) -> bool {
         return false;
     }
     let objects_ok = stat_entry(&git_dir.join("objects")).is_some_and(|m| m.file_type().is_dir());
-    let commondir_ok = stat_entry(&git_dir.join("commondir"))
-        .is_some_and(|m| m.file_type().is_file() && m.len() > 0);
-    objects_ok || commondir_ok
+    objects_ok || has_valid_commondir(git_dir)
 }
 
 fn is_valid_git_dir(dir: &Path) -> bool {
@@ -472,7 +507,25 @@ mod tests {
         let bogus_file = root.join("bogus_file");
         fs::create_dir_all(&bogus_file).unwrap();
         fs::write(bogus_file.join(".git"), "not a gitdir pointer\n").unwrap();
-        assert_eq!(find_git_root(&bogus_file.join("src")), Some(root));
+        assert_eq!(find_git_root(&bogus_file.join("src")), Some(root.clone()));
+
+        // Fake worktree whose commondir points to a missing dir or a dir lacking objects/.
+        let bad_common_dir = root.join("no_objects_dir");
+        fs::create_dir_all(&bad_common_dir).unwrap();
+        for (name, target) in [
+            ("missing_commondir", "../does-not-exist\n"),
+            ("no_objects_commondir", "../../no_objects_dir\n"),
+        ] {
+            let fake_wt = root.join(name);
+            fs::create_dir_all(fake_wt.join(".git")).unwrap();
+            fs::write(fake_wt.join(".git/HEAD"), "ref: refs/heads/x\n").unwrap();
+            fs::write(fake_wt.join(".git/commondir"), target).unwrap();
+            assert_eq!(
+                find_git_root(&fake_wt.join("src")),
+                Some(root.clone()),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(unix)]

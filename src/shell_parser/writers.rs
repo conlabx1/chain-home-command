@@ -1,5 +1,6 @@
-use super::{commands::url_remote_filename, Context, Inspector};
+use super::{commands::url_remote_filename, dynamic, Context, Inspector};
 use crate::paths::resolve_path;
+use std::path::PathBuf;
 
 fn is_wget_value_long_option(opt: &str) -> bool {
     matches!(
@@ -42,6 +43,98 @@ fn is_wget_value_long_option(opt: &str) -> bool {
 }
 
 impl Inspector<'_> {
+    fn push_unique_target(list: &mut Vec<PathBuf>, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        let resolved = resolve_path(path, Some(&ctx.cwd));
+        if !list.contains(&resolved) {
+            list.push(resolved);
+        }
+    }
+
+    fn expand_into_list(list: &mut Vec<PathBuf>, path: &str, ctx: &Context) {
+        let mut push_one = |item: &str| {
+            Self::push_unique_target(list, item, ctx);
+            if dynamic::has_glob_or_var(item) {
+                let parent = dynamic::static_parent_before_dynamic(item);
+                Self::push_unique_target(list, &parent, ctx);
+            }
+        };
+        match dynamic::expand_braces(path) {
+            dynamic::BraceExpansion::Expanded(items) => {
+                for item in items {
+                    push_one(&item);
+                }
+            }
+            dynamic::BraceExpansion::Overflow { static_parent } => {
+                Self::push_unique_target(list, &static_parent, ctx);
+            }
+            dynamic::BraceExpansion::Plain => push_one(path),
+        }
+    }
+
+    fn write_single(&mut self, path: &str, ctx: &Context) {
+        Self::push_unique_target(&mut self.result.shell_write_targets, path, ctx);
+        if dynamic::has_glob_or_var(path) {
+            let parent = dynamic::static_parent_before_dynamic(path);
+            Self::push_unique_target(
+                &mut self.result.shell_recursive_delete_targets,
+                &parent,
+                ctx,
+            );
+        }
+    }
+
+    pub(super) fn write(&mut self, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        self.result.checks.clear();
+        match dynamic::expand_braces(path) {
+            dynamic::BraceExpansion::Expanded(items) => {
+                for item in items {
+                    self.write_single(&item, ctx);
+                }
+            }
+            dynamic::BraceExpansion::Overflow { static_parent } => {
+                self.write_single(&static_parent, ctx);
+                Self::push_unique_target(
+                    &mut self.result.shell_recursive_delete_targets,
+                    &static_parent,
+                    ctx,
+                );
+            }
+            dynamic::BraceExpansion::Plain => self.write_single(path, ctx),
+        }
+    }
+
+    pub(super) fn recursive_delete(&mut self, path: &str, ctx: &Context) {
+        if path.is_empty()
+            || path == "/dev/null"
+            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
+        {
+            return;
+        }
+        self.result.checks.clear();
+        Self::expand_into_list(&mut self.result.shell_recursive_delete_targets, path, ctx);
+    }
+
+    pub(super) fn link_source(&mut self, path: &str, ctx: &Context) {
+        Self::expand_into_list(&mut self.result.shell_link_sources, path, ctx);
+    }
+
+    pub(super) fn recursive_write(&mut self, path: &str, ctx: &Context) {
+        self.result.checks.clear();
+        Self::expand_into_list(&mut self.result.shell_recursive_write_targets, path, ctx);
+    }
+
     pub(super) fn install_command(&mut self, args: &[&str], ctx: &Context) {
         let mut paths = Vec::new();
         let mut target = None;
@@ -101,6 +194,7 @@ impl Inspector<'_> {
         }
         if let Some(dir) = target {
             self.write(dir, ctx);
+            self.recursive_write(dir, ctx);
         } else if directory_mode {
             for p in paths {
                 self.write(p, ctx);
@@ -108,6 +202,9 @@ impl Inspector<'_> {
         } else if paths.len() >= 2 {
             if let Some(dest) = paths.last() {
                 self.write(dest, ctx);
+                if paths.len() >= 3 {
+                    self.recursive_write(dest, ctx);
+                }
             }
         }
     }
@@ -115,6 +212,7 @@ impl Inspector<'_> {
     pub(super) fn ln_command(&mut self, args: &[&str], ctx: &Context) {
         let mut paths = Vec::new();
         let mut target = None;
+        let mut symbolic = false;
         let mut iter = args.iter().copied();
         while let Some(arg) = iter.next() {
             if arg == "--" {
@@ -123,6 +221,10 @@ impl Inspector<'_> {
             }
             if !arg.starts_with('-') || arg == "-" {
                 paths.push(arg);
+                continue;
+            }
+            if arg == "--symbolic" {
+                symbolic = true;
                 continue;
             }
             if let Some(val) = arg.strip_prefix("--target-directory=") {
@@ -136,7 +238,9 @@ impl Inspector<'_> {
             } else {
                 for (idx, ch) in arg[1..].char_indices() {
                     let rest = &arg[1 + idx + ch.len_utf8()..];
-                    if ch == 't' {
+                    if ch == 's' {
+                        symbolic = true;
+                    } else if ch == 't' {
                         target = if rest.is_empty() {
                             iter.next()
                         } else {
@@ -152,14 +256,42 @@ impl Inspector<'_> {
                 }
             }
         }
+        let record_sources = |this: &mut Self, sources: &[&str], link_dir: Option<&str>| {
+            let rel_ctx = link_dir.map(|d| {
+                let mut c = ctx.clone();
+                c.cwd = resolve_path(d, Some(&ctx.cwd));
+                c
+            });
+            for &src in sources {
+                this.link_source(src, ctx);
+                if symbolic && !std::path::Path::new(src).is_absolute() && !src.starts_with('~') {
+                    if let Some(ref c) = rel_ctx {
+                        this.link_source(src, c);
+                    }
+                }
+            }
+        };
         if let Some(dir) = target {
             self.write(dir, ctx);
+            self.recursive_write(dir, ctx);
+            record_sources(self, &paths, Some(dir));
         } else if paths.len() >= 2 {
-            if let Some(dest) = paths.last() {
+            if let Some((&dest, sources)) = paths.split_last() {
                 self.write(dest, ctx);
+                let link_dir = if paths.len() >= 3 {
+                    self.recursive_write(dest, ctx);
+                    Some(dest)
+                } else {
+                    std::path::Path::new(dest)
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .filter(|p| !p.is_empty())
+                };
+                record_sources(self, sources, link_dir);
             }
         } else if paths.len() == 1 {
             self.write(".", ctx);
+            record_sources(self, &paths, None);
         }
     }
 
@@ -269,6 +401,7 @@ impl Inspector<'_> {
     pub(super) fn perm_owner_command(&mut self, cmd: &str, args: &[&str], ctx: &Context) {
         let mut has_reference = false;
         let mut seen_spec = false;
+        let mut recursive = false;
         let mut targets = Vec::new();
         let mut after_sep = false;
         let mut iter = args.iter().copied();
@@ -280,6 +413,10 @@ impl Inspector<'_> {
             if !after_sep && arg.starts_with('-') && arg != "-" {
                 if matches!(arg, "--help" | "--version") {
                     return;
+                }
+                if arg == "--recursive" {
+                    recursive = true;
+                    continue;
                 }
                 if arg == "--reference" {
                     has_reference = true;
@@ -303,6 +440,9 @@ impl Inspector<'_> {
                     "RfvcHLPh"
                 };
                 if arg[1..].chars().all(|c| known_flags.contains(c)) {
+                    if arg[1..].contains('R') {
+                        recursive = true;
+                    }
                     continue;
                 }
                 // For chmod, options like `-x`, `-w`, `-r` before the file list are mode specs.
@@ -320,6 +460,9 @@ impl Inspector<'_> {
         }
         for target in targets {
             self.write(target, ctx);
+            if recursive {
+                self.recursive_write(target, ctx);
+            }
         }
     }
 
@@ -438,9 +581,11 @@ impl Inspector<'_> {
         if extract {
             if dirs.is_empty() {
                 self.write(".", ctx);
+                self.recursive_write(".", ctx);
             } else {
                 for d in dirs {
                     self.write(d, ctx);
+                    self.recursive_write(d, ctx);
                 }
             }
         }
@@ -496,6 +641,8 @@ impl Inspector<'_> {
         if !has_archive {
             return;
         }
-        self.write(dest_dir.unwrap_or("."), ctx);
+        let dest = dest_dir.unwrap_or(".");
+        self.write(dest, ctx);
+        self.recursive_write(dest, ctx);
     }
 }

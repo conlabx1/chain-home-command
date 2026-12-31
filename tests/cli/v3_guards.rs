@@ -19,27 +19,77 @@ fn git_commit_all(f: &Sandbox, msg: &str) {
     );
 }
 
-fn seed_ledger_worker_run_mode(f: &Sandbox, run_id: &str, engine: &str, mode: &str) {
+fn default_test_pool(engine: &str) -> &'static str {
+    let lower = engine.to_ascii_lowercase();
+    if lower.starts_with("codex") || lower.starts_with("openai") {
+        "openai"
+    } else if lower.starts_with("claude") || lower.starts_with("anthropic") {
+        "anthropic"
+    } else if lower.starts_with("agy-3p") {
+        "agy-3p"
+    } else if lower.starts_with("agy") {
+        "agy-gemini"
+    } else {
+        "google"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_signed_ledger_run(
+    f: &Sandbox,
+    run_id: &str,
+    engine: &str,
+    pool: &str,
+    model: &str,
+    mode: &str,
+    verdict: &str,
+    tree_hash: &str,
+) {
     let state = f.0.join("state");
     fs::create_dir_all(&state).unwrap();
+    let key_path = f.0.join("settings/receipt.key");
+    let mut worker = chain_home_command::ledger::WorkerRunSummary {
+        run_id: run_id.into(),
+        engine: engine.into(),
+        actual_model: model.into(),
+        provider_pool: pool.into(),
+        tree_hash: tree_hash.into(),
+        mode: mode.into(),
+        workdir: f.repo().to_string_lossy().into_owned(),
+        change_verdict: verdict.into(),
+        exit_code: Some(0),
+        timestamp: chain_home_command::ledger::now(),
+        ..Default::default()
+    };
+    chain_home_command::ledger::sign_worker_summary_with_key_path(&mut worker, &key_path).unwrap();
     chain_home_command::ledger::append_event(
         &state,
         &chain_home_command::ledger::LedgerEvent {
             event: "worker_run".into(),
-            worker: chain_home_command::ledger::WorkerRunSummary {
-                run_id: run_id.into(),
-                engine: engine.into(),
-                mode: mode.into(),
-                workdir: f.repo().to_string_lossy().into_owned(),
-                change_verdict: "NO_CHANGES_DETECTED".into(),
-                exit_code: Some(0),
-                timestamp: chain_home_command::ledger::now(),
-                ..Default::default()
-            },
+            worker,
             ..Default::default()
         },
     )
     .unwrap();
+}
+
+fn seed_ledger_worker_run_mode(f: &Sandbox, run_id: &str, engine: &str, mode: &str) {
+    let fp = chain_home_command::runner::attestation::capture_tree_fingerprint(&f.repo()).unwrap();
+    let verdict = if mode == "write" {
+        "CHANGES_DETECTED"
+    } else {
+        "NO_CHANGES_DETECTED"
+    };
+    seed_signed_ledger_run(
+        f,
+        run_id,
+        engine,
+        default_test_pool(engine),
+        "",
+        mode,
+        verdict,
+        &fp.tree_hash,
+    );
 }
 
 fn seed_ledger_worker_run(f: &Sandbox, run_id: &str, engine: &str) {
@@ -52,8 +102,6 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
     fs::create_dir_all(f.repo().join("src/auth")).unwrap();
     fs::write(f.repo().join("src/auth/login.rs"), "pub fn ok() {}\n").unwrap();
     git_commit_all(&f, "init auth");
-    seed_ledger_worker_run_mode(&f, "ORCH-IMPL-1", "codex", "write");
-    seed_ledger_worker_run(&f, "ORCH-AUDIT-1", "agy-deep");
     // Rename auth/login.rs -> src/moved.rs (old path must still trigger auth human gate).
     stdout(
         &f.isolated("git")
@@ -62,6 +110,8 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
             .unwrap(),
         0,
     );
+    seed_ledger_worker_run_mode(&f, "ORCH-IMPL-1", "codex", "write");
+    seed_ledger_worker_run(&f, "ORCH-AUDIT-1", "agy-deep");
     let gated = f.run(&[
         "pipeline",
         "check",
@@ -457,10 +507,10 @@ fn pipeline_check_matches_login_but_not_author() {
         ("src/author.rs", 0, "signed_merge_ready", json!([])),
     ] {
         let f = Sandbox::new();
-        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-MATCH", "codex", "write");
-        seed_ledger_worker_run(&f, "ORCH-AUDIT-MATCH", "agy-deep");
         fs::create_dir_all(f.repo().join("src")).unwrap();
         fs::write(f.repo().join(file), "pub fn example() {}\n").unwrap();
+        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-MATCH", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-AUDIT-MATCH", "agy-deep");
         let out = f.run(&[
             "pipeline",
             "check",
@@ -600,7 +650,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
         let f = Sandbox::new();
         fs::create_dir_all(f.repo().join("src")).unwrap();
         fs::write(f.repo().join("src/login.rs"), "pub fn login() {}\n").unwrap();
-        seed_ledger_worker_run(&f, "ORCH-IMPL-4", "codex");
+        seed_ledger_worker_run_mode(&f, "ORCH-IMPL-4", "codex", "write");
         seed_ledger_worker_run(&f, "ORCH-AUDIT-4", "agy-deep");
 
         // Worker cannot call pipeline approve.
@@ -839,6 +889,334 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
             fs::read_to_string(&outside_path).unwrap(),
             "{\"existing\":true}\n"
         );
+    }
+}
+
+#[test]
+fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_tilde() {
+    // 1. Forged unsigned events via `record-worker` are REJECTED (ready=false, no receipt).
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        stdout(
+            &f.run(&[
+                "record-worker",
+                "--run-id",
+                "ORCH-FORGE-IMPL",
+                "--mode",
+                "write",
+                "--engine",
+                "codex",
+                "--workdir",
+                ".",
+                "--verdict",
+                "CHANGES_DETECTED",
+                "--exit-code",
+                "0",
+            ]),
+            0,
+        );
+        stdout(
+            &f.run(&[
+                "record-worker",
+                "--run-id",
+                "ORCH-FORGE-AUDIT",
+                "--mode",
+                "readonly",
+                "--engine",
+                "agy-deep",
+                "--workdir",
+                ".",
+                "--verdict",
+                "NO_CHANGES_DETECTED",
+                "--exit-code",
+                "0",
+            ]),
+            0,
+        );
+        let receipt_out = f.0.join("forged-receipt.json");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-FORGE-IMPL",
+            "--audit-run-id",
+            "ORCH-FORGE-AUDIT",
+            "--emit-receipt",
+            &receipt_out.to_string_lossy(),
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "cross_vendor_audit");
+        assert_eq!(body["ready"], false);
+        assert!(!receipt_out.exists());
+    }
+
+    // 2. Signed impl (write) + signed audit (readonly, NO_CHANGES_DETECTED) with matching
+    //    tree_hash -> ready=true and `--emit-receipt ~/merge.json` expands `~` to HOME.
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        seed_ledger_worker_run_mode(&f, "ORCH-5A-IMPL", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-5A-AUDIT", "agy-deep");
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--emit-receipt",
+            "~/wave5a-merge-receipt.json",
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 0)).unwrap();
+        assert_eq!(body["stage"], "signed_merge_ready");
+        assert_eq!(body["ready"], true);
+        assert!(f.0.join("home/wave5a-merge-receipt.json").is_file());
+        assert!(!f.repo().join("~").exists());
+
+        // 3. Editing the tree makes prior signed runs stale (tree_hash mismatch) -> ready=false.
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        let stale = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-5A-IMPL",
+            "--audit-run-id",
+            "ORCH-5A-AUDIT",
+            "--json",
+        ]);
+        let stale_body: Value = serde_json::from_str(&stdout(&stale, 1)).unwrap();
+        assert_eq!(stale_body["ready"], false);
+        assert!(stale_body["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("tree_hash")));
+    }
+
+    // 4. impl with mode="readonly", audit with CHANGES_DETECTED, and agy-3p running gpt-* vs
+    //    openai Codex -> ALL REJECTED!
+    {
+        let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        let fp =
+            chain_home_command::runner::attestation::capture_tree_fingerprint(&f.repo()).unwrap();
+
+        seed_signed_ledger_run(
+            &f,
+            "ORCH-IMPL-RO",
+            "codex",
+            "openai",
+            "gpt-5.4",
+            "readonly",
+            "NO_CHANGES_DETECTED",
+            &fp.tree_hash,
+        );
+        seed_signed_ledger_run(
+            &f,
+            "ORCH-AUDIT-OK",
+            "agy-deep",
+            "agy-gemini",
+            "gemini-3-pro",
+            "readonly",
+            "NO_CHANGES_DETECTED",
+            &fp.tree_hash,
+        );
+        let ro_impl = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-IMPL-RO",
+            "--audit-run-id",
+            "ORCH-AUDIT-OK",
+            "--json",
+        ]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout(&ro_impl, 1)).unwrap()["ready"],
+            false
+        );
+
+        seed_signed_ledger_run(
+            &f,
+            "ORCH-IMPL-WR",
+            "codex",
+            "openai",
+            "gpt-5.4",
+            "write",
+            "CHANGES_DETECTED",
+            &fp.tree_hash,
+        );
+        seed_signed_ledger_run(
+            &f,
+            "ORCH-AUDIT-CHANGED",
+            "agy-deep",
+            "agy-gemini",
+            "gemini-3-pro",
+            "readonly",
+            "CHANGES_DETECTED",
+            &fp.tree_hash,
+        );
+        let changed_audit = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--impl-run-id",
+            "ORCH-IMPL-WR",
+            "--audit-run-id",
+            "ORCH-AUDIT-CHANGED",
+            "--json",
+        ]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout(&changed_audit, 1)).unwrap()["ready"],
+            false
+        );
+
+        // agy-3p running gpt-5.4 vs openai Codex -> same model family ("openai") -> Halted!
+        seed_signed_ledger_run(
+            &f,
+            "ORCH-AUDIT-3P-GPT",
+            "agy-3p",
+            "agy-3p",
+            "gpt-5.4",
+            "readonly",
+            "NO_CHANGES_DETECTED",
+            &fp.tree_hash,
+        );
+        let same_model_fam = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-3p",
+            "--impl-run-id",
+            "ORCH-IMPL-WR",
+            "--audit-run-id",
+            "ORCH-AUDIT-3P-GPT",
+            "--json",
+        ]);
+        let same_body: Value = serde_json::from_str(&stdout(&same_model_fam, 1)).unwrap();
+        assert_eq!(same_body["stage"], "halted");
+        assert_eq!(same_body["ready"], false);
+        assert_eq!(same_body["implementFamily"], "openai");
+        assert_eq!(same_body["auditFamily"], "openai");
+
+        // agy-3p running claude-sonnet-4-6 vs openai Codex -> distinct ("anthropic") -> ready!
+        seed_signed_ledger_run(
+            &f,
+            "ORCH-AUDIT-3P-CLAUDE",
+            "agy-3p",
+            "agy-3p",
+            "claude-sonnet-4-6",
+            "readonly",
+            "NO_CHANGES_DETECTED",
+            &fp.tree_hash,
+        );
+        let distinct = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-3p",
+            "--impl-run-id",
+            "ORCH-IMPL-WR",
+            "--audit-run-id",
+            "ORCH-AUDIT-3P-CLAUDE",
+            "--json",
+        ]);
+        let distinct_body: Value = serde_json::from_str(&stdout(&distinct, 0)).unwrap();
+        assert_eq!(distinct_body["stage"], "signed_merge_ready");
+        assert_eq!(distinct_body["ready"], true);
+        assert_eq!(distinct_body["auditFamily"], "anthropic");
+    }
+
+    // 5. Removing custom static-audit rule in PR cannot bypass `pipeline check`.
+    {
+        let f = Sandbox::new();
+        stdout(
+            &f.isolated("git")
+                .args(["checkout", "-qb", "main"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        fs::write(
+            f.repo().join(".chain-home.toml"),
+            "[[static_audit.custom_rules]]\nid = 'forbid_secret_call'\npattern = 'FORBIDDEN_CALL'\nmessage = 'blocked'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
+        fs::write(f.repo().join("src/app.rs"), "pub fn ok() {}\n").unwrap();
+        git_commit_all(&f, "base with custom rule");
+
+        stdout(
+            &f.isolated("git")
+                .args(["checkout", "-qb", "feature"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        fs::remove_file(f.repo().join(".chain-home.toml")).unwrap();
+        fs::write(
+            f.repo().join("src/app.rs"),
+            "pub fn ok() { /* FORBIDDEN_CALL */ }\n",
+        )
+        .unwrap();
+        git_commit_all(&f, "remove rule and add forbidden token");
+        seed_ledger_worker_run_mode(&f, "ORCH-BASE-IMPL", "codex", "write");
+        seed_ledger_worker_run(&f, "ORCH-BASE-AUDIT", "agy-deep");
+
+        let res = f.run(&[
+            "pipeline",
+            "check",
+            "--workdir",
+            ".",
+            "--base",
+            "main",
+            "--impl-pool",
+            "openai",
+            "--audit-pool",
+            "agy-gemini",
+            "--json",
+        ]);
+        let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
+        assert_eq!(body["stage"], "deterministic_gate");
+        assert_eq!(body["ready"], false);
     }
 }
 

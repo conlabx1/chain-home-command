@@ -502,11 +502,26 @@ pub fn on_stop(ctx: &WatchContext<'_>, payload: &Value) -> io::Result<Option<Str
         None
     };
     if findings.is_empty() && deferred.is_none() {
-        reset_retry_if_present(ctx.state_dir, ctx.session_id, &repo)?;
+        if let Err(e) = reset_retry_if_present(ctx.state_dir, ctx.session_id, &repo) {
+            eprintln!("chain-home: warning: bug_fix_gate retry reset failed: {e}");
+        }
         return Ok(None);
     }
     let max_retries = ctx.cfg.bug_fix_gate.max_retries.clamp(1, 3);
-    let next_retry = advance_retry_state(ctx.state_dir, ctx.session_id, &repo, max_retries)?;
+    let stop_hook_active = payload["stop_hook_active"].as_bool().unwrap_or(false);
+    let next_retry = match advance_retry_state(ctx.state_dir, ctx.session_id, &repo, max_retries) {
+        Ok(next) => next,
+        Err(e) => {
+            eprintln!("chain-home: warning: bug_fix_gate retry state write failed: {e}");
+            if stop_hook_active {
+                None
+            } else {
+                let (_, _, state_file) = gate_state_paths(ctx.state_dir, ctx.session_id, &repo);
+                let prev = load_state(&state_file).map(|s| s.retries).unwrap_or(0);
+                (prev < max_retries).then(|| prev.saturating_add(1))
+            }
+        }
+    };
     let (event_name, retry_num, reason) = match next_retry {
         Some(retry) => (
             "bug_fix_gate_blocked",
@@ -521,7 +536,7 @@ pub fn on_stop(ctx: &WatchContext<'_>, payload: &Value) -> io::Result<Option<Str
         None => ("bug_fix_gate_max_retry", max_retries, None),
     };
     let redacted_deferred = deferred.as_deref().map(crate::runner::redact::redact_text);
-    append_event(
+    if let Err(e) = append_event(
         ctx.state_dir,
         &LedgerEvent {
             event: event_name.into(),
@@ -539,7 +554,9 @@ pub fn on_stop(ctx: &WatchContext<'_>, payload: &Value) -> io::Result<Option<Str
                 "maxRetries": max_retries,
             }),
         },
-    )?;
+    ) {
+        eprintln!("chain-home: warning: bug_fix_gate audit event write failed: {e}");
+    }
     Ok(reason)
 }
 

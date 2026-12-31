@@ -604,7 +604,37 @@ impl Inspector<'_> {
         };
         let is_help = options.iter().any(|s| matches!(*s, "--help" | "-h"));
         match action {
-            "diff" | "status" => {
+            "diff" | "log" | "show" => {
+                let mut has_output_or_exec = false;
+                let mut iter = options.iter().copied();
+                while let Some(arg) = iter.next() {
+                    if let Some(val) = arg.strip_prefix("--output=") {
+                        has_output_or_exec = true;
+                        self.write(val, git_ctx);
+                    } else if arg == "--output" || arg == "-o" {
+                        has_output_or_exec = true;
+                        if let Some(val) = iter.next() {
+                            self.write(val, git_ctx);
+                        } else {
+                            self.write(".", git_ctx);
+                            self.result.analysis_incomplete = true;
+                        }
+                    } else if !arg.starts_with("--") && arg.starts_with("-o") && arg.len() > 2 {
+                        has_output_or_exec = true;
+                        self.write(&arg[2..], git_ctx);
+                    } else if matches!(arg, "--ext-diff" | "--textconv") {
+                        has_output_or_exec = true;
+                        self.write(".", git_ctx);
+                        self.result.analysis_incomplete = true;
+                    }
+                }
+                if !has_output_or_exec && action == "diff" {
+                    self.result.has_git_diff_or_status = true;
+                    self.check(super::CheckKind::Git, git_ctx.cwd.clone());
+                }
+                return;
+            }
+            "status" => {
                 self.result.has_git_diff_or_status = true;
                 self.check(super::CheckKind::Git, git_ctx.cwd.clone());
                 return;
@@ -810,6 +840,7 @@ impl Inspector<'_> {
             }
             if !found {
                 self.write(".", ctx);
+                self.result.analysis_incomplete = true;
             }
         }
     }

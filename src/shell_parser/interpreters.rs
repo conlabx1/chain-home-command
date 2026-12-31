@@ -435,8 +435,7 @@ fn is_non_writing_open_or_query(matched: &str, call_slice: &str, lang: Lang) -> 
     let mode_arg = args[1];
     if lang == Lang::Js
         && (mode_arg.starts_with("function")
-            || mode_arg.starts_with('(')
-            || mode_arg.contains("=>"))
+            || (mode_arg.contains("=>") && !mode_arg.contains(['\'', '"', '`'])))
     {
         return true;
     }
@@ -509,6 +508,7 @@ impl Inspector<'_> {
             }
             if is_exec || has_dynamic_write {
                 self.write(".", ctx);
+                self.result.analysis_incomplete = true;
             }
         }
     }
@@ -568,6 +568,7 @@ impl Inspector<'_> {
             }
             if has_dynamic_or_exec {
                 self.write(".", ctx);
+                self.result.analysis_incomplete = true;
             }
         }
     }

@@ -10,7 +10,71 @@ const MAX_BRACE_DEPTH: usize = 3;
 #[derive(Default, Debug)]
 pub(super) struct UnwrapInfo {
     pub(super) nested_scripts: Vec<String>,
+    pub(super) wrapper_write_targets: Vec<String>,
     pub(super) from_xargs: bool,
+}
+
+pub(super) enum ShellInvocation<'a> {
+    Query,
+    InlineCommand(Option<&'a str>),
+    Stdin,
+    RunWorker(&'a str, &'a [String]),
+    ExternalScript(&'a str),
+}
+
+pub(super) fn parse_shell_invocation(args: &[String]) -> ShellInvocation<'_> {
+    let mut noexec = false;
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if s == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(s, "--help" | "--version") {
+            return ShellInvocation::Query;
+        }
+        if matches!(s, "-o" | "+o") {
+            if args.get(i + 1).is_some_and(|v| v == "noexec") {
+                noexec = true;
+            }
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if s.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if s.starts_with('-') && s.len() > 1 {
+            if s[1..].contains('c') {
+                return ShellInvocation::InlineCommand(args.get(i + 1).map(String::as_str));
+            }
+            if s[1..].contains('n') {
+                noexec = true;
+            }
+            i += 1;
+            continue;
+        }
+        if s.starts_with('+') && s.len() > 1 {
+            i += 1;
+            continue;
+        }
+        if s == "-" {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if noexec {
+        return ShellInvocation::Query;
+    }
+    match args.get(i) {
+        None => ShellInvocation::Stdin,
+        Some(file) if command_name(file) == "run-worker.sh" => {
+            ShellInvocation::RunWorker(file.as_str(), &args[i + 1..])
+        }
+        Some(file) => ShellInvocation::ExternalScript(file.as_str()),
+    }
 }
 
 fn shell_quote_arg(s: &str) -> String {
@@ -57,26 +121,39 @@ fn extract_flock_c_flag(s: &str) -> Option<Option<&str>> {
 
 fn is_readonly_git_xargs(args: &[String]) -> bool {
     let mut iter = args.iter().map(String::as_str);
+    let mut subcmd = None;
     while let Some(arg) = iter.next() {
         if arg == "--" {
+            break;
+        }
+        if subcmd.is_none() {
+            if matches!(arg, "-c" | "--config-env")
+                || arg.starts_with("-c")
+                || arg.starts_with("--config-env=")
+            {
+                return false;
+            }
+            if matches!(arg, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+                iter.next();
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            if matches!(arg, "status" | "diff" | "log" | "show") {
+                subcmd = Some(arg);
+                continue;
+            }
             return false;
         }
-        if matches!(arg, "-c" | "--config-env")
-            || arg.starts_with("-c")
-            || arg.starts_with("--config-env=")
+        if matches!(arg, "--output" | "-o" | "--ext-diff" | "--textconv")
+            || arg.starts_with("--output=")
+            || (arg.starts_with("-o") && !arg.starts_with("--"))
         {
             return false;
         }
-        if matches!(arg, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
-            iter.next();
-            continue;
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        return matches!(arg, "status" | "diff" | "log" | "show");
     }
-    false
+    subcmd.is_some()
 }
 
 pub(super) fn unwrap_command<'a>(
@@ -124,6 +201,9 @@ pub(super) fn unwrap_command<'a>(
                 | "rlwrap"
                 | "watch"
                 | "sshpass"
+                | "arch"
+                | "script"
+                | "builtin"
         ) {
             break;
         }
@@ -199,10 +279,30 @@ pub(super) fn unwrap_command<'a>(
         let mut saw_taskset_list_or_pid = false;
         let mut watch_exec_mode = false;
         let mut flock_cmd_script: Option<String> = None;
+        let mut script_cmd: Option<String> = None;
         while let Some(s) = args.get(i).filter(|s| s.starts_with('-')) {
             i += 1;
             if s == "--" {
                 break;
+            }
+            if cmd == "script" {
+                if let Some(attached) = extract_flock_c_flag(s) {
+                    if let Some(script) = attached {
+                        script_cmd = Some(script.to_owned());
+                    } else if let Some(script) = args.get(i) {
+                        script_cmd = Some(script.clone());
+                        i = (i + 1).min(args.len());
+                    }
+                    continue;
+                }
+                if s == "-t"
+                    && args
+                        .get(i)
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    i = (i + 1).min(args.len());
+                    continue;
+                }
             }
             if cmd == "env" {
                 if matches!(s.as_str(), "-S" | "--split-string") {
@@ -318,6 +418,19 @@ pub(super) fn unwrap_command<'a>(
                     )
                     | ("watch", "-n" | "--interval" | "-q" | "--equexit")
                     | ("sshpass", "-p" | "-f" | "-d" | "-P")
+                    | ("arch", "-arch" | "-d" | "-e")
+                    | (
+                        "script",
+                        "-O" | "-I"
+                            | "-B"
+                            | "-T"
+                            | "-o"
+                            | "--log-in"
+                            | "--log-out"
+                            | "--log-io"
+                            | "--log-timing"
+                            | "--output-limit"
+                    )
             ) || match cmd {
                 "stdbuf" => short_flag_takes_next(s, "ioe"),
                 "ionice" => short_flag_takes_next(s, "cnpPu"),
@@ -361,6 +474,15 @@ pub(super) fn unwrap_command<'a>(
                 info.nested_scripts.push(rest.join(" "));
                 return (&[], bypassed_functions, info);
             }
+        } else if cmd == "script" {
+            if let Some(logfile) = args.get(i).filter(|f| f.as_str() != "/dev/null") {
+                info.wrapper_write_targets.push(logfile.clone());
+            }
+            if let Some(script) = script_cmd {
+                info.nested_scripts.push(script);
+                return (&[], bypassed_functions, info);
+            }
+            i = (i + 1).min(args.len());
         }
         words = &args[i..];
     }

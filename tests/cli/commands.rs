@@ -765,3 +765,72 @@ fn check_automerge_auto_base_uses_base_repo_toml_against_stripped_high_risk_path
         .iter()
         .any(|r| r == "high-risk path: src/customrisk.rs"));
 }
+
+#[test]
+fn static_audit_cached_preserves_custom_git_index_file() {
+    let f = Sandbox::new();
+    let git = |args: &[&str], index: Option<&Path>| {
+        let mut cmd = f.isolated("git");
+        cmd.args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ]);
+        if let Some(idx) = index {
+            cmd.env("GIT_INDEX_FILE", idx);
+        }
+        let out = cmd.args(args).output().unwrap();
+        stdout(&out, 0);
+    };
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(f.repo().join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+    git(&["add", "-A"], None);
+    git(&["commit", "-qm", "clean base"], None);
+
+    // Build a separate temporary git index (like `git commit -p` passes to pre-commit hooks)
+    // containing a restricted marker comment, while the default index and working tree stay clean.
+    let custom_idx = f.0.join("custom.idx");
+    fs::copy(f.repo().join(".git/index"), &custom_idx).unwrap();
+    fs::write(
+        f.repo().join("src/lib.rs"),
+        concat!(
+            "/",
+            "/ ",
+            "hack: partial staged marker\npub fn clean() {}\n"
+        ),
+    )
+    .unwrap();
+    git(&["add", "src/lib.rs"], Some(&custom_idx));
+    fs::write(f.repo().join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+
+    // Default index has no staged changes -> passes.
+    let default_res = f.run(&["static-audit", "--cached", "--json"]);
+    let default_body: Value = serde_json::from_str(&stdout(&default_res, 0)).unwrap();
+    assert_eq!(default_body["passed"], true);
+
+    // With GIT_INDEX_FILE pointing at custom.idx -> static-audit --cached MUST inspect custom.idx and fail!
+    let custom_res = f
+        .command()
+        .env("GIT_INDEX_FILE", &custom_idx)
+        .args(["static-audit", "--cached", "--json"])
+        .output()
+        .unwrap();
+    let custom_body: Value = serde_json::from_str(&stdout(&custom_res, 1)).unwrap();
+    assert_eq!(custom_body["passed"], false);
+    assert!(custom_body["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| finding["rule"] == "workaround_comment"));
+
+    // Non-cached static-audit still strips GIT_INDEX_FILE and passes on clean worktree.
+    let non_cached = f
+        .command()
+        .env("GIT_INDEX_FILE", &custom_idx)
+        .args(["static-audit", "--json"])
+        .output()
+        .unwrap();
+    let non_cached_body: Value = serde_json::from_str(&stdout(&non_cached, 0)).unwrap();
+    assert_eq!(non_cached_body["passed"], true);
+}

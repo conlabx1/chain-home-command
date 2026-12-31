@@ -132,9 +132,7 @@ fn high_risk_path_matches(path: &str, pattern: &str) -> bool {
         if trimmed.is_empty() {
             return false;
         }
-        return lower.starts_with(trimmed)
-            || lower.contains(&format!("/{trimmed}"))
-            || contains_path_segments(&lower, trimmed);
+        return contains_path_segments(&lower, trimmed);
     }
     let segments: Vec<_> = lower.split('/').filter(|s| !s.is_empty()).collect();
     if pat.starts_with('.') {
@@ -246,30 +244,26 @@ pub fn evaluate_automerge(
     let mut base_block_reason: Option<String> = None;
     let effective_options = if !options.cached {
         if let Some(repo_root) = root.as_deref() {
-            if options.base_ref.is_none() {
-                match crate::pipeline::resolve_effective_base(repo_root, None)? {
-                    crate::pipeline::EffectiveBase::Ref(base_ref) => DiffOptions {
-                        base_ref: Some(base_ref),
-                        cached: false,
-                    },
-                    crate::pipeline::EffectiveBase::WorktreeOnly => options.clone(),
-                    crate::pipeline::EffectiveBase::MissingBaseCleanTree => {
-                        base_block_reason = Some(
-                            "base_ref_required: clean working tree without --base cannot certify committed changes"
-                                .into(),
-                        );
-                        options.clone()
-                    }
-                    crate::pipeline::EffectiveBase::BaseEqualsHead => {
-                        base_block_reason = Some(
-                            "base_ref_equals_head: --base resolves to HEAD and cannot certify committed changes"
-                                .into(),
-                        );
-                        options.clone()
-                    }
+            match crate::pipeline::resolve_effective_base(repo_root, options.base_ref.as_deref())? {
+                crate::pipeline::EffectiveBase::Ref(base_ref) => DiffOptions {
+                    base_ref: Some(base_ref),
+                    cached: false,
+                },
+                crate::pipeline::EffectiveBase::WorktreeOnly => options.clone(),
+                crate::pipeline::EffectiveBase::MissingBaseCleanTree => {
+                    base_block_reason = Some(
+                        "base_ref_required: clean working tree without --base cannot certify committed changes"
+                            .into(),
+                    );
+                    options.clone()
                 }
-            } else {
-                options.clone()
+                crate::pipeline::EffectiveBase::BaseEqualsHead => {
+                    base_block_reason = Some(
+                        "base_ref_equals_head: --base resolves to HEAD and cannot certify committed changes"
+                            .into(),
+                    );
+                    options.clone()
+                }
             }
         } else {
             options.clone()
@@ -693,9 +687,71 @@ mod tests {
             "pkg/.github/workflows/ci.yml",
             ".github/"
         ));
+        assert!(high_risk_path_matches("src/auth", "src/auth"));
         assert!(high_risk_path_matches("src/auth/login.rs", "src/auth"));
+        assert!(high_risk_path_matches("pkg/src/auth/login.rs", "src/auth"));
+        assert!(!high_risk_path_matches("src/author.rs", "src/auth"));
+        assert!(!high_risk_path_matches("src/author/bio.rs", "src/auth"));
+        assert!(!high_risk_path_matches("pkg/src/author.rs", "src/auth"));
         assert!(!high_risk_path_matches("src/tokenizer.rs", "token"));
         assert!(high_risk_path_matches("src/token.rs", "token"));
         assert!(high_risk_path_matches("src/auth/token.rs", "token"));
+    }
+
+    #[test]
+    fn explicit_base_head_and_descendant_fail_closed_in_automerge() {
+        let tmp = TempDir::new();
+        tmp.git(&["init", "-q"]);
+        fs::create_dir_all(tmp.0.join("src")).unwrap();
+        fs::write(tmp.0.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        tmp.git(&["add", "-A"]);
+        tmp.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "first",
+        ]);
+        tmp.git(&["branch", "base-branch"]);
+        fs::write(tmp.0.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        tmp.git(&["add", "-A"]);
+        tmp.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "second",
+        ]);
+        tmp.git(&["branch", "descendant"]);
+
+        let head_opts = DiffOptions {
+            base_ref: Some("HEAD".into()),
+            cached: false,
+        };
+        let head_report =
+            evaluate_automerge(&tmp.0, &head_opts, &ChainHomeConfig::default()).unwrap();
+        assert!(!head_report.eligible);
+        assert!(head_report
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("base_ref_equals_head:")));
+
+        // Checking out ancestor commit and passing a descendant branch as --base also fails closed.
+        tmp.git(&["checkout", "-q", "base-branch"]);
+        let desc_opts = DiffOptions {
+            base_ref: Some("descendant".into()),
+            cached: false,
+        };
+        let desc_report =
+            evaluate_automerge(&tmp.0, &desc_opts, &ChainHomeConfig::default()).unwrap();
+        assert!(!desc_report.eligible);
+        assert!(desc_report
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("base_ref_equals_head:")));
     }
 }

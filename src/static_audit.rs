@@ -79,9 +79,13 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn git(dir: &Path, args: &[&OsStr]) -> io::Result<Output> {
+fn git(dir: &Path, args: &[&OsStr], preserve_index: bool) -> io::Result<Output> {
     let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
+    if preserve_index {
+        crate::child_env::scrub_git_env_preserving_index(&mut cmd);
+    } else {
+        crate::child_env::scrub_git_env(&mut cmd);
+    }
     cmd.arg("--literal-pathspecs")
         .arg("-C")
         .arg(dir)
@@ -95,8 +99,8 @@ fn git(dir: &Path, args: &[&OsStr]) -> io::Result<Output> {
         .output()
 }
 
-fn checked(dir: &Path, args: &[&OsStr]) -> io::Result<Vec<u8>> {
-    let out = git(dir, args)?;
+fn checked(dir: &Path, args: &[&OsStr], preserve_index: bool) -> io::Result<Vec<u8>> {
+    let out = git(dir, args, preserve_index)?;
     if !out.status.success() {
         return Err(invalid(format!(
             "git: {}",
@@ -127,7 +131,7 @@ fn content(bytes: &[u8]) -> Vec<String> {
 
 fn diff_base(root: &Path, base: Option<&str>) -> io::Result<String> {
     let oid = |args: &[&OsStr]| {
-        let bytes = checked(root, args)?;
+        let bytes = checked(root, args, false)?;
         let value = std::str::from_utf8(&bytes)
             .map_err(|e| invalid(e.to_string()))?
             .trim();
@@ -169,13 +173,18 @@ fn diff_base(root: &Path, base: Option<&str>) -> io::Result<String> {
 }
 
 pub fn repo_toml_at(root: &Path, options: &DiffOptions) -> io::Result<Option<String>> {
+    let preserve_index = options.cached;
     let base = if options.cached {
         String::new()
     } else {
         diff_base(root, options.base_ref.as_deref())?
     };
     let object = format!("{base}:.chain-home.toml");
-    match checked(root, &["show", &object, "--"].map(OsStr::new)) {
+    match checked(
+        root,
+        &["show", &object, "--"].map(OsStr::new),
+        preserve_index,
+    ) {
         Ok(bytes) => String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| invalid(".chain-home.toml is not UTF-8")),
@@ -184,11 +193,13 @@ pub fn repo_toml_at(root: &Path, options: &DiffOptions) -> io::Result<Option<Str
                 checked(
                     root,
                     &["ls-files", "--stage", "--", ".chain-home.toml"].map(OsStr::new),
+                    preserve_index,
                 )?
             } else {
                 checked(
                     root,
                     &["ls-tree", &base, "--", ".chain-home.toml"].map(OsStr::new),
+                    preserve_index,
                 )?
             };
             if entries.is_empty() {
@@ -236,8 +247,16 @@ fn classify_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, SkipReason> {
     }
 }
 
-fn blob_bytes(root: &Path, oid: &str) -> io::Result<Result<Vec<u8>, SkipReason>> {
-    let size = checked(root, &["cat-file", "-s", oid].map(OsStr::new))?;
+fn blob_bytes(
+    root: &Path,
+    oid: &str,
+    preserve_index: bool,
+) -> io::Result<Result<Vec<u8>, SkipReason>> {
+    let size = checked(
+        root,
+        &["cat-file", "-s", oid].map(OsStr::new),
+        preserve_index,
+    )?;
     let size = String::from_utf8_lossy(&size)
         .trim()
         .parse::<u64>()
@@ -245,7 +264,12 @@ fn blob_bytes(root: &Path, oid: &str) -> io::Result<Result<Vec<u8>, SkipReason>>
     if size > FILE_LIMIT {
         return Ok(Err(SkipReason::TooLarge));
     }
-    checked(root, &["cat-file", "blob", oid].map(OsStr::new)).map(classify_bytes)
+    checked(
+        root,
+        &["cat-file", "blob", oid].map(OsStr::new),
+        preserve_index,
+    )
+    .map(classify_bytes)
 }
 
 fn working_bytes(file: &Path, tracked: bool) -> Result<Vec<u8>, SkipReason> {
@@ -278,6 +302,7 @@ fn collect_untracked_changes(root: &Path) -> io::Result<Vec<Change>> {
             "--exclude-standard".as_ref(),
             "-z".as_ref(),
         ],
+        false,
     )?;
     let mut out = Vec::new();
     for name in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
@@ -320,6 +345,7 @@ fn populate_tracked_diff(
     path: &Path,
     data: Vec<u8>,
     change: &mut Change,
+    preserve_index: bool,
 ) -> io::Result<()> {
     let mut args = common.to_vec();
     args.extend(
@@ -338,7 +364,7 @@ fn populate_tracked_diff(
         args.push(p.as_os_str());
     }
     args.push(path.as_os_str());
-    let diff = checked(root, &args)?;
+    let diff = checked(root, &args, preserve_index)?;
     if diff.starts_with(b"-\t-\t") {
         change.skip_reason = Some(SkipReason::Binary);
         return Ok(());
@@ -356,7 +382,12 @@ fn populate_tracked_diff(
 }
 
 pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Change>> {
-    let root = checked(dir, &["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
+    let preserve_index = options.cached;
+    let root = checked(
+        dir,
+        &["rev-parse".as_ref(), "--show-toplevel".as_ref()],
+        preserve_index,
+    )?;
     let root = os_path(root.strip_suffix(b"\n").unwrap_or(&root))?;
     let base = diff_base(&root, options.base_ref.as_deref())?;
     let mut common: Vec<&OsStr> = [
@@ -375,7 +406,7 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
     common.push(base.as_ref());
     let mut args = common.clone();
     args.extend(["--raw", "--no-abbrev", "-z", "--"].map(OsStr::new));
-    let names = checked(&root, &args)?;
+    let names = checked(&root, &args, preserve_index)?;
     let mut fields = names.split(|&b| b == 0);
     let mut result = Vec::new();
     while let Some(header) = fields.next().filter(|s| !s.is_empty()) {
@@ -402,9 +433,9 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
         } else if from == ":160000" || to == "160000" {
             Err(SkipReason::Submodule)
         } else if status == "D" {
-            blob_bytes(&root, old_id)?
+            blob_bytes(&root, old_id, preserve_index)?
         } else if options.cached {
-            blob_bytes(&root, new_id)?
+            blob_bytes(&root, new_id, preserve_index)?
         } else {
             working_bytes(&root.join(&path), true)
         };
@@ -420,9 +451,15 @@ pub(crate) fn changes(dir: &Path, options: &DiffOptions) -> io::Result<Vec<Chang
             removed: 0,
         };
         match data {
-            Ok(bytes) => {
-                populate_tracked_diff(&root, &common, old.as_deref(), &path, bytes, &mut change)?
-            }
+            Ok(bytes) => populate_tracked_diff(
+                &root,
+                &common,
+                old.as_deref(),
+                &path,
+                bytes,
+                &mut change,
+                preserve_index,
+            )?,
             Err(reason) => change.skip_reason = Some(reason),
         }
         result.push(change);

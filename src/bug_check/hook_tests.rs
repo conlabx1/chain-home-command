@@ -531,3 +531,53 @@ fn seeded_bug_fix_gate_interleaving_simulation_preserves_retry_invariants() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn bug_fix_gate_readonly_state_dir_preserves_block_and_honors_stop_hook_active() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempDir::new();
+    let state = TempDir::new();
+    init_git_repo(&repo);
+    write_buggy_rs(&repo.0);
+    let cfg = gate_cfg(2);
+
+    fs::set_permissions(&state.0, fs::Permissions::from_mode(0o500)).unwrap();
+    let first_payload = json!({
+        "cwd": repo.0,
+        "session_id": "ro-bug-gate",
+        "last_assistant_message": "완료했습니다."
+    });
+    let first = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &first_payload,
+        &cfg,
+        &state.0,
+    );
+    let second_payload = json!({
+        "cwd": repo.0,
+        "session_id": "ro-bug-gate",
+        "stop_hook_active": true,
+        "last_assistant_message": "완료했습니다."
+    });
+    let second = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &second_payload,
+        &cfg,
+        &state.0,
+    );
+    fs::set_permissions(&state.0, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let first_val = first.expect("read-only state dir must still return block decision");
+    assert_eq!(first_val["decision"], "block");
+    assert!(first_val["reason"]
+        .as_str()
+        .unwrap()
+        .contains("crash_rust_unwrap"));
+
+    let second_val = second.expect("stop_hook_active=true must allow stop on read-only state dir");
+    assert_eq!(second_val, json!({}));
+}

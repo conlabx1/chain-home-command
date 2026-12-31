@@ -683,4 +683,49 @@ fn load_rejects_oversized_state_file_and_summary_counts_only_valid_attestations(
     let summary = read_state_summary_with(&root, &state_dir.0, &key_path).unwrap();
     assert_eq!(summary.recorded, 1);
     assert_eq!(summary.attestations, 1);
+
+    // 3. Unrelated commit preserves attestation in summary, whereas modifying matching file invalidates it.
+    write(&dir, "docs/unrelated.md", "note\n");
+    commit(&dir);
+    let after_unrelated = read_state_summary_with(&root, &state_dir.0, &key_path).unwrap();
+    assert_eq!(after_unrelated.attestations, 1);
+
+    write(&dir, "backup.sh", "changed\n");
+    commit(&dir);
+    let after_matching = read_state_summary_with(&root, &state_dir.0, &key_path).unwrap();
+    assert_eq!(after_matching.attestations, 0);
+
+    // 4. Non-UTF-8 path in porcelain output fails closed with InvalidData.
+    let bad = report::parse_porcelain_paths(b"M  src/\xffbad.rs\0").unwrap_err();
+    assert_eq!(bad.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn record_enforces_max_state_bytes_before_writing() {
+    let dir = fixture(WEB);
+    let root = dir.0.canonicalize().unwrap();
+    let state_dir = TempDir::new();
+    let key_dir = TempDir::new();
+    let key_path = key_dir.0.join("receipt.key");
+    let state_path = state_dir
+        .0
+        .canonicalize()
+        .unwrap()
+        .join("oversized-write.json");
+    let args = ChecklistArgs {
+        workdir: root.clone(),
+        mode: ChecklistMode::Dev,
+        diff: None,
+        state: Some(state_path.clone()),
+        format: ChecklistFormat::Text,
+        strict_p0: false,
+        record_pass: None,
+        attest: Some(39),
+        by: "owner".into(),
+        evidence: "x".repeat((MAX_STATE_BYTES as usize) + 128),
+        ttl_days: 30,
+    };
+    let err = record_with_paths(&args, &root, &state_path, &state_dir.0, &key_path).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(!state_path.exists());
 }

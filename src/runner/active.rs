@@ -74,6 +74,23 @@ impl Active {
         self.worker.exit_code = Some(code);
         self.worker.timestamp = now();
         self.worker.duration_sec = self.started.elapsed().as_secs_f64();
+        self.worker.provider_pool = self.active_record.provider_pool.clone();
+        if self.worker.requested_model.is_empty() && !self.active_record.model.is_empty() {
+            self.worker.requested_model = self.active_record.model.clone();
+        }
+        let workdir = std::path::Path::new(&self.worker.workdir);
+        self.worker.tree_hash = crate::paths::find_git_root(workdir)
+            .and_then(|root| super::attestation::capture_tree_fingerprint(&root).ok())
+            .map(|fp| fp.tree_hash)
+            .unwrap_or_default();
+        self.worker.event_sig.clear();
+        self.worker.event_key_id.clear();
+        let key_path = crate::receipt::default_key_path();
+        if let Err(e) =
+            crate::ledger::sign_worker_summary_with_key_path(&mut self.worker, &key_path)
+        {
+            eprintln!("chain-home: warning: failed to sign ledger event: {e}");
+        }
         self.event("worker_run")?;
         self.pending = false;
         Ok(())
@@ -130,6 +147,7 @@ impl Run {
         state.worker.engine = engine.into();
         state.worker.requested_model.clear();
         state.worker.actual_model.clear();
+        state.worker.provider_pool = pool.into();
         state.worker.model_downgraded = false;
         state.worker.deletion_guarded = false;
         state.active_record.engine = engine.into();

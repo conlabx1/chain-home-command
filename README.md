@@ -10,14 +10,14 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 
 ### 켜두면 백그라운드에서 자동으로 돌아가는 것
 
-- 보호 경로 및 셸 가드: `PreToolUse` 훅이 도구 이름 대소문자 정규화, `apply_patch`/`ApplyPatch` 본문 경로 추출, MCP 및 미등록 도구 경로 인자 검사(깊이 8 초과 fail-closed), 끊어진 심볼릭 링크 원본·대상 이중 추적을 수행해 보호 경로 쓰기, 직접 워커 CLI 실행, 자가 승인(`pipeline approve`, `checklist --attest`, `checklist --record-pass`), 파괴적 셸 명령(`rm`, `truncate`, `rsync`, `curl -o/-O`, `wget`, `install`, `ln`, `chmod`/`chown`/`chgrp`, `tar`, `unzip`, `find -delete`/`-exec`, `node`/`deno`/`bun`/`ruby`/`php`/`lua`/`awk` 인라인 쓰기, 동적 명령명, `${VAR:-default}`/`${VAR:=default}`, 중괄호·범위 및 글롭 상위 디렉터리 삭제, `env -S`, `xargs`, 8단계 초과 중첩 셸 및 분석 불완전 fail-closed)을 차단합니다. 훅 내부 상태 및 감사 로그 쓰기 오류는 `deny`/`ask`/`block` 판정을 삼키지 않고 경고만 남깁니다. macOS와 Windows에서 유니코드 NFC 및 대소문자 폴딩을 통일하고 Bash/Zsh ANSI-C 인용(`$'...'`, `$"..."`)을 디코딩합니다.
+- 보호 경로 및 셸 가드: `PreToolUse` 훅이 도구 이름 대소문자 및 `mcp__...__` 접두어 정규화(`powershell`/`pwsh`/`ctx_execute` 포함, 셸 계열 도구의 비문자열 명령 인자 fail-closed), `apply_patch`/`ApplyPatch` 본문 경로 추출, MCP 및 미등록 도구의 명령·경로 인자 검사(깊이 8 초과 fail-closed), Chain Home 자체 `config_dir`/`state_dir`/`receipt.key` 무조건 보호, 끊어진 심볼릭 링크 원본·대상 이중 추적을 수행해 보호 경로 쓰기, 직접 워커 CLI 실행, 자가 승인(`pipeline approve`, `record-worker`, `checklist --attest`, `checklist --record-pass`), 파괴적 셸 명령(`rm`, `truncate`, `rsync`, `curl -o/-O`, `wget`, `install`, `ln` 링크 원본 및 `-t`, `chmod`/`chown`/`chgrp` `-R`, `tar -x`, `unzip`, `find -delete`/`-exec`, `node`/`deno`/`bun`/`ruby`/`php`/`lua`/`awk` 인라인 쓰기·동적 대상 `analysis_incomplete`, 동적 명령명, `${VAR:-default}`/`${VAR:=default}`, 중괄호·범위 및 글롭 상위 디렉터리 삭제, `env -S`, `arch`/`script`/`builtin` 래퍼, 외부 `sh`/`bash`/`source`/`.` 스크립트, `xargs` 및 출력·실행 플래그가 붙은 `xargs git diff|log|show`, 8단계 초과 중첩 셸 및 분석 불완전 fail-closed)을 차단합니다. `PreToolUse`·`Stop`과 `bug_fix_gate`·`deletion_watch`의 내부 상태 및 감사 로그 쓰기 오류는 `deny`/`ask`/`block` 판정을 삼키지 않고 경고만 남기며, 읽기 전용 상태 디렉터리에서 `stop_hook_active`를 존중해 무한 재시도 루프를 방지합니다. macOS와 Windows에서 유니코드 NFC 및 대소문자 폴딩을 통일하고 Bash/Zsh ANSI-C 인용(`$'...'`, `$"..."`)을 디코딩합니다.
 - 3계층 삭제 및 데이터셋 무결성 감시(`[deletion_watch]`, `[deletion_watch.dataset]`): `PreToolUse`(셸, 스크립트, Git, DB, HTTP, MCP, 대량 덮어쓰기 사전 제어), `PostToolUse`(작업트리와 커밋 간 은밀 삭제, 심볼릭 링크 및 타입 교체, JSON, JSONL, CSV, TSV, SQLite `-wal`/`-shm`/`-journal`, XLSX의 행, 시트, 컬럼, 필드 축소 감지; Unix `inode`+`ctime` 기반 O(1) 스킵 키로 `mtime` 복원 우회 차단), `Stop`(미보고 삭제 및 데이터셋 누락 차단)을 수행합니다.
 - 3계층 버그 수정 완료 게이트(`[bug_fix_gate]`): 신뢰 설정 전용 `[bug_fix_gate]`(비신뢰 `.chain-home.toml` 격리)를 켜면 `Stop` 훅(미수정 diff 버그 패턴 및 일부 수정/보류 응답 차단, `max_retries` 1~3 상한; `permission_mode`/`permissionMode`가 `plan`인 읽기 전용 감사 워커는 최종 보고서 덮어쓰기를 막기 위해 자동 제외), 쓰기 워커(`chain-home run --bug-gate none|p0|p1|p2` 자동 재시도 및 에스컬레이션), `check-automerge`(미수정 버그 수동 검토 승격) 3계층이 동작합니다.
 - 신뢰 정책, OS 커널 샌드박스, CoW 트랜잭션: 신뢰 설정 전용 `[policy]`는 비신뢰 저장소 `.chain-home.toml`과 완전히 격리됩니다. 기본값은 `sandbox_mode = "off"`, `tx_mode = "off"`이며, `fs_write`, `network`, `max_deletions`, `require_human_gate`는 샌드박스(`--sandbox`), 트랜잭션(`--tx`), `pipeline check`를 켰을 때만 강제됩니다. Windows는 OS 커널 샌드박스를 지원하지 않습니다.
 - HMAC-SHA256 서명 영수증과 신뢰 검증 증명: 외부 암호 크레이트 추가 없이 `sha2`와 `subtle`로 영수증(`receipt.key` `0o600`, `combined_protected_paths` 무조건 차단, `CHAIN_HOME_RECEIPT_KEY` 환경 제거)을 서명합니다. 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate`는 참고(`ADVISORY`)로 구분하며, 하위 `.gitignore`/`.gitattributes` 규칙과 `160000` 서브모듈 상태 검증, `--clean-verify` 격리 체크아웃 검증을 지원합니다.
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 - 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
-- 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 장부 검증 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
+- 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하고 `--cached` 실행 시 부분 스테이징 커밋을 위해 `GIT_INDEX_FILE`을 보존하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
 
 ### Web UI 버튼과 Unix 소켓 제어 채널
 
@@ -141,7 +141,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 ## 알아둘 한계
 
-- Windows 샌드박스 미지원: OS 커널 샌드박스는 macOS Seatbelt와 Linux `bwrap`만 지원합니다. Windows는 미지원(`unavailable`)으로 판정되므로 `--sandbox enforce`는 즉시 실패(fail-closed)하고 `--sandbox auto`는 경고 후 비격리 상태로 실행됩니다.
+- Windows 샌드박스 미지원 및 프로세스 트리 종료 한계: OS 커널 샌드박스는 macOS Seatbelt와 Linux `bwrap`만 지원합니다. Windows는 미지원(`unavailable`)으로 판정되므로 `--sandbox enforce`는 즉시 실패(fail-closed)하고 `--sandbox auto`는 경고 후 비격리 상태로 실행됩니다. 또한 이 크레이트는 `unsafe` Win32 FFI를 사용하지 않아 Windows에서 Win32 Job Object 할당 없이 `taskkill /T`로 프로세스 트리를 최선 노력 종료하며, 트리에서 분리된 잔류 하위 프로세스는 파이프 드레인 대기 상한으로 제한합니다.
 - `[policy]` 강제 범위: 기본 설정은 `sandbox_mode = "off"`, `tx_mode = "off"`입니다. `fs_write`, `network`, `max_deletions`, `require_human_gate` 제한은 샌드박스, 트랜잭션, `pipeline check`를 켰을 때만 강제됩니다. `shell`과 `dataset_mutate`는 선언적 메타데이터이며 데이터셋 변경은 `[deletion_watch.dataset]`이 감시합니다. 실행 전 `chain-home policy show`로 실제 유효 권한부터 확인하세요.
 - `WorkspaceTx` 연동 워크트리 거부: 트랜잭션 모드는 단독 `.git` 디렉터리만 허용합니다. `git worktree`로 연결된 작업트리는 `.git`이 포인터 파일이라 클론 안의 `git` 명령이 원본 공유 `.git`을 건드릴 수 있으므로 거부합니다(`--tx enforce`는 즉시 실패, `--tx auto`는 `[ORCH-TX] fallback=in_place` 경고 후 제자리 실행). 여러 워크트리로 병렬 실행하는 구성이면 켜기 전에 확인하세요.
 - HMAC-SHA256 영수증과 단일 OS 사용자 승인 경계: 영수증 서명은 대칭키 기반이며 `pipeline approve`, `checklist --attest`, `checklist --record-pass`는 활성/리프 워커와 셸 자가 승인을 차단하지만, 워커 환경·샌드박스 밖에서 동일 OS 사용자로 실행되는 프로세스는 여전히 `receipt.key` 접근 권한을 공유합니다. 외부 제3자용 부인방지 증명이 아닌, 샌드박스로 키 접근을 막은 상태에서 로컬 변조와 워커 자가 승인을 방지하는 용도로 사용하세요.
@@ -251,8 +251,8 @@ OS별 샌드박스 지원 현황:
 
 | OS | 백엔드 | 동작 |
 | --- | --- | --- |
-| macOS | `/usr/bin/sandbox-exec` (Seatbelt) | 전용 `0o700` `TMPDIR` 격리, 조상 `deny_write_paths` 선행, `.git`, `protected_paths`, `~/.gemini`, `receipt.key` 및 키 부모 디렉터리, `leaf-tokens`, IPC 소켓 디렉터리 후행 차단 |
-| GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, 읽기 전용 루트 및 `~/.gemini` 보호, 작업 디렉터리 바인드, `deny_read_paths`/IPC 디렉터리 `--tmpfs` 격리, 비활성 네트워크 `--unshare-net` |
+| macOS | `/usr/bin/sandbox-exec` (Seatbelt) | 전용 `0o700` `TMPDIR` 격리, `/dev/tty` 쓰기 제거 및 `(deny lsopen)`/LaunchServices(`launchservicesd`, `lsd.mapdb`) 차단, 조상 `deny_write_paths` 선행, `.git`, `protected_paths`, `~/.gemini`, `receipt.key` 및 키 부모 디렉터리, `leaf-tokens`, IPC 소켓 디렉터리 후행 차단 |
+| GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, 읽기 전용 루트 및 `~/.gemini` 보호, 작업 디렉터리 바인드, `/run/user` 존재 시 `--tmpfs /run/user` 격리, `deny_read_paths`/IPC 디렉터리 `--tmpfs` 격리, 비활성 네트워크 `--unshare-net` |
 | Windows | 미지원 (`unavailable`) | `--sandbox enforce` 실패, `--sandbox auto` 경고 후 비격리 실행 |
 
 먼저 실제 유효 권한과 지원 상태를 확인하고 실행하세요.
@@ -280,7 +280,7 @@ chain-home receipt verify path/to/receipt.json --json
 <details>
 <summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 4종</summary>
 
-`pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
+`pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
 
 `pipeline check`는 경로 구분자, 기호, camelCase와 PascalCase의 단어 경계에서 식별자를 나눕니다. 숫자 접미사를 뺀 단어도 검사합니다. `src/login.rs`, `userAuth.ts`, `oauth2.rs`는 `auth` 승인을 요구하며 `author.rs`와 `tokenize.rs`는 통과합니다. `accountClose.ts`에는 `close`가 적용되고 `disclose.rs`에는 적용되지 않습니다. 슬래시가 포함된 사용자 지정 규칙은 연속된 경로 구성 요소와 일치해야 합니다. 경로명 기반 휴먼 게이트만으로는 악의적인 파일 이름 변경을 막을 수 없습니다.
 
@@ -349,7 +349,7 @@ chain-home dataset-diff --git data/items.csv --base HEAD --json
 
 `dataset-diff`는 통과 0, 손실/축소 1, 오류/건너뜀 2를 반환합니다.
 
-정적 감사(`static-audit`)는 기본으로 HEAD와 작업트리(미추적 포함)를 비교하며, `--cached`는 스테이징 내용과 Git 인덱스의 `.chain-home.toml`만 읽습니다. `--base origin/main` 또는 `--base A...B`는 공통 조상(merge-base) 이후 변경분을 검사합니다.
+정적 감사(`static-audit`)는 기본으로 HEAD와 작업트리(미추적 포함)를 비교하며, `--cached`는 `GIT_INDEX_FILE`을 보존한 채 스테이징 내용과 Git 인덱스의 `.chain-home.toml`만 읽습니다. `--base origin/main` 또는 `--base A...B`는 공통 조상(merge-base) 이후 변경분을 검사합니다.
 
 | 기본 규칙 | 검사 대상 | 이번 실행에서 허용 |
 | --- | --- | --- |

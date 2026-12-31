@@ -191,6 +191,14 @@ pub struct WorkerRunSummary {
     pub requested_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub actual_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_pool: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_sig: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_key_id: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub model_downgraded: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -267,6 +275,56 @@ pub struct LeafTokenRecord {
 
 pub fn now() -> i64 {
     Utc::now().timestamp()
+}
+
+const WORKER_EVENT_DOMAIN: &str = "chain-home-worker-event:v1";
+
+fn worker_event_signing_payload(worker: &WorkerRunSummary) -> Value {
+    serde_json::json!({
+        "runId": &worker.run_id,
+        "engine": &worker.engine,
+        "requestedModel": &worker.requested_model,
+        "actualModel": &worker.actual_model,
+        "providerPool": &worker.provider_pool,
+        "mode": &worker.mode,
+        "workdir": &worker.workdir,
+        "branch": &worker.branch,
+        "exitCode": worker.exit_code,
+        "changeVerdict": &worker.change_verdict,
+        "treeHash": &worker.tree_hash,
+        "timestamp": worker.timestamp,
+    })
+}
+
+pub fn sign_worker_summary(worker: &mut WorkerRunSummary, key: &[u8; 32]) -> io::Result<()> {
+    let payload = worker_event_signing_payload(worker);
+    let (sig, kid) = crate::receipt::sign_canonical_json(WORKER_EVENT_DOMAIN, &payload, key)?;
+    worker.event_sig = sig;
+    worker.event_key_id = kid;
+    Ok(())
+}
+
+pub fn sign_worker_summary_with_key_path(
+    worker: &mut WorkerRunSummary,
+    key_path: &Path,
+) -> io::Result<()> {
+    let key = crate::receipt::ensure_or_load_key(key_path)?;
+    sign_worker_summary(worker, &key)
+}
+
+pub fn verify_worker_summary(worker: &WorkerRunSummary, key: &[u8; 32]) -> bool {
+    if worker.event_sig.is_empty() || worker.event_key_id.is_empty() {
+        return false;
+    }
+    let payload = worker_event_signing_payload(worker);
+    crate::receipt::verify_canonical_json(
+        WORKER_EVENT_DOMAIN,
+        &payload,
+        &worker.event_sig,
+        &worker.event_key_id,
+        key,
+    )
+    .unwrap_or(false)
 }
 
 fn record_path(dir: &Path, id: &str) -> io::Result<PathBuf> {

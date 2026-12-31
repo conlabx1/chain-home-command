@@ -434,12 +434,27 @@ fn sanitize_snapshot_text(raw: &str) -> String {
     out
 }
 
+fn git_output(root: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd.arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+}
+
 fn git_branch(root: &Path) -> Option<String> {
     for args in [
         &["rev-parse", "--abbrev-ref", "HEAD"][..],
         &["symbolic-ref", "--short", "HEAD"][..],
     ] {
-        if let Ok(out) = Command::new("git").arg("-C").arg(root).args(args).output() {
+        if let Ok(out) = git_output(root, args) {
             if out.status.success() {
                 let text = sanitize_snapshot_text(String::from_utf8_lossy(&out.stdout).trim());
                 if !text.is_empty() {
@@ -499,10 +514,9 @@ fn git_short_status(
     dir: &Path,
     protected_paths: &[ProtectedPathConfig],
 ) -> Vec<String> {
-    let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
+    let Ok(out) = git_output(
+        root,
+        &[
             "-c",
             "color.status=false",
             "-c",
@@ -512,9 +526,8 @@ fn git_short_status(
             "-z",
             "--no-renames",
             "--untracked-files=normal",
-        ])
-        .output()
-    else {
+        ],
+    ) else {
         return Vec::new();
     };
     if !out.status.success() {

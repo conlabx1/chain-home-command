@@ -1,6 +1,6 @@
 use crate::{
     config::state_dir_path,
-    ledger::{atomic_json, with_lock},
+    ledger::{atomic_write, with_lock},
     paths::resolve_path,
     receipt::{self, default_key_path, ensure_or_load_key, load_key_strict},
     runner::attestation::repo_hash,
@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -296,6 +296,58 @@ fn attestation_is_valid_now(entry: &Value, now: i64) -> bool {
     entry["sha"].as_str().is_some_and(is_valid_hex_sha)
 }
 
+fn attestation_matches_repo_head(
+    id: u8,
+    entry: &Value,
+    workdir: &Path,
+    head: Option<&str>,
+    dirty: Option<&[String]>,
+    items: &[Item],
+    diff_cache: &mut BTreeMap<String, Option<Vec<String>>>,
+) -> bool {
+    let Some(head_sha) = head else {
+        return crate::paths::find_git_root(workdir).is_none();
+    };
+    let Some(att_sha) = entry["sha"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if att_sha.len() != head_sha.len() || !is_valid_hex_sha(att_sha) {
+        return false;
+    }
+    let Some(dirty_files) = dirty else {
+        return false;
+    };
+    let Some(item) = items.get(usize::from(id).saturating_sub(1)) else {
+        return false;
+    };
+    let Ok(patterns) = item
+        .path_patterns
+        .iter()
+        .map(|p| paths::Pattern::compile(p))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let committed: &[String] = if att_sha != head_sha {
+        let Some(files) = diff_cache
+            .entry(att_sha.to_owned())
+            .or_insert_with(|| repo::diff(workdir, att_sha))
+            .as_deref()
+        else {
+            return false;
+        };
+        files
+    } else {
+        &[]
+    };
+    paths::matches_item_paths(
+        id,
+        &patterns,
+        committed.iter().chain(dirty_files).map(String::as_str),
+    )
+    .is_empty()
+}
+
 pub(crate) fn read_state_summary_with(
     workdir: &Path,
     state_dir: &Path,
@@ -325,10 +377,31 @@ pub(crate) fn read_state_summary_with(
         return None;
     }
     let now = Utc::now().timestamp();
+    let items = catalog().ok()?;
+    let head = repo::head(workdir);
+    let dirty = if head.is_some() {
+        report::dirty_worktree_paths(workdir).ok().flatten()
+    } else {
+        None
+    };
+    let mut diff_cache = BTreeMap::new();
     let valid_attestations = state
         .attestations
-        .values()
-        .filter(|entry| attestation_is_valid_now(entry, now))
+        .iter()
+        .filter(|(id_str, entry)| {
+            id_str.parse::<u8>().is_ok_and(|id| {
+                attestation_is_valid_now(entry, now)
+                    && attestation_matches_repo_head(
+                        id,
+                        entry,
+                        workdir,
+                        head.as_deref(),
+                        dirty.as_deref(),
+                        &items,
+                        &mut diff_cache,
+                    )
+            })
+        })
         .count();
     Some(ChecklistStateSummary {
         recorded: state.items.len(),
@@ -359,12 +432,22 @@ pub(crate) fn write_signed_state_for_test(
     };
     state.extra.insert("schema_version".into(), json!(1));
     sign_state(&mut state, workdir, key_path)?;
-    atomic_json(&path, &state)?;
+    crate::ledger::atomic_json(&path, &state)?;
     Ok(path)
 }
 
 fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
-    if crate::pipeline::evidence::is_inside_worker(&state_dir_path(), Some(root)) {
+    record_with_paths(args, root, path, &state_dir_path(), &default_key_path())
+}
+
+fn record_with_paths(
+    args: &ChecklistArgs,
+    root: &Path,
+    path: &Path,
+    state_dir: &Path,
+    key_path: &Path,
+) -> io::Result<()> {
+    if crate::pipeline::evidence::is_inside_worker(state_dir, Some(root)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "체크리스트 상태 기록(--attest/--record-pass)은 워커 내부에서 실행할 수 없습니다",
@@ -412,11 +495,10 @@ fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let key_path = default_key_path();
     let message = with_lock(&lock, || {
         let mut state = load(path)?;
         if (!state.items.is_empty() || !state.attestations.is_empty())
-            && !verify_state_signature(&state, root, &key_path)
+            && !verify_state_signature(&state, root, key_path)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -448,8 +530,15 @@ fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
             }
             format!("Recorded SHA {:.7} for items {ids:?}", sha)
         };
-        sign_state(&mut state, root, &key_path)?;
-        atomic_json(path, &state)?;
+        sign_state(&mut state, root, key_path)?;
+        let encoded = serde_json::to_vec(&state)?;
+        if encoded.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
+            ));
+        }
+        atomic_write(path, |file| file.write_all(&encoded))?;
         Ok(message)
     })?;
     println!("{message} -> {}", path.display());

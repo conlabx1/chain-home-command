@@ -34,6 +34,8 @@ pub struct ShellCommandInspection {
     pub raw_worker_blocked: bool,
     pub shell_write_targets: Vec<PathBuf>,
     pub shell_recursive_delete_targets: Vec<PathBuf>,
+    pub shell_link_sources: Vec<PathBuf>,
+    pub shell_recursive_write_targets: Vec<PathBuf>,
     pub deletion_signals: Vec<DeletionSignal>,
     pub has_run_worker_wrapper: bool,
     pub has_orca_worker_start: bool,
@@ -59,7 +61,7 @@ mod pipe;
 mod writers;
 pub(crate) use deletions::has_dynamic_pattern;
 pub use deletions::{DeletionCategory, DeletionSignal};
-use dynamic::unwrap_command;
+use dynamic::{parse_shell_invocation, unwrap_command, ShellInvocation};
 use functions::{assignment_statement, identifier, record_local_declarations};
 use lexer::{render_literal, variable_char, Lexer, Part, Separator, Token, MAX_EXPANSION_DEPTH};
 
@@ -320,89 +322,15 @@ impl Inspector<'_> {
         }
     }
 
-    fn push_recursive_delete_target(&mut self, path: &str, ctx: &Context) {
-        if path.is_empty()
-            || path == "/dev/null"
-            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
-        {
-            return;
+    fn is_safe_unwritten_verify_script(&self, file: &str, ctx: &Context) -> bool {
+        if !matches!(
+            file,
+            "verify.sh" | "./verify.sh" | "check.sh" | "./check.sh"
+        ) {
+            return false;
         }
-        let resolved = resolve_path(path, Some(&ctx.cwd));
-        if !self
-            .result
-            .shell_recursive_delete_targets
-            .contains(&resolved)
-        {
-            self.result.shell_recursive_delete_targets.push(resolved);
-        }
-    }
-
-    fn write_single(&mut self, path: &str, ctx: &Context) {
-        if path.is_empty()
-            || path == "/dev/null"
-            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
-        {
-            return;
-        }
-        let resolved = resolve_path(path, Some(&ctx.cwd));
-        if !self.result.shell_write_targets.contains(&resolved) {
-            self.result.shell_write_targets.push(resolved);
-        }
-        if dynamic::has_glob_or_var(path) {
-            let parent = dynamic::static_parent_before_dynamic(path);
-            self.push_recursive_delete_target(&parent, ctx);
-        }
-    }
-
-    pub(super) fn write(&mut self, path: &str, ctx: &Context) {
-        if path.is_empty()
-            || path == "/dev/null"
-            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
-        {
-            return;
-        }
-        self.result.checks.clear();
-        match dynamic::expand_braces(path) {
-            dynamic::BraceExpansion::Expanded(items) => {
-                for item in items {
-                    self.write_single(&item, ctx);
-                }
-            }
-            dynamic::BraceExpansion::Overflow { static_parent } => {
-                self.write_single(&static_parent, ctx);
-                self.push_recursive_delete_target(&static_parent, ctx);
-            }
-            dynamic::BraceExpansion::Plain => self.write_single(path, ctx),
-        }
-    }
-
-    fn recursive_delete_single(&mut self, path: &str, ctx: &Context) {
-        self.push_recursive_delete_target(path, ctx);
-        if dynamic::has_glob_or_var(path) {
-            let parent = dynamic::static_parent_before_dynamic(path);
-            self.push_recursive_delete_target(&parent, ctx);
-        }
-    }
-
-    pub(super) fn recursive_delete(&mut self, path: &str, ctx: &Context) {
-        if path.is_empty()
-            || path == "/dev/null"
-            || cfg!(windows) && path.eq_ignore_ascii_case("NUL")
-        {
-            return;
-        }
-        self.result.checks.clear();
-        match dynamic::expand_braces(path) {
-            dynamic::BraceExpansion::Expanded(items) => {
-                for item in items {
-                    self.recursive_delete_single(&item, ctx);
-                }
-            }
-            dynamic::BraceExpansion::Overflow { static_parent } => {
-                self.push_recursive_delete_target(&static_parent, ctx);
-            }
-            dynamic::BraceExpansion::Plain => self.recursive_delete_single(path, ctx),
-        }
+        let resolved = resolve_path(file, Some(&ctx.cwd));
+        !self.result.shell_write_targets.contains(&resolved)
     }
     fn expand_inner(
         &mut self,
@@ -598,6 +526,9 @@ impl Inspector<'_> {
             return vec![];
         }
         let (words, bypassed_functions, unwrap_info) = unwrap_command(&words, &mut local);
+        for target in &unwrap_info.wrapper_write_targets {
+            self.write(target, &local);
+        }
         let prev_writes = self.result.shell_write_targets.len();
         let prev_signals = self.result.deletion_signals.len();
         for nested in &unwrap_info.nested_scripts {
@@ -672,33 +603,46 @@ impl Inspector<'_> {
             return vec![];
         }
         if is_shell(cmd) {
-            if let Some(i) = args
-                .iter()
-                .position(|s| s.starts_with('-') && !s.starts_with("--") && s.contains('c'))
-            {
-                if let Some(script) = args.get(i + 1) {
+            match parse_shell_invocation(args) {
+                ShellInvocation::Query => (),
+                ShellInvocation::InlineCommand(Some(script)) => {
                     if depth >= MAX_SHELL_DEPTH {
                         self.fail_closed_max_depth(cmd, &local);
                     } else {
                         self.inspect(script, &mut local, depth + 1);
                     }
                 }
-            } else if args.is_empty() || args.iter().all(|s| s == "-" || s == "-s") {
-                if !bodies_ref.is_empty() {
-                    if depth >= MAX_SHELL_DEPTH {
-                        self.fail_closed_max_depth(cmd, &local);
-                    } else {
-                        for script in &bodies_ref {
-                            self.inspect(script, &mut local, depth + 1);
+                ShellInvocation::InlineCommand(None) => (),
+                ShellInvocation::Stdin => {
+                    if !bodies_ref.is_empty() {
+                        if depth >= MAX_SHELL_DEPTH {
+                            self.fail_closed_max_depth(cmd, &local);
+                        } else {
+                            for script in &bodies_ref {
+                                self.inspect(script, &mut local, depth + 1);
+                            }
                         }
                     }
                 }
-            } else if let Some((script, rest)) = args
-                .split_first()
-                .filter(|(s, _)| command_name(s) == "run-worker.sh")
-            {
-                self.command(command_name(script), rest, &local, &bodies_ref, depth);
+                ShellInvocation::RunWorker(script, rest) => {
+                    self.command(command_name(script), rest, &local, &bodies_ref, depth);
+                }
+                ShellInvocation::ExternalScript(file) => {
+                    if !self.is_safe_unwritten_verify_script(file, &local) {
+                        self.write(".", &local);
+                        self.result.analysis_incomplete = true;
+                    }
+                }
             }
+        }
+        if matches!(cmd, "source" | ".") {
+            if let Some(file) = args.iter().find(|a| a.as_str() != "--") {
+                if !self.is_safe_unwritten_verify_script(file, &local) {
+                    self.write(".", &local);
+                    self.result.analysis_incomplete = true;
+                }
+            }
+            return vec![];
         }
         if is_powershell(cmd) {
             if let Some(i) = args
@@ -781,6 +725,7 @@ impl Inspector<'_> {
                 .skip_while(|a| a.starts_with('-'))
                 .collect();
             let is_pipeline_approve = matches!(sub.as_slice(), ["pipeline", "approve", ..]);
+            let is_record_worker = sub.first() == Some(&"record-worker");
             let is_checklist_attest = sub.first() == Some(&"checklist")
                 && sub.iter().any(|a| {
                     *a == "--attest"
@@ -788,7 +733,7 @@ impl Inspector<'_> {
                         || *a == "--record-pass"
                         || a.starts_with("--record-pass=")
                 });
-            if is_pipeline_approve || is_checklist_attest {
+            if is_pipeline_approve || is_record_worker || is_checklist_attest {
                 self.result.raw_worker_blocked = true;
                 self.result.checks.clear();
             }

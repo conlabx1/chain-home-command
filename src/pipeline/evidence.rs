@@ -1,12 +1,12 @@
 use super::{
-    evaluate_pipeline_readiness_with_evidence, provider_family, validate_base_ref,
-    validate_registered_pool, CheckOptions, MergeReceiptPayload, PipelineEvalInput,
-    PipelineEvidenceInput, PipelineStage, PipelineVerdict,
+    effective_model_family, evaluate_pipeline_readiness_with_evidence, print_verdict,
+    provider_family, validate_base_ref, validate_registered_pool, CheckOptions,
+    MergeReceiptPayload, PipelineEvalInput, PipelineEvidenceInput, PipelineStage, PipelineVerdict,
 };
 use crate::{
     automerge::evaluate_automerge,
-    config::{load_config, state_dir_path},
-    ledger::{self, is_active_run_alive, is_verified_leaf_worker, LedgerEvent},
+    config::{load_config, load_config_with_repo_toml, state_dir_path},
+    ledger::{self, is_active_run_alive, is_verified_leaf_worker},
     paths::{
         find_git_root, is_path_equal_or_inside, resolve_path,
         resolve_path_following_dangling_symlinks, same_path,
@@ -22,14 +22,13 @@ use crate::{
         guard::resolve_excluded_pools,
     },
     static_audit::{evaluate_static_audit, DiffOptions},
-    status::{print_json, write_stdout},
     verify::{self, VerifyArgs, VerifyTool},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::{self, Write as _},
@@ -74,6 +73,8 @@ pub struct VerifiedRunEvidence {
     pub audit_verified: bool,
     pub effective_impl_pool: String,
     pub effective_audit_pool: String,
+    pub effective_impl_model: String,
+    pub effective_audit_model: String,
     pub reasons: Vec<String>,
 }
 
@@ -225,40 +226,6 @@ pub fn verify_signed_human_approvals(
     verified
 }
 
-fn infer_pool_from_engine(engine: &str, model: &str) -> Option<String> {
-    let lower = engine.trim().to_ascii_lowercase();
-    let model_low = model.trim().to_ascii_lowercase();
-    if lower == "codex"
-        || lower.starts_with("codex-")
-        || lower == "openai"
-        || lower.starts_with("openai-")
-    {
-        Some("openai".into())
-    } else if lower == "claude"
-        || lower.starts_with("claude-")
-        || lower == "anthropic"
-        || lower.starts_with("anthropic-")
-    {
-        Some(crate::config::anthropic_pool(&model_low, &lower).into())
-    } else if lower == "agy-3p" || lower.starts_with("agy-3p-") {
-        Some("agy-3p".into())
-    } else if lower == "agy" || lower.starts_with("agy-") {
-        if model_low.contains("claude") || model_low.contains("gpt") {
-            Some("agy-3p".into())
-        } else {
-            Some("agy-gemini".into())
-        }
-    } else if lower == "gemini"
-        || lower.starts_with("gemini-")
-        || lower == "google"
-        || lower.starts_with("google-")
-    {
-        Some("google".into())
-    } else {
-        None
-    }
-}
-
 fn is_known_pool(pool: &str, known_pools: &BTreeSet<String>) -> bool {
     const BUILTIN_POOLS: [&str; 6] = [
         "openai",
@@ -280,53 +247,84 @@ fn is_known_pool(pool: &str, known_pools: &BTreeSet<String>) -> bool {
         )
 }
 
-fn resolve_event_pool(
-    ev: &LedgerEvent,
-    engine_pools: &BTreeMap<String, String>,
-    known_pools: &BTreeSet<String>,
-) -> Option<String> {
-    if let Some(pool) = ev
-        .detail
-        .get("providerPool")
-        .or_else(|| ev.detail.get("provider_pool"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let lower = pool.to_ascii_lowercase();
-        return is_known_pool(&lower, known_pools).then_some(lower);
-    }
-    let engine_key = ev.worker.engine.trim().to_ascii_lowercase();
-    if let Some(pool) = engine_pools.get(&engine_key) {
-        return is_known_pool(pool, known_pools).then(|| pool.clone());
-    }
-    let model = if !ev.worker.actual_model.is_empty() {
-        ev.worker.actual_model.as_str()
+fn event_model(worker: &ledger::WorkerRunSummary) -> String {
+    if !worker.actual_model.trim().is_empty() {
+        worker.actual_model.trim().to_owned()
     } else {
-        ev.worker.requested_model.as_str()
-    };
-    infer_pool_from_engine(&engine_key, model).filter(|p| is_known_pool(p, known_pools))
+        worker.requested_model.trim().to_owned()
+    }
 }
 
-fn pool_matches(actual_pool: &str, requested_pool: &str) -> bool {
+fn pool_matches(actual_pool: &str, actual_model: &str, requested_pool: &str) -> bool {
     let req = requested_pool.trim().to_ascii_lowercase();
     if actual_pool == req {
         return true;
     }
     let req_fam = provider_family(&req);
-    !req_fam.is_empty() && provider_family(actual_pool) == req_fam
+    !req_fam.is_empty() && effective_model_family(actual_pool, actual_model) == req_fam
 }
 
 struct LedgerRunCandidate {
     run_id: String,
     pool: Option<String>,
-    timestamp: i64,
+    model: String,
+    tree_hash: String,
     mode: String,
+    change_verdict: String,
+    timestamp: i64,
+    sig_valid: bool,
 }
 
-fn is_write_mode(mode: &str) -> bool {
-    let trimmed = mode.trim();
-    !trimmed.is_empty() && trimmed.eq_ignore_ascii_case("write")
+fn candidate_error(
+    cand: &LedgerRunCandidate,
+    expected_tree: &str,
+    req_pool: &str,
+    is_audit: bool,
+) -> Option<String> {
+    let prefix = if is_audit {
+        "unverified_cross_vendor_audit"
+    } else {
+        "unverified_impl_run"
+    };
+    let role = if is_audit { "audit" } else { "impl" };
+    if !cand.sig_valid {
+        return Some(format!(
+            "{prefix}: ledger run '{}' has missing or invalid signature",
+            cand.run_id
+        ));
+    }
+    let Some(pool) = cand.pool.as_deref() else {
+        return Some(format!(
+            "{prefix}: ledger run '{}' has unknown or empty provider pool",
+            cand.run_id
+        ));
+    };
+    if expected_tree.is_empty() || cand.tree_hash != expected_tree {
+        return Some(format!(
+            "{prefix}: ledger run '{}' tree_hash does not match current working tree",
+            cand.run_id
+        ));
+    }
+    let req_mode = if is_audit { "readonly" } else { "write" };
+    if !cand.mode.eq_ignore_ascii_case(req_mode) {
+        return Some(format!(
+            "{prefix}: ledger run '{}' must run in {req_mode} mode",
+            cand.run_id
+        ));
+    }
+    if is_audit && cand.change_verdict != "NO_CHANGES_DETECTED" {
+        return Some(format!(
+            "{prefix}: ledger run '{}' verdict '{}' is not NO_CHANGES_DETECTED",
+            cand.run_id, cand.change_verdict
+        ));
+    }
+    if !pool_matches(pool, &cand.model, req_pool) {
+        return Some(format!(
+            "{prefix}: ledger run '{}' pool '{pool}' does not match requested {role} pool '{req_pool}'",
+            cand.run_id
+        ));
+    }
+    None
 }
 
 pub fn verify_ledger_runs(
@@ -337,20 +335,129 @@ pub fn verify_ledger_runs(
     impl_run_id: Option<&str>,
     audit_run_id: Option<&str>,
 ) -> io::Result<VerifiedRunEvidence> {
-    let mut engine_pools = BTreeMap::new();
+    let key_path = receipt::default_key_path();
+    let fp = capture_tree_fingerprint(root)?;
+    verify_ledger_runs_with_context(
+        state_dir,
+        &key_path,
+        root,
+        &fp.tree_hash,
+        impl_pool,
+        audit_pool,
+        impl_run_id,
+        audit_run_id,
+    )
+}
+
+struct SlotSelection<'a> {
+    explicit: Option<&'a str>,
+    disallowed_id: Option<&'a str>,
+    min_ts: Option<i64>,
+    expected_tree: &'a str,
+    req_pool: &'a str,
+    is_audit: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_run_slot(
+    matching: &[LedgerRunCandidate],
+    sel: &SlotSelection<'_>,
+    verified: &mut bool,
+    run_id_out: &mut Option<String>,
+    eff_pool: &mut String,
+    eff_model: &mut String,
+    reasons: &mut Vec<String>,
+) -> Option<i64> {
+    let prefix = if sel.is_audit {
+        "unverified_cross_vendor_audit"
+    } else {
+        "unverified_impl_run"
+    };
+    let flag = if sel.is_audit {
+        "--audit-run-id"
+    } else {
+        "--impl-run-id"
+    };
+    let trimmed = sel.explicit.map(str::trim).filter(|s| !s.is_empty());
+    match (sel.explicit, trimmed) {
+        (Some(_), None) => {
+            reasons.push(format!("{prefix}: {flag} cannot be empty"));
+            None
+        }
+        (Some(_), Some(req_id)) if sel.is_audit && sel.disallowed_id == Some(req_id) => {
+            reasons.push(format!(
+                "{prefix}: audit_run_id must differ from impl_run_id"
+            ));
+            None
+        }
+        (Some(_), Some(req_id)) => match matching.iter().find(|c| c.run_id == req_id) {
+            Some(cand) => {
+                if cand.sig_valid {
+                    if let Some(pool) = cand.pool.as_deref() {
+                        *eff_pool = pool.to_owned();
+                        *eff_model = cand.model.clone();
+                    }
+                }
+                if let Some(err) =
+                    candidate_error(cand, sel.expected_tree, sel.req_pool, sel.is_audit)
+                {
+                    reasons.push(err);
+                    None
+                } else {
+                    *verified = true;
+                    *run_id_out = Some(cand.run_id.clone());
+                    Some(cand.timestamp)
+                }
+            }
+            None => {
+                reasons.push(format!(
+                    "{prefix}: ledger run '{req_id}' not found or not completed for this repo"
+                ));
+                None
+            }
+        },
+        (None, _) => {
+            if let Some(cand) = matching.iter().find(|c| {
+                sel.disallowed_id.is_none_or(|id| id != c.run_id)
+                    && sel.min_ts.is_none_or(|ts| c.timestamp >= ts)
+                    && candidate_error(c, sel.expected_tree, sel.req_pool, sel.is_audit).is_none()
+            }) {
+                if let Some(pool) = cand.pool.as_deref() {
+                    *verified = true;
+                    *run_id_out = Some(cand.run_id.clone());
+                    *eff_pool = pool.to_owned();
+                    *eff_model = cand.model.clone();
+                    return Some(cand.timestamp);
+                }
+            }
+            let role = if sel.is_audit { "audit" } else { "impl" };
+            reasons.push(format!("{prefix}: no matching ledger {role} run found"));
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_ledger_runs_with_context(
+    state_dir: &Path,
+    key_path: &Path,
+    root: &Path,
+    expected_tree_hash: &str,
+    impl_pool: &str,
+    audit_pool: &str,
+    impl_run_id: Option<&str>,
+    audit_run_id: Option<&str>,
+) -> io::Result<VerifiedRunEvidence> {
     let mut known_pools = BTreeSet::new();
     if let Ok(entries) = runner::engine_entries() {
         for (name, cfg) in entries {
             let pool = cfg.effective_pool(&name).trim().to_ascii_lowercase();
             if !pool.is_empty() {
-                known_pools.insert(pool.clone());
-            }
-            engine_pools.insert(name.trim().to_ascii_lowercase(), pool.clone());
-            for alias in &cfg.aliases {
-                engine_pools.insert(alias.trim().to_ascii_lowercase(), pool.clone());
+                known_pools.insert(pool);
             }
         }
     }
+    let key = receipt::load_key_strict(key_path).ok();
     let canon_root = resolve_path(&root.to_string_lossy(), None);
     let mut events = ledger::read_events(state_dir)?;
     events.sort_by_key(|e| e.worker.timestamp);
@@ -358,26 +465,32 @@ pub fn verify_ledger_runs(
         .into_iter()
         .rev()
         .filter(|ev| {
-            if !(ev.is_completion()
+            ev.is_completion()
                 && ev.worker.exit_code == Some(0)
                 && !ev.worker.run_id.trim().is_empty()
-                && !ev.worker.workdir.trim().is_empty())
-            {
-                return false;
-            }
-            let ev_dir = resolve_path(&ev.worker.workdir, None);
-            match find_git_root(&ev_dir) {
-                Some(ev_root) => same_path(&ev_root, &canon_root),
-                None => same_path(&ev_dir, &canon_root),
-            }
+                && !ev.worker.workdir.trim().is_empty()
+                && {
+                    let ev_dir = resolve_path(&ev.worker.workdir, None);
+                    match find_git_root(&ev_dir) {
+                        Some(ev_root) => same_path(&ev_root, &canon_root),
+                        None => same_path(&ev_dir, &canon_root),
+                    }
+                }
         })
         .map(|ev| {
-            let pool = resolve_event_pool(&ev, &engine_pools, &known_pools);
+            let raw_pool = ev.worker.provider_pool.trim().to_ascii_lowercase();
             LedgerRunCandidate {
                 run_id: ev.worker.run_id.trim().to_owned(),
-                pool,
-                timestamp: ev.worker.timestamp,
+                pool: (!raw_pool.is_empty() && is_known_pool(&raw_pool, &known_pools))
+                    .then_some(raw_pool),
+                model: event_model(&ev.worker),
+                tree_hash: ev.worker.tree_hash.trim().to_owned(),
                 mode: ev.worker.mode.trim().to_owned(),
+                change_verdict: ev.worker.change_verdict.trim().to_owned(),
+                timestamp: ev.worker.timestamp,
+                sig_valid: key
+                    .as_ref()
+                    .is_some_and(|k| ledger::verify_worker_summary(&ev.worker, k)),
             }
         })
         .collect();
@@ -387,125 +500,44 @@ pub fn verify_ledger_runs(
         effective_audit_pool: audit_pool.trim().to_ascii_lowercase(),
         ..Default::default()
     };
-
-    let req_impl_supplied = impl_run_id.is_some();
     let req_impl_trimmed = impl_run_id.map(str::trim).filter(|s| !s.is_empty());
-    let req_audit_supplied = audit_run_id.is_some();
     let req_audit_trimmed = audit_run_id.map(str::trim).filter(|s| !s.is_empty());
-
-    let mut impl_ts: Option<i64> = None;
-    if req_impl_supplied {
-        match req_impl_trimmed {
-            None => {
-                out.reasons
-                    .push("unverified_impl_run: --impl-run-id cannot be empty".into());
-            }
-            Some(req_impl) => {
-                if let Some(cand) = matching.iter().find(|c| c.run_id == req_impl) {
-                    match cand.pool.as_deref() {
-                        None => {
-                            out.reasons.push(format!(
-                                "unverified_impl_run: ledger run '{req_impl}' has unknown or empty provider pool"
-                            ));
-                        }
-                        Some(pool) => {
-                            out.effective_impl_pool = pool.to_owned();
-                            if pool_matches(pool, impl_pool) {
-                                out.impl_verified = true;
-                                out.impl_run_id = Some(cand.run_id.clone());
-                                impl_ts = Some(cand.timestamp);
-                            } else {
-                                out.reasons.push(format!(
-                                    "unverified_impl_run: ledger run '{req_impl}' pool '{pool}' does not match requested impl pool '{impl_pool}'"
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    out.reasons.push(format!(
-                        "unverified_impl_run: ledger run '{req_impl}' not found or not completed for this repo"
-                    ));
-                }
-            }
-        }
-    } else if let Some(cand) = matching.iter().find(|c| {
-        c.pool
-            .as_deref()
-            .is_some_and(|p| pool_matches(p, impl_pool))
-            && req_audit_trimmed.is_none_or(|req_a| req_a != c.run_id)
-    }) {
-        if let Some(pool) = cand.pool.as_deref() {
-            out.impl_verified = true;
-            out.impl_run_id = Some(cand.run_id.clone());
-            out.effective_impl_pool = pool.to_owned();
-            impl_ts = Some(cand.timestamp);
-        }
-    } else {
-        out.reasons
-            .push("unverified_impl_run: no matching ledger impl run found".into());
-    }
-
-    let impl_id_ref = out.impl_run_id.as_deref().or(req_impl_trimmed);
-    let mut audit_ts: Option<i64> = None;
-    if req_audit_supplied {
-        match req_audit_trimmed {
-            None => {
-                out.reasons
-                    .push("unverified_cross_vendor_audit: --audit-run-id cannot be empty".into());
-            }
-            Some(req_audit) => {
-                if impl_id_ref.is_some_and(|id| id == req_audit) {
-                    out.reasons.push(
-                        "unverified_cross_vendor_audit: audit_run_id must differ from impl_run_id"
-                            .into(),
-                    );
-                } else if let Some(cand) = matching.iter().find(|c| c.run_id == req_audit) {
-                    if is_write_mode(&cand.mode) {
-                        out.reasons.push(format!(
-                            "unverified_cross_vendor_audit: ledger run '{req_audit}' ran in write mode and cannot serve as audit"
-                        ));
-                    } else if let Some(pool) = cand.pool.as_deref() {
-                        out.effective_audit_pool = pool.to_owned();
-                        if pool_matches(pool, audit_pool) {
-                            out.audit_verified = true;
-                            out.audit_run_id = Some(cand.run_id.clone());
-                            audit_ts = Some(cand.timestamp);
-                        } else {
-                            out.reasons.push(format!(
-                                "unverified_cross_vendor_audit: ledger run '{req_audit}' pool '{pool}' does not match requested audit pool '{audit_pool}'"
-                            ));
-                        }
-                    } else {
-                        out.reasons.push(format!(
-                            "unverified_cross_vendor_audit: ledger run '{req_audit}' has unknown or empty provider pool"
-                        ));
-                    }
-                } else {
-                    out.reasons.push(format!(
-                        "unverified_cross_vendor_audit: ledger run '{req_audit}' not found or not completed for this repo"
-                    ));
-                }
-            }
-        }
-    } else if let Some(cand) = matching.iter().find(|c| {
-        !is_write_mode(&c.mode)
-            && c.pool
-                .as_deref()
-                .is_some_and(|p| pool_matches(p, audit_pool))
-            && impl_id_ref.is_none_or(|impl_id| impl_id != c.run_id)
-            && impl_ts.is_none_or(|ts| c.timestamp >= ts)
-    }) {
-        if let Some(pool) = cand.pool.as_deref() {
-            out.audit_verified = true;
-            out.audit_run_id = Some(cand.run_id.clone());
-            out.effective_audit_pool = pool.to_owned();
-            audit_ts = Some(cand.timestamp);
-        }
-    } else {
-        out.reasons
-            .push("unverified_cross_vendor_audit: no matching ledger audit run found".into());
-    }
-
+    let impl_ts = select_run_slot(
+        &matching,
+        &SlotSelection {
+            explicit: impl_run_id,
+            disallowed_id: req_audit_trimmed,
+            min_ts: None,
+            expected_tree: expected_tree_hash,
+            req_pool: impl_pool,
+            is_audit: false,
+        },
+        &mut out.impl_verified,
+        &mut out.impl_run_id,
+        &mut out.effective_impl_pool,
+        &mut out.effective_impl_model,
+        &mut out.reasons,
+    );
+    let impl_id_ref = out
+        .impl_run_id
+        .clone()
+        .or_else(|| req_impl_trimmed.map(str::to_owned));
+    let audit_ts = select_run_slot(
+        &matching,
+        &SlotSelection {
+            explicit: audit_run_id,
+            disallowed_id: impl_id_ref.as_deref(),
+            min_ts: impl_ts,
+            expected_tree: expected_tree_hash,
+            req_pool: audit_pool,
+            is_audit: true,
+        },
+        &mut out.audit_verified,
+        &mut out.audit_run_id,
+        &mut out.effective_audit_pool,
+        &mut out.effective_audit_model,
+        &mut out.reasons,
+    );
     if let (Some(i_ts), Some(a_ts)) = (impl_ts, audit_ts) {
         if a_ts < i_ts {
             out.audit_verified = false;
@@ -514,8 +546,26 @@ pub fn verify_ledger_runs(
             ));
         }
     }
-
     Ok(out)
+}
+
+fn rev_parse_commit(root: &Path, rev: &str) -> io::Result<Option<String>> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = git_cmd(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    )?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((!oid.is_empty()).then_some(oid))
 }
 
 pub fn resolve_effective_base(
@@ -525,24 +575,30 @@ pub fn resolve_effective_base(
     if let Some(raw) = explicit_base {
         let trimmed = raw.trim();
         validate_base_ref(trimmed)?;
-        let head = git_cmd(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
-        if head.status.success() {
-            let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_owned();
-            let base_commit = format!("{trimmed}^{{commit}}");
-            let base_res = git_cmd(
-                root,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    "--end-of-options",
-                    &base_commit,
-                ],
-            )?;
-            if base_res.status.success() {
-                let base_oid = String::from_utf8_lossy(&base_res.stdout).trim().to_owned();
-                if !head_oid.is_empty() && base_oid == head_oid {
+        if let Some(head_oid) = rev_parse_commit(root, "HEAD")? {
+            let (left_ref, right_ref) = match trimmed.split_once("...") {
+                Some((l, r)) => (
+                    if l.is_empty() { "HEAD" } else { l },
+                    if r.is_empty() { "HEAD" } else { r },
+                ),
+                None => (trimmed, "HEAD"),
+            };
+            if let (Some(left_oid), Some(right_oid)) = (
+                rev_parse_commit(root, left_ref)?,
+                rev_parse_commit(root, right_ref)?,
+            ) {
+                if left_oid == head_oid && right_oid == head_oid {
                     return Ok(EffectiveBase::BaseEqualsHead);
+                }
+                let mb = git_cmd(root, &["merge-base", "--", &left_oid, &right_oid])?;
+                if mb.status.success() {
+                    let mb_oid = String::from_utf8_lossy(&mb.stdout).trim().to_owned();
+                    if mb_oid == head_oid {
+                        return Ok(EffectiveBase::BaseEqualsHead);
+                    }
+                    if !mb_oid.is_empty() {
+                        return Ok(EffectiveBase::Ref(mb_oid));
+                    }
                 }
             }
         }
@@ -580,7 +636,13 @@ pub fn resolve_effective_base(
     }
 }
 
-pub(super) fn parse_porcelain_z(data: &[u8]) -> (Vec<String>, bool) {
+fn require_utf8_path(bytes: &[u8]) -> io::Result<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 path in git output"))
+}
+
+pub(super) fn parse_porcelain_z(data: &[u8]) -> io::Result<(Vec<String>, bool)> {
     let mut paths = Vec::new();
     let mut has_deletions = false;
     let mut records = data.split(|&b| b == 0).filter(|b| !b.is_empty());
@@ -594,22 +656,22 @@ pub(super) fn parse_porcelain_z(data: &[u8]) -> (Vec<String>, bool) {
         if code.contains(&b'D') {
             has_deletions = true;
         }
-        if let Ok(rel) = std::str::from_utf8(path_bytes) {
-            paths.push(rel.to_owned());
-        }
+        paths.push(require_utf8_path(path_bytes)?);
         // Rename/copy emits a second NUL-delimited record containing the full old path.
         if code.contains(&b'R') || code.contains(&b'C') {
             if let Some(old_rec) = records.next() {
-                if let Ok(old_rel) = std::str::from_utf8(old_rec) {
-                    paths.push(old_rel.to_owned());
-                }
+                paths.push(require_utf8_path(old_rec)?);
             }
         }
     }
-    (paths, has_deletions)
+    Ok((paths, has_deletions))
 }
 
-fn parse_name_status_z(data: &[u8], paths: &mut Vec<String>, has_deletions: &mut bool) {
+fn parse_name_status_z(
+    data: &[u8],
+    paths: &mut Vec<String>,
+    has_deletions: &mut bool,
+) -> io::Result<()> {
     let mut records = data.split(|&b| b == 0).filter(|b| !b.is_empty());
     while let Some(status) = records.next() {
         let code = status.first().copied().unwrap_or_default();
@@ -617,16 +679,17 @@ fn parse_name_status_z(data: &[u8], paths: &mut Vec<String>, has_deletions: &mut
             *has_deletions = true;
         }
         if matches!(code, b'R' | b'C') {
-            if let Some(old_p) = records.next().and_then(|b| std::str::from_utf8(b).ok()) {
-                paths.push(old_p.to_owned());
+            if let Some(old_p) = records.next() {
+                paths.push(require_utf8_path(old_p)?);
             }
-            if let Some(new_p) = records.next().and_then(|b| std::str::from_utf8(b).ok()) {
-                paths.push(new_p.to_owned());
+            if let Some(new_p) = records.next() {
+                paths.push(require_utf8_path(new_p)?);
             }
-        } else if let Some(p) = records.next().and_then(|b| std::str::from_utf8(b).ok()) {
-            paths.push(p.to_owned());
+        } else if let Some(p) = records.next() {
+            paths.push(require_utf8_path(p)?);
         }
     }
+    Ok(())
 }
 
 pub(super) fn changed_paths_for_gates(
@@ -639,7 +702,7 @@ pub(super) fn changed_paths_for_gates(
             "git status failed while checking human gates",
         ));
     }
-    let (mut paths, mut has_deletions) = parse_porcelain_z(&status_out.stdout);
+    let (mut paths, mut has_deletions) = parse_porcelain_z(&status_out.stdout)?;
     if let Some(base_ref) = base.filter(|s| !s.trim().is_empty()) {
         validate_base_ref(base_ref)?;
         let range = format!("{base_ref}...HEAD");
@@ -660,7 +723,7 @@ pub(super) fn changed_paths_for_gates(
                 "git diff {range} failed while checking human gates"
             )));
         }
-        parse_name_status_z(&diff_out.stdout, &mut paths, &mut has_deletions);
+        parse_name_status_z(&diff_out.stdout, &mut paths, &mut has_deletions)?;
     }
     Ok((paths, has_deletions))
 }
@@ -688,21 +751,21 @@ fn maybe_emit_merge_receipt(
     };
     let canon_root = resolve_path(&ctx.root.to_string_lossy(), None);
     let resolved_out = resolve_path(&path.to_string_lossy(), None);
-    let dangling_out = resolve_path_following_dangling_symlinks(&path.to_string_lossy(), None)?;
+    let target_path = resolve_path_following_dangling_symlinks(&path.to_string_lossy(), None)?;
     if is_path_equal_or_inside(&resolved_out, &canon_root)
-        || is_path_equal_or_inside(&dangling_out, &canon_root)
+        || is_path_equal_or_inside(&target_path, &canon_root)
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "merge receipt output path must be outside the certified repository",
         ));
     }
-    if fs::symlink_metadata(&path).is_ok() {
+    if fs::symlink_metadata(&resolved_out).is_ok() || fs::symlink_metadata(&target_path).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
                 "refusing to overwrite existing merge receipt: {}",
-                path.display()
+                target_path.display()
             ),
         ));
     }
@@ -732,7 +795,7 @@ fn maybe_emit_merge_receipt(
     };
     let key = receipt::ensure_or_load_key(ctx.key_path)?;
     let signed = receipt::sign_receipt(ReceiptKind::MergeReceipt, payload, ledger::now(), &key)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let mut encoded = serde_json::to_vec_pretty(&signed)
@@ -745,70 +808,19 @@ fn maybe_emit_merge_receipt(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&path)?;
+    let mut file = opts.open(&target_path)?;
     if let Err(err) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
         drop(file);
-        if let Err(cleanup_err) = fs::remove_file(&path) {
+        if let Err(cleanup_err) = fs::remove_file(&target_path) {
             return Err(io::Error::new(
                 err.kind(),
                 format!(
                     "{err}; cleanup of {} also failed: {cleanup_err}",
-                    path.display()
+                    target_path.display()
                 ),
             ));
         }
         return Err(err);
-    }
-    Ok(())
-}
-
-pub(super) fn run_approve(
-    workdir: PathBuf,
-    gate: String,
-    reason: Option<String>,
-    json: bool,
-) -> io::Result<i32> {
-    let dir = resolve_path(&workdir.to_string_lossy(), None);
-    let root = find_git_root(&dir).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "pipeline approve requires a git repository",
-        )
-    })?;
-    let state_dir = state_dir_path();
-    let key_path = receipt::default_key_path();
-    let (path, receipt) =
-        approve_human_gate(&state_dir, &key_path, &root, &gate, reason.as_deref())?;
-    if json {
-        print_json(&serde_json::json!({
-            "approved": true,
-            "path": path,
-            "receipt": receipt,
-        }))?;
-    } else {
-        write_stdout(&format!(
-            "[PIPELINE-APPROVE] gate={} tree={} key_id={} -> {}\n",
-            receipt.payload.gate,
-            receipt.payload.tree_hash,
-            receipt.key_id,
-            path.display()
-        ))?;
-    }
-    Ok(0)
-}
-
-fn print_verdict(verdict: &PipelineVerdict, json: bool) -> io::Result<()> {
-    if json {
-        print_json(verdict)?;
-    } else {
-        let mut text = format!(
-            "[PIPELINE-CHECK] stage={:?} ready={} impl_family={} audit_family={}\n",
-            verdict.stage, verdict.ready, verdict.implement_family, verdict.audit_family
-        );
-        for reason in &verdict.reasons {
-            text.push_str(&format!("- {reason}\n"));
-        }
-        write_stdout(&text)?;
     }
     Ok(())
 }
@@ -824,10 +836,11 @@ pub(super) fn run_check(opts: CheckOptions) -> io::Result<i32> {
         )
     })?;
     let before_fp = capture_tree_fingerprint(&root)?;
-    let cfg = load_config(Some(&root))?;
+    let mut cfg = load_config(Some(&root))?;
     let project = crate::classifier::registered_match(&dir, None, &cfg)
-        .and_then(|(name, _)| cfg.registered_projects.get(name));
-    let excluded = resolve_excluded_pools(&cfg, project, &opts.exclude_pool);
+        .and_then(|(name, _)| cfg.registered_projects.get(name))
+        .cloned();
+    let excluded = resolve_excluded_pools(&cfg, project.as_ref(), &opts.exclude_pool);
     let state_dir = state_dir_path();
     let key_path = receipt::default_key_path();
 
@@ -846,9 +859,11 @@ pub(super) fn run_check(opts: CheckOptions) -> io::Result<i32> {
         ),
     };
 
-    let run_evidence = verify_ledger_runs(
+    let run_evidence = verify_ledger_runs_with_context(
         &state_dir,
+        &key_path,
         &root,
+        &before_fp.tree_hash,
         &opts.impl_pool,
         &opts.audit_pool,
         opts.impl_run_id.as_deref(),
@@ -859,6 +874,15 @@ pub(super) fn run_check(opts: CheckOptions) -> io::Result<i32> {
         base_ref: resolved_base_ref.clone(),
         cached: false,
     };
+    if !base_missing {
+        if let Some(base_toml) = crate::static_audit::repo_toml_at(&root, &diff_opts)? {
+            let mut base_cfg = load_config_with_repo_toml(Some(&root), Some(&base_toml))?;
+            if let Ok(work_toml) = fs::read_to_string(root.join(".chain-home.toml")) {
+                crate::config::merge_repo_toml(&mut base_cfg, &root, &work_toml)?;
+            }
+            cfg = base_cfg;
+        }
+    }
     let static_audit = evaluate_static_audit(&root, &diff_opts, &cfg.static_audit)?;
     let auto = evaluate_automerge(&root, &diff_opts, &cfg)?;
     let (changed, git_deletions) = changed_paths_for_gates(&root, resolved_base_ref.as_deref())?;
@@ -879,7 +903,7 @@ pub(super) fn run_check(opts: CheckOptions) -> io::Result<i32> {
         .filter(|g| !g.is_empty() && !verified_human_gates.contains(g))
         .collect();
 
-    let verify_cmd = project.and_then(|p| p.verify_cmd.as_deref());
+    let verify_cmd = project.as_ref().and_then(|p| p.verify_cmd.as_deref());
     let require_signed = opts.require_attestation || cfg.policy.require_signed_receipts;
     let att_status = check_attestation_freshness_with_policy(
         &state_dir,
@@ -925,6 +949,10 @@ pub(super) fn run_check(opts: CheckOptions) -> io::Result<i32> {
             base_reason,
             impl_run_verified: run_evidence.impl_verified,
             audit_run_verified: run_evidence.audit_verified,
+            impl_model: (!run_evidence.effective_impl_model.is_empty())
+                .then(|| run_evidence.effective_impl_model.clone()),
+            audit_model: (!run_evidence.effective_audit_model.is_empty())
+                .then(|| run_evidence.effective_audit_model.clone()),
             audit_evidence_reasons: run_evidence.reasons.clone(),
             unverified_approved_gates,
         },

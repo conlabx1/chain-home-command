@@ -299,6 +299,8 @@ fn handle_pre_tool_use(
             "blocked_direct_edit"
         } else if !ctx.call.shell.shell_write_targets.is_empty()
             || !ctx.call.shell.shell_recursive_delete_targets.is_empty()
+            || !ctx.call.shell.shell_recursive_write_targets.is_empty()
+            || !ctx.call.shell.shell_link_sources.is_empty()
             || !ctx.call.shell.detected_worker_calls.is_empty()
         {
             "blocked_shell_edit"
@@ -389,6 +391,9 @@ fn session_record_path(dir: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn evaluate_stop_readonly(ctx: &HookContext<'_>, managed: bool) -> Option<&'static str> {
+    if ctx.payload["stop_hook_active"].as_bool() == Some(true) {
+        return None;
+    }
     let path = session_record_path(&ctx.dir.join("sessions"), ctx.id)?;
     let mut state = std::fs::File::open(path)
         .ok()
@@ -512,6 +517,12 @@ fn handle_post_or_stop(
     match res {
         Ok(val) => Ok(val),
         Err(e) if event == HookEvent::Stop => {
+            if ctx.payload["stop_hook_active"].as_bool() == Some(true) {
+                eprintln!(
+                    "chain-home: warning: hook audit/state write failed (stop_hook_active=true, allowing stop): {e}"
+                );
+                return Ok(host.decision(event, None));
+            }
             if let Some(reason) = pending_block.or_else(|| evaluate_stop_readonly(ctx, managed)) {
                 eprintln!("chain-home: warning: hook audit/state write failed: {e}");
                 return Ok(host.decision(event, Some(reason)));
@@ -646,11 +657,29 @@ fn handle_hook_with_modes(
     if event == HookEvent::Stop && payload["fullyIdle"] == false {
         return Ok(host.decision(event, None));
     }
-    // Apply the same global boundaries to shell inspection and every write target.
+    // Apply the same global boundaries to shell inspection and every write target,
+    // and always protect Chain Home's own config, state, and receipt key paths.
     let mut guarded = std::borrow::Cow::Borrowed(cfg);
     for entry in &global.protected_paths {
         if !guarded.protected_paths.contains(entry) {
             guarded.to_mut().protected_paths.push(entry.clone());
+        }
+    }
+    for own_path in [
+        dir.to_path_buf(),
+        state_dir_path(),
+        config_dir_path(),
+        crate::receipt::default_key_path(),
+    ] {
+        let path_str = own_path.to_string_lossy().into_owned();
+        if !path_str.is_empty() {
+            let entry = crate::config::ProtectedPathConfig {
+                path: path_str,
+                allow_exceptions: vec![],
+            };
+            if !guarded.protected_paths.contains(&entry) {
+                guarded.to_mut().protected_paths.push(entry);
+            }
         }
     }
     let cfg = guarded.as_ref();
@@ -674,8 +703,12 @@ fn handle_hook_with_modes(
         }
         let is_leaf = is_verified_leaf_worker(dir, Some(&base));
         if !is_leaf {
-            if let Some(reason) = crate::bug_check::hook::on_stop(&watch_ctx, payload)? {
-                return Ok(host.decision(HookEvent::Stop, Some(&reason)));
+            match crate::bug_check::hook::on_stop(&watch_ctx, payload) {
+                Ok(Some(reason)) => return Ok(host.decision(HookEvent::Stop, Some(&reason))),
+                Ok(None) => (),
+                Err(e) => {
+                    eprintln!("chain-home: warning: bug_fix_gate stop check failed: {e}");
+                }
             }
         }
         if cfg.stop_gate_mode == "off" || is_leaf {

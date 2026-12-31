@@ -68,6 +68,8 @@ pub struct PipelineEvidenceInput {
     pub base_reason: Option<String>,
     pub impl_run_verified: bool,
     pub audit_run_verified: bool,
+    pub impl_model: Option<String>,
+    pub audit_model: Option<String>,
     pub audit_evidence_reasons: Vec<String>,
     pub unverified_approved_gates: BTreeSet<String>,
 }
@@ -145,6 +147,66 @@ pub fn provider_family(pool: &str) -> String {
     }
 }
 
+fn is_multi_vendor_proxy_pool(pool_lower: &str) -> bool {
+    matches!(
+        pool_lower,
+        "agy-3p" | "openrouter" | "litellm" | "proxy" | "bedrock" | "vertex"
+    ) || pool_lower.starts_with("agy-3p-")
+        || pool_lower.starts_with("openrouter-")
+        || pool_lower.starts_with("litellm-")
+        || pool_lower.starts_with("proxy-")
+        || pool_lower.starts_with("bedrock-")
+        || pool_lower.starts_with("vertex-")
+}
+
+fn classify_model_family(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    if tail.starts_with("gpt-")
+        || tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+        || tail.starts_with("codex")
+        || lower.starts_with("openai/")
+    {
+        Some("openai")
+    } else if tail.starts_with("claude-")
+        || tail == "claude"
+        || tail.starts_with("sonnet")
+        || tail.starts_with("opus")
+        || tail.starts_with("haiku")
+        || tail.starts_with("mythos")
+        || lower.starts_with("anthropic/")
+    {
+        Some("anthropic")
+    } else if tail.starts_with("gemini-")
+        || tail == "gemini"
+        || tail.starts_with("gemini ")
+        || tail.starts_with("helium")
+        || tail.starts_with("neon")
+        || tail.starts_with("hydrogen")
+        || tail.starts_with("carbon")
+        || lower.starts_with("google/")
+    {
+        Some("google")
+    } else {
+        None
+    }
+}
+
+pub fn effective_model_family(pool: &str, model: &str) -> String {
+    let lower = pool.trim().to_ascii_lowercase();
+    if is_multi_vendor_proxy_pool(&lower) {
+        if let Some(fam) = classify_model_family(model) {
+            return fam.into();
+        }
+    }
+    provider_family(&lower)
+}
+
 fn is_pool_excluded(pool: &str, family: &str, excluded: &BTreeSet<String>) -> bool {
     excluded.contains(pool)
         || excluded.iter().any(|ex| {
@@ -213,8 +275,14 @@ pub fn evaluate_pipeline_readiness_with_evidence(
 ) -> PipelineVerdict {
     let impl_pool = input.implement_pool.trim().to_ascii_lowercase();
     let audit_pool = input.audit_pool.trim().to_ascii_lowercase();
-    let impl_family = provider_family(&impl_pool);
-    let audit_family = provider_family(&audit_pool);
+    let impl_family = match evidence.impl_model.as_deref() {
+        Some(m) if !m.trim().is_empty() => effective_model_family(&impl_pool, m),
+        _ => provider_family(&impl_pool),
+    };
+    let audit_family = match evidence.audit_model.as_deref() {
+        Some(m) if !m.trim().is_empty() => effective_model_family(&audit_pool, m),
+        _ => provider_family(&audit_pool),
+    };
     let halt_reasons =
         validate_pools_and_rounds(input, &impl_pool, &audit_pool, &impl_family, &audit_family);
     if !halt_reasons.is_empty() {
@@ -585,6 +653,56 @@ pub(super) struct CheckOptions {
     pub json: bool,
 }
 
+pub(super) fn print_verdict(verdict: &PipelineVerdict, json: bool) -> io::Result<()> {
+    if json {
+        print_json(verdict)?;
+    } else {
+        let mut text = format!(
+            "[PIPELINE-CHECK] stage={:?} ready={} impl_family={} audit_family={}\n",
+            verdict.stage, verdict.ready, verdict.implement_family, verdict.audit_family
+        );
+        for reason in &verdict.reasons {
+            text.push_str(&format!("- {reason}\n"));
+        }
+        write_stdout(&text)?;
+    }
+    Ok(())
+}
+
+fn run_approve(
+    workdir: PathBuf,
+    gate: String,
+    reason: Option<String>,
+    json: bool,
+) -> io::Result<i32> {
+    let dir = resolve_path(&workdir.to_string_lossy(), None);
+    let root = find_git_root(&dir).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipeline approve requires a git repository",
+        )
+    })?;
+    let (path, receipt) = approve_human_gate(
+        &state_dir_path(),
+        &crate::receipt::default_key_path(),
+        &root,
+        &gate,
+        reason.as_deref(),
+    )?;
+    if json {
+        print_json(&serde_json::json!({ "approved": true, "path": path, "receipt": receipt }))?;
+    } else {
+        write_stdout(&format!(
+            "[PIPELINE-APPROVE] gate={} tree={} key_id={} -> {}\n",
+            receipt.payload.gate,
+            receipt.payload.tree_hash,
+            receipt.key_id,
+            path.display()
+        ))?;
+    }
+    Ok(0)
+}
+
 pub fn run(args: PipelineArgs) -> io::Result<i32> {
     match args.command {
         PipelineCommand::Plan {
@@ -599,7 +717,7 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             gate,
             reason,
             json,
-        } => evidence::run_approve(workdir, gate, reason, json),
+        } => run_approve(workdir, gate, reason, json),
         PipelineCommand::Check {
             workdir,
             tier,
@@ -708,9 +826,47 @@ mod tests {
     #[test]
     fn parses_porcelain_z_rename_records_without_slicing_old_path() {
         let data = b"R  src/new.rs\0src/auth/login.rs\0";
-        let (paths, deleted) = evidence::parse_porcelain_z(data);
+        let (paths, deleted) = evidence::parse_porcelain_z(data).unwrap();
         assert!(!deleted);
         assert_eq!(paths, vec!["src/new.rs", "src/auth/login.rs"]);
+
+        let bad = b"M  src/\xffinvalid.rs\0";
+        let err = evidence::parse_porcelain_z(bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn effective_model_family_classifies_multi_vendor_proxy_models() {
+        assert_eq!(effective_model_family("agy-3p", "gpt-5.4"), "openai");
+        assert_eq!(effective_model_family("agy-3p", "o3-mini"), "openai");
+        assert_eq!(effective_model_family("agy-3p", "o4-mini"), "openai");
+        assert_eq!(effective_model_family("agy-3p", "codex-mini"), "openai");
+        assert_eq!(
+            effective_model_family("agy-3p", "claude-sonnet-4-6"),
+            "anthropic"
+        );
+        assert_eq!(effective_model_family("agy-3p", "mythos-1"), "anthropic");
+        assert_eq!(effective_model_family("agy-3p", "gemini-3-pro"), "google");
+        assert_eq!(effective_model_family("agy-3p", "neon-high"), "google");
+        assert_eq!(effective_model_family("agy-3p", ""), "anthropic");
+        assert_eq!(effective_model_family("openai", "gpt-5.4"), "openai");
+
+        let mut same = base_input();
+        same.implement_pool = "openai".into();
+        same.audit_pool = "agy-3p".into();
+        let mut ev = verified_evidence();
+        ev.impl_model = Some("gpt-5.4".into());
+        ev.audit_model = Some("gpt-5.4".into());
+        assert_eq!(
+            evaluate_pipeline_readiness_with_evidence(&same, &ev).stage,
+            PipelineStage::Halted
+        );
+
+        ev.audit_model = Some("claude-sonnet-4-6".into());
+        assert_eq!(
+            evaluate_pipeline_readiness_with_evidence(&same, &ev).stage,
+            PipelineStage::SignedMergeReady
+        );
     }
 
     #[test]

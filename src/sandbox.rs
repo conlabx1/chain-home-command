@@ -183,8 +183,12 @@ fn push_rule(out: &mut String, verb: &str, matcher: &str, path: &Path) -> io::Re
 }
 
 pub fn render_seatbelt_profile(spec: &SandboxSpec) -> io::Result<String> {
-    let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
-    for dev in ["/dev/null", "/dev/tty", "/dev/dtracehelper"] {
+    let mut profile = String::from(
+        "(version 1)\n(allow default)\n(deny file-write*)\n\
+         (deny lsopen)\n\
+         (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\"))\n",
+    );
+    for dev in ["/dev/null", "/dev/dtracehelper"] {
         push_rule(&mut profile, "allow file-write*", "literal", Path::new(dev))?;
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
@@ -360,7 +364,15 @@ fn bwrap_mount_restrictions(
     writable_roots: &[PathBuf],
     post_denies: Vec<&PathBuf>,
 ) -> io::Result<()> {
-    for path in spec.protected_paths.iter().chain(post_denies) {
+    for path in &spec.protected_paths {
+        bwrap_protect_path(args, path, writable_roots)?;
+    }
+    for path in post_denies {
+        let canon = canonicalize_existing_ancestor(path);
+        // Non-git workdirs have no .git directory to bind-mount read-only in bwrap.
+        if !canon.exists() && canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            continue;
+        }
         bwrap_protect_path(args, path, writable_roots)?;
     }
     let gemini = home_dir().join(".gemini");
@@ -434,6 +446,9 @@ fn wrap_linux_bwrap(
         "--tmpfs".into(),
         "/tmp".into(),
     ];
+    if Path::new("/run/user").exists() {
+        args.extend(["--tmpfs".into(), "/run/user".into()]);
+    }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let mut post_denies = Vec::new();
     for path in &spec.deny_write_paths {
@@ -670,6 +685,10 @@ mod tests {
         };
         let profile = render_seatbelt_profile(&spec).unwrap();
         assert!(profile.contains("(deny file-write*)"));
+        assert!(profile.contains("(deny lsopen)"));
+        assert!(profile.contains("com.apple.coreservices.launchservicesd"));
+        assert!(profile.contains("com.apple.lsd.mapdb"));
+        assert!(!profile.contains("/dev/tty"));
         assert!(profile.contains("(deny file-read*"));
         assert!(!profile.contains("(deny file-read-data"));
         assert!(profile.contains("(deny network-outbound)"));

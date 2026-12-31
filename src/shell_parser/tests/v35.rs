@@ -531,3 +531,126 @@ fn wave4b_writers_wrappers_interpreters_ranges_and_builtins() {
     );
     assert!(r_utf8_node.shell_write_targets.is_empty());
 }
+
+#[test]
+fn wave5b_record_worker_wrappers_links_recursive_writes_interpreters_and_xargs_git() {
+    let tmp = TempDir::new();
+    let home = home_dir();
+    let res = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|p| resolve_path(p, Some(&tmp.0)))
+            .collect::<Vec<_>>()
+    };
+
+    // 1. record-worker blocked (query --help allowed)
+    for blocked in [
+        "chain-home record-worker --run-id ORCH-1",
+        "chain-home-guard record-worker --run-id ORCH-1",
+        "arch -arm64 chain-home pipeline approve --gate auth",
+        "arch -arch x86_64 chain-home record-worker --run-id ORCH-1",
+        "script -q /dev/null chain-home pipeline approve --gate auth",
+        "script -qc 'chain-home pipeline approve --gate auth' /dev/null",
+        "builtin eval 'chain-home pipeline approve --gate auth'",
+    ] {
+        assert!(
+            inspect(blocked, &tmp.0).raw_worker_blocked,
+            "must block: {blocked}"
+        );
+    }
+    assert!(!inspect("chain-home record-worker --help", &tmp.0).raw_worker_blocked);
+
+    // 2. sh/bash/source/. external script files fail closed unless safe unwritten verify.sh/check.sh or syntax-only -n
+    for ext in [
+        "sh evil.sh",
+        "bash -e /tmp/pwn.sh",
+        "source ./setup.sh",
+        ". ./setup.sh",
+        "echo 'rm -rf ~/.gemini' > verify.sh && sh verify.sh",
+    ] {
+        let r = inspect(ext, &tmp.0);
+        assert!(
+            r.analysis_incomplete,
+            "external shell script must mark analysis_incomplete: {ext}"
+        );
+        assert!(
+            r.shell_write_targets
+                .contains(&resolve_path(".", Some(&tmp.0))),
+            "external shell script must record '.' write: {ext}"
+        );
+    }
+    for safe_sh in [
+        "bash -n script.sh",
+        "sh --version",
+        "sh verify.sh",
+        "bash ./check.sh",
+    ] {
+        assert!(
+            !inspect(safe_sh, &tmp.0).analysis_incomplete,
+            "safe shell query/verify must not mark analysis_incomplete: {safe_sh}"
+        );
+    }
+
+    // 3. ln_command records link sources for both symlink and hardlink
+    let r_sym = inspect("ln -s ~/.gemini g && echo x > g/settings.json", &tmp.0);
+    assert!(r_sym
+        .shell_link_sources
+        .contains(&resolve_path(".gemini", Some(&home))));
+    let r_hard = inspect("ln secret.txt hard.txt", &tmp.0);
+    assert_eq!(r_hard.shell_link_sources, res(&["secret.txt"]));
+
+    // 4. Recursive write targets recorded for unzip, install -t, ln -t, chmod/chown/chgrp -R, tar -x
+    for (script, expected) in [
+        ("unzip -d out bundle.zip", &["out"][..]),
+        ("install -t out a b", &["out"]),
+        ("ln -t out a b", &["out"]),
+        ("chmod -R 755 out", &["out"]),
+        ("chown -R user out", &["out"]),
+        ("chgrp -R staff out", &["out"]),
+        ("tar -xf a.tar -C out", &["out"]),
+        ("tar xf a.tar", &["."]),
+    ] {
+        assert_eq!(
+            inspect(script, &tmp.0).shell_recursive_write_targets,
+            res(expected),
+            "{script}"
+        );
+    }
+    assert!(inspect("chmod 644 a.txt", &tmp.0)
+        .shell_recursive_write_targets
+        .is_empty());
+
+    // 5. Dynamic/unmatched interpreter writes set analysis_incomplete; Node ('w') mode is NOT read-only
+    for dyn_interp in [
+        r#"node -e "require('fs').writeFileSync(target, 'hi')""#,
+        r#"awk '{print > dyn}' in.txt"#,
+        r#"ruby -e "system('rm foo')""#,
+    ] {
+        assert!(
+            inspect(dyn_interp, &tmp.0).analysis_incomplete,
+            "dynamic interpreter must set analysis_incomplete: {dyn_interp}"
+        );
+    }
+    let r_paren_mode = inspect(
+        r#"node -e "require('fs').openSync('secret.txt', ('w'))""#,
+        &tmp.0,
+    );
+    assert_eq!(r_paren_mode.shell_write_targets, res(&["secret.txt"]));
+
+    // 6. xargs git diff|log|show with output/exec flags is NOT exempted
+    for bad_xargs_git in [
+        "echo a.rs | xargs git diff --output=out.diff",
+        "echo a.rs | xargs git diff --output out.diff",
+        "echo a.rs | xargs git log -o out.log",
+        "echo HEAD | xargs git show --ext-diff",
+        "echo HEAD | xargs git show --textconv",
+    ] {
+        let r = inspect(bad_xargs_git, &tmp.0);
+        assert!(
+            r.analysis_incomplete && !r.shell_write_targets.is_empty(),
+            "xargs git with output/exec flag must fail closed: {bad_xargs_git}"
+        );
+    }
+    let r_ok_xargs_git = inspect("echo a.rs | xargs git diff --", &tmp.0);
+    assert!(r_ok_xargs_git.shell_write_targets.is_empty() && !r_ok_xargs_git.analysis_incomplete);
+}

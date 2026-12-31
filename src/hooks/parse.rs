@@ -144,6 +144,14 @@ pub(super) fn failed(payload: &Value) -> bool {
         })
 }
 
+fn strip_mcp_prefix(norm: &str) -> &str {
+    if norm.starts_with("mcp__") {
+        norm.rsplit("__").next().unwrap_or(norm)
+    } else {
+        norm
+    }
+}
+
 fn is_shell_tool(norm: &str) -> bool {
     matches!(
         norm,
@@ -155,7 +163,67 @@ fn is_shell_tool(norm: &str) -> bool {
             | "run_shell_command"
             | "execute_command"
             | "sh"
+            | "powershell"
+            | "pwsh"
+            | "ctx_execute"
     )
+}
+
+fn is_shell_like_tool(base_norm: &str) -> bool {
+    is_shell_tool(base_norm)
+        || split_tool_tokens(base_norm).iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "shell"
+                    | "bash"
+                    | "sh"
+                    | "zsh"
+                    | "pwsh"
+                    | "powershell"
+                    | "terminal"
+                    | "exec"
+                    | "cmd"
+            )
+        })
+}
+
+fn is_inspectable_language(lang: &str) -> bool {
+    matches!(
+        lang,
+        "sh" | "bash"
+            | "zsh"
+            | "shell"
+            | "pwsh"
+            | "powershell"
+            | "python"
+            | "python3"
+            | "node"
+            | "js"
+            | "javascript"
+            | "ts"
+            | "typescript"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "awk"
+    )
+}
+
+fn wrap_for_shell_inspection(script: &str, language: Option<&str>) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    match language {
+        Some("python" | "python3") => format!("python3 -c {}", quote(script)),
+        Some("node" | "js" | "javascript" | "ts" | "typescript") => {
+            format!("node -e {}", quote(script))
+        }
+        Some("ruby") => format!("ruby -e {}", quote(script)),
+        Some("perl") => format!("perl -e {}", quote(script)),
+        Some("php") => format!("php -r {}", quote(script)),
+        Some("lua") => format!("lua -e {}", quote(script)),
+        Some("awk") => format!("awk {}", quote(script)),
+        _ => script.to_owned(),
+    }
 }
 
 fn is_explicit_write_tool(norm: &str) -> bool {
@@ -464,6 +532,7 @@ impl Call {
             .or_else(|| field(payload, &["tool_name"]))
             .unwrap_or("");
         let norm = raw_tool_name.trim().to_ascii_lowercase();
+        let base_norm = strip_mcp_prefix(&norm);
         let input = tool
             .get("args")
             .or_else(|| payload.get("tool_input"))
@@ -474,22 +543,50 @@ impl Call {
             ),
             Some(base),
         );
-        let shell_tool = is_shell_tool(&norm);
-        let shell = if shell_tool {
-            inspect_shell_command(
-                field(input, &["CommandLine", "command", "cmd"]).unwrap_or(""),
-                &cwd,
-                cfg,
-            )
+        let shell_tool = is_shell_tool(base_norm);
+        let shell_like = is_shell_like_tool(base_norm);
+        let is_patch_tool = matches!(base_norm, "apply_patch" | "applypatch");
+        let mut analysis_incomplete = false;
+        let mut scripts_to_inspect = Vec::new();
+        if !norm.is_empty() && !is_read_only_tool(&norm) && !is_patch_tool {
+            let language =
+                field(input, &["language", "lang"]).map(|s| s.trim().to_ascii_lowercase());
+            let lang_inspectable = language.as_deref().is_none_or(is_inspectable_language);
+            if let Some(map) = input.as_object() {
+                for key in [
+                    "CommandLine",
+                    "command",
+                    "cmd",
+                    "code",
+                    "script",
+                    "commands",
+                ] {
+                    let Some(val) = map.get(key) else {
+                        continue;
+                    };
+                    if let Some(text) = val.as_str() {
+                        if shell_like || lang_inspectable {
+                            let use_lang = matches!(key, "code" | "script")
+                                .then_some(language.as_deref())
+                                .flatten();
+                            scripts_to_inspect.push(wrap_for_shell_inspection(text, use_lang));
+                        }
+                    } else if !val.is_null() && shell_like {
+                        analysis_incomplete = true;
+                    }
+                }
+            }
+        }
+        let shell = if !scripts_to_inspect.is_empty() {
+            inspect_shell_command(&scripts_to_inspect.join("\n"), &cwd, cfg)
         } else {
             Default::default()
         };
 
         let mut direct_writes = Vec::new();
         let mut candidate_paths = Vec::new();
-        let mut analysis_incomplete = false;
 
-        collect_patch_paths(&norm, input, &cwd, &mut direct_writes);
+        collect_patch_paths(base_norm, input, &cwd, &mut direct_writes);
 
         if !norm.is_empty() && !is_read_only_tool(&norm) {
             let mut extracted = Vec::new();
@@ -499,7 +596,7 @@ impl Call {
                     candidate_paths.push(path.clone());
                 }
             }
-            let explicit_write = is_explicit_write_tool(&norm);
+            let explicit_write = is_explicit_write_tool(base_norm);
             let mutating = !shell_tool && (explicit_write || has_mutating_verb(raw_tool_name));
             if mutating {
                 for path in extracted {
@@ -551,7 +648,7 @@ impl Call {
             return Some("Shell command analysis exceeded safety bounds or could not resolve dynamic targets; refusing fail-closed.");
         }
         if self.analysis_incomplete {
-            return Some("Tool input exceeded inspection depth limit; refusing fail-closed.");
+            return Some("Tool input exceeded inspection bounds or contained uninspectable command arguments; refusing fail-closed.");
         }
         let classify_target = |path: &Path| {
             let raw = path.to_string_lossy();
@@ -597,28 +694,39 @@ impl Call {
                 return Some("The write target is protected.");
             }
         }
-        for path in &self.shell.shell_recursive_delete_targets {
+        let hits_protected_ancestor = |path: &Path| {
             let raw = path.to_string_lossy();
             let c = classify_path(&raw, None, cfg, false);
             let roots = [Some(base), Some(&self.cwd), c.repo_root.as_deref()];
-            let mut hits_protected = roots
+            let mut hits = roots
                 .into_iter()
                 .flatten()
                 .any(|root| contains_protected_path(path, Some(root), &cfg.protected_paths));
-            if !hits_protected {
-                hits_protected =
-                    match resolve_path_following_dangling_symlinks(&raw, Some(&self.cwd)) {
-                        Err(_) => true,
-                        Ok(resolved_link) => roots.into_iter().flatten().any(|root| {
-                            contains_protected_path(
-                                &resolved_link,
-                                Some(root),
-                                &cfg.protected_paths,
-                            ) || protected(&resolved_link, Some(root), &cfg.protected_paths)
-                        }),
-                    };
+            if !hits {
+                hits = match resolve_path_following_dangling_symlinks(&raw, Some(&self.cwd)) {
+                    Err(_) => true,
+                    Ok(resolved_link) => roots.into_iter().flatten().any(|root| {
+                        contains_protected_path(&resolved_link, Some(root), &cfg.protected_paths)
+                            || protected(&resolved_link, Some(root), &cfg.protected_paths)
+                    }),
+                };
             }
-            if hits_protected {
+            hits
+        };
+        for path in &self.shell.shell_link_sources {
+            if classify_target(path).0.worker_blocked_protected_path
+                || hits_protected_ancestor(path)
+            {
+                return Some("The link source is protected or contains a protected path.");
+            }
+        }
+        for path in &self.shell.shell_recursive_write_targets {
+            if hits_protected_ancestor(path) {
+                return Some("The recursive write target contains a protected path.");
+            }
+        }
+        for path in &self.shell.shell_recursive_delete_targets {
+            if hits_protected_ancestor(path) {
                 return Some("The recursive delete target contains a protected path.");
             }
         }

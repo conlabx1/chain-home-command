@@ -117,16 +117,9 @@ fn build_sandbox_spec(
             }
         }
     }
-    let mut deny_write_paths = vec![state_dir.clone()];
-    let base_git = base.join(".git");
-    if base_git.exists() {
-        deny_write_paths.push(base_git);
-    }
+    let mut deny_write_paths = vec![state_dir.clone(), base.join(".git")];
     if let Some(live_root) = ctx.root.as_deref().filter(|r| *r != base) {
-        let live_git = live_root.join(".git");
-        if live_git.exists() {
-            deny_write_paths.push(live_git);
-        }
+        deny_write_paths.push(live_root.join(".git"));
     }
     let pool = ctx
         .cfg
@@ -335,5 +328,34 @@ mod tests {
         let skipped = default_deny_read_paths(&home, &state, &inside_aws, "gemini", None);
         assert!(!skipped.contains(&resolve_path(".aws", Some(&home))));
         assert!(skipped.contains(&resolve_path(".ssh", Some(&home))));
+    }
+
+    #[test]
+    fn build_sandbox_spec_always_denies_dot_git_even_when_missing() {
+        let tmp = TempDir::new();
+        let non_git = tmp.0.join("plain-dir");
+        fs::create_dir_all(&non_git).unwrap();
+        let ctx = RunContext {
+            name: "codex".into(),
+            mode: "write".into(),
+            dir: non_git.clone(),
+            root: None,
+            _repo_lock: None,
+            cfg: crate::config::ChainHomeConfig::default(),
+            excluded: std::collections::BTreeSet::new(),
+            protected_paths: vec![],
+            prompt_file: None,
+            verify_cmd: None,
+            untrusted: false,
+            allowed_paths: vec![],
+        };
+        let caps = policy::resolve_capabilities(&ctx.cfg.policy, Some("fast"), "write", false);
+        let spec = build_sandbox_spec(&ctx, "codex", None, &non_git, caps);
+        assert!(spec.deny_write_paths.contains(&non_git.join(".git")));
+        let profile = crate::sandbox::render_seatbelt_profile(&spec).unwrap();
+        assert!(profile.contains(&format!(
+            "(deny file-write* (subpath {}))",
+            crate::sandbox::seatbelt_quote(&non_git.join(".git")).unwrap()
+        )));
     }
 }

@@ -832,7 +832,14 @@ struct ReadonlyWatchState {
     stop_retries: u32,
 }
 
-fn evaluate_stop_readonly(ctx: &WatchContext<'_>, response_text: &str) -> Option<String> {
+fn evaluate_stop_readonly(
+    ctx: &WatchContext<'_>,
+    response_text: &str,
+    stop_hook_active: bool,
+) -> Option<String> {
+    if stop_hook_active {
+        return None;
+    }
     let digest = Sha256::digest(ctx.session_id.as_bytes());
     let key: String = std::iter::once("s-".to_owned())
         .chain(digest[..16].iter().map(|b| format!("{b:02x}")))
@@ -872,7 +879,6 @@ pub fn on_stop(
     response_text: &str,
     stop_hook_active: bool,
 ) -> io::Result<Option<String>> {
-    let _ = stop_hook_active;
     if !is_active_for_host(ctx.cfg, ctx.host) || ctx.session_id.is_empty() {
         return Ok(None);
     }
@@ -885,7 +891,13 @@ pub fn on_stop(
     ) {
         Ok(outcome) => outcome,
         Err(e) => {
-            if let Some(reason) = evaluate_stop_readonly(ctx, response_text) {
+            if stop_hook_active {
+                eprintln!(
+                    "chain-home: warning: deletion_watch state write failed (stop_hook_active=true, allowing stop): {e}"
+                );
+                return Ok(None);
+            }
+            if let Some(reason) = evaluate_stop_readonly(ctx, response_text, stop_hook_active) {
                 eprintln!("chain-home: warning: hook audit/state write failed: {e}");
                 return Ok(Some(reason));
             }

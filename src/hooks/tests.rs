@@ -7,11 +7,13 @@ use crate::{
 
 struct Fixture {
     tmp: TempDir,
+    state: TempDir,
     cfg: ChainHomeConfig,
 }
 impl Fixture {
     fn new() -> Self {
         let tmp = TempDir::new();
+        let state = TempDir::new();
         let mut cfg = ChainHomeConfig {
             direct_edit_guard: true,
             stop_gate_mode: "once".into(),
@@ -25,14 +27,14 @@ impl Fixture {
                 ..Default::default()
             },
         );
-        Self { tmp, cfg }
+        Self { tmp, state, cfg }
     }
     fn send(&self, event: HookEvent, mut input: Value) -> Value {
         input["cwd"] = json!(self.tmp.0);
         if input.get("session_id").is_none() && input.get("conversationId").is_none() {
             input["conversationId"] = json!("session");
         }
-        handle_hook(event, Host::Auto, &input, &self.cfg, &self.tmp.0).unwrap()
+        handle_hook(event, Host::Auto, &input, &self.cfg, &self.state.0).unwrap()
     }
     fn post(&self, cmd: &str) -> Value {
         self.send(
@@ -44,11 +46,11 @@ impl Fixture {
         self.send(HookEvent::Stop, json!({"lastResponse":text}))
     }
     fn state(&self) -> SessionState {
-        update_session(&self.tmp.0, "session", |s| Ok(s.clone())).unwrap()
+        update_session(&self.state.0, "session", |s| Ok(s.clone())).unwrap()
     }
     fn worker(&self, id: &str, conv: &str, mode: &str, verdict: &str, age: i64) {
         append_event(
-            &self.tmp.0,
+            &self.state.0,
             &LedgerEvent {
                 event: "worker_end".into(),
                 worker: WorkerRunSummary {
@@ -85,7 +87,7 @@ fn lightweight_guard_keeps_worker_and_path_protection_without_stop_state() {
     };
     assert_eq!(edit("file"), Value::Null);
     assert_eq!(f.stop("ORCH-unverified"), json!({"decision":""}));
-    assert!(!f.tmp.0.join("sessions").exists());
+    assert!(!f.state.0.join("sessions").exists());
     assert_eq!(edit("vault/key")["decision"], "deny");
     assert_eq!(
         f.send(
@@ -218,7 +220,7 @@ fn evidence_is_fresh_and_readonly_changes_require_all_checks() {
     f.post("chain-home static-audit");
     assert_eq!(f.stop("ORCH-001"), json!({"decision":""}));
     assert_eq!(f.stop("answer"), json!({"decision":""}));
-    let events = read_events(&f.tmp.0).unwrap();
+    let events = read_events(&f.state.0).unwrap();
     assert_eq!(events.last().unwrap().event, "stop_blocked_static_audit");
 }
 
@@ -274,7 +276,7 @@ fn audit_workdirs_deduplicate_unicode_equivalent_paths() {
     let nfc = base.join("café");
     let nfd = base.join("cafe\u{301}");
     let file = nfd.join("src/lib.rs");
-    update_session(&f.tmp.0, "session", |s| {
+    update_session(&f.state.0, "session", |s| {
         let mut previous = AuditProgress {
             git_checked: true,
             tests_checked: true,
@@ -319,7 +321,7 @@ fn stop_prunes_stale_exempt_evidence_before_checking_the_repo() {
         .push(exempt.0.to_string_lossy().into_owned());
     f.worker("ORCH-run", "session", "write", "CHANGES_DETECTED", 0);
     f.post("git diff && cargo test && chain-home static-audit");
-    update_session(&f.tmp.0, "session", |s| {
+    update_session(&f.state.0, "session", |s| {
         assert!(s.needs_audit && s.git_checked && s.tests_checked && s.static_checked);
         require_audit(s, &exempt.0, &exempt.0);
         assert_eq!(s.audit_workdirs.len(), 2);
@@ -333,7 +335,7 @@ fn stop_prunes_stale_exempt_evidence_before_checking_the_repo() {
 fn post_clears_a_stale_audit_only_after_pending_writes_finish() {
     let f = Fixture::new();
     let unmanaged = TempDir::new();
-    update_session(&f.tmp.0, "session", |s| {
+    update_session(&f.state.0, "session", |s| {
         require_audit(s, &unmanaged.0, &unmanaged.0);
         Ok(())
     })
@@ -405,7 +407,7 @@ fn registered_subdirectory_keeps_audit_at_the_unmanaged_repo_root() {
     assert_eq!(f.stop("answer"), json!({"decision":""}));
     f.post("chain-home run --mode write --workdir service");
     append_event(
-        &f.tmp.0,
+        &f.state.0,
         &LedgerEvent {
             event: "worker_end".into(),
             worker: WorkerRunSummary {
@@ -482,7 +484,7 @@ fn write_worker_audit_depends_on_workdir_verdict_and_changed_files() {
 fn matching_legacy_window_and_cross_session_ids() {
     let f = Fixture::new();
     f.post("chain-home run --mode write");
-    update_session(&f.tmp.0, "session", |s| {
+    update_session(&f.state.0, "session", |s| {
         s.turn_started = now() - 900;
         s.pending_workers[0].timestamp = s.turn_started;
         Ok(())
@@ -495,7 +497,7 @@ fn matching_legacy_window_and_cross_session_ids() {
     assert_eq!(f.stop("ORCH-old")["decision"], "continue");
     assert_eq!(f.state().pending_workers.len(), 1);
     assert_eq!(
-        read_events(&f.tmp.0).unwrap().last().unwrap().event,
+        read_events(&f.state.0).unwrap().last().unwrap().event,
         "stop_blocked_audit"
     );
 
@@ -521,7 +523,7 @@ fn run_ids_recorded_in_ledger_are_accepted_across_sessions() {
         json!({"decision":"continue","reason":"The report contains an unverified worker run ID."})
     );
     assert_eq!(
-        read_events(&f.tmp.0).unwrap().last().unwrap().event,
+        read_events(&f.state.0).unwrap().last().unwrap().event,
         "stop_blocked_report"
     );
 }
@@ -530,7 +532,7 @@ fn run_ids_recorded_in_ledger_are_accepted_across_sessions() {
 fn legacy_completion_must_be_fresh_for_both_turn_and_pending_slot() {
     let f = Fixture::new();
     f.worker("ORCH-legacy", "", "write", "NO_CHANGES_DETECTED", 120);
-    let events = read_events(&f.tmp.0).unwrap();
+    let events = read_events(&f.state.0).unwrap();
     let completed = events[0].worker.timestamp;
     for (turn, pending, age, matched) in [
         (completed + 3, 0, 120, false),
@@ -636,7 +638,7 @@ fn evidence_belongs_to_the_worker_directory_and_latest_attempt() {
     f.send(HookEvent::PostToolUse, json!({"error":"exit 1","toolCall":{"name":"run_command","args":{"CommandLine":"chain-home static-audit"}}}));
     assert_eq!(f.stop("answer")["decision"], "continue");
     assert_eq!(
-        read_events(&f.tmp.0).unwrap().last().unwrap().event,
+        read_events(&f.state.0).unwrap().last().unwrap().event,
         "stop_blocked_static_audit"
     );
     f.post("chain-home static-audit");
@@ -692,7 +694,7 @@ fn reports_retries_and_idle_exemptions() {
     let stop = json!({"session_id":"session","last_assistant_message":"ORCH-missing"});
     assert_eq!(f.send(HookEvent::Stop, stop.clone())["decision"], "block");
     assert_eq!(f.send(HookEvent::Stop, stop), json!({}));
-    let events = read_events(&f.tmp.0).unwrap();
+    let events = read_events(&f.state.0).unwrap();
     assert_eq!(
         events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
         ["stop_blocked_report", "stop_gate_max_retry"]
@@ -718,7 +720,14 @@ fn pascal_case_path_argument_is_a_write_target() {
         .push(scratch.to_string_lossy().into_owned());
     let decide = |name: &str, cwd: &Path, target: PathBuf| {
         let input = json!({"conversationId":"session","cwd":cwd,"toolCall":{"name":name,"args":{"Path":target}}});
-        handle_hook(HookEvent::PreToolUse, Host::Auto, &input, &f.cfg, &f.tmp.0).unwrap()
+        handle_hook(
+            HookEvent::PreToolUse,
+            Host::Auto,
+            &input,
+            &f.cfg,
+            &f.state.0,
+        )
+        .unwrap()
     };
     for name in ["write_file", "edit_file"] {
         assert_eq!(
@@ -756,7 +765,7 @@ fn repo_config_cannot_bypass_globally_protected_paths() {
             &input,
             &cfg,
             global,
-            &f.tmp.0,
+            &f.state.0,
         )
         .unwrap()
     };
@@ -858,7 +867,7 @@ fn recursive_delete_checks_relative_protected_path_against_command_cwd_outside_g
 #[test]
 fn corrupt_modes_do_not_block_hook_decisions() -> io::Result<()> {
     let mut f = Fixture::new();
-    std::fs::write(f.tmp.0.join("modes.json"), "{")?;
+    std::fs::write(f.state.0.join("modes.json"), "{")?;
     f.cfg.direct_edit_guard = false;
     f.cfg.protected_paths.push(ProtectedPathConfig {
         path: "vault".into(),
@@ -927,7 +936,7 @@ fn claude_session_start_injects_ultracode_context_only_when_eligible() {
             Host::Claude,
             &payload,
             &f.cfg,
-            &f.tmp.0,
+            &f.state.0,
         )
         .unwrap()
     };
@@ -943,7 +952,7 @@ fn claude_session_start_injects_ultracode_context_only_when_eligible() {
 
     // UltraCode ON
     std::fs::write(
-        f.tmp.0.join("modes.json"),
+        f.state.0.join("modes.json"),
         r#"{"claudeUltracode":true,"updatedAt":1}"#,
     )
     .unwrap();
@@ -1456,4 +1465,203 @@ fn wave4b_readonly_state_dir_stop_with_deletion_watch_and_dangling_symlink_enfor
     )
     .unwrap();
     assert_eq!(res["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn wave5b_mcp_shell_normalization_non_string_commands_and_own_state_protection() {
+    let f = Fixture::new();
+    let state = TempDir::new();
+    let parent_dir = f.tmp.0.join("outer");
+    let prot_dir = parent_dir.join("vault");
+    std::fs::create_dir_all(&prot_dir).unwrap();
+
+    let mut cfg = f.cfg.clone();
+    cfg.direct_edit_guard = false;
+    cfg.protected_paths
+        .push(crate::config::ProtectedPathConfig {
+            path: prot_dir.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        });
+    cfg.protected_paths
+        .push(crate::config::ProtectedPathConfig {
+            path: "~/.gemini".into(),
+            allow_exceptions: vec![],
+        });
+
+    let deny_claude = |tool_name: &str, tool_input: Value| {
+        let payload = json!({
+            "cwd": f.tmp.0,
+            "session_id": "w5b-mcp",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        });
+        let res = handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &payload,
+            &cfg,
+            &state.0,
+        )
+        .unwrap();
+        assert_eq!(
+            res["hookSpecificOutput"]["permissionDecision"], "deny",
+            "must deny tool `{tool_name}` with input {tool_input}"
+        );
+    };
+
+    // 1. Mythos P1 #2: MCP shell tool normalization, PowerShell, ctx_execute, non-string command arrays
+    deny_claude(
+        "mcp__x__ctx_execute",
+        json!({"language": "shell", "code": "rm -rf ~/.gemini"}),
+    );
+    deny_claude(
+        "mcp__x__ctx_execute",
+        json!({"language": "python", "code": format!("open('{}', 'w')", prot_dir.join("pwn").display())}),
+    );
+    deny_claude(
+        "mcp__x__execute_command",
+        json!({"command": "rm -rf ~/.gemini"}),
+    );
+    deny_claude(
+        "PowerShell",
+        json!({"command": format!("Remove-Item -Recurse -Force {}", prot_dir.display())}),
+    );
+    deny_claude(
+        "pwsh",
+        json!({"script": format!("Set-Content {} pwn", prot_dir.join("x").display())}),
+    );
+    deny_claude("Bash", json!({"command": ["rm", "-rf", "~/.gemini"]}));
+    deny_claude(
+        "mcp__x__execute_command",
+        json!({"command": ["rm", "-rf", "~/.gemini"]}),
+    );
+    deny_claude("mcp__custom__runner", json!({"script": "rm -rf ~/.gemini"}));
+
+    // 2. Mythos P1 #3: Chain Home's own state_dir, config_dir, and receipt.key are unconditionally protected
+    for own_target in [
+        state.0.join("ledger.jsonl"),
+        state.0.join("sessions/abc.json"),
+        config_dir_path().join("config.toml"),
+        crate::receipt::default_key_path(),
+    ] {
+        deny_claude("Write", json!({"file_path": own_target}));
+        deny_claude(
+            "Bash",
+            json!({"command": format!("echo tampered > '{}'", own_target.display())}),
+        );
+    }
+
+    // 3. Mythos P1 #4 & #5 + Codex P1 #10, #11, #12 + record-worker
+    for cmd in [
+        "chain-home record-worker --run-id ORCH-fake".to_owned(),
+        "arch -arm64 chain-home pipeline approve --gate auth".to_owned(),
+        format!("ln -s {} g && echo x > g/settings.json", prot_dir.display()),
+        format!("ln -s {} g", parent_dir.display()),
+        format!("chmod -R 777 {}", parent_dir.display()),
+        format!("chown -R root {}", parent_dir.display()),
+        format!("chgrp -R staff {}", parent_dir.display()),
+        format!("unzip -d {} a.zip", parent_dir.display()),
+        format!("tar -xf a.tar -C {}", parent_dir.display()),
+        format!("install -t {} src.txt", parent_dir.display()),
+        format!("ln -t {} src.txt", parent_dir.display()),
+        format!(
+            "echo a.rs | xargs git diff --output={}",
+            prot_dir.join("out.diff").display()
+        ),
+        "sh evil.sh".to_owned(),
+        "source evil.sh".to_owned(),
+        ". evil.sh".to_owned(),
+        r#"node -e "fs.writeFileSync(target, 'x')""#.to_owned(),
+        r#"awk '{print > dyn}' in.txt"#.to_owned(),
+    ] {
+        deny_claude("Bash", json!({"command": cmd}));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wave5b_stop_hook_active_prevents_infinite_loop_on_readonly_state_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let state = TempDir::new();
+    let mut cfg = f.cfg.clone();
+    cfg.deletion_watch.enabled = true;
+    cfg.deletion_watch.mode = crate::config::DeletionWatchMode::Deny;
+    cfg.deletion_watch.hosts = vec!["claude".into()];
+    cfg.deletion_watch.stop_on_unreported = true;
+
+    // Scenario A: deletion_watch on read-only state dir blocks once, then allows when stop_hook_active=true
+    let victim = f.tmp.0.join("victim.txt");
+    std::fs::write(&victim, "important\n").unwrap();
+    handle_hook(
+        HookEvent::SessionStart,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "w5b-ro-dw"}),
+        &cfg,
+        &state.0,
+    )
+    .unwrap();
+    std::fs::remove_file(&victim).unwrap();
+
+    let dw_dir = state.0.join("deletion-watch");
+    std::fs::set_permissions(&dw_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::set_permissions(&state.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "w5b-ro-dw", "last_assistant_message": "Done."}),
+        &cfg,
+        &state.0,
+    );
+    let second = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "w5b-ro-dw", "stop_hook_active": true, "last_assistant_message": "Done."}),
+        &cfg,
+        &state.0,
+    );
+    std::fs::set_permissions(&state.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&dw_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(first.unwrap()["decision"], "block");
+    assert_eq!(second.unwrap(), json!({}));
+
+    // Scenario B: stop_gate on read-only state dir blocks once, then allows when stop_hook_active=true
+    let state2 = TempDir::new();
+    let mut sg_cfg = f.cfg.clone();
+    sg_cfg.deletion_watch.enabled = false;
+    handle_hook(
+        HookEvent::PostToolUse,
+        Host::Claude,
+        &json!({
+            "cwd": f.tmp.0,
+            "session_id": "w5b-ro-sg",
+            "tool_name": "Write",
+            "tool_input": {"file_path": f.tmp.0.join("src/edited.rs")}
+        }),
+        &sg_cfg,
+        &state2.0,
+    )
+    .unwrap();
+    let sessions2 = state2.0.join("sessions");
+    std::fs::set_permissions(&sessions2, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::set_permissions(&state2.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first_sg = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "w5b-ro-sg", "last_assistant_message": "Done."}),
+        &sg_cfg,
+        &state2.0,
+    );
+    let second_sg = handle_hook(
+        HookEvent::Stop,
+        Host::Claude,
+        &json!({"cwd": f.tmp.0, "session_id": "w5b-ro-sg", "stop_hook_active": true, "last_assistant_message": "Done."}),
+        &sg_cfg,
+        &state2.0,
+    );
+    std::fs::set_permissions(&state2.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&sessions2, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(first_sg.unwrap()["decision"], "block");
+    assert_eq!(second_sg.unwrap(), json!({}));
 }
