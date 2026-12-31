@@ -4,7 +4,9 @@ use crate::{
     config::ChainHomeConfig,
     ledger::{is_verified_leaf_worker, now, OrcaWorkerRecord, SessionState},
     paths::{resolve_path, resolve_path_following_dangling_symlinks, same_path},
-    shell_parser::{inspect_shell_command, CheckKind, ShellCommandInspection},
+    shell_parser::{
+        inspect_powershell_command, inspect_shell_command, CheckKind, ShellCommandInspection,
+    },
 };
 use serde_json::Value;
 use std::{
@@ -547,11 +549,16 @@ impl Call {
         let shell_like = is_shell_like_tool(base_norm);
         let is_patch_tool = matches!(base_norm, "apply_patch" | "applypatch");
         let mut analysis_incomplete = false;
-        let mut scripts_to_inspect = Vec::new();
+        let mut posix_scripts = Vec::new();
+        let mut powershell_scripts = Vec::new();
+        let tool_is_powershell = matches!(base_norm, "powershell" | "pwsh");
         if !norm.is_empty() && !is_read_only_tool(&norm) && !is_patch_tool {
             let language =
                 field(input, &["language", "lang"]).map(|s| s.trim().to_ascii_lowercase());
             let lang_inspectable = language.as_deref().is_none_or(is_inspectable_language);
+            let lang_is_powershell = language
+                .as_deref()
+                .is_some_and(|l| matches!(l, "powershell" | "pwsh"));
             if let Some(map) = input.as_object() {
                 for key in [
                     "CommandLine",
@@ -569,7 +576,14 @@ impl Call {
                             let use_lang = matches!(key, "code" | "script")
                                 .then_some(language.as_deref())
                                 .flatten();
-                            scripts_to_inspect.push(wrap_for_shell_inspection(text, use_lang));
+                            let wrapped = wrap_for_shell_inspection(text, use_lang);
+                            if tool_is_powershell
+                                || (matches!(key, "code" | "script") && lang_is_powershell)
+                            {
+                                powershell_scripts.push(wrapped);
+                            } else {
+                                posix_scripts.push(wrapped);
+                            }
                         }
                     } else if !val.is_null() && shell_like {
                         analysis_incomplete = true;
@@ -577,11 +591,17 @@ impl Call {
                 }
             }
         }
-        let shell = if !scripts_to_inspect.is_empty() {
-            inspect_shell_command(&scripts_to_inspect.join("\n"), &cwd, cfg)
-        } else {
-            Default::default()
-        };
+        let mut shell = ShellCommandInspection::default();
+        if !posix_scripts.is_empty() {
+            shell.merge(inspect_shell_command(&posix_scripts.join("\n"), &cwd, cfg));
+        }
+        if !powershell_scripts.is_empty() {
+            shell.merge(inspect_powershell_command(
+                &powershell_scripts.join("\n"),
+                &cwd,
+                cfg,
+            ));
+        }
 
         let mut direct_writes = Vec::new();
         let mut candidate_paths = Vec::new();

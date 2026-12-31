@@ -50,6 +50,40 @@ pub struct ShellCommandInspection {
     pub(crate) checks: Vec<(CheckKind, PathBuf)>,
 }
 
+impl ShellCommandInspection {
+    pub(crate) fn merge(&mut self, other: Self) {
+        if self.raw_worker_engine.is_none() {
+            self.raw_worker_engine = other.raw_worker_engine;
+        }
+        if self.raw_worker_target_dir.is_none() {
+            self.raw_worker_target_dir = other.raw_worker_target_dir;
+        }
+        self.raw_worker_blocked |= other.raw_worker_blocked;
+        self.shell_write_targets.extend(other.shell_write_targets);
+        self.shell_recursive_delete_targets
+            .extend(other.shell_recursive_delete_targets);
+        self.shell_link_sources.extend(other.shell_link_sources);
+        self.shell_recursive_write_targets
+            .extend(other.shell_recursive_write_targets);
+        self.deletion_signals.extend(other.deletion_signals);
+        self.has_run_worker_wrapper |= other.has_run_worker_wrapper;
+        self.has_orca_worker_start |= other.has_orca_worker_start;
+        self.has_git_diff_or_status |= other.has_git_diff_or_status;
+        self.has_test_command |= other.has_test_command;
+        self.has_static_audit_command |= other.has_static_audit_command;
+        if self.detected_worker_workdir.is_none() {
+            self.detected_worker_workdir = other.detected_worker_workdir;
+        }
+        if self.detected_worker_mode.is_none() {
+            self.detected_worker_mode = other.detected_worker_mode;
+        }
+        self.detected_worker_calls
+            .extend(other.detected_worker_calls);
+        self.analysis_incomplete |= other.analysis_incomplete;
+        self.checks.extend(other.checks);
+    }
+}
+
 mod commands;
 mod deletions;
 mod dynamic;
@@ -390,7 +424,21 @@ impl Inspector<'_> {
         self.attest = prior;
     }
     fn inspect(&mut self, script: &str, ctx: &mut Context, depth: u8) {
-        let tokens = Lexer::new(script).tokens();
+        self.inspect_with_mode(script, ctx, depth, false);
+    }
+
+    fn inspect_with_mode(
+        &mut self,
+        script: &str,
+        ctx: &mut Context,
+        depth: u8,
+        powershell_mode: bool,
+    ) {
+        let tokens = if powershell_mode {
+            Lexer::new_powershell(script).tokens()
+        } else {
+            Lexer::new(script).tokens()
+        };
         self.inspect_tokens(&tokens, ctx, depth);
     }
 
@@ -654,7 +702,7 @@ impl Inspector<'_> {
                     if depth >= MAX_SHELL_DEPTH {
                         self.fail_closed_max_depth(cmd, &local);
                     } else {
-                        self.inspect(&script, &mut local, depth + 1);
+                        self.inspect_with_mode(&script, &mut local, depth + 1, true);
                     }
                 }
             }
@@ -847,6 +895,23 @@ pub fn inspect_shell_command(
     base: &Path,
     config: &ChainHomeConfig,
 ) -> ShellCommandInspection {
+    inspect_shell_command_inner(script, base, config, false)
+}
+
+pub fn inspect_powershell_command(
+    script: &str,
+    base: &Path,
+    config: &ChainHomeConfig,
+) -> ShellCommandInspection {
+    inspect_shell_command_inner(script, base, config, true)
+}
+
+fn inspect_shell_command_inner(
+    script: &str,
+    base: &Path,
+    config: &ChainHomeConfig,
+    powershell_mode: bool,
+) -> ShellCommandInspection {
     let cwd = resolve_path(".", Some(base));
     let vars = HashMap::from([
         ("HOME".into(), home_dir().to_string_lossy().into_owned()),
@@ -873,7 +938,7 @@ pub fn inspect_shell_command(
         loop_iterations: 0,
         local_scopes: Vec::new(),
     };
-    inspector.inspect(script, &mut Context { cwd, vars }, 0);
+    inspector.inspect_with_mode(script, &mut Context { cwd, vars }, 0, powershell_mode);
     inspector.result
 }
 

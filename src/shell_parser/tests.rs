@@ -765,5 +765,59 @@ fn find_expression_walker_rsync_del_rm_abbrev_and_curl_output_dir() {
     let _ = inspect(deep, &tmp.0);
 }
 
+#[test]
+fn powershell_preserves_windows_backslashes_and_normalizes_backticks() {
+    let tmp = TempDir::new();
+    let cfg = ChainHomeConfig::default();
+    let target = r"C:\Users\victim\outer\vault";
+    let direct = inspect_powershell_command(
+        &format!("Remove-Item -Recurse -Force {target}"),
+        &tmp.0,
+        &cfg,
+    );
+    assert!(
+        direct
+            .shell_write_targets
+            .iter()
+            .any(|p| p.to_string_lossy().contains(r"Users\victim\outer\vault")),
+        "expected backslashes preserved in write targets: {:?}",
+        direct.shell_write_targets
+    );
+    assert!(
+        direct.deletion_signals.iter().any(|s| s
+            .targets
+            .iter()
+            .any(|t| t.to_string_lossy().contains(r"Users\victim\outer\vault"))),
+        "expected backslashes preserved in deletion signals: {:?}",
+        direct.deletion_signals
+    );
+
+    let unwrapped = inspect(
+        &format!(r#"pwsh -Command "Remove-Item -Recurse -Force {target}""#),
+        &tmp.0,
+    );
+    assert!(
+        unwrapped
+            .shell_write_targets
+            .iter()
+            .any(|p| p.to_string_lossy().contains(r"Users\victim\outer\vault")),
+        "expected backslashes preserved after pwsh unwrap: {:?}",
+        unwrapped.shell_write_targets
+    );
+
+    let obf = inspect_powershell_command(&format!("Re`move-Item {target}"), &tmp.0, &cfg);
+    assert!(
+        obf.shell_write_targets
+            .iter()
+            .any(|p| p.to_string_lossy().contains(r"Users\victim\outer\vault")),
+        "expected backtick-obfuscated Remove-Item detected: {:?}",
+        obf.shell_write_targets
+    );
+    assert!(
+        !obf.deletion_signals.is_empty(),
+        "expected deletion signal for backtick-obfuscated Remove-Item"
+    );
+}
+
 mod functions;
 mod v35;

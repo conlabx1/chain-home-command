@@ -49,6 +49,7 @@ pub(super) struct Lexer {
     pub(super) chars: Vec<char>,
     pub(super) pos: usize,
     pub(super) expansion_depth: u8,
+    pub(super) powershell_mode: bool,
 }
 impl Lexer {
     pub(super) fn new(script: &str) -> Self {
@@ -56,6 +57,15 @@ impl Lexer {
             chars: script.chars().collect(),
             pos: 0,
             expansion_depth: 0,
+            powershell_mode: false,
+        }
+    }
+    pub(super) fn new_powershell(script: &str) -> Self {
+        Self {
+            chars: script.chars().collect(),
+            pos: 0,
+            expansion_depth: 0,
+            powershell_mode: true,
         }
     }
     fn peek(&self) -> Option<char> {
@@ -246,6 +256,7 @@ impl Lexer {
                         chars: raw,
                         pos: 0,
                         expansion_depth: self.expansion_depth + 1,
+                        powershell_mode: self.powershell_mode,
                     };
                     return Some(sub.param_default_parts());
                 }
@@ -349,6 +360,7 @@ impl Lexer {
                 continue;
             }
             match c {
+                '\\' if self.powershell_mode => literal(&mut w, '\\'),
                 '\\' => {
                     if quote == Some('"') && !self.peek().is_some_and(|n| "$`\"\\\n".contains(n)) {
                         literal(&mut w, c);
@@ -360,6 +372,11 @@ impl Lexer {
                         None => literal(&mut w, c),
                     }
                 }
+                '`' if self.powershell_mode => match self.take() {
+                    Some('\n') => (),
+                    Some(next) => literal(&mut w, next),
+                    None => literal(&mut w, '`'),
+                },
                 '`' => w.push(Part::Command(self.substitution('`'))),
                 '$' if quote.is_none() && self.eat('\'') => self.ansi_c_quote(&mut w),
                 '$' if quote.is_none() && self.eat('"') => quote = Some('"'),
