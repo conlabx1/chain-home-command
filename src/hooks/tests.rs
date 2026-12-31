@@ -1555,17 +1555,20 @@ fn wave5b_mcp_shell_normalization_non_string_commands_and_own_state_protection()
     for cmd in [
         "chain-home record-worker --run-id ORCH-fake".to_owned(),
         "arch -arm64 chain-home pipeline approve --gate auth".to_owned(),
-        format!("ln -s {} g && echo x > g/settings.json", prot_dir.display()),
-        format!("ln -s {} g", parent_dir.display()),
-        format!("chmod -R 777 {}", parent_dir.display()),
-        format!("chown -R root {}", parent_dir.display()),
-        format!("chgrp -R staff {}", parent_dir.display()),
-        format!("unzip -d {} a.zip", parent_dir.display()),
-        format!("tar -xf a.tar -C {}", parent_dir.display()),
-        format!("install -t {} src.txt", parent_dir.display()),
-        format!("ln -t {} src.txt", parent_dir.display()),
         format!(
-            "echo a.rs | xargs git diff --output={}",
+            "ln -s '{}' g && echo x > g/settings.json",
+            prot_dir.display()
+        ),
+        format!("ln -s '{}' g", parent_dir.display()),
+        format!("chmod -R 777 '{}'", parent_dir.display()),
+        format!("chown -R root '{}'", parent_dir.display()),
+        format!("chgrp -R staff '{}'", parent_dir.display()),
+        format!("unzip -d '{}' a.zip", parent_dir.display()),
+        format!("tar -xf a.tar -C '{}'", parent_dir.display()),
+        format!("install -t '{}' src.txt", parent_dir.display()),
+        format!("ln -t '{}' src.txt", parent_dir.display()),
+        format!(
+            "echo a.rs | xargs git diff --output='{}'",
             prot_dir.join("out.diff").display()
         ),
         "sh evil.sh".to_owned(),
