@@ -159,7 +159,7 @@ fn error_log_confinement_rejects_traversal_receipt_key_symlink_and_protected() {
         .briefing
         .contains("TAIL_SENTINEL_END"));
 
-    let mut bads = vec![
+    let bads = [
         PathBuf::from("../secret.log"),
         PathBuf::from("receipt.key"),
         PathBuf::from(".env"),
@@ -170,12 +170,14 @@ fn error_log_confinement_rejects_traversal_receipt_key_symlink_and_protected() {
         outer.0.join("secret.log"),
     ];
     #[cfg(unix)]
-    {
+    let extra = {
         std::os::unix::fs::symlink(&log, work.join("sym.log")).expect("s1");
         std::os::unix::fs::symlink(&outer.0, work.join("ldir")).expect("s2");
-        bads.extend([work.join("sym.log"), PathBuf::from("ldir/secret.log")]);
-    }
-    for bad in bads {
+        [work.join("sym.log"), PathBuf::from("ldir/secret.log")]
+    };
+    #[cfg(not(unix))]
+    let extra: [PathBuf; 0] = [];
+    for bad in bads.into_iter().chain(extra) {
         let mut a = base_args(&work);
         a.error_log = Some(bad);
         assert_eq!(

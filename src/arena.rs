@@ -905,7 +905,7 @@ mod tests {
 
     #[test]
     fn judge_preserves_slots_strips_vendors_and_rejects_symlinks() {
-        let (dir, outside, key_dir) = (TempDir::new(), TempDir::new(), TempDir::new());
+        let (dir, key_dir) = (TempDir::new(), TempDir::new());
         let key_path = key_dir.0.join("receipt.key");
         for name in ["candidate-1", "candidate-2", "candidate-3"] {
             fs::create_dir(dir.0.join(name)).expect("mkdir");
@@ -947,6 +947,7 @@ mod tests {
         }
         #[cfg(unix)]
         {
+            let outside = TempDir::new();
             let link_dir = outside.0.join("arena-link");
             std::os::unix::fs::symlink(&dir.0, &link_dir).expect("sym dir");
             assert_eq!(
