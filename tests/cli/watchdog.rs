@@ -1,5 +1,5 @@
 use super::{
-    runner::{config, invoke, records},
+    runner::{config, disable_sandbox, invoke, records},
     *,
 };
 use chain_home_command::ledger::now;
@@ -61,6 +61,7 @@ fn silent_tier_worker_reroutes() {
 fn explicit_engine_retries_once() {
     let f =
         workers("if test -f ../attempt; then echo recovered; else touch ../attempt; sleep 10; fi");
+    disable_sandbox(&f);
     let out = invoke(&f, "readonly", &["--engine", "first"]);
     assert!(stdout(&out, 0).contains("recovered"));
     assert_eq!(
@@ -277,6 +278,7 @@ done
 cat ../state/active-runs/*.json > ../end
 "#,
     );
+    disable_sandbox(&f);
     fs::write(
         f.0.join("settings/local.toml"),
         "[engines.first]\nidle_timeout_sec=4\ntimeout_sec=30",

@@ -99,7 +99,7 @@ fn forbidden_writes_skip_trusted_gate_and_attestation_and_redact_saved_patch() {
         );
         fs::write(
             f.0.join("settings/config.toml"),
-            format!("[[protected_paths]]\npath = 'vault'\n[engines.stub]\nkind = 'cli'\ncommand = '{}'\n", worker.display()),
+            format!("[policy]\nsandbox_mode = \"off\"\n[[protected_paths]]\npath = 'vault'\n[engines.stub]\nkind = 'cli'\ncommand = '{}'\n", worker.display()),
         ).unwrap();
         fs::write(
             f.0.join("plugin/projects.json"),
@@ -302,7 +302,7 @@ fn setup_untrusted_worker(
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.stub]\nkind = 'cli'\ncommand = '{}'\n",
+            "[policy]\nsandbox_mode = \"off\"\n[engines.stub]\nkind = 'cli'\ncommand = '{}'\n",
             worker.display()
         ),
     )
@@ -446,7 +446,7 @@ fn untrusted_final_report_suppresses_files_audit_messages_and_violation_paths() 
             "",
         );
         fs::write(f.0.join("settings/config.toml"), format!(
-            "[[protected_paths]]\npath='vault'\n[engines.stub]\nkind='cli'\ncommand='{}'\n\
+            "[policy]\nsandbox_mode = \"off\"\n[[protected_paths]]\npath='vault'\n[engines.stub]\nkind='cli'\ncommand='{}'\n\
              [[static_audit.custom_rules]]\nid='RULE_CANARY'\npattern='^trigger$'\nmessage='MESSAGE_CANARY'\n",
             worker.display()
         )).unwrap();
@@ -606,6 +606,9 @@ fn scoped_worker_sandbox() -> Sandbox {
         f.0.join("settings/config.toml"),
         format!(
             r#"
+[policy]
+sandbox_mode = "off"
+
 [engines.in-scope]
 kind = "cli"
 command = "{}"

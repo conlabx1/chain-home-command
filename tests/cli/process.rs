@@ -24,7 +24,9 @@ printf updated > report.txt
     config(
         &f,
         format!(
-            r#"[engines.actor]
+            r#"[policy]
+sandbox_mode = "off"
+[engines.actor]
 command = {worker:?}
 aliases = ["alias"]
 args_write = ["{{model}}","{{run_id}}","{{mode}}","{{prompt_file}}","{{workdir}}"]
@@ -71,7 +73,9 @@ fn positional_fallback_chain_cycle_and_readonly_verdict() {
     let two = tool(&f, "two", "echo capacity");
     let three = tool(&f, "three", "cat > new.md\nexit 19");
     let conf = format!(
-        r#"[engines.one]
+        r#"[policy]
+sandbox_mode = "off"
+[engines.one]
 command={one:?}
 limit_pattern="limit"
 fallback_engine="two"
@@ -170,7 +174,9 @@ fn protected_worker_changes_are_recorded_and_fail_both_modes() {
     let actor = tool(&f, "actor", "mkdir -p vault\necho changed >> vault/item");
     config(
         &f,
-        format!("[[protected_paths]]\npath='vault'\n[engines.actor]\ncommand={actor:?}"),
+        format!(
+            "[policy]\nsandbox_mode = \"off\"\n[[protected_paths]]\npath='vault'\n[engines.actor]\ncommand={actor:?}"
+        ),
     );
     fs::write(f.repo().join(".chain-home.toml"), "protected_paths=[]").unwrap();
     for mode in ["write", "readonly"] {
@@ -367,7 +373,10 @@ else
 fi
 "#,
     );
-    config(&f, format!("[engines.claude]\ncommand={actor:?}"));
+    config(
+        &f,
+        format!("[policy]\nsandbox_mode = \"off\"\n[engines.claude]\ncommand={actor:?}"),
+    );
     assert!(stdout(&run(&f, "claude", "write"), 0).contains("token-present"));
     let record: Value = serde_json::from_slice(&fs::read(f.0.join("record")).unwrap()).unwrap();
     assert_eq!(record["workdir"], json!(f.repo()));
@@ -391,7 +400,9 @@ fn repository_lock_is_shared_for_readers_and_exclusive_for_writers() {
     );
     config(
         &f,
-        format!("[engines.actor]\ncommand={actor:?}\ntimeout_sec=10"),
+        format!(
+            "[policy]\nsandbox_mode = \"off\"\n[engines.actor]\ncommand={actor:?}\ntimeout_sec=10"
+        ),
     );
     let hash = Sha256::digest(f.repo().as_os_str().as_encoded_bytes());
     let lock = f.0.join(format!("state/repo-locks/{hash:x}.lock"));
@@ -467,7 +478,9 @@ fn direct_exit_does_not_wait_for_a_grandchild_holding_pipes() {
     );
     config(
         &f,
-        format!("[engines.timed]\ncommand={timed:?}\ntimeout_sec=1"),
+        format!(
+            "[policy]\nsandbox_mode = \"off\"\n[engines.timed]\ncommand={timed:?}\ntimeout_sec=1"
+        ),
     );
     let started = Instant::now();
     stdout(&run(&f, "timed", "readonly"), 124);

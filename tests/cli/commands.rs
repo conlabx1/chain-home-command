@@ -200,6 +200,11 @@ fn auto_selects_a_cli_and_audits_a_workers_first_commit() {
         os::unix::fs::{symlink, PermissionsExt},
     };
     let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "[policy]\nsandbox_mode = \"off\"\n",
+    )
+    .unwrap();
     let bin = f.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let git = env::split_paths(&env::var_os("PATH").unwrap())

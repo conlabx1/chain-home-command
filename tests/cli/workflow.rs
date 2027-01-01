@@ -27,6 +27,9 @@ fn broken_engine_launch_failure_isolates_and_switches_to_healthy_engine() {
         f.0.join("settings/config.toml"),
         format!(
             r#"
+[policy]
+sandbox_mode = "off"
+
 [engines.broken-eng]
 kind = "cli"
 tier = "fast"
@@ -103,6 +106,9 @@ fn write_tier_escalation_config(f: &Sandbox, fast_bin: &Path, deep_bin: &Path, s
         f.0.join("settings/config.toml"),
         format!(
             r#"
+[policy]
+sandbox_mode = "off"
+
 [engines.fast-eng]
 kind = "cli"
 tier = "fast"
@@ -660,7 +666,7 @@ fn untrusted_deletion_guard_reports_counts_without_filenames() {
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.stub]\nkind='cli'\nprovider_pool='anthropic'\ncommand='{}'\n",
+            "[policy]\nsandbox_mode = \"off\"\n[engines.stub]\nkind='cli'\nprovider_pool='anthropic'\ncommand='{}'\n",
             worker.display()
         ),
     )
@@ -796,7 +802,7 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
+            "[policy]\nsandbox_mode = \"off\"\n[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
             worker.display()
         ),
     )

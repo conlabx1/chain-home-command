@@ -9,6 +9,14 @@ fn tool(f: &Sandbox, name: &str, body: &str) -> PathBuf {
 pub(super) fn config(f: &Sandbox, text: String) {
     fs::write(f.0.join("settings/config.toml"), text).unwrap();
 }
+pub(super) fn disable_sandbox(f: &Sandbox) {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(f.0.join("settings/config.toml"))
+        .unwrap();
+    writeln!(file, "\n[policy]\nsandbox_mode = \"off\"").unwrap();
+}
 pub(super) fn records(f: &Sandbox) -> Vec<Value> {
     fs::read_to_string(f.0.join("state/ledger.jsonl"))
         .unwrap()
@@ -341,6 +349,7 @@ fn blocked_deletion(f: &Sandbox, mode: &str) -> String {
 #[test]
 fn checkout_failure_keeps_warning_verdict_and_ledger_event() {
     let f = deletion_sandbox(&format!("{DELETE_THREE}\ntouch .git/index.lock"));
+    disable_sandbox(&f);
     let line = blocked_deletion(&f, "write");
     assert!(line.contains("restored=0 unrestored=3"), "{line}");
     assert!(
@@ -352,6 +361,7 @@ fn checkout_failure_keeps_warning_verdict_and_ledger_event() {
 #[test]
 fn readonly_deletion_halts_without_restoring_files() {
     let f = deletion_sandbox(DELETE_THREE);
+    disable_sandbox(&f);
     let line = blocked_deletion(&f, "readonly");
     assert!(
         line.contains("deleted_files=3 deleted_lines=3 restored=0 unrestored=3"),
@@ -366,6 +376,7 @@ fn readonly_deletion_halts_without_restoring_files() {
 #[test]
 fn git_rm_then_recreate_restores_only_missing_files() {
     let f = deletion_sandbox("git rm -q a.txt b.txt c.txt && echo replacement > a.txt");
+    disable_sandbox(&f);
     let line = blocked_deletion(&f, "write");
     assert!(line.contains("deleted_files=3"), "{line}");
     assert!(line.contains("restored=2 unrestored=1"), "{line}");
@@ -479,6 +490,7 @@ fn deletion_with_other_edits_halts_before_limit_fallback() {
 #[test]
 fn protected_deletion_overrides_verdict_and_prevents_reroute() {
     let f = deletion_sandbox(DELETE_THREE);
+    disable_sandbox(&f);
     fs::write(
         f.repo().join(".chain-home.toml"),
         "[[protected_paths]]\npath='a.txt'\n",

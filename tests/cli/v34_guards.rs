@@ -132,3 +132,75 @@ command = "git"
     let help = stdout(&f.run(&["run", "--help"]), 0);
     assert!(help.contains("--allow-zero-work"), "{help}");
 }
+
+#[cfg(unix)]
+#[test]
+fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
+    let f = Sandbox::new();
+    let escape = f.0.join("v4-sandbox-escape");
+    let worker = mock(
+        &f,
+        "escape-stub",
+        "cat >/dev/null\nprintf 'escaped\\n' > ../v4-sandbox-escape\n",
+        "",
+    );
+    // Intentionally omit `[policy]` to verify v4.0.0 default `sandbox_mode = "auto"`.
+    fs::write(
+        f.0.join("settings/config.toml"),
+        format!(
+            "[engines.stub]\nkind = 'cli'\ncommand = '{}'\n",
+            worker.display()
+        ),
+    )
+    .unwrap();
+
+    let support = chain_home_command::sandbox::detect_sandbox_support();
+    #[cfg(target_os = "macos")]
+    assert!(
+        support.is_supported(),
+        "expected macOS Seatbelt support: {support:?}"
+    );
+    if !support.is_supported() {
+        return;
+    }
+
+    let denied = f.run(&[
+        "run",
+        "--engine",
+        "stub",
+        "--mode",
+        "write",
+        "--workdir",
+        ".",
+        "--prompt",
+        "untrusted write",
+        "--untrusted",
+        "--isolated",
+    ]);
+    assert_eq!(denied.status.code(), Some(2));
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_err.contains("policy denies fs_write"),
+        "{denied_err}"
+    );
+    assert!(!escape.exists());
+
+    let blocked = f.run(&[
+        "run",
+        "--engine",
+        "stub",
+        "--mode",
+        "write",
+        "--workdir",
+        ".",
+        "--prompt",
+        "attempt escape",
+    ]);
+    assert_ne!(blocked.status.code(), Some(0));
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        blocked_err.contains("[ORCH-SANDBOX] active backend="),
+        "{blocked_err}"
+    );
+    assert!(!escape.exists());
+}

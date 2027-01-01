@@ -72,6 +72,9 @@ fn run_injects_session_modes_only_for_eligible_write_invocations() {
         f.0.join("settings/config.toml"),
         format!(
             r#"
+[policy]
+sandbox_mode = "off"
+
 [engines.claude]
 command={claude_bin:?}
 tier="deep"
@@ -240,6 +243,9 @@ fn run_auto_detects_future_persistent_model_skips_non_inline_settings_and_fails_
         f.0.join("settings/config.toml"),
         format!(
             r#"
+[policy]
+sandbox_mode = "off"
+
 [engines.claude]
 command={claude_bin:?}
 tier="deep"
