@@ -425,6 +425,7 @@ fn handoff_rechecks_tampered_hash_and_metadata_in_text_and_json() {
 fn untrusted_final_report_suppresses_files_audit_messages_and_violation_paths() {
     for dir in ["other", "vault"] {
         let f = Sandbox::new();
+        fs::create_dir_all(f.repo().join("src")).unwrap();
         #[cfg(unix)]
         let engine_cfg = format!(
             "[engines.stub]\nkind='cli'\ncommand='/bin/sh'\nargs=['-c', \"cat >/dev/null; mkdir -p {dir} 2>/dev/null || true; (printf 'trigger\\\\n' > {dir}/UNTRUSTED_FILE_CANARY.rs) 2>/dev/null || true\"]\n"
