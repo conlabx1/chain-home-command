@@ -29,7 +29,7 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - 강제 기상과 새로고침: 공회전 배지가 붙은 세션의 `강제기상` 버튼은 즉시 중단 신호(`interrupt = true`)로 기상을 요청하고 전달 결과를 안내하며, 3초 자동 갱신 중에도 수동 새로고침을 예약할 수 있습니다. 경보(대기 중, 오래된 조회, 잔여 20% 이하, 공회전, 에스컬레이션)가 뜨면 정상 풀의 시각 비중을 낮춰 경보 대상을 강조하고, 모드, 부스트, 강제기상 처리 직후 3초 확인 알림을 표시합니다.
 - 운영 설정 제어(`POST /api/controls`): macOS 네이티브 확인 창 승인 후 `claude-opus` 프리셋 전환(`claude-opus-5-6`/`claude-opus-5-5`, 선택적 `claude-opus-api` 및 `settings.json` 동기화)과 `[quota]` 프로브 토글만 허용합니다. 승인 성공 후 10초, 거부 또는 시간 초과 후 30초 쿨다운(`429`), 승인 전과 잠금 획득 후 SHA-256 대조(`409 Conflict`), 심볼릭 링크 거부 및 구조적 불변성 검증, 비-macOS `501`을 적용합니다.
 - 엔진·티어 현황 화면: 미설정·미가용 구형 내장 엔진을 제외하고 티어 없는 설정 폴백 엔진을 `폴백`으로 표기하며, 반응형 2열 `.tier-row` 그리드로 가로 넘침을 방지합니다.
-- UI 세션 쿠키 인증과 잠금 해제: TCP 제어 POST에는 `HttpOnly; SameSite=Strict` 세션 쿠키(`chain_home_session`)와 실행별 `X-Chain-Home-Token`이 모두 필요합니다. `chain-home ui --open`은 부트스트랩 URL(`/?bootstrap=<token>`)로 세션을 자동 설정하며, 직접 브라우저로 연 경우에는 상단의 `제어 잠금 해제` 버튼(`POST /api/unlock`, macOS 승인 창 또는 부트스트랩 토큰 파일)으로 잠금을 해제할 수 있습니다. Unix에서는 권한 `0700`인 디렉터리에 `0600` 소켓 `ch.sock`을 열며 다중 사용자 호스트에서는 `chain-home ui --no-tcp`로 소켓만 사용할 수 있습니다.
+- UI 세션 쿠키 인증과 잠금 해제: TCP 제어 POST에는 `HttpOnly; SameSite=Strict` 세션 쿠키(`chain_home_session`)와 실행별 `X-Chain-Home-Token`이 모두 필요합니다. `chain-home ui --open`은 URL 프래그먼트 `/#bootstrap=<nonce>`에 60초간 유효한 일회용 nonce를 담습니다. `GET /`의 `<meta name="chain-home-token">` 값은 비어 있습니다. 대시보드는 `POST /api/unlock`으로 nonce를 교환해 세션 쿠키를 설정하고, 응답의 토큰을 해당 출처의 `sessionStorage`에 저장합니다. 직접 브라우저로 연 경우에는 상단의 `제어 잠금 해제` 버튼(`POST /api/unlock`, macOS 승인 창 또는 부트스트랩 토큰 파일)으로 잠금을 해제할 수 있습니다. Unix에서는 권한 `0700`인 디렉터리에 `0600` 소켓 `ch.sock`을 열며 다중 사용자 호스트에서는 `chain-home ui --no-tcp`로 소켓만 사용할 수 있습니다.
 
 ## 3단계 빠른 시작
 
@@ -502,7 +502,7 @@ Claude `stream-json`에서는 메인 세션 `assistant` 프레임만 요청 모�
 
 - 기본 주소 `http://127.0.0.1:7420`(또는 `--port 0`), 3초 자동 갱신, `--snapshot out.html` 오프라인 내보내기, `--json`, `--no-orca`를 지원합니다.
 - Unix에서는 `0o700` 디렉터리 안의 `0o600` 소켓(`ch.sock`, 경로 최대 100바이트)을 함께 엽니다. `--socket <FILE>`, `--no-socket`, `--no-tcp`(Unix 전용, TCP 루프백 비활성화)를 지원합니다.
-- TCP에서는 `chain-home ui --open`의 부트스트랩 URL(`/?bootstrap=<token>`)이나 상단 `제어 잠금 해제` 버튼(`POST /api/unlock`)으로 `HttpOnly; SameSite=Strict` 세션 쿠키(`chain_home_session`)를 설정한 뒤 `GET /`의 `<meta name="chain-home-token">`에서 서버별 256비트 토큰을 받습니다. 대시보드는 `/api/controls`, `/api/modes`, `/api/boost`, `/api/wake`에 POST할 때 세션 쿠키, `X-Chain-Home-Action`, `X-Chain-Home-Token`을 함께 전송합니다. 쿠키나 토큰이 없거나 다르거나 중복되면 JSON으로 `403 Forbidden`을 반환합니다. 서버 재시작 후에는 페이지를 다시 열거나 잠금을 해제하세요. `--snapshot`의 토큰 값은 비어 있습니다.
+- `chain-home ui --open`은 URL 프래그먼트 `/#bootstrap=<nonce>`에 60초간 유효한 일회용 nonce를 담습니다. `GET /`의 `<meta name="chain-home-token">` 값은 비어 있습니다. 대시보드는 `POST /api/unlock`으로 nonce를 교환해 세션 쿠키를 설정하고, 응답의 토큰을 해당 출처의 `sessionStorage`에 저장합니다. 직접 접속하면 상단의 `제어 잠금 해제` 버튼으로 인증할 수 있습니다. TCP 제어 요청에는 `HttpOnly; SameSite=Strict` 세션 쿠키(`chain_home_session`)와 실행별 256비트 토큰이 필요합니다. 대시보드는 `/api/controls`, `/api/modes`, `/api/boost`, `/api/wake`에 POST할 때 세션 쿠키, `X-Chain-Home-Action`, `X-Chain-Home-Token`을 함께 전송합니다. 쿠키나 토큰이 없거나 다르거나 중복되면 JSON으로 `403 Forbidden`을 반환합니다. 서버 재시작 후에는 페이지를 다시 열거나 잠금을 해제하세요. `--snapshot`의 토큰 값은 비어 있습니다.
 - `ch.sock`은 소켓 권한으로 접근을 제어하므로 토큰 없이 액션 헤더만 사용합니다. 두 전송 방식 모두 브라우저 출처를 검사하며 TCP는 포트도 대조합니다.
 - `/api/controls`는 승인 후 10초, 거부 또는 시간 초과 후 30초 동안 `429 Too Many Requests`를 반환합니다. 승인 중 `local.toml`이나 동기화 대상 `settings.json`이 바뀌면 두 파일 모두 저장하지 않고 `409 Conflict`를 반환합니다. 새로고침한 뒤 변경 내용을 다시 확인하세요.
 - 선택 사항인 `.chain-home-milestones.json`을 저장소 루트나 작업 디렉터리에 두면 대시보드에 마일스톤 진행도가 표시됩니다.

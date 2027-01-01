@@ -368,7 +368,7 @@ fn find_last_settings_slot(args: &[String]) -> Option<SettingsSlot> {
     found
 }
 
-fn merge_ultracode_json(raw: &str, enabled: bool) -> Option<String> {
+fn merge_claude_setting_json(raw: &str, key: &str, val: Value) -> Option<String> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('{') {
         return None;
@@ -376,8 +376,38 @@ fn merge_ultracode_json(raw: &str, enabled: bool) -> Option<String> {
     let Value::Object(mut map) = serde_json::from_str::<Value>(trimmed).ok()? else {
         return None;
     };
-    map.insert("ultracode".into(), Value::Bool(enabled));
+    map.insert(key.into(), val);
     serde_json::to_string(&Value::Object(map)).ok()
+}
+
+fn merge_ultracode_json(raw: &str, enabled: bool) -> Option<String> {
+    merge_claude_setting_json(raw, "ultracode", Value::Bool(enabled))
+}
+
+pub(crate) fn apply_claude_disable_hooks(argv: &mut Vec<String>) -> bool {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let merge = |raw: &str| merge_claude_setting_json(raw, "disableAllHooks", Value::Bool(true));
+    match find_last_settings_slot(&argv[..end]) {
+        Some(SettingsSlot::MissingValue) => return false,
+        Some(SettingsSlot::Separate(idx)) => {
+            if let Some(merged) = merge(&argv[idx]) {
+                argv[idx] = merged;
+                return true;
+            }
+        }
+        Some(SettingsSlot::Inline(idx)) => {
+            if let Some(merged) = argv[idx].strip_prefix("--settings=").and_then(merge) {
+                argv[idx] = format!("--settings={merged}");
+                return true;
+            }
+        }
+        None => {}
+    }
+    argv.splice(
+        end..end,
+        ["--settings".into(), r#"{"disableAllHooks":true}"#.into()],
+    );
+    true
 }
 
 fn is_reasoning_effort_override(pair: &str) -> bool {

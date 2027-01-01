@@ -20,6 +20,7 @@ fn test_spec(root: &Path, mode: &str, untrusted: bool) -> SandboxSpec {
         capabilities,
         temp_dir: None,
         ephemeral_codex_home: false,
+        workspace_root: None,
         codex_staging_root: None,
     }
 }
@@ -352,6 +353,7 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
         capabilities: caps,
         temp_dir: None,
         ephemeral_codex_home: false,
+        workspace_root: None,
         codex_staging_root: Some(state.join("ephemeral-codex")),
     };
 
@@ -937,6 +939,7 @@ fn bwrap_skips_ro_bind_inside_hidden_home_including_gemini() {
     }
     let mut spec = test_spec(&base.0, "write", false);
     spec.workdir = workdir;
+    spec.deny_read_paths = vec![hidden_secret.clone()];
     spec.protected_paths = vec![hidden_secret.clone(), allowed_dir.join("config.toml")];
     fs::write(allowed_dir.join("config.toml"), "").unwrap();
     spec.home_read_allows = vec![allowed_dir.clone()];
@@ -1113,4 +1116,153 @@ fn gate_home_read_allows_omits_git_config() {
     let worker_allows = default_home_read_allows(&home, &work, None, Some("codex"), Some("openai"));
     assert!(worker_allows.contains(&gitconfig));
     assert!(worker_allows.contains(&git_dir));
+}
+
+#[test]
+fn relocated_credentials_are_masked_for_gates_and_other_providers() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let state = tmp.0.join("state");
+    let codex = tmp.0.join("relocated-codex");
+    let claude = tmp.0.join("relocated-claude");
+    let providers = [
+        (&codex, "auth.json", "codex"),
+        (&claude, ".credentials.json", "claude"),
+    ];
+    for (dir, file, _) in providers {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join(file), "{}").unwrap();
+    }
+    for engine in [None, Some("codex"), Some("claude")] {
+        let mut spec = test_spec(&tmp.0, "readonly", false);
+        spec.deny_read_paths = default_deny_read_paths_with_env(
+            &home,
+            &state,
+            &spec.workdir,
+            engine,
+            None,
+            |k| match k {
+                "CODEX_HOME" => Some(codex.clone().into_os_string()),
+                "CLAUDE_CONFIG_DIR" => Some(claude.clone().into_os_string()),
+                _ => None,
+            },
+        );
+        let profile = render_seatbelt_profile_with_home(&spec, &home).unwrap();
+        let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+        for (dir, file, owner) in providers {
+            let denied = engine != Some(owner);
+            for path in [dir.clone(), dir.join(file)] {
+                let quoted = seatbelt_quote(&path).unwrap();
+                assert_eq!(
+                    profile.contains(&format!("(deny file-read* (subpath {quoted}))")),
+                    denied
+                );
+                let canon = canonicalize_existing_ancestor(&path);
+                let dest = canon.to_str().unwrap();
+                let masked = if path.is_dir() {
+                    args.windows(2).any(|w| w == ["--tmpfs", dest])
+                } else {
+                    args.windows(3)
+                        .any(|w| w == ["--ro-bind", "/dev/null", dest])
+                };
+                assert_eq!(masked, denied, "{path:?} {engine:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn writable_paths_must_stay_within_workspace_without_symlinks() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let mut spec = test_spec(&tmp.0, "write", false);
+    let work = spec.workdir.clone();
+    let outside = tmp.0.join("outside");
+    let src = work.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let check = |spec: &SandboxSpec, ok: bool| {
+        let profile = render_seatbelt_profile_with_home(spec, &home);
+        let args = build_bwrap_args(Path::new("/bin/true"), &[], spec, &home);
+        if ok {
+            let path = canonicalize_existing_ancestor(&spec.allowed_paths[0]);
+            let quoted = seatbelt_quote(&path).unwrap();
+            assert!(profile
+                .unwrap()
+                .contains(&format!("(allow file-write* (subpath {quoted}))")));
+            let dest = path.to_str().unwrap();
+            assert!(args
+                .unwrap()
+                .windows(3)
+                .any(|w| w == ["--bind", dest, dest]));
+        } else {
+            assert_eq!(profile.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(args.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    };
+    spec.allowed_paths = vec![src.clone()];
+    check(&spec, true);
+    for path in [
+        outside.clone(),
+        work.join("../outside"),
+        work.join("../work/src"),
+    ] {
+        spec.allowed_paths = vec![path];
+        check(&spec, false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::remove_dir(&src).unwrap();
+        symlink(&outside, &src).unwrap();
+        spec.allowed_paths = vec![src.clone()];
+        check(&spec, false);
+        fs::create_dir(work.join("real")).unwrap();
+        symlink(work.join("real"), work.join("alias")).unwrap();
+        spec.allowed_paths = vec![work.join("alias/new")];
+        check(&spec, false);
+    }
+    spec.workspace_root = Some(tmp.0.clone());
+    spec.allowed_paths = vec![tmp.0.join("pkg")];
+    check(&spec, true);
+}
+
+#[test]
+fn enforced_home_workdir_is_denied_and_private_tmp_is_readable() {
+    let tmp = TempDir::new();
+    let mut spec = test_spec(&tmp.0, "readonly", false);
+    spec.capabilities.sandbox_mode = SandboxMode::Enforce;
+    let home = &spec.workdir;
+    assert_eq!(
+        render_seatbelt_profile_with_home(&spec, home)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        build_bwrap_args(Path::new("/bin/true"), &[], &spec, home)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let private = tmp.0.join("private-tmp");
+    spec.temp_dir = Some(private.clone());
+    let profile = render_seatbelt_profile_with_home(&spec, &tmp.0).unwrap();
+    assert!(profile.contains(&format!(
+        "(allow file-read* (subpath {}))",
+        seatbelt_quote(&private).unwrap()
+    )));
+}
+
+#[cfg(unix)]
+#[test]
+fn toolchain_and_git_symlinks_do_not_expand_home_allows() {
+    let tmp = TempDir::new();
+    let private = tmp.0.join("Private");
+    fs::create_dir(&private).unwrap();
+    for name in [".bun", ".gitconfig"] {
+        std::os::unix::fs::symlink(&private, tmp.0.join(name)).unwrap();
+    }
+    let allows = default_home_read_allows(&tmp.0, &tmp.0.join("work"), None, Some("codex"), None);
+    assert!(!allows.contains(&canonicalize_existing_ancestor(&private)));
 }

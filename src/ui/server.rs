@@ -307,7 +307,7 @@ pub(super) struct Server {
     pub(super) mode_paths: modes::ModePaths,
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     orca_refresh_marks: Mutex<(Option<Instant>, Option<Instant>)>,
-    preserved_orca: Mutex<Option<orca::OrcaSnapshot>>,
+    preserved_orca: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     pub(super) orca_generation: AtomicU64,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
@@ -372,23 +372,25 @@ impl Server {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .1 = None;
-        if let Some((_, prev)) = cache.take() {
+        if let Some((worktree_at, prev)) = cache.take() {
+            let items_at = prev.items_at.unwrap_or(worktree_at);
             *self
                 .preserved_orca
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(prev);
+                .unwrap_or_else(|e| e.into_inner()) = Some((items_at, prev));
         }
     }
 
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let fallback_cached = if let Some((at, data)) = cache.as_ref() {
+        let fallback_cached = if let Some((worktree_at, data)) = cache.as_ref() {
+            let items_at = data.items_at.unwrap_or(*worktree_at);
             let ttl = if data.available {
                 CACHE_TTL
             } else {
                 FAILURE_CACHE_TTL
             };
-            if !refresh && at.elapsed() < ttl {
+            if !refresh && items_at.elapsed() < ttl {
                 return data.clone();
             }
             Some(data.clone())
@@ -407,7 +409,8 @@ impl Server {
         }
         let generation = self.orca_generation.load(Ordering::Acquire);
         let started = Instant::now();
-        let data = orca::inspect(&self.dir, self.args.no_orca);
+        let mut data = orca::inspect(&self.dir, self.args.no_orca);
+        data.items_at = Some(started);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if generation != self.orca_generation.load(Ordering::Acquire) {
             return data;
@@ -440,7 +443,8 @@ impl Server {
         self.preserved_orca
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|(_, data)| data.clone())
             .unwrap_or_default()
     }
 
@@ -461,16 +465,21 @@ impl Server {
             .preserved_orca
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, prev_snap)) = cache.as_ref() {
+        let preserved_items_at = if let Some((worktree_at, prev_snap)) = cache.as_ref() {
             snap.merge_items_from(prev_snap);
-        } else if let Some(prev_snap) = preserved.as_ref() {
+            prev_snap.items_at.unwrap_or(*worktree_at)
+        } else if let Some((items_at, prev_snap)) = preserved.as_ref() {
             snap.merge_items_from(prev_snap);
-        }
+            *items_at
+        } else {
+            started
+        };
+        snap.items_at = Some(preserved_items_at);
         if !snap.available {
             if let Some((_, prev_snap)) = cache.as_ref().filter(|(_, p)| p.available) {
                 return prev_snap.clone();
             }
-            if let Some(prev_snap) = preserved.as_ref().filter(|p| p.available) {
+            if let Some((_, prev_snap)) = preserved.as_ref().filter(|(_, p)| p.available) {
                 return prev_snap.clone();
             }
         }
@@ -755,7 +764,10 @@ fn accept_unix(server: &Arc<Server>, stream: std::os::unix::net::UnixStream) -> 
 }
 
 #[cfg(unix)]
-fn bind_unix_socket(args: &UiArgs) -> io::Result<Option<crate::ipc::UnixSocketServer>> {
+fn bind_unix_socket(
+    args: &UiArgs,
+    state_dir: &Path,
+) -> io::Result<Option<crate::ipc::UnixSocketServer>> {
     if args.no_socket {
         return Ok(None);
     }
@@ -763,7 +775,8 @@ fn bind_unix_socket(args: &UiArgs) -> io::Result<Option<crate::ipc::UnixSocketSe
     let path = args
         .socket
         .clone()
-        .unwrap_or_else(|| crate::ipc::default_socket_path(&state_dir_path()));
+        .unwrap_or_else(|| crate::ipc::default_socket_path(state_dir));
+    auth::validate_unix_socket_path(state_dir, &path)?;
     match crate::ipc::UnixSocketServer::bind(&path) {
         Ok(sock) => Ok(Some(sock)),
         Err(e) if require_socket => Err(e),
@@ -812,7 +825,7 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
     };
     let local_addr = listener.as_ref().map(TcpListener::local_addr).transpose()?;
     #[cfg(unix)]
-    let unix_socket = bind_unix_socket(&args)?;
+    let unix_socket = bind_unix_socket(&args, &state_dir_path())?;
     #[cfg(unix)]
     if args.no_tcp && unix_socket.is_none() {
         return Err(io::Error::new(

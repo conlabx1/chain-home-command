@@ -6,15 +6,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $releases = 'https://github.com/conlabx1/chain-home-command/releases'
-$tag = $null
 if ($Version -ceq 'latest') {
-    $download = "$releases/latest/download"
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/conlabx1/chain-home-command/releases/latest'
+    $tag = [string]$release.tag_name
+    if ($tag -cnotmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?\z') {
+        throw 'Invalid latest release tag.'
+    }
 } elseif ($Version -cmatch '^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z') {
     $tag = "v$($Matches[1])"
-    $download = "$releases/download/$tag"
 } else {
     throw 'Expected version X.Y.Z or latest.'
 }
+
+$download = "$releases/download/$tag"
 
 $architecture = $env:PROCESSOR_ARCHITEW6432
 if (-not $architecture) { $architecture = $env:PROCESSOR_ARCHITECTURE }
@@ -54,7 +58,7 @@ try {
             & $ghCmd.Source attestation verify --help *>$null
             $ghSupportsAttestation = ($LASTEXITCODE -eq 0)
             if ($ghSupportsAttestation) {
-                & $ghCmd.Source auth status *>$null
+                & $ghCmd.Source auth status --hostname github.com *>$null
                 $ghAuthenticated = ($LASTEXITCODE -eq 0)
             }
         } finally {
@@ -68,11 +72,9 @@ try {
             $verifyArgs = @(
                 '--repo', 'conlabx1/chain-home-command',
                 '--signer-workflow', 'conlabx1/chain-home-command/.github/workflows/release.yml',
-                '--deny-self-hosted-runners'
+                '--deny-self-hosted-runners',
+                '--source-ref', "refs/tags/$tag"
             )
-            if ($tag) {
-                $verifyArgs += @('--source-ref', "refs/tags/$tag")
-            }
             foreach ($targetFile in @($zip, $manifest)) {
                 $targetName = Split-Path -Leaf $targetFile
                 $prevErrorAction = $ErrorActionPreference

@@ -20,6 +20,8 @@ const BOT_BUDGET: Duration = Duration::from_secs(8);
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct OrcaSnapshot {
     pub(super) available: bool,
+    #[serde(skip)]
+    pub(super) items_at: Option<Instant>,
     worktrees: Vec<Worktree>,
     items: Vec<Item>,
 }
@@ -252,6 +254,7 @@ pub(crate) fn parse_worktrees(result: &Value) -> OrcaSnapshot {
     worktrees.sort_by_key(|w| (w.status != "working", Reverse(w.last_activity_at)));
     OrcaSnapshot {
         available: result["worktrees"].is_array(),
+        items_at: None,
         worktrees,
         items: Vec::new(),
     }
@@ -524,7 +527,7 @@ pub(crate) struct WakeReceipt {
     pub note: String,
 }
 
-fn sanitize_receipt_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_receipt_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -534,7 +537,12 @@ fn sanitize_receipt_text(raw: &str, max_chars: usize) -> String {
                 c
             }
         })
-        .filter(|c| !c.is_control())
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c,
+            '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' |
+            '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+        })
         .collect();
     cleaned
         .split_whitespace()

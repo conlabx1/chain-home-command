@@ -356,11 +356,18 @@ fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[Strin
 
 fn prepare_masked_dirs(spec: &crate::sandbox::SandboxSpec) {
     let state_dir = crate::config::state_dir_path();
-    for dir in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
+    let staging = crate::sandbox::effective_codex_staging_root(spec);
+    let run = state_dir.join("run");
+    for dir in spec
+        .deny_read_paths
+        .iter()
+        .chain(&spec.deny_ipc_dirs)
+        .chain([&staging, &run])
+    {
         if !crate::paths::is_path_equal_or_inside(dir, &state_dir) {
             continue;
         }
-        if !dir.exists() {
+        if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]
@@ -501,11 +508,17 @@ impl Invocation<'_> {
                     spec
                 };
                 prepare_masked_dirs(effective_spec);
-                let w = crate::sandbox::wrap_command(&cmd, &prepared.argv, mode, effective_spec)?;
+                let mut sandbox_argv = prepared.argv.clone();
+                if crate::modes::is_claude_cli(engine) {
+                    crate::modes::apply_claude_disable_hooks(&mut sandbox_argv);
+                }
+                let w = crate::sandbox::wrap_command(&cmd, &sandbox_argv, mode, effective_spec)?;
                 if w.active {
                     eprintln!("[ORCH-SANDBOX] active backend={}", w.backend);
+                    Some(w)
+                } else {
+                    None
                 }
-                Some(w)
             }
             None => None,
         };

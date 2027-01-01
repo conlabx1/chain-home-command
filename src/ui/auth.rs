@@ -12,10 +12,62 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+#[cfg(unix)]
+pub(super) fn validate_unix_socket_path(state_dir: &Path, socket_path: &Path) -> io::Result<()> {
+    use std::{os::unix::fs::DirBuilderExt, path::Component};
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unix socket path must reside inside state_dir/run",
+        )
+    };
+    let run_dir = state_dir.join("run");
+    match fs::symlink_metadata(&run_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&run_dir)?;
+        }
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    if !fs::symlink_metadata(&run_dir)?.is_dir() {
+        return Err(denied());
+    }
+    let canon_run = fs::canonicalize(&run_dir)?;
+    if !socket_path.is_absolute() || socket_path.components().any(|c| c == Component::ParentDir) {
+        return Err(denied());
+    }
+    let parent = socket_path.parent().ok_or_else(denied)?;
+    let rel = parent
+        .strip_prefix(&run_dir)
+        .or_else(|_| parent.strip_prefix(&canon_run))
+        .map_err(|_| denied())?;
+    let mut ancestor = canon_run.clone();
+    for component in rel.components() {
+        let next = ancestor.join(component);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.is_dir() => ancestor = next,
+            Ok(_) => return Err(denied()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if !fs::canonicalize(ancestor)?.starts_with(&canon_run) {
+        return Err(denied());
+    }
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.is_symlink() => Err(denied()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_LIMIT: usize = 8192;
 pub(super) const SESSION_COOKIE_NAME: &str = "chain_home_session";
-const OPEN_NONCE_TTL: Duration = Duration::from_secs(120);
+const OPEN_NONCE_TTL: Duration = Duration::from_secs(60);
 const UNLOCK_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const UNLOCK_DIALOG_TITLE: &str = "Chain Home Control 웹 UI 제어 잠금 해제";
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
@@ -516,17 +568,16 @@ impl UnlockCooldown {
         &self,
         verify: impl FnOnce() -> bool,
     ) -> CooldownAttempt {
+        if verify() {
+            return CooldownAttempt::Allowed;
+        }
         let mut guard = self.until.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if guard.is_some_and(|deadline| now < deadline) {
             return CooldownAttempt::CooldownActive;
         }
-        if verify() {
-            CooldownAttempt::Allowed
-        } else {
-            *guard = Some(now + UNLOCK_FAILURE_COOLDOWN);
-            CooldownAttempt::Rejected
-        }
+        *guard = Some(now + UNLOCK_FAILURE_COOLDOWN);
+        CooldownAttempt::Rejected
     }
 }
 

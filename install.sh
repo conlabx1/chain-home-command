@@ -26,15 +26,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 releases=https://github.com/conlabx1/chain-home-command/releases
-tag=
 if [[ $version == latest ]]; then
-    download=$releases/latest/download
+    effective=$(curl --fail --silent --show-error --location --head --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
+        -o /dev/null -w '%{url_effective}' "$releases/latest")
+    resolved_tag=${effective##*/}
+    [[ $resolved_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || fail "invalid latest release tag"
+    tag=$resolved_tag
 else
     version=${version#v}
     [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "expected version X.Y.Z"
     tag=v$version
-    download=$releases/download/$tag
 fi
+download=$releases/download/$tag
 
 case "$(uname -m)" in
     x86_64|amd64) arch=x86_64 ;;
@@ -62,17 +65,15 @@ for name in "$asset" SHA256SUMS.txt; do
 done
 
 if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
-    if [[ $require_attestation -eq 0 ]] && ! gh auth status >/dev/null 2>&1; then
+    if [[ $require_attestation -eq 0 ]] && ! gh auth status --hostname github.com >/dev/null 2>&1; then
         printf 'chain-home: warning: gh CLI is not authenticated; skipping attestation verify and proceeding with SHA-256 verification only\n' >&2
     else
         verify_args=(
             --repo conlabx1/chain-home-command
             --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml
             --deny-self-hosted-runners
+            --source-ref "refs/tags/$tag"
         )
-        if [[ -n $tag ]]; then
-            verify_args+=(--source-ref "refs/tags/$tag")
-        fi
         for name in "$asset" SHA256SUMS.txt; do
             if ! gh attestation verify "$tmp/$name" "${verify_args[@]}"; then
                 fail "attestation verification failed for $name"

@@ -868,6 +868,7 @@ mod tests {
             deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, &state),
             deny_loopback: true,
             ephemeral_codex_home: false,
+            workspace_root: None,
             codex_staging_root: Some(state.join("ephemeral-codex")),
             receipt_key_path: state.join("receipt.key"),
             capabilities: caps,

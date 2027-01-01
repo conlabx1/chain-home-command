@@ -766,6 +766,45 @@ pub(crate) fn load_engine_config() -> io::Result<BTreeMap<String, EngineConfig>>
     .engines)
 }
 
+fn sanitize_config_key(key: &str) -> String {
+    key.chars()
+        .take(64)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn sanitize_serde_error(err: &serde_json::Error) -> String {
+    let message = err.to_string();
+    if let Some(rest) = message.strip_prefix("unknown field `") {
+        if let Some((field, expected)) = rest.rsplit_once("`, expected ") {
+            return format!(
+                "unknown field `{}`, expected {}",
+                sanitize_config_key(field),
+                expected
+            );
+        }
+    }
+    let mut remaining = message.as_str();
+    let mut clean = String::new();
+    while let Some((prefix, value)) = remaining.split_once("string \"") {
+        clean.push_str(prefix);
+        clean.push_str("string \"<redacted>\"");
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => break,
+                _ => {}
+            }
+        }
+        remaining = chars.as_str();
+    }
+    clean.push_str(remaining);
+    clean
+}
+
 fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     let mut settings = serde_json::to_value(ChainHomeConfig::default())?;
     let known_top_level: BTreeSet<String> = settings
@@ -783,12 +822,15 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
             )
         };
         let mut layer = if path.extension().is_some_and(|x| x == "json") {
-            legacy(serde_json::from_str(&data).map_err(|e| invalid(e.to_string()))?)
+            legacy(serde_json::from_str(&data).map_err(|e| invalid(sanitize_serde_error(&e)))?)
         } else {
             let val = serde_json::to_value(parse_toml::<toml::Value>(&path, &data)?)?;
             if let Some(obj) = val.as_object() {
                 if let Some(unknown) = obj.keys().find(|k| !known_top_level.contains(k.as_str())) {
-                    return Err(invalid(format!("unknown top-level key '{unknown}'")));
+                    return Err(invalid(format!(
+                        "unknown top-level key '{}'",
+                        sanitize_config_key(unknown)
+                    )));
                 }
             }
             val
@@ -803,8 +845,12 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
                 .collect();
         }
         merge(&mut settings, layer, extend);
-        serde_json::from_value::<ChainHomeConfig>(settings.clone())
-            .map_err(|e| invalid(format!("invalid configuration field: {e}")))?;
+        serde_json::from_value::<ChainHomeConfig>(settings.clone()).map_err(|e| {
+            invalid(format!(
+                "invalid configuration field: {}",
+                sanitize_serde_error(&e)
+            ))
+        })?;
     }
     let cfg: ChainHomeConfig = serde_json::from_value(settings)?;
     let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);

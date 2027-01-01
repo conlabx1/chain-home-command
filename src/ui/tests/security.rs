@@ -228,3 +228,38 @@ fn unix_socket_transport_allows_local_ipc_and_checks_action_header() {
         Err("403 Forbidden")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn socket_path_stays_under_private_run_directory() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let temp = TempDir::new();
+    let state = temp.0.join("state");
+    let run = state.join("run");
+    auth::validate_unix_socket_path(&state, &run.join("custom.sock")).unwrap();
+    assert_eq!(
+        fs::metadata(&run).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    auth::validate_unix_socket_path(&state, &run.join("sub/custom.sock")).unwrap();
+    symlink(&temp.0, run.join("outside")).unwrap();
+    symlink(&run, run.join("inside")).unwrap();
+    symlink(temp.0.join("missing"), run.join("link.sock")).unwrap();
+    for path in [
+        "/tmp/outside.sock".into(),
+        run.join("../escape.sock"),
+        run.join("outside/nested/custom.sock"),
+        run.join("inside/custom.sock"),
+        run.join("link.sock"),
+        "relative.sock".into(),
+        "".into(),
+    ] {
+        assert_eq!(
+            auth::validate_unix_socket_path(&state, &path)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+            "{path:?}"
+        );
+    }
+}

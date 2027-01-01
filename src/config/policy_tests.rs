@@ -163,3 +163,26 @@ fn policy_config_defaults_allow_loopback_false_and_untrusted_off_enforces_sandbo
     assert!(!untrusted.capabilities.allow_loopback);
     assert!(!cfg.workflow.gate_allow_loopback);
 }
+
+#[test]
+fn typed_configuration_errors_redact_secret_strings() {
+    let tmp = TempDir::new();
+    for value in [
+        r#"SUPER_SECRET_CANARY_999"#,
+        r#"prefix\"SUPER_SECRET_CANARY_999"#,
+    ] {
+        fs::write(
+            tmp.0.join("config.toml"),
+            format!("[watchdog]\nenabled = \"{value}\"\n"),
+        )
+        .unwrap();
+        let err = load_from(&tmp.0, &tmp.0, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let message = err.to_string();
+        assert!(!message.contains("SUPER_SECRET_CANARY_999"));
+        assert!(
+            message.contains("<redacted>") && message.contains("expected a boolean"),
+            "{message}"
+        );
+    }
+}

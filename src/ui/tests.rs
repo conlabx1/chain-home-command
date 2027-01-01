@@ -311,12 +311,14 @@ fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::
     let denied = post_unlock("Content-Type: application/json\r\n", &bad_body);
     assert!(denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{denied}");
     assert!(!denied.contains("Set-Cookie:"));
-    let throttled = post_unlock("Content-Type: application/json\r\n", &ok_body);
+    let throttled = post_unlock("Content-Type: application/json\r\n", &bad_body);
     assert!(
         throttled.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
         "{throttled}"
     );
     assert!(!throttled.contains("Set-Cookie:"));
+    let valid = post_unlock("Content-Type: application/json\r\n", &ok_body);
+    assert!(valid.starts_with("HTTP/1.1 200 OK\r\n"), "{valid}");
     Ok(())
 }
 
@@ -1267,3 +1269,14 @@ fn partition_ui_engines_computes_engine_pools_before_filtering_for_boost_overlay
 
 mod security;
 mod snapshot;
+
+#[test]
+fn fresh_worktrees_do_not_extend_expired_orca_items() {
+    use std::time::{Duration, Instant};
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let mut snap = orca::parse_worktrees(&json!({"worktrees":[]}));
+    snap.items_at = Some(Instant::now() - Duration::from_secs(60));
+    *server.cache.lock().unwrap() = Some((Instant::now(), snap));
+    assert!(!server.orca(false).available);
+}

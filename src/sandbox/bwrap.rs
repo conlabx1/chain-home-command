@@ -6,7 +6,7 @@ use crate::{paths::home_dir, policy::SandboxMode};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -30,14 +30,14 @@ pub(super) fn create_private_temp_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn ensure_codex_staging_root(staging_root: &Path) -> io::Result<()> {
+fn ensure_private_dir(staging_root: &Path) -> io::Result<()> {
     let check_dir = |p: &Path| -> io::Result<bool> {
         match fs::symlink_metadata(p) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "codex staging root must be a non-symlink directory",
+                        "sandbox directory must be a non-symlink directory",
                     ));
                 }
                 Ok(true)
@@ -60,7 +60,7 @@ fn ensure_codex_staging_root(staging_root: &Path) -> io::Result<()> {
         if !check_dir(staging_root)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "failed to verify codex staging root",
+                "failed to verify sandbox directory",
             ));
         }
     }
@@ -75,13 +75,30 @@ fn ensure_codex_staging_root(staging_root: &Path) -> io::Result<()> {
 fn copy_codex_config_files(source_dir: &Path, codex_dir: &Path) -> io::Result<()> {
     for name in ["auth.json", "config.toml"] {
         let src = source_dir.join(name);
-        let Ok(meta) = fs::symlink_metadata(&src) else {
-            continue;
+        const MAX_CODEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        match fs::symlink_metadata(&src) {
+            Ok(meta) if !meta.is_file() => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            _ => {}
+        }
+        let file = match crate::paths::open_regular_nofollow(&src) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        if !meta.file_type().is_file() {
+        if !file.metadata()?.is_file() {
             continue;
         }
-        let bytes = fs::read(&src)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CODEX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CODEX_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Codex configuration file exceeds 2 MiB",
+            ));
+        }
         let dst = codex_dir.join(name);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -112,7 +129,7 @@ pub(crate) fn prepare_staged_codex_home_from(
     staging_root: &Path,
     source_dir: &Path,
 ) -> io::Result<PathBuf> {
-    ensure_codex_staging_root(staging_root)?;
+    ensure_private_dir(staging_root)?;
     let codex_dir = staging_root.join(format!("codex-{:016x}", rand::random::<u64>()));
     create_private_dir(&codex_dir)?;
     if let Err(e) = copy_codex_config_files(source_dir, &codex_dir) {
@@ -237,6 +254,11 @@ pub(super) fn bwrap_mount_restrictions(
     let mut seen_masks = BTreeSet::new();
     for denied_read in &spec.deny_read_paths {
         let canon = canonicalize_existing_ancestor(denied_read);
+        if !writable_roots.iter().any(|root| canon.starts_with(root))
+            && is_hidden_in_home(&canon, hidden_home, mounted_home_allows)
+        {
+            continue;
+        }
         if !seen_masks.insert(canon.clone()) {
             continue;
         }
@@ -335,9 +357,8 @@ pub(super) fn bwrap_mount_restrictions(
     Ok(())
 }
 
-fn is_forbidden_bwrap_writable_root(path: &Path) -> bool {
-    let canon = canonicalize_existing_ancestor(path);
-    [path, canon.as_path()].iter().any(|p| {
+pub(super) fn forbidden_writable_root(path: &Path, canon: &Path) -> bool {
+    [path, canon].iter().any(|p| {
         *p == Path::new("/")
             || *p == Path::new("/tmp")
             || *p == Path::new("/private/tmp")
@@ -368,13 +389,7 @@ pub(super) fn bwrap_workdir_binds(
             spec.allowed_paths.as_slice()
         };
         for bind in binds {
-            if is_forbidden_bwrap_writable_root(bind) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "bwrap refuses to mount /, /tmp, or /run/user as a writable root",
-                ));
-            }
-            let canon = canonicalize_existing_ancestor(bind);
+            let canon = super::validate_writable_allowed_path(spec, canon_wd, bind)?;
             let s = canon.to_string_lossy().into_owned();
             args.extend(["--bind".into(), s.clone(), s]);
             writable_roots.push(canon);
@@ -411,6 +426,7 @@ pub(super) fn build_bwrap_args_with_codex_home(
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
+    super::validate_home_workdir(spec, &canon_home, &canon_wd)?;
     let mut hidden_home: Option<PathBuf> = None;
     let mut mounted_home_allows: Vec<PathBuf> = Vec::new();
     if canon_home != Path::new("/")
@@ -421,7 +437,7 @@ pub(super) fn build_bwrap_args_with_codex_home(
     {
         args.extend(["--tmpfs".into(), canon_home.to_string_lossy().into_owned()]);
         let mut seen_allows = BTreeSet::new();
-        for allow in &spec.home_read_allows {
+        for allow in std::iter::once(&canon_wd).chain(&spec.home_read_allows) {
             let canon_allow = canonicalize_existing_ancestor(allow);
             if canon_allow != canon_home
                 && canon_allow.starts_with(&canon_home)
@@ -513,8 +529,10 @@ pub(super) fn wrap_linux_bwrap(
         ));
     };
     let home = home_dir();
+    let staging_root = effective_codex_staging_root(spec);
+    ensure_private_dir(&staging_root)?;
+    ensure_private_dir(&crate::config::state_dir_path().join("run"))?;
     let (guard, ephemeral_codex_dir, env_overrides) = if spec.ephemeral_codex_home {
-        let staging_root = effective_codex_staging_root(spec);
         let codex_dir = prepare_staged_codex_home(&staging_root, &home)?;
         let codex_s = canonicalize_existing_ancestor(&codex_dir)
             .to_string_lossy()

@@ -187,6 +187,7 @@ fn wake_receipt_parses_and_sanitizes_delivery_fields() {
 
     let result = WakeActionResult {
         ok: true,
+        persisted: true,
         address: "term_abc12345".into(),
         stage: "interrupt",
         wake_count: 1,
@@ -196,8 +197,42 @@ fn wake_receipt_parses_and_sanitizes_delivery_fields() {
     };
     let serialized = serde_json::to_value(&result).unwrap();
     assert_eq!(serialized["ok"], true);
+    assert_eq!(serialized["persisted"], true);
+    assert_eq!(
+        orca::sanitize_receipt_text("a\u{202E}b\u{200B}c", 200),
+        "abc"
+    );
     assert_eq!(serialized["wakeCount"], 1);
     assert_eq!(serialized["interrupted"], false);
     assert_eq!(serialized["delivery"], "queued");
     assert!(serialized["note"].as_str().unwrap().len() == 200);
+}
+
+#[test]
+fn active_claim_suppresses_duplicate_automatic_wakes() {
+    let tmp = TempDir::new();
+    let address = "dispatch:claimed".to_owned();
+    let session = OrcaSession {
+        address: address.clone(),
+        state: "working".into(),
+        started_at: 100,
+        ..Default::default()
+    };
+    let mut store = WatchdogStore::default();
+    store.sessions.insert(
+        address.clone(),
+        SessionWatchState {
+            in_flight_id: 42,
+            in_flight_until: 760,
+            ..Default::default()
+        },
+    );
+    store.save(&tmp.0).unwrap();
+    let latest = BTreeMap::from([(address.clone(), session)]);
+    let checks = execute_pass(&tmp.0, &tmp.0, &WatchdogConfig::default(), 700, &latest).unwrap();
+    assert_eq!(checks[0].stage, "cooldown");
+    assert!(!checks[0].executed);
+    let saved = WatchdogStore::load(&tmp.0).unwrap();
+    assert_eq!(saved.sessions[&address].in_flight_id, 42);
+    assert_eq!(saved.sessions[&address].in_flight_until, 760);
 }

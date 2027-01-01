@@ -484,3 +484,49 @@ fn detected_persistent_models_deduplicates_sorts_and_falls_back() -> io::Result<
     assert_eq!(detected_persistent_models(&tmp.0), ["gpt-6.3-astra"]);
     Ok(())
 }
+
+#[test]
+fn sandbox_claude_hooks_merge_or_append_before_separator() {
+    let setting = r#"{"disableAllHooks":true}"#;
+    for prefix in [
+        vec![],
+        vec!["--settings", "/tmp/s.json"],
+        vec!["--settings=/tmp/s.json"],
+    ] {
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        assert!(apply_claude_disable_hooks(&mut args));
+        assert_eq!(&args[..prefix.len()], prefix);
+        assert_eq!(&args[prefix.len()..], ["--settings", setting]);
+    }
+    let mut args = vec!["-p".into(), "--".into(), "--settings".into(), "{}".into()];
+    assert!(apply_claude_disable_hooks(&mut args));
+    assert_eq!(
+        args,
+        ["-p", "--settings", setting, "--", "--settings", "{}"]
+    );
+    let mut missing = vec!["--settings".into(), "--".into()];
+    assert!(!apply_claude_disable_hooks(&mut missing));
+    assert_eq!(missing, ["--settings", "--"]);
+}
+
+#[test]
+fn sandbox_claude_hooks_preserve_json_settings() {
+    let raw = r#"{"autoMemoryEnabled":false}"#;
+    for mut args in [
+        vec!["--settings".into(), raw.into()],
+        vec![format!("--settings={raw}")],
+    ] {
+        let len = args.len();
+        assert!(apply_claude_disable_hooks(&mut args));
+        assert_eq!(args.len(), len);
+        let merged = if len == 1 {
+            args[0].strip_prefix("--settings=").unwrap()
+        } else {
+            &args[1]
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(merged).unwrap(),
+            json!({"autoMemoryEnabled":false,"disableAllHooks":true})
+        );
+    }
+}

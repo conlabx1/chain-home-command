@@ -187,18 +187,22 @@ pub fn default_home_read_allows(
         ".bun",
         ".deno",
     ];
-    for rel in DEV_TOOLCHAIN_PATHS {
+    let canon_home = canonicalize_existing_ancestor(home);
+    let git = [".gitconfig", ".config/git"]
+        .into_iter()
+        .filter(|_| engine_name.is_some() || pool.is_some());
+    for rel in DEV_TOOLCHAIN_PATHS.iter().copied().chain(git) {
         let candidate = home.join(rel);
-        if candidate.exists() {
-            push_unique(candidate);
-        }
-    }
-    if engine_name.is_some() || pool.is_some() {
-        for rel in [".gitconfig", ".config/git"] {
-            let candidate = home.join(rel);
-            if candidate.exists() {
-                push_unique(candidate);
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.is_symlink() {
+                let Ok(resolved) = fs::canonicalize(&candidate) else {
+                    continue;
+                };
+                if resolved != candidate && resolved.starts_with(&canon_home) {
+                    continue;
+                }
             }
+            push_unique(candidate);
         }
     }
     allows
@@ -238,6 +242,19 @@ pub(crate) fn default_deny_read_paths(
     engine_name: Option<&str>,
     pool: Option<&str>,
 ) -> Vec<PathBuf> {
+    default_deny_read_paths_with_env(home, state_dir, exec_dir, engine_name, pool, |k| {
+        std::env::var_os(k)
+    })
+}
+
+pub(crate) fn default_deny_read_paths_with_env(
+    home: &Path,
+    state_dir: &Path,
+    exec_dir: &Path,
+    engine_name: Option<&str>,
+    pool: Option<&str>,
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     let canon_exec_dir = resolve_path(&exec_dir.to_string_lossy(), None);
     let mut deny_read_paths = Vec::new();
     let mut push_if_outside = |candidate: PathBuf| {
@@ -275,14 +292,55 @@ pub(crate) fn default_deny_read_paths(
     }
     push_if_outside(state_dir.join("leaf-tokens"));
     let (allow_claude, allow_codex, allow_gemini) = classify_provider(engine_name, pool);
+    let env_path = |key: &str| get_env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut deny_provider = |keys: [&str; 2], default: &str, file: &str| {
+        push_if_outside(home.join(default).join(file));
+        for dir in keys.into_iter().filter_map(env_path) {
+            push_if_outside(dir.clone());
+            push_if_outside(dir.join(file));
+        }
+    };
     if !allow_claude {
-        push_if_outside(home.join(".claude/.credentials.json"));
+        deny_provider(
+            ["CLAUDE_CONFIG_DIR", "CHAIN_HOME_CLAUDE_HOME"],
+            ".claude",
+            ".credentials.json",
+        );
     }
     if !allow_codex {
-        push_if_outside(home.join(".codex/auth.json"));
+        deny_provider(
+            ["CODEX_HOME", "CHAIN_HOME_CODEX_HOME"],
+            ".codex",
+            "auth.json",
+        );
     }
     if !allow_gemini {
         push_if_outside(home.join(".gemini"));
+    }
+    if let Some(dir) = env_path("XDG_CONFIG_HOME") {
+        for rel in ["gh", "gcloud", "stripe", "git/credentials"] {
+            push_if_outside(dir.join(rel));
+        }
+    }
+    if let Some(dir) = env_path("CARGO_HOME") {
+        push_if_outside(dir.join("credentials"));
+        push_if_outside(dir.join("credentials.toml"));
+    }
+    for key in [
+        "DOCKER_CONFIG",
+        "GNUPGHOME",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "NPM_CONFIG_USERCONFIG",
+    ] {
+        if let Some(path) = env_path(key) {
+            push_if_outside(path);
+        }
+    }
+    if let Some(val) = get_env("KUBECONFIG") {
+        for path in std::env::split_paths(&val).filter(|p| !p.as_os_str().is_empty()) {
+            push_if_outside(path);
+        }
     }
     deny_read_paths
 }
@@ -290,6 +348,7 @@ pub(crate) fn default_deny_read_paths(
 #[derive(Clone, Debug)]
 pub struct SandboxSpec {
     pub workdir: PathBuf,
+    pub workspace_root: Option<PathBuf>,
     pub allowed_paths: Vec<PathBuf>,
     pub protected_paths: Vec<PathBuf>,
     pub deny_write_paths: Vec<PathBuf>,
@@ -325,6 +384,61 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
         }
     }
     path.to_owned()
+}
+
+pub(super) fn validate_writable_allowed_path(
+    spec: &SandboxSpec,
+    canon_wd: &Path,
+    allowed: &Path,
+) -> io::Result<PathBuf> {
+    let root = spec
+        .workspace_root
+        .as_deref()
+        .map(canonicalize_existing_ancestor)
+        .unwrap_or_else(|| canon_wd.to_path_buf());
+    const ESCAPE: &str = "sandbox writable allowed_path escapes workspace root";
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, ESCAPE);
+    use std::path::Component;
+    if allowed.components().any(|c| c == Component::ParentDir) {
+        return Err(denied());
+    }
+    let canon_allowed = canonicalize_existing_ancestor(allowed);
+    if !canon_allowed.starts_with(&root) || forbidden_writable_root(allowed, &canon_allowed) {
+        return Err(denied());
+    }
+    // Start below the trusted base so system aliases such as /var on macOS are allowed.
+    let raw_root = spec.workspace_root.as_deref().unwrap_or(&spec.workdir);
+    let (base, rel) = [
+        (raw_root, root.as_path()),
+        (&root, &root),
+        (&spec.workdir, canon_wd),
+        (canon_wd, canon_wd),
+    ]
+    .into_iter()
+    .find_map(|(raw, base)| allowed.strip_prefix(raw).ok().map(|rel| (base, rel)))
+    .ok_or_else(denied)?;
+    let mut cur = base.to_owned();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_symlink() => return Err(denied()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(canon_allowed)
+}
+
+fn validate_home_workdir(spec: &SandboxSpec, home: &Path, wd: &Path) -> io::Result<()> {
+    if home == wd
+        && (spec.capabilities.sandbox_mode == SandboxMode::Enforce || spec.capabilities.untrusted)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to sandbox workdir equal to HOME",
+        ));
+    }
+    Ok(())
 }
 
 pub fn seatbelt_quote(path: &Path) -> io::Result<String> {
@@ -411,8 +525,9 @@ fn emit_home_read_allowlist(
 ) -> io::Result<()> {
     if canon_home == Path::new("/")
         || canon_home == canon_wd
-        || canon_home.starts_with("/tmp")
-        || canon_home.starts_with("/private/tmp")
+        || canon_home == Path::new("/tmp")
+        || canon_home == Path::new("/private/tmp")
+        || canon_home == Path::new("/var/tmp")
     {
         return Ok(());
     }
@@ -425,7 +540,7 @@ fn emit_home_read_allowlist(
         }
     };
     push_target(canon_wd.to_path_buf());
-    for allow in &spec.home_read_allows {
+    for allow in spec.home_read_allows.iter().chain(&spec.temp_dir) {
         push_target(canonicalize_existing_ancestor(allow));
     }
     let mut ancestors = BTreeSet::new();
@@ -472,6 +587,7 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
+    validate_home_workdir(spec, &canon_home, &canon_wd)?;
     // Deny ancestors of workdir (e.g. state_dir holding an active tx clone) first,
     // so only the active workdir (minus .git and protected paths below) is writable.
     let mut post_denies = Vec::new();
@@ -488,7 +604,8 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
             push_rule(&mut profile, "allow file-write*", "subpath", &spec.workdir)?;
         } else {
             for allowed in &spec.allowed_paths {
-                push_rule(&mut profile, "allow file-write*", "subpath", allowed)?;
+                let canon_allowed = validate_writable_allowed_path(spec, &canon_wd, allowed)?;
+                push_rule(&mut profile, "allow file-write*", "subpath", &canon_allowed)?;
             }
         }
     }
@@ -845,6 +962,7 @@ pub fn run(args: SandboxArgs) -> io::Result<()> {
         capabilities,
         temp_dir: None,
         ephemeral_codex_home: false,
+        workspace_root: None,
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     };
     let profile = if print_profile {

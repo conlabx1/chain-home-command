@@ -94,12 +94,9 @@ const unlockSubmit = byId('unlockSubmit');
 const unlockCancel = byId('unlockCancel');
 let unlocking = false;
 function generateUnlockChallenge() {
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') return '';
   const bytes = new Uint8Array(3);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
+  crypto.getRandomValues(bytes);
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
 function extractBootstrapNonce() {
@@ -211,6 +208,12 @@ async function submitUnlock(payload, opts = {}) {
 if (unlockBtn) {
   unlockBtn.addEventListener('click', () => {
     const challenge = generateUnlockChallenge();
+    if (!challenge) {
+      showNotice('브라우저 난수 API를 사용할 수 없습니다. 토큰 입력으로 잠금 해제하세요.', '', 6);
+      if (unlockPanel) unlockPanel.hidden = false;
+      if (unlockTokenInput) unlockTokenInput.focus();
+      return;
+    }
     submitUnlock({method: 'macos_approval', challenge}, {fallbackOn501: true, challenge});
   });
 }
@@ -265,7 +268,8 @@ async function toggleMode(key) {
       body:JSON.stringify({[key]: next})
     });
     if (response.status === 403) {
-      clearUiAuth();
+      const err = await response.json().catch(() => null);
+      if (err && err.error === 'forbidden') clearUiAuth();
       throw Error('403');
     }
     if (!response.ok) throw Error(String(response.status));
@@ -426,7 +430,8 @@ async function postBoost(request) {
       body:JSON.stringify(request)
     });
     if (response.status === 403) {
-      clearUiAuth();
+      const err = await response.json().catch(() => null);
+      if (err && err.error === 'forbidden') clearUiAuth();
       throw Error('403');
     }
     if (!response.ok) throw Error(String(response.status));
@@ -792,14 +797,25 @@ async function wakeAgent(agent, button) {
       body: JSON.stringify({address, interrupt: true})
     });
     if (response.status === 403) {
-      clearUiAuth();
+      const err = await response.json().catch(() => null);
+      if (err && err.error === 'forbidden') {
+        clearUiAuth();
+        showNotice('세션 인증이 만료되었습니다. 상단에서 제어 잠금 해제를 다시 진행하세요.');
+        return;
+      }
       throw Error('403');
     }
     const result = response.ok ? await response.json() : null;
     if (!response.ok || !result || !result.ok) throw Error('wake');
     waking.delete(address);
-    agent.wakeCount = result.wakeCount ?? ((agent.wakeCount || 0) + 1);
-    agent.wakeStage = result.stage || 'interrupt';
+    const live = (data?.orca?.worktrees || []).flatMap(tree => tree.agents || [])
+      .find(candidate => candidate.address === address);
+    if (live) {
+      if (result.persisted !== false && typeof result.wakeCount === 'number') {
+        live.wakeCount = result.wakeCount;
+      }
+      live.wakeStage = result.stage || 'interrupt';
+    }
     workers();
     if (result.interrupted === true) {
       showNotice('강제기상(즉시 중단) 확인 완료', 'ok', 4);

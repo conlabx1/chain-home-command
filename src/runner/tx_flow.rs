@@ -189,6 +189,7 @@ fn build_sandbox_spec(
         capabilities,
         temp_dir: None,
         ephemeral_codex_home,
+        workspace_root: exec_root.map(Path::to_owned),
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     }
 }
@@ -313,6 +314,7 @@ pub(super) fn build_gate_sandbox_spec(
         capabilities: caps,
         temp_dir,
         ephemeral_codex_home: false,
+        workspace_root: root.map(Path::to_owned),
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     }
 }
@@ -369,6 +371,7 @@ pub(super) fn preflight_spec(
         capabilities: caps,
         temp_dir: None,
         ephemeral_codex_home,
+        workspace_root: None,
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     })
 }
