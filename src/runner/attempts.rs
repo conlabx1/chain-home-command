@@ -12,7 +12,6 @@ use super::{
 };
 use crate::{
     config::EngineConfig,
-    http_api,
     ledger::now,
     quota::{self, TierCandidate},
 };
@@ -51,53 +50,27 @@ fn execute_attempt(
     engine: &EngineConfig,
     request: &Invocation<'_>,
     run: &Run,
-    policy: &AttemptPolicy<'_>,
     model: &str,
     pool: &str,
 ) -> io::Result<Output> {
     run.update_active(canonical, model, pool, None);
-    if engine.kind == "http" {
-        Ok(
-            match http_api::execute(
-                engine,
-                request.mode,
-                request.dir,
-                request.prompt,
-                model,
-                policy.patch,
-                policy.protected_paths,
-            ) {
-                Ok(text) => Output {
-                    code: 0,
-                    stdout: text + "\n",
-                    ..Default::default()
-                },
-                Err(e) => Output {
-                    code: 2,
-                    stderr: format!("{e}\n"),
-                    ..Default::default()
-                },
-            },
-        )
+    let mut owned;
+    let engine = if CLIS.contains(&canonical)
+        && !model.is_empty()
+        && !engine.args_for(request.mode).any(|s| s.contains("{model}"))
+    {
+        owned = engine.clone();
+        owned.args.extend(["--model".into(), model.into()]);
+        &owned
     } else {
-        let mut owned;
-        let engine = if CLIS.contains(&canonical)
-            && !model.is_empty()
-            && !engine.args_for(request.mode).any(|s| s.contains("{model}"))
-        {
-            owned = engine.clone();
-            owned.args.extend(["--model".into(), model.into()]);
-            &owned
-        } else {
-            engine
-        };
-        Invocation {
-            engine: canonical,
-            model,
-            ..*request
-        }
-        .cli(engine, run)
+        engine
+    };
+    Invocation {
+        engine: canonical,
+        model,
+        ..*request
     }
+    .cli(engine, run)
 }
 
 fn record_limits(
@@ -365,7 +338,6 @@ fn apply_gate_retry(
     env: &AttemptEnv<'_>,
     st: &mut LoopState,
     engine: &EngineConfig,
-    policy: &AttemptPolicy<'_>,
     bundle: &HandoffBundle,
     suffix: Option<&str>,
 ) -> StepAction {
@@ -382,7 +354,6 @@ fn apply_gate_retry(
             env.registry,
             env.wf.ctx,
             from,
-            policy.patch,
             env.wf.preflight_enabled,
             env.request.model,
             &st.seen,
@@ -408,7 +379,6 @@ fn try_escalate(
     registry: &Engines,
     ctx: &RunContext,
     from_tier: &str,
-    patch: bool,
     preflight_enabled: bool,
     model_override: &str,
     seen: &BTreeSet<String>,
@@ -416,7 +386,7 @@ fn try_escalate(
     let to_tier = next_escalation_tier(from_tier)?;
     let model_opt = (!model_override.is_empty()).then_some(model_override);
     let queue = match registry
-        .route(to_tier, ctx, patch)
+        .route(to_tier, ctx)
         .and_then(|q| super::filter_queue_repo_policy(ctx, registry, q, model_opt))
     {
         Ok(q) => q,
@@ -631,7 +601,7 @@ fn handle_completed_attempt(
                     return Ok(StepAction::Done(AttemptOutcome::Completed(1, None)));
                 }
                 GateStep::Retry(bundle) => {
-                    return Ok(apply_gate_retry(env, st, engine, policy, &bundle, None));
+                    return Ok(apply_gate_retry(env, st, engine, &bundle, None));
                 }
             }
         }
@@ -661,7 +631,6 @@ fn handle_completed_attempt(
                             env,
                             st,
                             engine,
-                            policy,
                             &bundle,
                             Some("발견된 버그를 하나도 빠짐없이 모두 수정한 뒤 다시 검증하세요."),
                         ));
@@ -895,7 +864,7 @@ pub(super) fn attempts(
             ..*request
         };
         let attempt_started = Instant::now();
-        let output = execute_attempt(&canonical, engine, &attempt, run, &policy, model, &pool)?;
+        let output = execute_attempt(&canonical, engine, &attempt, run, model, &pool)?;
         if let Some(tokens) = output.total_tokens {
             let mut active = run.lock();
             active.worker.total_tokens = Some(

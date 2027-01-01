@@ -712,7 +712,7 @@ mod tests {
         let tmp = TempDir::new();
         fs::write(tmp.0.join("config.toml"), MULTI_CONFIG).unwrap();
         let cfg = crate::config::load_from(&tmp.0, &tmp.0, None).unwrap();
-        assert_eq!(cfg.engines.len(), 10);
+        assert_eq!(cfg.engines.len(), 9);
         for (pool, names) in [
             ("openai", ["codex-lite", "codex-fast", "codex"]),
             ("agy-gemini", ["agy-lite", "agy-fast", "agy-deep"]),
@@ -731,10 +731,6 @@ mod tests {
                 }
             }
         }
-        let local = &cfg.engines["local-llm"];
-        assert_eq!(local.kind, "http");
-        assert_eq!(local.provider, "openai-compatible");
-        assert_eq!(local.api_key_env, "LOCAL_LLM_API_KEY");
         assert_eq!(
             cfg.deletion_guard,
             crate::config::DeletionGuardConfig::default()

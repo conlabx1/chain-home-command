@@ -3,7 +3,6 @@ use crate::{
     child_env::clean_with_credentials,
     classifier::combined_protected_paths,
     config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
-    http_api,
     ledger::{atomic_json, now, with_lock},
     paths::{find_git_root, resolve_path},
     quota,
@@ -324,14 +323,6 @@ pub(crate) fn probe_engine_binary(
     cooldown_sec: i64,
 ) -> Result<bool, String> {
     let now_ts = now();
-    if engine.kind == "http" {
-        if http_api::ready(engine, dir) {
-            return Ok(false);
-        }
-        let reason = "http engine credentials or endpoint unavailable".to_owned();
-        record_unhealthy_logged(state_dir, canonical, cooldown_sec, &reason, now_ts);
-        return Err(reason);
-    }
     let Some(exe) = process::executable(&engine.command, dir) else {
         let label = display_command_name(&engine.command);
         let reason = sanitize_reason(&format!("executable not found for {label}"));

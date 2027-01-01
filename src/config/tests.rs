@@ -147,12 +147,12 @@ pools=['anthropic','other']"#;
 #[test]
 fn local_prefixes_and_command_argv_replace_the_previous_layer() {
     let dir = TempDir::new();
-    fs::write(dir.0.join("config.toml"), "[static_audit]\nallowed_new_md_prefixes=['first/']\n[engines.actor]\napi_key_cmd=['cmd','old']\nmax_tokens=42").unwrap();
-    fs::write(dir.0.join("local.toml"), "[static_audit]\nallowed_new_md_prefixes=[]\n[engines.actor]\napi_key_cmd=['cmd','new']\nleaf_token=true").unwrap();
+    fs::write(dir.0.join("config.toml"), "[static_audit]\nallowed_new_md_prefixes=['first/']\n[engines.actor]\nsecret_cmd=['cmd','old']\ntimeout_sec=42").unwrap();
+    fs::write(dir.0.join("local.toml"), "[static_audit]\nallowed_new_md_prefixes=[]\n[engines.actor]\nsecret_cmd=['cmd','new']\nleaf_token=true").unwrap();
     let cfg = load_from(&dir.0, &dir.0, None).unwrap();
     assert!(cfg.static_audit.allowed_new_md_prefixes.is_empty());
-    assert_eq!(cfg.engines["actor"].api_key_cmd, ["cmd", "new"]);
-    assert_eq!(cfg.engines["actor"].max_tokens, Some(42));
+    assert_eq!(cfg.engines["actor"].secret_cmd, ["cmd", "new"]);
+    assert_eq!(cfg.engines["actor"].timeout_sec, Some(42));
     assert_eq!(cfg.engines["actor"].leaf_token, Some(true));
     fs::write(
         dir.0.join("local.toml"),
@@ -317,12 +317,14 @@ fn pools_follow_commands_models_and_overrides() {
             ..Default::default()
         };
         assert_eq!(e.effective_pool(name), pool);
-        e.kind = "http".into();
-        e.provider = "vendor".into();
-        assert_eq!(e.effective_pool(name), "vendor");
         e.provider_pool = "custom".into();
         assert_eq!(e.effective_pool(name), "custom");
     }
+    let dir = TempDir::new();
+    fs::write(dir.0.join("config.toml"), "[engines.legacy]\nkind='http'\n").unwrap();
+    let err = load_from(&dir.0, &dir.0, None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("v4.0.0") && err.to_string().contains("kind = \"http\""));
 }
 
 #[test]

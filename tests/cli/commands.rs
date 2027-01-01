@@ -513,7 +513,7 @@ fn init_provider_neutral_installs_templates_and_agents_in_lite_mode() {
     let repo_body = fs::read_to_string(&repo).unwrap();
     let global: toml::Value = toml::from_str(&config_body).unwrap();
     let project: toml::Value = toml::from_str(&repo_body).unwrap();
-    assert_eq!(global["engines"].as_table().unwrap().len(), 10);
+    assert_eq!(global["engines"].as_table().unwrap().len(), 9);
     assert_eq!(
         project["deletion_guard"]["max_deleted_files"].as_integer(),
         Some(1)
@@ -969,225 +969,17 @@ deny_pools = ["openai"]
     assert_eq!(matched_rules[0]["deny_pools"], json!(["anthropic"]));
 }
 
-#[cfg(unix)]
 #[test]
-fn fault_inject_cli_supports_stratified_seed_salt_and_canary_fail_closed() {
-    let f = Sandbox::new();
-    let body = "pub fn check(a: i32, b: i32) -> bool {\n    a == 1 && b == 2\n}\n";
-    fs::write(f.repo().join("auth.rs"), body).unwrap();
-    fs::write(f.repo().join("notes.rs"), body).unwrap();
-
-    let ok_out = f.run(&[
-        "fault-inject",
-        ".",
-        "--file",
-        "auth.rs",
-        "--file",
-        "notes.rs",
-        "--cmd",
-        "exit 0",
-        "--max-mutants",
-        "4",
-        "--stratified",
-        "--seed",
-        "42",
-        "--fresh-salt-pct",
-        "25",
-        "--canary-cmd",
-        "grep -q __chain_home_canary_invalid_ auth.rs && exit 1 || exit 0",
-        "--json",
-    ]);
-    let ok_json: Value = serde_json::from_str(&stdout(&ok_out, 0)).unwrap();
-    assert_eq!(ok_json["canaryPassed"], true);
-    assert_eq!(ok_json["seedUsed"], 42);
-    assert_eq!(ok_json["freshSaltCount"], 1);
-    assert_eq!(ok_json["compileErrors"], 0);
-
-    let bad_canary = f.run(&[
-        "fault-inject",
-        ".",
-        "--file",
-        "auth.rs",
-        "--cmd",
-        "exit 0",
-        "--canary-cmd",
-        "exit 0",
-        "--json",
-    ]);
-    let bad_json: Value = serde_json::from_str(&stdout(&bad_canary, 2)).unwrap();
-    assert_eq!(bad_json["canaryPassed"], false);
-}
-
-#[test]
-fn garden_cli_json_includes_fast_readiness_summary() {
+fn garden_cli_json_reports_retained_audits() {
     let f = Sandbox::new();
     fs::write(f.repo().join("README.md"), "# Demo\n").unwrap();
     let out = f.run(&["garden", ".", "--days", "7", "--json"]);
     let body: Value = serde_json::from_str(&stdout(&out, 0)).unwrap();
-    assert_eq!(body["summary"]["readinessLevel"], 0);
-    assert_eq!(body["readiness"]["provenLevel"], 0);
-    assert!(body["readiness"]["notProven"].as_u64().unwrap() >= 1);
-}
-
-#[test]
-fn v36_readiness_advise_arena_trail_and_help_examples_cli() {
-    let f = Sandbox::new();
-    fs::create_dir_all(f.repo().join("src")).unwrap();
-    fs::write(f.repo().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
-    let git = |args: &[&str]| {
-        let out = f
-            .isolated("git")
-            .args([
-                "-c",
-                "user.name=Example",
-                "-c",
-                "user.email=example@example.invalid",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        stdout(&out, 0)
-    };
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "initial"]);
-    let sha = git(&["rev-parse", "--short", "HEAD"]);
-    let short_sha = sha.trim();
-
-    // 1. readiness <tmp_repo> --mode fast --seal --json (clean repo succeeds; dirty repo refuses --seal)
-    let rd_out = f.run(&[
-        "readiness",
-        f.repo().to_str().unwrap(),
-        "--mode",
-        "fast",
-        "--seal",
-        "--json",
-    ]);
-    let rd: Value = serde_json::from_str(&stdout(&rd_out, 0)).unwrap();
-    assert_eq!(rd["mode"], "fast");
-    assert_eq!(rd["provenLevel"], 0);
-    assert_eq!(rd["worktreeDirty"], false);
-    assert!(rd["seal"]["signature"].as_str().is_some());
-    assert!(rd["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["id"] == "verify.isolated_replay" && c["verdict"] == "not_proven"));
-
-    fs::write(f.repo().join("uncommitted.txt"), "dirty\n").unwrap();
-    let rd_dirty_seal = f.run(&[
-        "readiness",
-        f.repo().to_str().unwrap(),
-        "--mode",
-        "fast",
-        "--seal",
-        "--json",
-    ]);
-    assert_ne!(rd_dirty_seal.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&rd_dirty_seal.stderr).contains("dirty git worktree"));
-    fs::remove_file(f.repo().join("uncommitted.txt")).unwrap();
-
-    // Configure both openai and agy-gemini deep engines in temp config.
-    fs::write(
-        f.0.join("settings/config.toml"),
-        r#"
-[engines.codex-deep]
-kind = "cli"
-tier = "deep"
-provider_pool = "openai"
-command = "codex"
-priority = 0
-
-[engines.agy-deep]
-kind = "cli"
-tier = "deep"
-provider_pool = "agy-gemini"
-command = "agy"
-priority = 1
-
-[engines.claude-judge]
-kind = "cli"
-tier = "deep"
-provider_pool = "anthropic"
-command = "claude"
-args = ["-p", "--no-session-persistence"]
-priority = 2
-"#,
-    )
-    .unwrap();
-
-    // 2. advise --question 'check design' --caller-pool openai --dry-run --json
-    let adv_out = f.run(&[
-        "advise",
-        "--question",
-        "check design",
-        "--caller-pool",
-        "openai",
-        "--dry-run",
-        "--json",
-    ]);
-    let adv: Value = serde_json::from_str(&stdout(&adv_out, 0)).unwrap();
-    assert_eq!(adv["vendorDiverse"], true);
-    assert_eq!(adv["callerFamily"], "openai");
-    assert_eq!(adv["vendorFamily"], "google");
-    assert_eq!(adv["engine"], "agy-deep");
-
-    // 3. arena plan --task 'compare designs' --candidates 2 --json
-    let ar_out = f.run(&[
-        "arena",
-        "plan",
-        "--task",
-        "compare designs",
-        "--candidates",
-        "2",
-        "--json",
-    ]);
-    let ar: Value = serde_json::from_str(&stdout(&ar_out, 0)).unwrap();
-    let cands = ar["candidates"].as_array().unwrap();
-    assert_eq!(cands.len(), 2);
-    assert_ne!(cands[0]["vendorFamily"], cands[1]["vendorFamily"]);
-    assert_eq!(ar["judge"]["vendorDiverse"], true);
-
-    // 4. trail log + trail verify --json (formula neutralization + real commit/file ref)
-    let ev = format!("commit {short_sha} file:src/lib.rs");
-    stdout(
-        &f.run(&[
-            "trail",
-            "log",
-            "--file",
-            "decisions.tsv",
-            "--phase",
-            "implement",
-            "--decision",
-            "=cmd()",
-            "--why",
-            "audit trail",
-            "--evidence",
-            &ev,
-            "--result",
-            "ok",
-        ]),
-        0,
-    );
-    let tsv = fs::read_to_string(f.repo().join("decisions.tsv")).unwrap();
-    assert!(tsv.contains("'=cmd()"), "expected formula neutralization");
-    let tv_out = f.run(&[
-        "trail",
-        "verify",
-        "--file",
-        "decisions.tsv",
-        "--workdir",
-        ".",
-        "--json",
-    ]);
-    let tv: Value = serde_json::from_str(&stdout(&tv_out, 0)).unwrap();
-    assert_eq!(tv["passed"], true);
-    assert_eq!(tv["rowsChecked"], 1);
-    assert_eq!(tv["issues"], json!([]));
-    assert_eq!(tv["unverifiedRefs"], json!([]));
-
-    // 5. readiness --help and advise --help contain 예시:
-    assert!(stdout(&f.run(&["readiness", "--help"]), 0).contains("예시:"));
-    assert!(stdout(&f.run(&["advise", "--help"]), 0).contains("예시:"));
+    assert_eq!(body["reportOnly"], true);
+    assert_eq!(body["claudeHistoryExcluded"], true);
+    assert!(body.get("bugCheck").is_some());
+    assert!(body.get("skillAudit").is_some());
+    assert!(body.get("readiness").is_none());
 }
 
 fn split_cli_example(line: &str) -> Vec<String> {
@@ -1223,13 +1015,7 @@ fn help_examples_use_valid_flags_and_pipeline_uses_impl_pool() {
         &["run", "--help"],
         &["allocate", "--help"],
         &["pipeline", "--help"],
-        &["readiness", "--help"],
-        &["advise", "--help"],
-        &["arena", "--help"],
-        &["trail", "--help"],
         &["bug-check", "--help"],
-        &["fault-inject", "--help"],
-        &["bisect", "--help"],
         &["verify", "--help"],
         &["static-audit", "--help"],
     ];

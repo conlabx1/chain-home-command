@@ -580,7 +580,7 @@ fn stall_and_zombie_paths_kill_surviving_background_descendant_holding_pipes() {
     )
     .unwrap();
     assert!(out.stalled);
-    assert!(!out.pipe_open_error);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("worker pipes remained open"));
     assert_eq!(out.code, 124);
     assert_eq!(out.stdout, b"start");
     let desc_pid: u32 = fs::read_to_string(&stall_pid_file)
@@ -616,7 +616,7 @@ fn stall_and_zombie_paths_kill_surviving_background_descendant_holding_pipes() {
     )
     .unwrap();
     assert!(!zout.stalled);
-    assert!(!zout.pipe_open_error);
+    assert!(!String::from_utf8_lossy(&zout.stderr).contains("worker pipes remained open"));
     assert_eq!(zout.code, 0);
     assert_eq!(zout.stdout, b"done");
     let zdesc_pid: u32 = fs::read_to_string(&zombie_pid_file)

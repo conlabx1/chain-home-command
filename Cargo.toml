@@ -28,7 +28,6 @@ subtle = "2.6"
 toml = "0.8"
 toml_edit = "0.22"
 unicode-normalization = "0.1"
-ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

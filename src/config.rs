@@ -222,15 +222,9 @@ pub struct EngineConfig {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub endpoint: String,
-    #[serde(default)]
     pub prompt_via: String,
     #[serde(default)]
     pub secret_env: String,
-    #[serde(default)]
-    pub api_key_env: String,
     #[serde(default)]
     pub fallback_engine: String,
     #[serde(default)]
@@ -248,11 +242,7 @@ pub struct EngineConfig {
     #[serde(default)]
     pub secret_cmd: Vec<String>,
     #[serde(default)]
-    pub api_key_cmd: Vec<String>,
-    #[serde(default)]
     pub leaf_token: Option<bool>,
-    #[serde(default)]
-    pub max_tokens: Option<u32>,
     #[serde(default)]
     pub timeout_sec: Option<u64>,
     pub tier: String,
@@ -280,10 +270,6 @@ pub(crate) fn anthropic_pool(model: &str, canonical_name: &str) -> &'static str 
 }
 
 impl EngineConfig {
-    pub(crate) fn supports_mode(&self, mode: &str, apply_patch: bool) -> bool {
-        self.kind != "http" || mode != "write" || apply_patch
-    }
-
     pub(crate) fn args_for(&self, mode: &str) -> impl Iterator<Item = &str> {
         let selected = if mode == "write" {
             &self.args_write
@@ -296,9 +282,6 @@ impl EngineConfig {
     pub fn effective_pool(&self, canonical_name: &str) -> String {
         if !self.provider_pool.is_empty() {
             return self.provider_pool.clone();
-        }
-        if self.kind == "http" && !self.provider.is_empty() {
-            return self.provider.clone();
         }
         let stem = Path::new(&self.command)
             .file_stem()
@@ -567,7 +550,6 @@ fn merge(dst: &mut Value, src: Value, extend: bool) {
                             | "args_readonly"
                             | "args_write"
                             | "secret_cmd"
-                            | "api_key_cmd"
                     );
                 merge(left.entry(key).or_insert(Value::Null), value, append);
             }
@@ -815,7 +797,24 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     if !matches!(cfg.stop_gate_mode.as_str(), "off" | "once") {
         return Err(invalid("stop_gate_mode must be 'off' or 'once'"));
     }
-    for engine in cfg.engines.values() {
+    for (name, engine) in &cfg.engines {
+        if engine.kind.eq_ignore_ascii_case("http") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "engine '{name}': kind = \"http\" was removed in v4.0.0; migrate to a CLI engine (kind = \"cli\") or remove this section"
+                ),
+            ));
+        }
+        if !engine.kind.is_empty() && engine.kind != "cli" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "engine '{name}': unsupported engine kind '{}' (only 'cli' is supported in v4.0.0)",
+                    engine.kind
+                ),
+            ));
+        }
         if !engine.tier.is_empty() && !TIERS.contains(&engine.tier.as_str()) {
             return Err(invalid("tier must be lite, fast, deep or security"));
         }

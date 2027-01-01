@@ -1,19 +1,19 @@
 use chain_home_command::{
-    advise, allocate, arena,
+    allocate,
     automerge::evaluate_automerge,
-    bench_gate, bisect, boost, bug_check, checklist,
+    boost, bug_check, checklist,
     config::{load_config, load_config_with_repo_toml},
-    dataset, deletion_watch, fault_inject, garden, history_audit,
+    dataset, deletion_watch, garden, history_audit,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
     modes,
     paths::{find_git_root, resolve_path},
-    pipeline, policy, quota, readiness, receipt, report,
+    pipeline, policy, quota, receipt, report,
     runner::{self, RunArgs},
-    sandbox, selftest, skill_audit, skill_eval, slop,
+    sandbox, selftest, skill_audit, slop,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
-    status, test_audit, trail, ui, verify, watchdog,
+    status, test_audit, ui, verify, watchdog,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -54,7 +54,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     #[command(
-        about = "Codex·Claude·Gemini·HTTP API 워커 실행 및 변경 판정·장부 기록",
+        about = "Codex·Claude·Gemini CLI 워커 실행 및 변경 판정·장부 기록",
         after_help = "예시:\n  chain-home run --tier fast --mode readonly --workdir . --prompt \"변경 검토\"\n  chain-home run --tier deep --mode write --workdir . --allowed-path src/ --gate \"cargo test\" --prompt \"버그 수정\""
     )]
     Run(RunArgs),
@@ -74,7 +74,7 @@ enum Commands {
     Ui(ui::UiArgs),
     #[command(about = "워커와 Orca 세션의 공회전 확인 및 단계별 기상")]
     Watch(watchdog::WatchArgs),
-    #[command(about = "사용 가능한 CLI·HTTP 엔진 목록, 별칭, 폴백 확인")]
+    #[command(about = "사용 가능한 CLI 엔진 목록, 별칭, 폴백 확인")]
     Engines {
         #[arg(long, help = "엔진 목록을 JSON으로 출력")]
         json: bool,
@@ -92,26 +92,6 @@ enum Commands {
         after_help = "예시:\n  chain-home pipeline plan --tier deep --blinded --json\n  chain-home pipeline check --impl-pool openai --audit-pool agy-gemini --json"
     )]
     Pipeline(pipeline::PipelineArgs),
-    #[command(
-        about = "저장소 에이전트 준비도 평가(정적 fast / 격리 리플레이 full) 및 선택적 HMAC 봉인",
-        after_help = "예시:\n  chain-home readiness . --mode fast --json\n  chain-home readiness . --mode full --cmd \"cargo test\" --seal --fail-below 2 --json"
-    )]
-    Readiness(readiness::ReadinessArgs),
-    #[command(
-        about = "호출자 벤더와 분리된 읽기 전용 교차 벤더 조언자 상담 계획·실행",
-        after_help = "예시:\n  chain-home advise --question \"설계 경계 검토\" --caller-pool openai --dry-run --json\n  chain-home advise --question \"루프 원인 분석\" --checkpoint stuck --error-log err.log"
-    )]
-    Advise(advise::AdviseArgs),
-    #[command(
-        about = "이종 벤더 후보 병렬 아레나 계획 생성 및 익명 교차 심사·이식 체크리스트",
-        after_help = "예시:\n  chain-home arena plan --task \"재시도 큐 설계 비교\" --candidates 3 --json\n  chain-home arena judge --dir .chain-home-arena --caller-pool openai --dry-run --json"
-    )]
-    Arena(arena::ArenaArgs),
-    #[command(
-        about = "의사결정 TSV 감사 추적 기록(수식 중립화) 및 커밋·파일·장부 참조 검증",
-        after_help = "예시:\n  chain-home trail log --file decisions.tsv --phase verify --decision \"배포\" --why \"테스트 통과\" --evidence \"file:Cargo.toml\" --result \"ok\"\n  chain-home trail verify --file decisions.tsv --workdir . --json"
-    )]
-    Trail(trail::TrailArgs),
     #[command(about = "Chain Home 장부·삭제감시 실측 기반 병목 감사(Claude 이력 제외)")]
     AuditHistory(history_audit::HistoryAuditArgs),
     #[command(about = "0토큰 리포트 전용 코드 슬롭 감사 및 내장 Defender 참조 검증")]
@@ -123,22 +103,8 @@ enum Commands {
         after_help = "예시:\n  chain-home bug-check . --fail-on p1\n  chain-home bug-check . --full --json"
     )]
     BugCheck(bug_check::BugCheckArgs),
-    #[command(
-        about = "변경 줄에 임시 결함을 주입해 테스트 방어력 측정",
-        after_help = "예시:\n  chain-home fault-inject . --cmd \"cargo test\" --stratified --seed 42 --json\n  chain-home fault-inject . --file src/lib.rs --cmd \"cargo test\" --canary-cmd \"cargo check\" --json"
-    )]
-    FaultInject(fault_inject::FaultInjectArgs),
-    #[command(about = "교차 반복 ABBA 방식으로 지연·최대 메모리 회귀 측정")]
-    BenchGate(bench_gate::BenchGateArgs),
-    #[command(
-        about = "격리 클론에서 fail-closed O(log N) 이분 탐색으로 최초 회귀 커밋 탐지",
-        after_help = "예시:\n  chain-home bisect . --good v3.5.0 --bad HEAD --cmd \"cargo test\" --json\n  chain-home bisect . --good HEAD~10 --bad HEAD --cmd \"cargo test\" --timeout-is-bad"
-    )]
-    Bisect(bisect::BisectArgs),
     #[command(about = "0토큰 리포트 전용 스킬·규칙 비대화·기계규칙·중복 지침 감사")]
     SkillAudit(skill_audit::SkillAuditArgs),
-    #[command(about = "블라인드 이종 벤더 심사로 스킬 변경·규칙 제거(ablation) 효용성 측정")]
-    SkillEval(skill_eval::SkillEvalArgs),
     #[command(
         about = "장부·슬롭·암묵적 상태 머신·테스트·버그 감사를 묶은 리포트 전용 정원 가꾸기"
     )]
@@ -568,19 +534,11 @@ fn optional<T: std::str::FromStr>(s: &str, name: &str) -> io::Result<Option<T>> 
 fn dispatch_audits(command: Commands) -> io::Result<i32> {
     match command {
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
-        Commands::Readiness(args) => return readiness::run(args),
-        Commands::Advise(args) => return advise::run(args),
-        Commands::Arena(args) => return arena::run(args),
-        Commands::Trail(args) => return trail::run(args),
         Commands::AuditHistory(args) => history_audit::run(args)?,
         Commands::SlopAudit(args) => slop::run(args)?,
         Commands::TestAudit(args) => test_audit::run(args)?,
         Commands::BugCheck(args) => return bug_check::run(args),
-        Commands::FaultInject(args) => return fault_inject::run(args),
-        Commands::BenchGate(args) => return bench_gate::run(args),
-        Commands::Bisect(args) => return bisect::run(args),
         Commands::SkillAudit(args) => skill_audit::run(args)?,
-        Commands::SkillEval(args) => return skill_eval::run(args),
         Commands::Garden(args) => garden::run_report(args)?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => report::run(args)?,

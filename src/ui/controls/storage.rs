@@ -1,5 +1,5 @@
 use super::{ClaudeSyncOutcome, ControlError};
-use crate::{advise::open_regular_nofollow, ledger, modes::ModePaths};
+use crate::{ledger, modes::ModePaths, paths::open_regular_nofollow};
 use std::{
     fs,
     io::{self, Read, Write},

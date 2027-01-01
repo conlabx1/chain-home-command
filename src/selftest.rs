@@ -284,8 +284,6 @@ fn check_quota(dir: &Path) -> io::Result<()> {
     };
     let candidates = select_tier_candidates(
         "fast",
-        "readonly",
-        false,
         &[
             ("openai", &engine),
             ("anthropic", &engine),
@@ -386,7 +384,7 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
         ("Cargo.toml", "[package]"),
         (
             "main.rs",
-            "TcpListener::bind 127.0.0.1 validate_loopback_host ureq::post",
+            "TcpListener::bind 127.0.0.1 validate_loopback_host reqwest::get",
         ),
         ("dashboard.html", "<title>UI</title>"),
         ("tests.rs", ""),
@@ -516,7 +514,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     check_v3_bug_check(tmp)?;
     check_v34(tmp)?;
     check_v35(tmp)?;
-    check_v36(tmp, &key)?;
+    check_v36(tmp)?;
     Ok(())
 }
 
@@ -571,87 +569,7 @@ fn check_v34(tmp: &Path) -> io::Result<()> {
             && repro_halt.stage == crate::pipeline::PipelineStage::Halted,
     )?;
 
-    check_v34_empirical(tmp)?;
     check_v34_skills(tmp)
-}
-
-fn check_v34_empirical(tmp: &Path) -> io::Result<()> {
-    let fi_dir = tmp.join("v34-fi");
-    fs::create_dir_all(&fi_dir)?;
-    fs::write(fi_dir.join("app.js"), "function f(x) { return x == 1; }\n")?;
-    let files = vec!["app.js".to_owned()];
-    #[cfg(unix)]
-    let fi_cmd = "grep -Fq 'x == 1' app.js";
-    #[cfg(windows)]
-    let fi_cmd = "findstr /L /C:\"x == 1\" app.js >NUL";
-    let fi_rep = crate::fault_inject::evaluate(
-        &fi_dir,
-        &crate::fault_inject::FaultInjectOptions {
-            cmd: fi_cmd,
-            base: None,
-            cached: false,
-            files: &files,
-            max_mutants: 4,
-            timeout_sec: 15,
-        },
-    )?;
-    verify(
-        "v34 fault-inject",
-        fi_rep.baseline_passed && fi_rep.killed >= 1,
-    )?;
-
-    let bench_rep = crate::bench_gate::evaluate(&crate::bench_gate::BenchGateOptions {
-        workdir: &fi_dir,
-        mode: crate::bench_gate::BenchMode::Commands {
-            baseline_cmd: "exit 0",
-            candidate_cmd: "exit 0",
-        },
-        pairs: 1,
-        warmup: 0,
-        timeout_sec: 15,
-        max_latency_regression_pct: 500.0,
-        max_rss_regression_pct: 500.0,
-    })?;
-    verify("v34 bench-gate", bench_rep.schedule.len() == 4)?;
-    check_v34_bisect(tmp)
-}
-
-fn check_v34_bisect(tmp: &Path) -> io::Result<()> {
-    let bs_dir = tmp.join("v34-bisect");
-    fs::create_dir_all(&bs_dir)?;
-    if !git_ok(&bs_dir, &["init", "-q"])? {
-        return Err(io::Error::other("selftest bisect git init failed"));
-    }
-    let mut shas = Vec::new();
-    for (idx, body) in [(0, "OK 0\n"), (1, "OK 1\n"), (2, "BAD 2\n")] {
-        fs::write(bs_dir.join("v.txt"), body)?;
-        if !(git_ok(&bs_dir, &["add", "v.txt"])? && git_commit(&bs_dir, &format!("c{idx}"))?) {
-            return Err(io::Error::other("selftest bisect git commit failed"));
-        }
-        let out = git_cmd(&bs_dir, &["rev-parse", "HEAD"]).output()?;
-        shas.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
-    }
-    #[cfg(unix)]
-    let bs_cmd = "grep -Fq 'OK' v.txt";
-    #[cfg(windows)]
-    let bs_cmd = "findstr /L /C:\"OK\" v.txt >NUL";
-    let bs_rep = crate::bisect::evaluate(
-        &bs_dir,
-        &crate::bisect::BisectOptions {
-            good: &shas[0],
-            bad: &shas[2],
-            cmd: bs_cmd,
-            timeout_sec: 15,
-            allow_zero_work: false,
-            timeout_is_bad: false,
-        },
-    )?;
-    verify(
-        "v34 bisect",
-        !bs_rep.already_clean
-            && !bs_rep.ambiguous
-            && bs_rep.first_bad_commit.as_deref() == Some(shas[2].as_str()),
-    )
 }
 
 fn check_v34_skills(tmp: &Path) -> io::Result<()> {
@@ -659,34 +577,9 @@ fn check_v34_skills(tmp: &Path) -> io::Result<()> {
     fs::create_dir_all(&sk_dir)?;
     crate::init::scaffold_judgment_skills(&sk_dir, false, false)?;
     let sa_clean = crate::skill_audit::scan_repo(&sk_dir, 50, 120, 1500);
-    let base_f = sk_dir.join("base.md");
-    let cases_f = sk_dir.join("cases.json");
-    fs::write(&base_f, "line 1\nline 2\n")?;
-    fs::write(
-        &cases_f,
-        r#"[{"id":"c1","prompt":"check","rubric":"clear"}]"#,
-    )?;
-    let se_rep = crate::skill_eval::evaluate(&crate::skill_eval::SkillEvalArgs {
-        baseline: base_f,
-        candidate: None,
-        ablate_line: Some(1),
-        cases: cases_f,
-        engine: Some("codex".into()),
-        tier: None,
-        judge_engine: Some("claude".into()),
-        judge_tier: None,
-        seed: 42,
-        workdir: sk_dir,
-        dry_run: true,
-        json: false,
-    })?;
     verify(
-        "v34 skill-audit and skill-eval",
-        sa_clean.report_only
-            && sa_clean.files_scanned == 3
-            && sa_clean.findings.is_empty()
-            && se_rep.verdict == "DRY_RUN"
-            && se_rep.subject_family != se_rep.judge_family,
+        "v34 skill-audit",
+        sa_clean.report_only && sa_clean.files_scanned == 3 && sa_clean.findings.is_empty(),
     )
 }
 
@@ -863,8 +756,8 @@ fn check_v35(tmp: &Path) -> io::Result<()> {
     )
 }
 
-fn check_v36(tmp: &Path, key: &[u8; 32]) -> io::Result<()> {
-    use crate::{advise, arena, fault_inject::runner, policy, readiness, trail};
+fn check_v36(tmp: &Path) -> io::Result<()> {
+    use crate::policy;
     let (dir, state) = (tmp.join("v36-secret-app"), tmp.join("v36-state"));
     fs::create_dir_all(&dir)?;
     fs::create_dir_all(&state)?;
@@ -914,70 +807,7 @@ fn check_v36(tmp: &Path, key: &[u8; 32]) -> io::Result<()> {
         ..Default::default()
     };
     let pol_ok = policy::repo_rule_denies_model(&dir, &[rule], "claude-opus-4").is_some();
-    let fi_ok = runner::is_compile_or_syntax_error("error[E0425]: cannot find value");
-    let rd = readiness::evaluate_with_key(&dir, readiness::ReadinessMode::Fast, None, Some(key))?;
-    let rd_ok = rd.seal.is_some()
-        && readiness::verify_report_seal(&rd, key)?
-        && rd.proven_level == 0
-        && rd.checks.iter().any(|c| {
-            c.id == "verify.isolated_replay" && c.verdict == readiness::CheckVerdict::NotProven
-        });
-    let adv = advise::build_plan(
-        &advise::AdviseArgs {
-            workdir: dir.clone(),
-            question: "check".into(),
-            checkpoint: advise::AdviseCheckpoint::Decision,
-            caller_pool: Some("openai".into()),
-            diff_base: "HEAD".into(),
-            error_log: None,
-            tier: "deep".into(),
-            exclude_pool: vec![],
-            dry_run: true,
-            json: true,
-        },
-        &cfg,
-    )?;
-    let ar = arena::build_plan(
-        &arena::ArenaPlanArgs {
-            task: "compare".into(),
-            candidates: 2,
-            tier: "deep".into(),
-            workdir: dir.clone(),
-            out_dir: None,
-            rubric: None,
-            exclude_pool: vec![],
-            json: true,
-        },
-        &cfg,
-    )?;
-    let tr = dir.join("decisions.tsv");
-    trail::log_decision(&trail::TrailLogArgs {
-        file: tr.clone(),
-        phase: "verify".into(),
-        decision: "=cmd()".into(),
-        why: "audit".into(),
-        evidence: "file:ok.txt".into(),
-        result: "ok".into(),
-    })?;
-    let tv = trail::verify_trail(&trail::TrailVerifyArgs {
-        file: tr.clone(),
-        workdir: dir,
-        state_dir: Some(state),
-        json: false,
-    })?;
-    verify(
-        "v36 cursor distillation",
-        pg_ok
-            && pol_ok
-            && fi_ok
-            && rd_ok
-            && adv.vendor_diverse
-            && adv.vendor_family != "openai"
-            && ar.candidates.len() == 2
-            && ar.candidates[0].vendor_family != ar.candidates[1].vendor_family
-            && fs::read_to_string(&tr)?.contains("'=cmd()")
-            && tv.passed,
-    )?;
+    verify("v36 prompt guard and repo model rules", pg_ok && pol_ok)?;
     let html = crate::ui::dashboard();
     let v37 = html.contains("id=\"opsControls\"")
         && html.contains(".tier-row")

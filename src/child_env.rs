@@ -1,4 +1,10 @@
-use std::{env, ffi::OsString, path::PathBuf, process::Command};
+use std::{
+    env,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 pub(crate) const PROVIDER_KEYS: [&str; 5] = [
     "OPENAI_API_KEY",
@@ -201,6 +207,35 @@ pub(crate) fn sanitize_path_env(cmd: &mut Command) {
     } else {
         cmd.env_remove("PATH");
     }
+}
+
+pub(crate) fn run_secret_cmd(argv: &[String], dir: &Path, unset: &[String]) -> io::Result<String> {
+    let expand = |s: &String| {
+        s.replace(
+            "$USER",
+            &env::var("USER")
+                .or_else(|_| env::var("USERNAME"))
+                .unwrap_or_default(),
+        )
+        .replace("$HOME", &crate::paths::home_dir().to_string_lossy())
+    };
+    let (cmd, args) = argv
+        .split_first()
+        .ok_or_else(|| io::Error::other("credential unavailable"))?;
+    let mut command = Command::new(expand(cmd));
+    clean_with_credentials(&mut command, unset, &[]);
+    let output = command
+        .args(args.iter().map(expand))
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| io::Error::other("credential command unavailable"))?;
+    let secret = String::from_utf8(output.stdout)
+        .ok()
+        .filter(|s| output.status.success() && !s.trim().is_empty())
+        .ok_or_else(|| io::Error::other("credential command failed"))?;
+    Ok(secret.trim().into())
 }
 
 #[cfg(test)]

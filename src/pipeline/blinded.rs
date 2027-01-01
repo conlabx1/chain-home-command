@@ -168,7 +168,7 @@ pub fn select_blinded_plan(
         })
         .map(|(name, e)| (name.as_str(), e))
         .collect();
-    let ranked = quota::select_tier_candidates(tier, "readonly", false, &allowed_pairs, &pools)?;
+    let ranked = quota::select_tier_candidates(tier, &allowed_pairs, &pools)?;
     build_blinded_plan_from_ranked(cfg, tier, &ranked, excluded)
 }
 

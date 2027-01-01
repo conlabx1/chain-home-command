@@ -387,6 +387,72 @@ pub fn find_git_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(crate) struct TempWorkDir {
+    path: PathBuf,
+}
+
+impl TempWorkDir {
+    pub(crate) fn new(prefix: &str) -> io::Result<Self> {
+        let path = env::temp_dir().join(format!("{prefix}-{:032x}", rand::random::<u128>()));
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(&path)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "chain-home: warning: failed to remove temp dir {}: {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = match std::env::consts::OS {
+            "macos" | "ios" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => 0x0100,
+            "linux" if matches!(std::env::consts::ARCH, "aarch64" | "arm") => 0x10000,
+            "linux" => 0x20000,
+            _ => 0,
+        };
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    opts.open(path).map_err(|e| {
+        if matches!(e.raw_os_error(), Some(62 | 40)) {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("symlink rejected by O_NOFOLLOW: {}", path.display()),
+            )
+        } else {
+            e
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -220,26 +220,20 @@ pub(crate) fn load_penalty(load: usize, per_worker: u8) -> f64 {
 
 pub fn select_tier_candidates(
     tier: &str,
-    mode: &str,
-    apply_patch: bool,
     candidates: &[(&str, &EngineConfig)],
     pools: &BTreeMap<String, PoolStatus>,
 ) -> io::Result<Vec<TierCandidate>> {
-    select_tier_candidates_with_penalty(tier, mode, apply_patch, candidates, pools, 12)
+    select_tier_candidates_with_penalty(tier, candidates, pools, 12)
 }
 
 pub(crate) fn select_tier_candidates_with_penalty(
     tier: &str,
-    mode: &str,
-    apply_patch: bool,
     candidates: &[(&str, &EngineConfig)],
     pools: &BTreeMap<String, PoolStatus>,
     active_load_penalty: u8,
 ) -> io::Result<Vec<TierCandidate>> {
     select_tier_candidates_with_boosts(
         tier,
-        mode,
-        apply_patch,
         candidates,
         pools,
         active_load_penalty,
@@ -249,8 +243,6 @@ pub(crate) fn select_tier_candidates_with_penalty(
 
 pub(crate) fn select_tier_candidates_with_boosts(
     tier: &str,
-    mode: &str,
-    apply_patch: bool,
     candidates: &[(&str, &EngineConfig)],
     pools: &BTreeMap<String, PoolStatus>,
     active_load_penalty: u8,
@@ -260,7 +252,7 @@ pub(crate) fn select_tier_candidates_with_boosts(
     let mut ranked = Vec::new();
     let mut blocked = BTreeMap::new();
     for &(name, e) in candidates {
-        if e.tier != tier || !e.supports_mode(mode, apply_patch) {
+        if e.tier != tier {
             continue;
         }
         let mut candidate = TierCandidate::from_engine(name, e, pools);

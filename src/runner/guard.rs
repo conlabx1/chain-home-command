@@ -176,7 +176,6 @@ impl<'a> StallRecovery<'a> {
 pub(super) struct AttemptPolicy<'a> {
     pub max_stall_retries: u32,
     pub default_idle_timeout: Option<Duration>,
-    pub patch: bool,
     pub allow_deletions: bool,
     pub untrusted: bool,
     pub deletion_guard: &'a DeletionGuardConfig,
@@ -479,7 +478,6 @@ mod tests {
             AttemptPolicy {
                 max_stall_retries: 1,
                 default_idle_timeout: Some(Duration::from_secs(600)),
-                patch: false,
                 allow_deletions: false,
                 untrusted: false,
                 protected_paths: &[],
@@ -890,7 +888,6 @@ mod tests {
         let make_policy = |mode: &'static str| AttemptPolicy {
             max_stall_retries: 1,
             default_idle_timeout: None,
-            patch: false,
             allow_deletions: false,
             untrusted: false,
             protected_paths: &[],

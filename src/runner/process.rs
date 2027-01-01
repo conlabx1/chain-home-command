@@ -3,9 +3,8 @@ mod stream;
 
 use super::Run;
 use crate::{
-    child_env::{clean_with_credentials, sanitize_path_env, PROVIDER_KEYS},
+    child_env::{clean_with_credentials, run_secret_cmd, sanitize_path_env, PROVIDER_KEYS},
     config::EngineConfig,
-    http_api::credential,
     ledger::{issue_leaf_token_for, revoke_leaf_token},
 };
 use regex::{Captures, Regex};
@@ -217,7 +216,7 @@ pub(super) fn cli_forwards_model(
     mode: &str,
     model: &str,
 ) -> bool {
-    if engine.kind == "http" || super::CLIS.contains(&canonical) || model.is_empty() {
+    if super::CLIS.contains(&canonical) || model.is_empty() {
         return true;
     }
     let args: Vec<&str> = engine.args_for(mode).collect();
@@ -427,7 +426,7 @@ impl Invocation<'_> {
         command.current_dir(self.dir);
         let mut secrets: Vec<_> = PROVIDER_KEYS
             .into_iter()
-            .chain([engine.api_key_env.as_str(), engine.secret_env.as_str()])
+            .chain([engine.secret_env.as_str()])
             .filter_map(|name| env::var(name).ok())
             .collect();
         if !engine.secret_cmd.is_empty() {
@@ -435,7 +434,7 @@ impl Invocation<'_> {
                 return Err(io::Error::other("secret_env is required for secret_cmd"));
             }
             if keys.contains(&engine.secret_env.as_str()) {
-                let secret = credential("", &engine.secret_cmd, self.dir, &engine.unset_env)?;
+                let secret = run_secret_cmd(&engine.secret_cmd, self.dir, &engine.unset_env)?;
                 command.env(&engine.secret_env, &secret);
                 secrets.push(secret);
             }
@@ -568,7 +567,6 @@ pub(crate) struct CollectOutcome {
     pub stderr: Vec<u8>,
     pub stalled: bool,
     pub timed_out: bool,
-    pub pipe_open_error: bool,
     pub idle_sec: u64,
 }
 
@@ -771,7 +769,6 @@ fn finalize_collected_output(
             code: if timed_out { 124 } else { 2 },
             stdout: vec![],
             stderr: b"worker pipes remained open\n".to_vec(),
-            pipe_open_error: true,
             ..outcome
         });
     }

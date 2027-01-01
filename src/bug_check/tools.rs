@@ -1,8 +1,7 @@
 use super::{ToolCheckResult, ToolStatus};
 use crate::{
     child_env::{clean_with_credentials, scrub_git_env},
-    fault_inject::runner::TempWorkDir,
-    paths::{is_path_equal_or_inside, resolve_path, strip_verbatim_prefix},
+    paths::{is_path_equal_or_inside, resolve_path, strip_verbatim_prefix, TempWorkDir},
     runner::{collect_output, process_group},
 };
 use std::{

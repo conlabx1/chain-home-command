@@ -20,7 +20,7 @@ const LOOPBACK: &[(&str, &str)] = &[
     ("Cargo.toml", "[package]\nname = \"tool\"\n"),
     ("Cargo.lock", ""),
     ("src/main.rs", "fn main() {}\n#[cfg(test)]\nmod tests {}\n"),
-    ("src/http_api.rs", "pub fn call() { /* ureq::post */ }\n"),
+    ("src/client.rs", "pub fn call() { /* reqwest::get */ }\n"),
     (
         "src/ui/server.rs",
         "fn bind() { /* TcpListener::bind validate_loopback_host 127.0.0.1 */ }\n",
@@ -420,9 +420,9 @@ fn tracked_secrets_are_reported_by_path_only_and_rejected_as_state() {
 
 #[test]
 fn uncanonicalized_tempdir_reads_source_text() {
-    let dir = fixture(&[("main.rs", "ureq::post")]);
+    let dir = fixture(&[("main.rs", "reqwest::get")]);
     let repo = repo::Repo::load(&dir.0, None).unwrap();
-    assert_eq!(repo.text("main.rs"), "ureq::post");
+    assert_eq!(repo.text("main.rs"), "reqwest::get");
     #[cfg(unix)]
     {
         let alias = TempDir::new();
@@ -430,7 +430,7 @@ fn uncanonicalized_tempdir_reads_source_text() {
         std::os::unix::fs::symlink(&dir.0, &root).unwrap();
         assert_eq!(
             repo::Repo::load(&root, None).unwrap().text("main.rs"),
-            "ureq::post"
+            "reqwest::get"
         );
     }
 }

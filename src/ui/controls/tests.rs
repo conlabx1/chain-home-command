@@ -43,8 +43,8 @@ fn sample_local_toml(nl: &str) -> String {
         "tier = \"deep\"",
         "",
         "[engines.claude-opus-api]",
-        "kind = \"http\"",
-        "provider = \"anthropic\"",
+        "kind = \"cli\"",
+        "command = \"claude\"",
         "model = \"claude-opus-5-5\"",
         "tier = \"deep\"",
         "",
@@ -168,7 +168,7 @@ fn toml_surgery_rejects_duplicate_keys_multiline_values_and_missing_sections() {
     let missing_section = "[quota]\ndisable_claude_probe = true\n";
     let missing_model = "[engines.claude-opus]\ncommand = \"claude\"\n";
     let api_missing_model =
-        "[engines.claude-opus]\nmodel = \"claude-opus-5-5\"\n[engines.claude-opus-api]\nkind = \"http\"\n";
+        "[engines.claude-opus]\nmodel = \"claude-opus-5-5\"\n[engines.claude-opus-api]\nkind = \"cli\"\ncommand = \"claude\"\n";
 
     let model_req = ControlRequest::SetEngineModel {
         engine: "claude-opus".into(),

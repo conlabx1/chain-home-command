@@ -47,8 +47,6 @@ pub struct AllocateArgs {
     exclude_pool: Vec<String>,
     #[arg(long, default_value = ".", value_name = "DIR")]
     workdir: String,
-    #[arg(long, help = "쓰기 모드에서 HTTP 엔진 허용")]
-    apply_patch: bool,
     #[arg(long, help = "비상 엔진도 기본 배정에 포함")]
     include_emergency: bool,
     #[arg(long, help = "배정된 자리를 일시 예약")]
@@ -679,7 +677,7 @@ fn plan_allocations(
     let boosts = BoostStore::load(ctx.dir, ledger::now())?;
     let mut candidates = Vec::new();
     for (name, engine) in engines {
-        if engine.tier != args.tier || !engine.supports_mode(&args.mode, args.apply_patch) {
+        if engine.tier != args.tier {
             continue;
         }
         let tier = TierCandidate::from_engine(name, engine, &pools);

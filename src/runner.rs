@@ -84,8 +84,6 @@ pub struct RunArgs {
     prompt_file: Option<String>,
     #[arg(long, help = "워커에게 전달할 프롬프트 문구")]
     prompt: Option<String>,
-    #[arg(long, help = "HTTP 쓰기 워커가 반환한 패치를 검사한 뒤 적용")]
-    apply_patch: bool,
     #[arg(
         long,
         help = "오너 승인을 받은 대량 삭제에서만 과도한 파일 삭제 가드 해제"
@@ -416,41 +414,32 @@ fn select_auto_engine<'a>(
 ) -> io::Result<&'a str> {
     let mut skipped_unhealthy = Vec::new();
     let mut first_denial: Option<String> = None;
-    for (kind, defaults) in [
-        ("cli", CLIS.as_slice()),
-        ("http", crate::http_api::BUILTINS.as_slice()),
-    ] {
-        if kind == "http" && ctx.mode == "write" {
-            break;
+    let defaults = CLIS.as_slice();
+    let custom = registry
+        .entries
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !defaults.contains(name));
+    for name in defaults.iter().copied().chain(custom) {
+        let e = &registry.entries[name];
+        let pool = e.effective_pool(name);
+        if e.kind != "cli"
+            || e.tier == "security"
+            || (untiered_only && !e.tier.is_empty())
+            || ctx.excluded.contains(&pool.trim().to_ascii_lowercase())
+            || !Engines::ready(e, &ctx.dir)
+        {
+            continue;
         }
-        let custom = registry
-            .entries
-            .keys()
-            .map(String::as_str)
-            .filter(|name| !defaults.contains(name));
-        for name in defaults.iter().copied().chain(custom) {
-            let e = &registry.entries[name];
-            let pool = e.effective_pool(name);
-            if e.kind != kind
-                || e.tier == "security"
-                || (untiered_only && !e.tier.is_empty())
-                || ctx.excluded.contains(&pool.trim().to_ascii_lowercase())
-                || !Engines::ready(e, &ctx.dir)
-            {
-                continue;
-            }
-            if let Some(r) =
-                repo_denial(ctx, name, &pool, effective_engine_model(model_override, e))
-            {
-                first_denial.get_or_insert(r);
-                continue;
-            }
-            if health.is_some_and(|store| store.is_unhealthy(name, now_ts).is_some()) {
-                skipped_unhealthy.push(name);
-                continue;
-            }
-            return Ok(name);
+        if let Some(r) = repo_denial(ctx, name, &pool, effective_engine_model(model_override, e)) {
+            first_denial.get_or_insert(r);
+            continue;
         }
+        if health.is_some_and(|store| store.is_unhealthy(name, now_ts).is_some()) {
+            skipped_unhealthy.push(name);
+            continue;
+        }
+        return Ok(name);
     }
     if !skipped_unhealthy.is_empty() {
         return Err(io::Error::other(format!(
@@ -535,11 +524,6 @@ fn select_engine<'a>(
         effective_engine_model(args.model.as_deref(), engine),
     ) {
         return Err(io::Error::other(reason));
-    }
-    if !engine.supports_mode(&ctx.mode, args.apply_patch) {
-        return Err(io::Error::other(
-            "--apply-patch is required for HTTP write mode",
-        ));
     }
     if (args.preflight || ctx.cfg.workflow.preflight_probe) && tier_queue.is_empty() {
         let timeout = Duration::from_secs(ctx.cfg.workflow.preflight_timeout_sec);
@@ -716,7 +700,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let mut tier_queue = args
         .tier
         .as_deref()
-        .map(|tier| registry.route(tier, &ctx, args.apply_patch))
+        .map(|tier| registry.route(tier, &ctx))
         .transpose()?
         .unwrap_or_default();
     if !tier_queue.is_empty() {
@@ -784,7 +768,6 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             default_idle_timeout: (ctx.cfg.watchdog.enabled
                 && ctx.cfg.watchdog.stall_timeout_sec > 0)
                 .then(|| Duration::from_secs(ctx.cfg.watchdog.stall_timeout_sec)),
-            patch: args.apply_patch,
             allow_deletions: args.allow_deletions,
             untrusted: ctx.untrusted,
             deletion_guard: &ctx.cfg.deletion_guard,

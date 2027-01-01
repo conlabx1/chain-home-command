@@ -4,7 +4,6 @@ use crate::{
     history_audit::{self, HistoryAuditReport},
     ledger::now,
     paths::resolve_path,
-    readiness::{self, ReadinessSummary},
     skill_audit::{self, SkillAuditReport},
     slop::{self, SlopAuditReport},
     status::{print_json, write_stdout},
@@ -63,8 +62,6 @@ pub struct GardenSummary {
     pub bug_p1: usize,
     pub bug_p2: usize,
     pub skill_findings: usize,
-    pub readiness_level: u8,
-    pub readiness_static_ready: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -78,7 +75,6 @@ pub struct GardenReport {
     pub tests: TestAuditReport,
     pub bug_check: BugCheckReport,
     pub skill_audit: SkillAuditReport,
-    pub readiness: ReadinessSummary,
 }
 
 fn aggregate_no_change_rate(history: &HistoryAuditReport) -> f64 {
@@ -133,7 +129,6 @@ pub fn build_report(
         },
     )?;
     let skill_audit = skill_audit::scan_repo(root, opts.max_files.min(100), 120, 1500);
-    let readiness = readiness::compact_summary_from(root, &bug_check, &skill_audit);
     let implicit_state_machines = slop
         .findings
         .iter()
@@ -159,8 +154,6 @@ pub fn build_report(
         bug_p1: bug_check.summary.p1,
         bug_p2: bug_check.summary.p2,
         skill_findings: skill_audit.findings.len(),
-        readiness_level: readiness.proven_level,
-        readiness_static_ready: readiness.static_ready,
     };
     Ok(GardenReport {
         report_only: true,
@@ -171,7 +164,6 @@ pub fn build_report(
         tests,
         bug_check,
         skill_audit,
-        readiness,
     })
 }
 
@@ -180,7 +172,7 @@ fn print_summary(report: &GardenReport) -> io::Result<()> {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "[GARDEN] report_only=true claude_history_excluded={} runs={} no_change_rate={:.1}% slop={} (implicit_sm={}, truncated={}) tests={} (protected={}, candidates={}, flaky={}) bugs={} (P0={}, P1={}, P2={}) skills={} readiness=L{}(static_ready={})",
+        "[GARDEN] report_only=true claude_history_excluded={} runs={} no_change_rate={:.1}% slop={} (implicit_sm={}, truncated={}) tests={} (protected={}, candidates={}, flaky={}) bugs={} (P0={}, P1={}, P2={}) skills={}",
         report.claude_history_excluded,
         s.total_runs,
         s.no_change_rate_pct,
@@ -195,9 +187,7 @@ fn print_summary(report: &GardenReport) -> io::Result<()> {
         s.bug_p0,
         s.bug_p1,
         s.bug_p2,
-        s.skill_findings,
-        s.readiness_level,
-        s.readiness_static_ready
+        s.skill_findings
     );
     for f in report.history.findings.iter().take(3) {
         let _ = writeln!(
@@ -283,10 +273,6 @@ mod tests {
         assert!(report.summary.slop_findings >= 1);
         assert!(report.bug_check.report_only);
         assert_eq!(report.summary.bug_findings, 0);
-        assert_eq!(report.summary.readiness_level, 0);
-        assert!(!report.summary.readiness_static_ready);
-        assert_eq!(report.readiness.proven_level, 0);
-        assert!(report.readiness.not_proven >= 1);
         assert!(repo.join("flags.rs").exists());
     }
 
@@ -318,36 +304,5 @@ mod tests {
         assert_eq!(report.history.by_engine.len(), 1);
         assert_eq!(report.summary.total_runs, 3);
         assert!((report.summary.no_change_rate_pct - 66.7).abs() < 0.2);
-    }
-
-    #[test]
-    fn garden_reuses_precomputed_bug_check_truncation_in_readiness_summary() {
-        let temp = TempDir::new();
-        let repo = temp.0.join("repo");
-        let state = temp.0.join("state");
-        fs::create_dir_all(repo.join("src")).unwrap();
-        fs::create_dir_all(&state).unwrap();
-        for idx in 0..3 {
-            fs::write(
-                repo.join(format!("src/f{idx}.rs")),
-                format!("pub fn f{idx}() -> i32 {{ {idx} }}\n"),
-            )
-            .unwrap();
-        }
-        let report = build_report(
-            &repo,
-            &state,
-            &GardenOptions {
-                max_files: 1,
-                timeout_sec: 10,
-                ..Default::default()
-            },
-            1_700_000_000,
-        )
-        .unwrap();
-        assert!(report.bug_check.truncated);
-        assert!(!report.readiness.static_ready);
-        // Both verify.static_hygiene (truncated) and verify.isolated_replay (fast mode) are NotProven.
-        assert!(report.readiness.not_proven >= 2);
     }
 }

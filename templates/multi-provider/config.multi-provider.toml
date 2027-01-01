@@ -104,12 +104,3 @@ args = ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose
 args_readonly = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
 args_write = ["--permission-mode", "acceptEdits"]
 leaf_token = true
-
-[engines.local-llm]
-kind = "http"
-provider = "openai-compatible"
-endpoint = "http://127.0.0.1:11434/v1"
-model = "qwen2.5-coder:32b"
-tier = "fast"
-provider_pool = "local"
-api_key_env = "LOCAL_LLM_API_KEY"

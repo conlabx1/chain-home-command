@@ -430,7 +430,7 @@ pub fn select_cross_vendor_pair(
         })
         .map(|(name, e)| (name.as_str(), e))
         .collect();
-    let ranked = quota::select_tier_candidates(tier, "readonly", false, &allowed_pairs, &pools)?;
+    let ranked = quota::select_tier_candidates(tier, &allowed_pairs, &pools)?;
     let impl_cand = ranked.first().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,

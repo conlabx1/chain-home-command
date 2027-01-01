@@ -311,12 +311,6 @@ command={actor:?}
 secret_cmd=[{key:?}]
 secret_env='XAI_API_KEY'
 unset_env=['GEMINI_API_KEY']
-[engines.review]
-kind='http'
-provider='openai'
-endpoint='http://127.0.0.1/v1'
-model='fixture-model'
-api_key_cmd=[{key:?}]
 "#
         ),
     );
@@ -338,7 +332,7 @@ api_key_cmd=[{key:?}]
         serde_json::from_str(&stdout(&command(&["engines", "--json"]), 0)).unwrap();
     assert!(rows
         .iter()
-        .any(|r| r["name"] == "review" && r["available"] == true));
+        .any(|r| r["name"] == "actor" && r["available"] == true));
     let out = command(&[
         "run",
         "--engine",
@@ -551,28 +545,27 @@ fn engine_readiness_prints_only_public_metadata_and_non_git_runs_complete() {
 command={worker:?}
 prompt_via='arg'
 [engines.review]
-kind='http'
-provider='openai-compatible'
-endpoint='http://127.0.0.1/v1'
+kind='cli'
+command={worker:?}
 model='fixture-model'
-api_key_env='FIXTURE_HTTP_KEY'
+provider_pool='custom-pool'
+secret_env='FIXTURE_CLI_KEY'
 fallback_engine='worker'
 [engines.incomplete]
-kind='http'
-provider='openai-compatible'
-api_key_env='FIXTURE_HTTP_KEY'
+kind='cli'
+command='nonexistent-chain-home-binary-v4'
 "#
         ),
     );
     let out = f
         .command()
-        .env("FIXTURE_HTTP_KEY", "opaque-fixture-value")
+        .env("FIXTURE_CLI_KEY", "opaque-fixture-value")
         .args(["engines", "--json"])
         .output()
         .unwrap();
     let text = stdout(&out, 0);
     assert!(!text.contains("opaque-fixture-value"));
-    assert!(!text.contains("FIXTURE_HTTP_KEY") && !text.contains("127.0.0.1"));
+    assert!(!text.contains("FIXTURE_CLI_KEY"));
     let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
     assert!(rows
         .iter()
@@ -580,7 +573,7 @@ api_key_env='FIXTURE_HTTP_KEY'
     assert!(rows.iter().any(|r| r["name"] == "review"
         && r["available"] == true
         && r["model"] == "fixture-model"
-        && r["provider_pool"] == "openai-compatible"
+        && r["provider_pool"] == "custom-pool"
         && r["fallback_engine"] == "worker"));
     let out = f
         .command()

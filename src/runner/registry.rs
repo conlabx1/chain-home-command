@@ -1,7 +1,6 @@
 use super::{preflight::EngineHealthStore, process, RunContext};
 use crate::{
     config::{load_engine_config, state_dir_path, EngineConfig},
-    http_api,
     ledger::now,
     quota::{self, TierCandidate},
 };
@@ -35,20 +34,7 @@ fn merge_builtin(name: &str, cfg: &EngineConfig, builtin: &EngineConfig) -> Engi
     if custom.kind.is_empty() {
         custom.kind = builtin.kind.clone();
     }
-    if custom.kind == "http" {
-        for (field, default) in [
-            (&mut custom.endpoint, &builtin.endpoint),
-            (&mut custom.provider, &builtin.provider),
-            (&mut custom.api_key_env, &builtin.api_key_env),
-        ] {
-            if field.is_empty() {
-                field.clone_from(default);
-            }
-        }
-        if custom.model.is_none() {
-            custom.model.clone_from(&builtin.model);
-        }
-    } else if custom.command.is_empty() {
+    if custom.command.is_empty() {
         custom.command = builtin.command.clone();
         if custom.args.is_empty() {
             custom.args = builtin.args.clone();
@@ -70,12 +56,15 @@ impl Engines {
             .into_iter()
             .map(|name| (name.into(), process::cli(name)))
             .collect();
-        for name in http_api::BUILTINS {
-            let builtin = http_api::builtin(name)
-                .ok_or_else(|| io::Error::other("unknown built-in HTTP engine"))?;
-            entries.insert(name.into(), builtin);
-        }
         for (name, cfg) in cfg {
+            if cfg.kind.eq_ignore_ascii_case("http") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "engine '{name}': kind = \"http\" was removed in v4.0.0; migrate to a CLI engine (kind = \"cli\") or remove this section"
+                    ),
+                ));
+            }
             let mut custom = match entries.get(name) {
                 Some(builtin) => merge_builtin(name, cfg, builtin),
                 None => cfg.clone(),
@@ -83,7 +72,7 @@ impl Engines {
             if custom.kind.is_empty() {
                 custom.kind = "cli".into();
             }
-            if !matches!(custom.kind.as_str(), "cli" | "http") {
+            if custom.kind != "cli" {
                 return Err(io::Error::other("unknown engine kind"));
             }
             custom.provider_pool = custom.effective_pool(name).trim().to_ascii_lowercase();
@@ -112,16 +101,11 @@ impl Engines {
     }
 
     pub(crate) fn ready(engine: &EngineConfig, dir: &Path) -> bool {
-        if engine.kind == "http" {
-            http_api::ready(engine, dir)
-        } else {
-            process::executable(&engine.command, dir).is_some()
-        }
+        process::executable(&engine.command, dir).is_some()
     }
 
     pub(super) fn auto(
         &self,
-        mode: &str,
         dir: &Path,
         untiered_only: bool,
         excluded: &BTreeSet<String>,
@@ -129,32 +113,25 @@ impl Engines {
         now_ts: i64,
     ) -> io::Result<&str> {
         let mut skipped_unhealthy = Vec::new();
-        for (kind, defaults) in [
-            ("cli", CLIS.as_slice()),
-            ("http", http_api::BUILTINS.as_slice()),
-        ] {
-            if kind == "http" && mode == "write" {
-                break;
-            }
-            let custom = self
-                .entries
-                .keys()
-                .map(String::as_str)
-                .filter(|name| !defaults.contains(name));
-            for name in defaults.iter().copied().chain(custom) {
-                let e = &self.entries[name];
-                if e.kind == kind
-                    && e.tier != "security"
-                    && (!untiered_only || e.tier.is_empty())
-                    && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
-                    && Self::ready(e, dir)
-                {
-                    if health.is_some_and(|store| store.is_unhealthy(name, now_ts).is_some()) {
-                        skipped_unhealthy.push(name);
-                        continue;
-                    }
-                    return Ok(name);
+        let defaults = CLIS.as_slice();
+        let custom = self
+            .entries
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !defaults.contains(name));
+        for name in defaults.iter().copied().chain(custom) {
+            let e = &self.entries[name];
+            if e.kind == "cli"
+                && e.tier != "security"
+                && (!untiered_only || e.tier.is_empty())
+                && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
+                && Self::ready(e, dir)
+            {
+                if health.is_some_and(|store| store.is_unhealthy(name, now_ts).is_some()) {
+                    skipped_unhealthy.push(name);
+                    continue;
                 }
+                return Ok(name);
             }
         }
         if !skipped_unhealthy.is_empty() {
@@ -166,12 +143,7 @@ impl Engines {
         Err(unavailable("no available worker engine", excluded))
     }
 
-    pub(super) fn route(
-        &self,
-        tier: &str,
-        ctx: &RunContext,
-        patch: bool,
-    ) -> io::Result<Vec<TierCandidate>> {
+    pub(super) fn route(&self, tier: &str, ctx: &RunContext) -> io::Result<Vec<TierCandidate>> {
         let (mode, dir, excluded) = (ctx.mode.as_str(), ctx.dir.as_path(), &ctx.excluded);
         let state = state_dir_path();
         let current = now();
@@ -188,7 +160,6 @@ impl Engines {
         for (name, e) in &self.entries {
             let matches = !tiered
                 || (e.tier == tier
-                    && e.supports_mode(mode, patch)
                     && !excluded.contains(&e.effective_pool(name).trim().to_ascii_lowercase())
                     && Self::ready(e, dir));
             if !matches {
@@ -231,15 +202,13 @@ impl Engines {
             if tier == "security" {
                 return Err(io::Error::other("no security tier engine configured"));
             }
-            let name = self.auto(mode, dir, true, excluded, health.as_ref(), current)?;
+            let name = self.auto(dir, true, excluded, health.as_ref(), current)?;
             let mut candidate = TierCandidate::from_engine(name, &self.entries[name], &pools);
             candidate.pace_adjustment = 0.0;
             return Ok(vec![candidate]);
         }
         let ranked = quota::select_tier_candidates_with_boosts(
             tier,
-            mode,
-            patch,
             &ready,
             &pools,
             ctx.cfg.allocation.active_load_penalty,

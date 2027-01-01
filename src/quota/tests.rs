@@ -284,7 +284,7 @@ fn pace_changes_only_same_tier_order_and_never_security_scores() {
         ("guard", &engine("security", "openai")),
         ("guard2", &engine("security", "agy-gemini")),
     ];
-    let select = |tier| select_tier_candidates(tier, "readonly", false, &engines, &pools).unwrap();
+    let select = |tier| select_tier_candidates(tier, &engines, &pools).unwrap();
     let fast = select("fast");
     assert_eq!(
         fast.iter().map(|c| c.engine.as_str()).collect::<Vec<_>>(),
@@ -393,10 +393,6 @@ fn ranking_applies_thresholds_penalties_priority_and_stable_ties() {
         tier: "deep".into(),
         ..Default::default()
     };
-    let api = EngineConfig {
-        kind: "http".into(),
-        ..base.clone()
-    };
     let degraded = EngineConfig {
         quota_threshold: Some(30),
         priority: -90,
@@ -412,7 +408,6 @@ fn ranking_applies_thresholds_penalties_priority_and_stable_ties() {
         ("b", None, 0),
         ("low", Some(20.0), 0),
         ("busy", None, 12),
-        ("api", Some(95.0), 0),
         ("custom", Some(70.0), 0),
         ("idle", Some(48.0), 0),
     ] {
@@ -430,26 +425,20 @@ fn ranking_applies_thresholds_penalties_priority_and_stable_ties() {
         ("a", &base),
         ("low", &base),
         ("busy", &base),
-        ("api", &api),
         ("custom", &degraded),
         ("idle", &preferred),
     ];
-    let rank = |patch| {
-        select_tier_candidates("deep", "write", patch, &engines, &pools)
-            .unwrap()
-            .into_iter()
-            .map(|c| c.engine)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(rank(false), ["idle", "a", "b", "busy", "custom", "low"]);
-    assert_eq!(rank(true)[0], "api");
-    assert!(
-        select_tier_candidates("security", "readonly", false, &engines, &pools)
-            .unwrap()
-            .is_empty()
-    );
+    let ranked = select_tier_candidates("deep", &engines, &pools)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.engine)
+        .collect::<Vec<_>>();
+    assert_eq!(ranked, ["idle", "a", "b", "busy", "custom", "low"]);
+    assert!(select_tier_candidates("security", &engines, &pools)
+        .unwrap()
+        .is_empty());
     assert_eq!(
-        select_tier_candidates("other", "readonly", false, &engines, &pools)
+        select_tier_candidates("other", &engines, &pools)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
@@ -734,14 +723,9 @@ mod freshness_tests {
                     ..Default::default()
                 };
                 let pools = BTreeMap::from([("old".into(), old), ("fresh".into(), fresh)]);
-                let ranked = select_tier_candidates(
-                    "deep",
-                    "write",
-                    false,
-                    &[("old", &engine), ("fresh", &engine)],
-                    &pools,
-                )
-                .unwrap();
+                let ranked =
+                    select_tier_candidates("deep", &[("old", &engine), ("fresh", &engine)], &pools)
+                        .unwrap();
                 assert_eq!(ranked[0].engine, "fresh");
                 assert_eq!(ranked.len(), if cooling { 1 } else { 2 });
                 if !cooling {
@@ -779,13 +763,7 @@ fn routing_accounts_for_live_load_and_saturation() -> io::Result<()> {
                 },
             ),
         ]);
-        let result = select_tier_candidates(
-            "deep",
-            "write",
-            false,
-            &[("b", &engine), ("a", &engine)],
-            &pools,
-        )?;
+        let result = select_tier_candidates("deep", &[("b", &engine), ("a", &engine)], &pools)?;
         Ok(result[0].engine.clone())
     };
     assert_eq!(first(0, 0, None, 89.0)?, "a");
@@ -842,24 +820,12 @@ fn custom_load_penalty_and_cap_apply_consistently() {
         ..Default::default()
     };
     let pools = BTreeMap::from([("busy".into(), busy), ("idle".into(), idle)]);
-    let default_ranked = select_tier_candidates(
-        "deep",
-        "write",
-        false,
-        &[("busy", &e), ("idle", &e)],
-        &pools,
-    )
-    .unwrap();
+    let default_ranked =
+        select_tier_candidates("deep", &[("busy", &e), ("idle", &e)], &pools).unwrap();
     assert_eq!(default_ranked[0].engine, "busy");
-    let custom_ranked = select_tier_candidates_with_penalty(
-        "deep",
-        "write",
-        false,
-        &[("busy", &e), ("idle", &e)],
-        &pools,
-        20,
-    )
-    .unwrap();
+    let custom_ranked =
+        select_tier_candidates_with_penalty("deep", &[("busy", &e), ("idle", &e)], &pools, 20)
+            .unwrap();
     assert_eq!(custom_ranked[0].engine, "idle");
 }
 
@@ -899,9 +865,7 @@ fn boost_promotes_degraded_engines_without_changing_quota_or_bypassing_stops() -
             ),
         ]);
         let engines = [("preferred", &low), ("other", &high)];
-        let result = select_tier_candidates_with_boosts(
-            "deep", "write", false, &engines, &pools, 12, &boosts,
-        );
+        let result = select_tier_candidates_with_boosts("deep", &engines, &pools, 12, &boosts);
         assert_eq!(pools["low"].remaining_percent, Some(remaining));
         result
     };
@@ -959,8 +923,6 @@ fn slot_only_boost_preserves_degradation_and_emergency_priority() -> io::Result<
         ]);
         let ranked = select_tier_candidates_with_boosts(
             "deep",
-            "write",
-            false,
             &[("normal", &normal), ("extra", &extra)],
             &pools,
             12,

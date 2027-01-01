@@ -196,17 +196,6 @@ mod tests {
     #[test]
     fn filter_ui_engines_removes_unconfigured_unavailable_and_shadowed_bare_clis() {
         let rows = vec![
-            row("openai-api", "http", false, "gpt-5", "", false, ""),
-            row(
-                "anthropic-api",
-                "http",
-                false,
-                "claude-sonnet-4-5",
-                "",
-                false,
-                "",
-            ),
-            row("gemini-api", "http", false, "gemini-2.5-pro", "", false, ""),
             row("gemini", "cli", false, "", "", false, "gemini"),
             row("agy", "cli", true, "", "", false, "agy"),
             row("agy-neon", "cli", true, "gemini-neon", "deep", true, "agy"),
@@ -222,12 +211,12 @@ mod tests {
             ),
             row(
                 "claude-opus-api",
-                "http",
+                "cli",
                 false,
                 "claude-opus-5-6",
                 "deep",
                 true,
-                "",
+                "claude",
             ),
             row("codex", "cli", true, "", "", false, "codex"),
         ];
