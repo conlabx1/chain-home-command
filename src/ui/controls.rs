@@ -759,11 +759,9 @@ where
 
     drop((pre_plan, pre_claude));
     let decision = approver(&req.dialog_summary());
-    match &decision {
-        Ok(()) => record_cooldown(SUCCESS_COOLDOWN),
-        #[cfg(any(target_os = "macos", test))]
-        Err(ControlError::ApprovalDenied(_)) => record_cooldown(REJECTION_COOLDOWN),
-        Err(_) => {}
+    #[cfg(any(target_os = "macos", test))]
+    if matches!(decision, Err(ControlError::ApprovalDenied(_))) {
+        record_cooldown(REJECTION_COOLDOWN);
     }
     decision?;
 
@@ -771,7 +769,7 @@ where
     ensure_private_dir(&mode_paths.config_dir)?;
     let controls_lock = mode_paths.config_dir.join("controls.lock");
     let modes_lock = mode_paths.config_dir.join("modes.lock");
-    with_control_lock(&controls_lock, || {
+    let result = with_control_lock(&controls_lock, || {
         with_control_lock(&modes_lock, || {
             let current = ControlInputs::read(mode_paths, req).map_err(|err| match err {
                 ControlError::InvalidData(_) => ControlError::ConfigChanged,
@@ -783,7 +781,9 @@ where
             let (plan, claude) = current.prepare(mode_paths, req)?;
             commit_prepared(mode_paths, req, plan, claude)
         })
-    })
+    })?;
+    record_cooldown(SUCCESS_COOLDOWN);
+    Ok(result)
 }
 
 pub(crate) fn apply_control(
