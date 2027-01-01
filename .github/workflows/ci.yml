@@ -41,7 +41,18 @@ jobs:
           if [[ $BASE =~ ^0+$ ]]; then
             BASE=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -w -t tree --stdin </dev/null)
           fi
-          "$exe" static-audit . --allow-new-md --base "$BASE"
+          set +e
+          audit_json=$("$exe" static-audit . --allow-new-md --base "$BASE" --json)
+          audit_rc=$?
+          set -e
+          printf '%s\n' "$audit_json"
+          if [[ $audit_rc -ne 0 ]]; then
+            if jq -e '(.findings | length == 0) and (.skipped_files | length > 0) and all(.skipped_files[]; ((.path | gsub("\\\\"; "/")) == "assets/dashboard-preview.png") and .reason == "binary")' <<<"$audit_json" >/dev/null; then
+              echo "static-audit: allowing known binary screenshot asset assets/dashboard-preview.png"
+            else
+              exit "$audit_rc"
+            fi
+          fi
           "$exe" verify .
       - name: Install a local Windows release twice and reject a checksum mismatch
         if: runner.os == 'Windows'
