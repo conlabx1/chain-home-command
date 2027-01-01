@@ -1,4 +1,4 @@
-# Chain Home Command 3.7.0
+# Chain Home Command 4.0.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -13,20 +13,20 @@ Chain Home Command is a single-binary Rust control and verification layer for mu
 - Protected-path and shell guard: the `PreToolUse` hook normalizes tool names case-insensitively and strips `mcp__...__` prefixes (recognizing `powershell`/`pwsh`/`ctx_execute` and failing closed on non-string command arguments for shell-like tools), parses `apply_patch`/`ApplyPatch` patch bodies, inspects MCP and unknown tool command/path arguments (failing closed above JSON depth 8), unconditionally protects Chain Home's own `config_dir`, `state_dir`, and `receipt.key`, and checks both original and dangling-symlink targets to block protected-path writes, direct worker CLI calls, self-approval commands (`pipeline approve`, `record-worker`, `checklist --attest`, `checklist --record-pass`), and destructive shell commands (`rm`, `truncate`, `rsync`, `curl -o/-O`, `wget`, `install`, `ln` link sources and `-t`, `chmod`/`chown`/`chgrp` `-R`, `tar -x`, `unzip`, `find -delete`/`-exec`, inline `node`/`deno`/`bun`/`ruby`/`php`/`lua`/`awk` writes with fail-closed `analysis_incomplete` on dynamic targets, dynamic command names, `${VAR:-default}`/`${VAR:=default}`, brace/range and glob ancestor deletes, `env -S`, `arch`/`script`/`builtin` wrappers, external `sh`/`bash`/`source`/`.` scripts, `xargs` including `xargs git diff|log|show` with output/exec flags, shells nested beyond depth 8, and fail-closed incomplete analysis). Hook audit/state IO failures across `PreToolUse`, `Stop`, `bug_fix_gate`, and `deletion_watch` log warnings instead of swallowing `deny`/`ask`/`block` decisions, and read-only state directories honor `stop_hook_active` to prevent infinite retry loops. Unicode NFC plus case-folding is unified on macOS and Windows, and Bash/Zsh ANSI-C quotes (`$'...'`, `$"..."`) are decoded before inspection.
 - 3-layer deletion and dataset surveillance (`[deletion_watch]`, `[deletion_watch.dataset]`): covers `PreToolUse` (shell, script, Git, DB, HTTP, MCP, and destructive overwrite guards), `PostToolUse` (working-tree and commit-range silent deletions, symlink and file-type replacements, and row, sheet, column, and field shrinkage across JSON, JSONL, CSV, TSV, SQLite `-wal`/`-shm`/`-journal`, and XLSX with Unix `inode`+`ctime` O(1) skip keys against `mtime` restore bypasses), and `Stop` (blocks exit on unreported deletions or dataset loss).
 - 3-layer bug-fix completion gate (`[bug_fix_gate]`): trusted-only `[bug_fix_gate]` (isolated from untrusted `.chain-home.toml`) enforces completion across `Stop` hooks (unresolved diff bugs and partial-fix/deferred response claims, capped by `max_retries` 1..=3; skipped when payload `permission_mode`/`permissionMode` is `plan` so read-only audit workers never have their final audit report overwritten), write workers (`chain-home run --bug-gate none|p0|p1|p2` with automatic retry/escalation), and `check-automerge` (escalates unresolved diff bugs to manual review).
-- Trusted policy, OS kernel sandbox, and CoW transactions: trusted-only `[policy]` is completely isolated from untrusted repository `.chain-home.toml` files. Defaults ship with `sandbox_mode = "off"` and `tx_mode = "off"`; `fs_write`, `network`, `max_deletions`, and `require_human_gate` are enforced only when sandbox (`--sandbox`), transaction (`--tx`), or `pipeline check` are enabled. Windows does not support OS kernel sandboxing.
+- Chain Home reads `[policy]` only from trusted user configuration. The default `sandbox_mode = "auto"` attempts isolation with macOS Seatbelt or Linux `bwrap`. On Windows it warns and continues without isolation. Use `--sandbox enforce` to stop when isolation is unavailable. Workspace transactions default to `tx_mode = "off"`.
 - HMAC-SHA256 signed receipts and trusted attestations: pure-Rust RFC 2104 HMAC-SHA256 using `sha2` and `subtle` signs receipts (`receipt.key` `0o600`, unconditionally protected in `combined_protected_paths`, `CHAIN_HOME_RECEIPT_KEY` scrubbed from child environments) with zero extra crates. Only trusted `verify_cmd` runs produce `OFFICIAL` attestations while ad-hoc `--gate` commands stay `ADVISORY`, binding nested `.gitignore`/`.gitattributes` rules, initialized clean `160000` submodules, and optional `--clean-verify` isolated checkouts.
 - Path ownership and untrusted handoff isolation: `allocate --reserve --path <dir>` rejects overlapping ancestor/descendant reservations, and `run --allowed-path <dir>` blocks out-of-scope edits before running gates while saving the patch under `scope-patches/` with `SCOPE_VIOLATION`. `run --untrusted` fails closed on write/gate runs unless `--isolated` or `CHAIN_HOME_ISOLATED=1` is set and replaces raw text and paths with opaque hashed labels in handoffs.
 - Quota- and pace-aware routing and workflow harness: selects engines across four core pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) plus `anthropic-mythos` (displayed as Fable/Mythos) using remaining quota, burn rate, live workers, and reservations. Combines `preflight`, Turn-0 snapshots, `--gate`/`--gate-retries`/`--escalate`, evidence-first `handoff`, Claude main-session and Codex rollout downgrade checks, and stall monitoring (`watch` with Claude `subagents/workflows/` tracking).
 - Multi-vendor pipeline and zero-token audits: `pipeline plan|check|approve` enforces HMAC-signed `ledger.jsonl` completion events (rejecting unsigned `record-worker` events) with `tree_hash`/`mode`/`model-family` binding for cross-vendor audit verification (`--impl-run-id`, `--audit-run-id`), HMAC-signed human gate approvals (`pipeline approve`), automatic merge-base discovery with fail-closed clean-tree checks, `max_empty_rounds = 2` halting, and signed `MergeReceipt` emission. `static-audit` fails closed on skipped or binary files by default (`--allow-skipped` to opt out) and preserves `GIT_INDEX_FILE` under `--cached` for partial-commit hooks, and `checklist` stores HMAC-signed state outside the repository. Installing `--pre-commit` runs `static-audit --cached .` on every commit with zero model tokens. `cargo test` includes seed-reproducible property-based and mutation fuzz tests (`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`).
-- Web UI one-click operational controls, legacy engine removal, and tier layout fix (`v3.7.0`): `POST /api/controls` exposes only allowlisted non-security settings (`claude-opus` model preset switching with `claude-opus-api` and Claude `settings.json` sync, plus `[quota]` probe toggles), gated by a serialized macOS native confirmation dialog (`/usr/bin/osascript`, default button Cancel), structural immutability checks, symlink refusal, and backup/rollback (non-macOS stays read-only `501`; security policies and protected paths stay immutable from the Web UI). Unconfigured/unavailable built-in legacy engines (`openai-api`, `anthropic-api`, `gemini-api`, uninstalled `gemini`, bare `agy` shadowed by tiered `agy-*` entries) are excluded from the Web UI snapshot, and `assets/dashboard.{html,css,js}` are split with a 2-column grid (`tier-row`/`tier-chips`) that eliminates overflow and renames empty-tier fallback rows to `폴백`.
-- Prompt guard, per-repo model rules, Cursor host, and v3.6.0 workflow commands: trusted-only `prompt_guard` scans prompts for secret regexes, IIN/BIN-gated Luhn credit cards, and `extra_patterns` (secret/card leak guard rather than general prompt-injection defense), and `policy.repo_model_rules` enforces per-repository model allow/deny rules. `init --host cursor` explicitly installs Cursor hooks and skills (`Mode::Lite` / `--mode lite` skips hooks), alongside `readiness`, `advise`, `arena`, and `trail`, calibrated `fault-inject` (`compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3-way verdicts (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), and runnable CLI `--help` examples.
+- `POST /api/controls` saves allowlisted model presets and quota probe settings after native macOS approval. Security policy and protected paths remain read-only. Controls reject symlinks, back up changed files and roll back on sync failure. Other platforms return `501` for requests requiring approval.
+- `prompt_guard` checks the entire payload for secrets and payment card numbers after stripping zero-width characters. `policy.repo_model_rules` matches the remote owner and repository together and rejects unknown fields or invalid rules. Cursor initialization takes a lock in both lite and full modes.
 
 ### Web UI controls and Unix socket IPC
 
 - Session mode toggles: turn `Claude UltraCode` and `GPT Persistent` ON or OFF in one click. Settings persist in `~/.config/chain-home/modes.json`, sync to `~/.claude/settings.json` and `~/.codex/config.toml`, and restore prior values when turned off.
 - Runtime boosts and one-click extend: pick 2, 4, or 8 hours and click a pool boost button or engine name to temporarily raise score and target slots. Extend active boosts directly with `+2시간`, `+4시간`, `+8시간`, or `전체 +N시간` without clearing and re-adding them.
 - Force wake and manual refresh: click `강제기상` on stalled session badges (sending an interrupt after the first wake) and queue manual refreshes during the 3-second polling cycle. When alerts appear (cooldown, stale, <=20% remaining, stalled, escalated), healthy pools dim and alert cards stand out, with 3-second confirmation notices after mode, boost, and force-wake actions.
-- Unix domain socket IPC and CSRF protection: listens on a `0o600` Unix socket (`ch.sock` inside a `0o700` directory, `--socket`/`--no-socket`) alongside loopback HTTP, with `--no-tcp` on multi-user Unix hosts to disable TCP loopback. Exposes `GET /api/policy` and enforces exact same-port `Origin`/`Referer` and `Sec-Fetch-Site` checks on both TCP and Unix socket transports.
+- Unix hosts expose `ch.sock` with mode `0600` in a `0700` directory. Use `chain-home ui --no-tcp` for socket-only access on shared hosts. TCP mutations require a fresh `X-Chain-Home-Token` for each server process.
 
 ## 3-step quick start
 
@@ -36,8 +36,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 3.7.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 3.7.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Pin a version with `bash install.sh --version 4.0.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Pin a version with `.\install.ps1 -Version 4.0.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -83,21 +83,19 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 ## CLI command map
 
+`chain-home --help` lists 30 public top-level commands, excluding help, aliases and hidden hooks. Workers run through CLI engines.
+
 ### Execution, allocation, and observability
 
 | Command | Purpose |
 | --- | --- |
 | `chain-home run` | Launch a worker with `--tier` or `--engine`, `--mode`, `--workdir`, and `--prompt`/`--prompt-file`. Supports `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, and `--isolated`. |
 | `chain-home preflight` | Probe the working directory and engine binaries and print a Turn-0 snapshot. |
-| `chain-home readiness` | Check repository, host integration, and verification-tool readiness before starting work. |
-| `chain-home advise` | Run cross-vendor read-only diff consultation (`--checkpoint`, `--caller-pool`, `--error-log`, `--dry-run`). |
-| `chain-home arena` | Compare and evaluate multiple candidate implementations in isolated runs. |
-| `chain-home trail` | Manage an append-only TSV decision log with integrity and reference verification (`log`, `verify`). |
 | `chain-home handoff [RUN_ID]` | Inspect a stored evidence-first handoff bundle (latest run if omitted). |
 | `chain-home allocate` | Plan parallel assignments from quota, pace, active workers, and reservations; hold slots with `--reserve --path <dir>`. |
 | `chain-home ui` (alias `dashboard`) | Run the loopback dashboard and Unix socket (`ch.sock`) control channel, or export via `--json`/`--snapshot <FILE>`. |
 | `chain-home watch` | Detect stalled CLI workers and Orca sessions and escalate wakeups with `--wake`. |
-| `chain-home engines` | List configured CLI/HTTP engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
+| `chain-home engines` | List configured CLI engines, models, tiers, pools, remaining quota, cooldowns, aliases, and fallbacks. |
 | `chain-home quota` | Inspect pool limits, reset times, and burn rate, and run `set`, `clear`, and `boost` (`--extend`). |
 | `chain-home modes` | View, toggle, and globally sync (`--sync`) `Claude UltraCode` and `GPT Persistent`. |
 | `chain-home status` | Read ledger counts, no-change rates, downgrades, deletion guards, stalls, and recent events. |
@@ -129,11 +127,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
 | `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
 | `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional native tools (`--tools`; runs local build/lint tooling so use only on trusted repositories) with non-developer-friendly Korean guidance (report-only). |
-| `chain-home fault-inject [PATH]` | Inject temporary mutations into changed lines inside a fresh isolated copy per mutant to measure test kill rate and surviving mutants (`compile_error` exclusion, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`, and `--fail-on-survived` in CI). |
-| `chain-home bench-gate` | Measure latency and peak RSS regression using interleaved ABBA trials with a 3-way verdict (`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`). |
-| `chain-home bisect [PATH]` | Find the first bad commit via fail-closed O(log N) binary search using a bare clone with a standalone local clone per probe (scrubbed Git/`CARGO_TARGET_DIR`/temp env, `refs/replace` and ambiguous short-ref rejection, linear first-parent checks, `exit 125` skip, `--timeout-is-bad`, exit code `1` preserved on `BrokenPipe`, `--timeout-sec 1..=1800`). |
 | `chain-home skill-audit [PATH]` | Run zero-token report-only auditing of skill and rule files for bloat, mechanical rules in prose, and cross-file duplicate directives. |
-| `chain-home skill-eval` | Evaluate skill changes or single-line ablation (`--ablate-line`) with deterministic blinded cross-vendor judging (`--dry-run` supported). |
 | `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, `bug-check`, and `skill-audit` into one read-only gardening report. |
 
 ### Setup and diagnostics
@@ -143,12 +137,12 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home init` | Install skills, hooks, verification templates, `--pre-commit`, and `--provider-neutral` templates for Claude, Antigravity, Codex, and Cursor (`--host cursor` explicitly installs Cursor hooks and skills; `Mode::Lite` / `--mode lite` skips hooks). Major subcommands include runnable examples in `--help`. |
 | `chain-home scaffold [DIR]` | Generate the five verification standard templates in `docs/verification/` or three core judgment skills with `--judgment-skills`. |
 | `chain-home check [PATH]` | Check whether guardrails apply to a path and why. |
-| `chain-home --self-test` | Exercise default, strict, and v3 subsystems in an isolated temporary repository. |
+| `chain-home --self-test` | Exercise the core subsystems in an isolated temporary repository. |
 
 ## Known limits
 
 - Windows sandbox unsupported and non-Job-Object process-tree limit: OS kernel sandboxing supports macOS Seatbelt and Linux `bwrap` only. Windows reports `unavailable`; `--sandbox enforce` fails closed, and `--sandbox auto` warns and continues unsandboxed. Because this crate forbids `unsafe` Win32 FFI, Windows worker cleanup uses best-effort `taskkill /T` without Win32 Job Object assignment, and any detached descendant process is bounded by the pipe-drain wait deadline.
-- `[policy]` enforcement scope: defaults ship with `sandbox_mode = "off"` and `tx_mode = "off"`. `fs_write`, `network`, `max_deletions`, and `require_human_gate` are enforced only when sandbox, transaction, or `pipeline check` are active. `shell` and `dataset_mutate` are declarative metadata, while dataset mutations are guarded by `[deletion_watch.dataset]`. Run `chain-home policy show` first to check effective permissions.
+- `[policy]` enforcement scope: defaults ship with `sandbox_mode = "auto"` and `tx_mode = "off"`. `fs_write`, `network`, `max_deletions`, and `require_human_gate` are enforced only when sandbox, transaction, or `pipeline check` are active. `shell` and `dataset_mutate` are declarative metadata, while dataset mutations are guarded by `[deletion_watch.dataset]`. Run `chain-home policy show` first to check effective permissions.
 - `WorkspaceTx` linked-worktree rejection: transaction mode allows standalone `.git` directories only. Linked `git worktree` checkouts use a `.git` pointer file, so cloning them could let in-clone `git` commands mutate the shared repository `.git` directory; `--tx enforce` fails closed and `--tx auto` logs `[ORCH-TX] fallback=in_place` and runs in place. Check this before enabling transactions in parallel worktree setups.
 - HMAC-SHA256 receipt and single-OS-user approval boundary: receipts use a symmetric HMAC key; while `pipeline approve`, `checklist --attest`, and `checklist --record-pass` block active/leaf workers and shell self-approval, any process running outside worker env/sandbox under the same OS user still shares `receipt.key` access. Treat signed receipts as local tamper detection and worker self-approval prevention paired with sandboxed key protection rather than third-party non-repudiation proof.
 - `bug_fix_gate` `plan`-mode read-only audit exemption: when `Stop` receives `permission_mode` or `permissionMode` equal to `"plan"` (case-insensitive), `bug_fix_gate` is skipped so read-only audit workers (such as `claude --permission-mode plan` and `claude-mythos --mode readonly`) never have their final audit report overwritten.
@@ -156,7 +150,6 @@ After installation, the updater validates the plugin with `agy` when available. 
 - `bug-check --tools` execution warning: `--tools` invokes local compilers and linters such as `cargo clippy`, `swift build`, `tsc`, and `eslint` that may execute repository build scripts or plugins. Run `--tools` only on trusted repositories; use default zero-token pattern scanning on untrusted code.
 - Zero-token and report-only audit scope: `static-audit` performs regex and string first-pass checks rather than full AST parsing, skipping binaries, files over 512 KiB, submodules, unmerged entries, and unreadable files (reported via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`) and failing closed whenever files are skipped unless `--allow-skipped` is explicitly supplied. `audit-history`, `slop-audit`, and `test-audit` never edit or delete target files; `audit-history` reads only `ledger.jsonl` and `deletion-audit.jsonl`, excluding Claude session history and project memory.
 - Formal verification scope: TLA+ specs (`RunnerGuard`, `TxPipelineGuard`) model protocol state machines and Kani checks pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS runtime or subprocess behavior.
-- `chain-home bisect` assumptions and limits: each probe uses a standalone local clone (isolating `.git/config`, refs, index, and `.gitignore` files) with scrubbed Git/`CARGO_TARGET_DIR`/temp env, rejecting `refs/replace` and ambiguous short refs fail-closed. O(log N) bisection assumes monotonic pass-to-fail history along the linear first-parent range, `alreadyClean` checks only the `--good`/`--bad` endpoints, and probe stdout/stderr are capped at 16 MiB per stream (the Zero-Work guard handles Gradle `10 tests completed` without false positives and strips Windows `.exe`/`.cmd`/`.bat` suffixes).
 - Heuristic estimates and non-proof disclaimers: `checklist` token-saving numbers are heuristic estimates against a fixed `22,500`-token baseline rather than measured runtime savings. `check-automerge` returning `ELIGIBLE` confirms only static size and risk rules, not test success or safety proof.
 - Intentionally skipped patterns: `continual-learning` is omitted because it conflicts with Chain Home's Claude memory-off and stateless-worker rule (`autoMemoryEnabled: false`, `--no-session-persistence`), and unbounded `ralph-loop` iteration is omitted in favor of bounded retries (`--gate-retries`, `max_retries`, `max_empty_rounds = 2`).
 
@@ -199,7 +192,7 @@ chain-home init --pre-commit
 
 # E. Cursor (explicitly installs Cursor hooks and skills; --mode lite skips hooks)
 chain-home init --mode full --host cursor
-chain-home readiness
+chain-home preflight --tier fast --workdir . --json
 ```
 
 Major subcommands include runnable usage examples via `chain-home <command> --help`.
@@ -237,7 +230,7 @@ jobs:
 ```toml
 [policy]
 sandbox_mode = "auto" # off | auto | enforce
-tx_mode = "auto"      # off | auto | enforce
+tx_mode = "off"       # off | auto | enforce
 require_signed_receipts = false
 max_empty_rounds = 2
 
@@ -268,7 +261,7 @@ OS sandbox support matrix:
 | GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, read-only root and `~/.gemini`, workdir bind, `--tmpfs /run/user` when present, `--tmpfs` over `deny_read_paths` and IPC dirs, `--unshare-net` when network is disabled |
 | Windows | Unavailable | `--sandbox enforce` fails closed; `--sandbox auto` warns and continues unsandboxed |
 
-Verify effective permissions and sandbox support first before enabling isolation:
+Check effective permissions and sandbox support before launching a worker.
 
 ```sh
 chain-home policy show --tier fast --mode write
@@ -291,7 +284,7 @@ chain-home receipt verify path/to/receipt.json --json
 </details>
 
 <details>
-<summary>3. Multi-vendor pipeline and four report-only audit engines</summary>
+<summary>3. Multi-vendor pipeline and five report-only audit engines</summary>
 
 `pipeline plan` respects `--exclude-pool` and global/project/repository `excluded_pools` to pair distinct provider families (including alias and prefix normalization). `pipeline check` enforces `static-audit`, provider diversity verified against HMAC-signed `ledger.jsonl` completion events (rejecting unsigned `record-worker` entries) bound by `tree_hash`, `mode`, and `model-family`, consecutive empty-round halting (`max_empty_rounds = 2`), fresh signed attestations (`--require-attestation`), strict formal verification (`--require-verify`, keeping JSON stdout unpolluted), and human gates derived from porcelain `-z` renames and `--base` commit diffs, emitting a signed `MergeReceipt` when ready.
 
@@ -308,20 +301,22 @@ chain-home pipeline check --workdir . --tier deep --base origin/main \
 
 Receipts approved via `--approve-gate` record `humanApprovalMode: "cli_attested"`; runs with no triggered gates record `"none"`.
 
-All four audit engines are strictly report-only and never edit or delete target files:
+All five audit engines are strictly report-only and never edit or delete target files:
 
 ```sh
 chain-home audit-history --days 30 --limit 15 --json
 chain-home slop-audit . --max-files 500 --min-dup-lines 8 --json
 chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
 chain-home bug-check . --full --tools --fail-on p0
+chain-home skill-audit .
 ```
 
 - `audit-history`: reads strictly `ledger.jsonl` and `deletion-audit.jsonl` (non-symlink, 16 MiB cap, malformed-line count reported) to rank engine and workdir bottlenecks, `write_runs` no-change rate, and p95 latency. Claude session history and project memory are excluded.
 - `slop-audit`: runs zero-token detectors for tautological tests (including nested parens and 3-arg `assert_eq!`), no-op wrappers, non-overlapping 3x duplicate blocks (exposing `truncated`), comment-restating-code, suppressions/markers, and 4+ boolean-field `implicit_state_machine` types, paired with a built-in Defender word-boundary reference check.
 - `test-audit`: protects tests touched by regression-fix commits over the last N days as `Keep`, measures empirical runtime medians and flakiness via `--cmd`/`--runs` (1 to 10 runs in isolated process groups with timeout kill), and requires human approval for every recommendation.
 - `bug-check`: scans Rust, Swift, Kotlin, JS/TS, HTML, Python, Go, and Shell for 42 empirical bug patterns across 10 categories (`error_handling`, `crash_unwrap`, `encoding_locale`, `concurrency`, `bounds_timeout`, `security_web`, `filesystem_integrity`, `memory_ffi_leak`, `logic_numeric`, `debug_hygiene`) in default `diff` mode or `--full` mode with non-developer-friendly Korean `이유:` and `조치:` explanations. Pass `--tools` to also run auto-detected installed read-only compilers and linters under a process-group timeout (`--timeout-sec`). Defaults to `--fail-on none` (exit 0 report-only); pass `--fail-on p0|p1|p2` to fail on matching severities or tool failures.
-- `garden`: aggregates all four reports (running `bug-check` with `tools: false` to stay zero-token and fast) into one read-only command with zero edits or deletions (`--days`, `--cmd`, `--runs`, `--json`).
+- `skill-audit` checks skill and rule length, mechanical checks embedded in prose, and duplicate instructions. Running `chain-home skill-audit .` on the bundled 4.0.0 rules and skills reports 0 findings (`findings=0`).
+- `garden` summarizes all five audits with external tools disabled for `bug-check`.
 
 </details>
 
@@ -417,7 +412,7 @@ Four core pools (`openai`, `agy-gemini`, `agy-3p`, `anthropic`) track usage alon
 
 Trusted `[quota]` flags in user `config.toml`:
 
-- `disable_claude_probe = true` (`CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`): disables both Claude session and Orca quota probes
+- `disable_claude_probe` (`CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`): disables both Claude session and Orca quota probes
 - `disable_orca_quota_probe = true` (`CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`): disables Orca quota probes only
 - `disable_codex_probe = true` (`CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE=1`): disables the Codex `app-server` quota probe
 - `CHAIN_HOME_DISABLE_AGY_PROBE=1`, `CHAIN_HOME_DISABLE_ORCA_PROBE=1`: disables agy or Orca calls across commands
@@ -503,7 +498,9 @@ Local Web UI and Unix socket IPC:
 
 - Default URL `http://127.0.0.1:7420` (or `--port 0`), 3-second polling, offline export via `--snapshot out.html`, `--json`, and `--no-orca`.
 - On Unix, binds a `0o600` socket (`ch.sock`, max 100-byte path) inside a `0o700` directory. Supports `--socket <FILE>`, `--no-socket`, and `--no-tcp` (Unix only, disables TCP loopback).
-- Both TCP (`POST`, `/api/snapshot`, `/api/policy`) and Unix socket requests reject cross-site and cross-port `Origin`, `Referer`, and `Sec-Fetch-Site` headers with HTTP `403`.
+- Over TCP, read the 256-bit process token from the `content` of `<meta name="chain-home-token">` on `GET /`. The dashboard sends both `X-Chain-Home-Action` and `X-Chain-Home-Token` on POSTs to `/api/controls`, `/api/modes`, `/api/boost` and `/api/wake`. A missing, incorrect or duplicate token returns JSON with `403 Forbidden`. Reload the page after a restart. The token is empty in `--snapshot` exports.
+- `ch.sock` relies on socket permissions and requires the action header without a token. Both transports check browser origin headers. TCP also checks the port.
+- `/api/controls` returns `429 Too Many Requests` for 10 seconds after approval or 30 seconds after cancellation or timeout. If `local.toml` or a selected `settings.json` changes during approval, the server returns `409 Conflict` without writing either file. Refresh and review the changes before retrying.
 - Place optional `.chain-home-milestones.json` in the repo root or workdir to show milestone progress on the dashboard.
 
 </details>
@@ -535,14 +532,14 @@ chain-home report --format markdown --coarse-time
 
 `report` prints the last 30 days (or `--since-days 0`) of downgrades, deletion guards, readonly changes, and cached quota without paths, code, prompts, or IDs. `--coarse-time` reduces incident and reset timestamps to UTC dates.
 
-CLI/HTTP workers and configuration precedence:
+CLI workers and configuration precedence
 
 ```sh
-chain-home run --engine auto --mode readonly --workdir . --prompt "Review the current diff."
-chain-home run --engine openai-api --mode readonly --workdir . --prompt-file CHANGELOG.md
+chain-home run --tier fast --mode readonly --workdir . --prompt "Review the current diff."
+chain-home run --tier deep --mode readonly --workdir . --prompt-file task.txt
 ```
 
-HTTP engines (`openai-api`: `OPENAI_API_KEY`, `anthropic-api`: `ANTHROPIC_API_KEY`, `gemini-api`: `GEMINI_API_KEY`) require `--mode write --apply-patch` for edits (validating unified diffs with `git apply --check`). Settings load in order from built-in defaults, optional plugin `projects.json`, `~/.config/chain-home/config.toml`, `local.toml`, and repo `.chain-home.toml` (strengthen-only). Override the user config directory with `CHAIN_HOME_CONFIG_DIR` or `XDG_CONFIG_HOME`.
+Settings load in order from built-in defaults, optional plugin `projects.json`, `~/.config/chain-home/config.toml`, `local.toml`, and repo `.chain-home.toml` (strengthen-only). Override the user config directory with `CHAIN_HOME_CONFIG_DIR` or `XDG_CONFIG_HOME`.
 
 ```toml
 [auto_detect]
@@ -555,9 +552,6 @@ args = ["-p"]
 args_readonly = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
 args_write = ["--permission-mode", "acceptEdits"]
 leaf_token = true
-secret_env = "ANTHROPIC_API_KEY"
-secret_cmd = ["pass", "show", "services/anthropic"]
-fallback_engine = "gemini-api"
 limit_pattern = "(?i)rate limit|quota"
 ```
 

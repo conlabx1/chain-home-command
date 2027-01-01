@@ -83,10 +83,66 @@ fn server_without_orca(tmp: &TempDir) -> server::Server {
         ui: UiArgs,
     }
     let mut server =
-        server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone());
+        server::Server::new(Options::parse_from(["ui", "--no-orca"]).ui, tmp.0.clone()).unwrap();
     server.mode_paths = modes::ModePaths::isolated(&tmp.0);
     server.state_dir = tmp.0.clone();
     server
+}
+
+fn live_token(server: &server::Server) -> String {
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut stream = io::Cursor::new(request.to_vec());
+    server.handle(&mut stream).unwrap();
+    let html = String::from_utf8(stream.into_inner()).unwrap();
+    let token = html
+        .split_once(r#"<meta name="chain-home-token" content=""#)
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    token.into()
+}
+
+#[test]
+fn mutation_token_is_unique_to_server_and_required_only_for_tcp() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let token = live_token(&server);
+    let other = live_token(&server_without_orca(&tmp));
+    assert_ne!(token, other);
+    assert_eq!(token, live_token(&server));
+    let post = |action: &str, headers: &str, transport| -> io::Result<String> {
+        let body = r#"{"action":"clearAll"}"#;
+        let wire = format!(
+            "POST /api/{action} HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: {action}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
+        server.handle_with_transport(&mut stream, transport)?;
+        String::from_utf8(stream.into_inner()[wire.len()..].to_vec()).map_err(io::Error::other)
+    };
+    let valid = format!("x-chain-home-token: {token}\r\n");
+    for action in ["wake", "boost", "modes", "controls"] {
+        for header in [
+            String::new(),
+            format!("X-Chain-Home-Token: {other}\r\n"),
+            format!("{valid}X-Chain-Home-Token: {token}\r\n"),
+        ] {
+            let response = post(action, &header, server::Transport::Tcp)?;
+            assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+            assert!(response.contains("Content-Type: application/json"));
+            let json: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)?;
+            assert_eq!(json["ok"], false);
+            assert!(!response.contains(&token));
+        }
+    }
+    assert!(post("boost", &valid, server::Transport::Tcp)?.starts_with("HTTP/1.1 200 OK"));
+    #[cfg(unix)]
+    assert!(post("boost", "", server::Transport::UnixSocket)?.starts_with("HTTP/1.1 200 OK"));
+    Ok(())
 }
 
 #[test]
@@ -150,9 +206,10 @@ fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
 fn wake_http_statuses_without_network() {
     let tmp = TempDir::new();
     let server = server_without_orca(&tmp);
+    let token = live_token(&server);
     let request = |headers: &str, address: &str| {
         let body = json!({"address":address}).to_string();
-        let wire=format!("POST /api/wake HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
+        let wire=format!("POST /api/wake HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
         let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
         server.handle(&mut stream).unwrap();
         String::from_utf8(stream.into_inner()[wire.len()..].to_vec()).unwrap()
@@ -210,8 +267,9 @@ fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()>
     let tmp = TempDir::new();
     let mut server = server_without_orca(&tmp);
     server.state_dir = tmp.0.clone();
+    let token = live_token(&server);
     let request = |body: &str, code: u16| -> io::Result<Value> {
-        let wire=format!("POST /api/boost HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: boost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let wire=format!("POST /api/boost HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\nX-Chain-Home-Action: boost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
         let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
         server.handle(&mut stream)?;
         let bytes = stream.into_inner();
@@ -328,9 +386,10 @@ fn modes_http_works_without_orca_validates_payload_and_fails_closed_on_corrupt_f
     fs::create_dir(&server.mode_paths.codex_home)?;
     let claude = server.mode_paths.claude_home.join("settings.json");
     let codex = server.mode_paths.codex_home.join("config.toml");
+    let token = live_token(&server);
     let request = |body: &str, code: u16| -> io::Result<Value> {
         let wire = format!(
-            "POST /api/modes HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: modes\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /api/modes HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\nX-Chain-Home-Action: modes\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
@@ -674,9 +733,10 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
         let bytes = stream.into_inner();
         String::from_utf8(bytes[wire.len()..].to_vec()).map_err(io::Error::other)
     };
+    let token = live_token(&server);
     let post = |headers: &str, body: &str| -> io::Result<String> {
         let wire = format!(
-            "POST /api/controls HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            "POST /api/controls HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         send(&wire)
@@ -747,17 +807,33 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
         let _lock = controls::CONTROL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        controls::record_approval_rejection_for_test();
-        let resp = post(
-            "X-Chain-Home-Action: controls\r\nContent-Type: application/json\r\n",
-            probe_body,
-        )?;
+        let req = serde_json::from_str(probe_body)?;
+        for approve in [false, true] {
+            controls::reset_approval_cooldown_for_test();
+            let decision = controls::apply_control_with_approver(&server.mode_paths, &req, |_| {
+                if approve {
+                    Ok(())
+                } else {
+                    Err(controls::ControlError::ApprovalDenied("cancelled".into()))
+                }
+            });
+            if approve {
+                decision.expect("approve probe update");
+            } else {
+                assert!(matches!(
+                    decision,
+                    Err(controls::ControlError::ApprovalDenied(_))
+                ));
+            }
+            let resp = post(
+                "X-Chain-Home-Action: controls\r\nContent-Type: application/json\r\n",
+                probe_body,
+            )?;
+            assert!(resp.starts_with("HTTP/1.1 429 Too Many Requests"), "{resp}");
+            let json: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1)?;
+            assert_eq!(json["error"], "approval cooldown active");
+        }
         controls::reset_approval_cooldown_for_test();
-        assert!(
-            resp.starts_with("HTTP/1.1 429 Too Many Requests"),
-            "expected 429, got {resp}"
-        );
-        assert!(resp.contains("approval cooldown active"), "got {resp}");
     }
     Ok(())
 }

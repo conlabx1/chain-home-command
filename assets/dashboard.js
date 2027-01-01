@@ -1,6 +1,12 @@
 'use strict';
 const byId = id => document.getElementById(id);
 const embedded = byId('chain-home-snapshot');
+const uiToken = document.querySelector('meta[name="chain-home-token"]')?.content ?? '';
+const postHeaders = action => ({
+  'Content-Type': 'application/json',
+  'X-Chain-Home-Action': action,
+  'X-Chain-Home-Token': uiToken
+});
 const refreshIcon = byId('refresh').firstElementChild;
 const project = byId('project');
 const search = byId('search');
@@ -88,7 +94,7 @@ async function toggleMode(key) {
   try {
     const response = await fetch('/api/modes', {
       method:'POST',
-      headers:{'Content-Type':'application/json', 'X-Chain-Home-Action':'modes'},
+      headers: postHeaders('modes'),
       body:JSON.stringify({[key]: next})
     });
     if (!response.ok) throw Error(String(response.status));
@@ -188,7 +194,7 @@ async function postControls(request) {
   try {
     const response = await fetch('/api/controls', {
       method:'POST',
-      headers:{'Content-Type':'application/json', 'X-Chain-Home-Action':'controls'},
+      headers: postHeaders('controls'),
       body:JSON.stringify(request)
     });
     if (response.status !== 200) {
@@ -201,9 +207,10 @@ async function postControls(request) {
       }
       const errors = {
         403:'승인이 취소되었거나 보안 정책에 의해 차단되었습니다.',
+        409:'승인 중 설정 파일이 변경되었습니다. 새로고침 후 다시 확인하세요.',
         415:'JSON 요청 형식이 필요합니다.',
         422:'local.toml 또는 settings.json 형식을 안전하게 수정할 수 없습니다.',
-        429:'승인 창이 열려 있거나 거부 후 대기 시간(30초)입니다.',
+        429:'승인 창이 열려 있거나 대기 중입니다. 승인 후 10초, 거부 후 30초 뒤에 다시 시도하세요.',
         400:'허용되지 않은 운영 설정 요청입니다.',
         501:'이 OS에서는 웹 UI 운영 설정 승인을 지원하지 않습니다.'
       };
@@ -241,7 +248,7 @@ async function postBoost(request) {
   tick();
   try {
     const response = await fetch('/api/boost', {
-      method:'POST', headers:{'Content-Type':'application/json', 'X-Chain-Home-Action':'boost'},
+      method:'POST', headers: postHeaders('boost'),
       body:JSON.stringify(request)
     });
     if (!response.ok) throw Error(String(response.status));
@@ -601,7 +608,7 @@ async function wakeAgent(agent, button) {
       ? AbortSignal.timeout(15000) : undefined;
     const response = await fetch('/api/wake', {
       method: 'POST', signal,
-      headers: {'Content-Type': 'application/json', 'X-Chain-Home-Action': 'wake'},
+      headers: postHeaders('wake'),
       body: JSON.stringify({address, interrupt: agent.wakeCount > 0})
     });
     if (!response.ok || !(await response.json()).ok) throw Error('wake');

@@ -3,6 +3,7 @@ mod toml_edit_ops;
 
 use crate::{config::ChainHomeConfig, ledger, modes::ModePaths, quota};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -15,6 +16,7 @@ use storage::{
     ClaudeSettingsInfo, PreparedClaudeSettings, LOCAL_BACKUP_PREFIX, MAX_CONFIG_BYTES,
     SETTINGS_BACKUP_PREFIX,
 };
+use subtle::ConstantTimeEq;
 use toml_edit_ops::{edit_local_toml, engine_model_editable, verify_structural_immutability};
 
 const ALLOWED_ENGINE: &str = "claude-opus";
@@ -26,13 +28,12 @@ const DIALOG_SUMMARY_MAX_CHARS: usize = 600;
 const DIALOG_TIMEOUT_SECS: u64 = 50;
 #[cfg(target_os = "macos")]
 const MAX_OSASCRIPT_STDOUT_BYTES: u64 = 4096;
+const SUCCESS_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(any(target_os = "macos", test))]
-const DIALOG_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+const REJECTION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 static APPROVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-#[cfg(any(target_os = "macos", test))]
-static LAST_DIALOG_REJECT: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+static COOLDOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 #[cfg(test)]
 pub(crate) static CONTROL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -98,6 +99,7 @@ pub(crate) enum ControlError {
     Unsupported(String),
     PermissionDenied(String),
     InFlight(&'static str),
+    ConfigChanged,
     InvalidData(String),
     RollbackFailed(String),
     Io(io::Error),
@@ -113,6 +115,7 @@ impl fmt::Display for ControlError {
             | Self::RollbackFailed(msg) => f.write_str(msg),
             #[cfg(any(target_os = "macos", test))]
             Self::ApprovalDenied(msg) => f.write_str(msg),
+            Self::ConfigChanged => f.write_str("configuration changed during approval"),
             Self::InFlight(msg) => f.write_str(msg),
             Self::Io(err) => err.fmt(f),
         }
@@ -251,50 +254,22 @@ impl Drop for ApprovalInFlightGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn check_approval_cooldown() -> Result<(), ControlError> {
-    let guard = LAST_DIALOG_REJECT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(last) = *guard {
-        if last.elapsed() < DIALOG_COOLDOWN {
-            return Err(ControlError::InFlight("approval cooldown active"));
-        }
+    let until = COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if until.is_some_and(|deadline| std::time::Instant::now() < deadline) {
+        return Err(ControlError::InFlight("approval cooldown active"));
     }
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn record_approval_rejection() {
-    let mut guard = LAST_DIALOG_REJECT.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(std::time::Instant::now());
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn with_rejection_cooldown<F>(approver: F) -> impl FnOnce(&str) -> Result<(), ControlError>
-where
-    F: FnOnce(&str) -> Result<(), ControlError>,
-{
-    move |summary| {
-        check_approval_cooldown()?;
-        match approver(summary) {
-            Ok(()) => Ok(()),
-            Err(ControlError::ApprovalDenied(msg)) => {
-                record_approval_rejection();
-                Err(ControlError::ApprovalDenied(msg))
-            }
-            Err(other) => Err(other),
-        }
-    }
+fn record_cooldown(duration: std::time::Duration) {
+    let mut until = COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    *until = Some(std::time::Instant::now() + duration);
 }
 
 #[cfg(test)]
-pub(crate) fn reset_approval_cooldown_for_test() {
-    let mut guard = LAST_DIALOG_REJECT.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-}
-
-#[cfg(test)]
-pub(crate) fn record_approval_rejection_for_test() {
-    record_approval_rejection();
+pub(super) fn reset_approval_cooldown_for_test() {
+    *COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn build_quota_probe_state_with(
@@ -549,6 +524,63 @@ fn format_unchanged_summary(req: &ControlRequest) -> String {
     }
 }
 
+type ConfigFile = Option<(String, fs::Metadata)>;
+
+struct ControlInputs {
+    local: ConfigFile,
+    settings: ConfigFile,
+}
+
+impl ControlInputs {
+    fn read(paths: &ModePaths, req: &ControlRequest) -> Result<Self, ControlError> {
+        check_target_symlinks(paths, req.needs_claude_home())?;
+        let local =
+            read_regular_file_nofollow(&paths.config_dir.join("local.toml"), MAX_CONFIG_BYTES)?;
+        let settings = if req.needs_claude_home() {
+            read_regular_file_nofollow(&paths.claude_home.join("settings.json"), MAX_CONFIG_BYTES)?
+        } else {
+            None
+        };
+        Ok(Self { local, settings })
+    }
+
+    fn fingerprints(&self) -> [u8; 66] {
+        // A presence byte distinguishes an absent file from an empty one.
+        let mut result = [0; 66];
+        for (file, slot) in [&self.local, &self.settings]
+            .into_iter()
+            .zip(result.as_chunks_mut::<33>().0)
+        {
+            if let Some((raw, _)) = file {
+                slot[0] = 1;
+                slot[1..].copy_from_slice(&Sha256::digest(raw.as_bytes()));
+            }
+        }
+        result
+    }
+
+    fn prepare(
+        self,
+        paths: &ModePaths,
+        req: &ControlRequest,
+    ) -> Result<(PreparedLocalPlan, Option<PreparedClaudeSettings>), ControlError> {
+        let plan = prepare_local_plan(paths, req, self.local)?;
+        let claude = match req {
+            ControlRequest::SetEngineModel {
+                model,
+                sync_claude_settings: true,
+                ..
+            } => Some(prepare_claude_settings(
+                &paths.claude_home,
+                model,
+                self.settings,
+            )?),
+            _ => None,
+        };
+        Ok((plan, claude))
+    }
+}
+
 struct PreparedLocalPlan {
     local_path: PathBuf,
     raw_before: String,
@@ -563,10 +595,9 @@ struct PreparedLocalPlan {
 fn prepare_local_plan(
     mode_paths: &ModePaths,
     req: &ControlRequest,
+    existing: ConfigFile,
 ) -> Result<PreparedLocalPlan, ControlError> {
-    check_target_symlinks(mode_paths, req.needs_claude_home())?;
     let local_path = mode_paths.config_dir.join("local.toml");
-    let existing = read_regular_file_nofollow(&local_path, MAX_CONFIG_BYTES)?;
     let (raw_before, orig_perms, had_local) = match existing {
         Some((text, meta)) => (text, Some(meta.permissions()), true),
         None => (String::new(), None, false),
@@ -597,20 +628,6 @@ fn prepare_local_plan(
         local_changed,
         after_cfg,
     })
-}
-
-fn prepare_claude_for_request(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-) -> Result<Option<PreparedClaudeSettings>, ControlError> {
-    match req {
-        ControlRequest::SetEngineModel {
-            model,
-            sync_claude_settings: true,
-            ..
-        } => prepare_claude_settings(&mode_paths.claude_home, model).map(Some),
-        _ => Ok(None),
-    }
 }
 
 fn build_result_state(
@@ -716,22 +733,6 @@ fn commit_prepared(
     Ok((summary, state))
 }
 
-fn commit_under_locks(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-) -> Result<(String, UiControlsState), ControlError> {
-    let plan = prepare_local_plan(mode_paths, req)?;
-    if req.needs_claude_home() {
-        let modes_lock = mode_paths.config_dir.join("modes.lock");
-        with_control_lock(&modes_lock, || {
-            let claude = prepare_claude_for_request(mode_paths, req)?;
-            commit_prepared(mode_paths, req, plan, claude)
-        })
-    } else {
-        commit_prepared(mode_paths, req, plan, None)
-    }
-}
-
 fn apply_control_inner<F>(
     mode_paths: &ModePaths,
     req: &ControlRequest,
@@ -742,10 +743,12 @@ where
 {
     req.validate()?;
     let _guard = ApprovalInFlightGuard::acquire()?;
+    check_approval_cooldown()?;
 
     // Pre-validate local.toml + settings.json and short-circuit no-ops BEFORE prompting dialog.
-    let pre_plan = prepare_local_plan(mode_paths, req)?;
-    let pre_claude = prepare_claude_for_request(mode_paths, req)?;
+    let inputs = ControlInputs::read(mode_paths, req)?;
+    let approved = inputs.fingerprints();
+    let (pre_plan, pre_claude) = inputs.prepare(mode_paths, req)?;
     let settings_changed = pre_claude
         .as_ref()
         .is_some_and(PreparedClaudeSettings::needs_write);
@@ -754,31 +757,40 @@ where
         return Ok((format_unchanged_summary(req), state));
     }
 
-    let dialog_text = req.dialog_summary();
-    approver(&dialog_text)?;
+    drop((pre_plan, pre_claude));
+    let decision = approver(&req.dialog_summary());
+    match &decision {
+        Ok(()) => record_cooldown(SUCCESS_COOLDOWN),
+        #[cfg(any(target_os = "macos", test))]
+        Err(ControlError::ApprovalDenied(_)) => record_cooldown(REJECTION_COOLDOWN),
+        Err(_) => {}
+    }
+    decision?;
 
     check_target_symlinks(mode_paths, req.needs_claude_home())?;
     ensure_private_dir(&mode_paths.config_dir)?;
     let controls_lock = mode_paths.config_dir.join("controls.lock");
-    with_control_lock(&controls_lock, || commit_under_locks(mode_paths, req))
+    let modes_lock = mode_paths.config_dir.join("modes.lock");
+    with_control_lock(&controls_lock, || {
+        with_control_lock(&modes_lock, || {
+            let current = ControlInputs::read(mode_paths, req).map_err(|err| match err {
+                ControlError::InvalidData(_) => ControlError::ConfigChanged,
+                other => other,
+            })?;
+            if !bool::from(approved.ct_eq(&current.fingerprints())) {
+                return Err(ControlError::ConfigChanged);
+            }
+            let (plan, claude) = current.prepare(mode_paths, req)?;
+            commit_prepared(mode_paths, req, plan, claude)
+        })
+    })
 }
 
 pub(crate) fn apply_control(
     mode_paths: &ModePaths,
     req: &ControlRequest,
 ) -> Result<(String, UiControlsState), ControlError> {
-    #[cfg(any(target_os = "macos", test))]
-    {
-        apply_control_inner(
-            mode_paths,
-            req,
-            with_rejection_cooldown(request_os_approval),
-        )
-    }
-    #[cfg(not(any(target_os = "macos", test)))]
-    {
-        apply_control_inner(mode_paths, req, request_os_approval)
-    }
+    apply_control_inner(mode_paths, req, request_os_approval)
 }
 
 #[cfg(test)]
@@ -791,18 +803,6 @@ where
     F: FnOnce(&str) -> Result<(), ControlError>,
 {
     apply_control_inner(mode_paths, req, approver)
-}
-
-#[cfg(test)]
-pub(super) fn apply_control_with_cooldown_approver<F>(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-    approver: F,
-) -> Result<(String, UiControlsState), ControlError>
-where
-    F: FnOnce(&str) -> Result<(), ControlError>,
-{
-    apply_control_inner(mode_paths, req, with_rejection_cooldown(approver))
 }
 
 #[cfg(test)]

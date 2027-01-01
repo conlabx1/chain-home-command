@@ -1,6 +1,6 @@
-# Chain Home Command 3.7.0
+# Chain Home Command 4.0.0
 
-Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
+Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 워커를 실행하기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
 [English documentation](README.en.md)
 
@@ -13,20 +13,20 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - 보호 경로 및 셸 가드: `PreToolUse` 훅이 도구 이름 대소문자 및 `mcp__...__` 접두어 정규화(`powershell`/`pwsh`/`ctx_execute` 포함, 셸 계열 도구의 비문자열 명령 인자 fail-closed), `apply_patch`/`ApplyPatch` 본문 경로 추출, MCP 및 미등록 도구의 명령·경로 인자 검사(깊이 8 초과 fail-closed), Chain Home 자체 `config_dir`/`state_dir`/`receipt.key` 무조건 보호, 끊어진 심볼릭 링크 원본·대상 이중 추적을 수행해 보호 경로 쓰기, 직접 워커 CLI 실행, 자가 승인(`pipeline approve`, `record-worker`, `checklist --attest`, `checklist --record-pass`), 파괴적 셸 명령(`rm`, `truncate`, `rsync`, `curl -o/-O`, `wget`, `install`, `ln` 링크 원본 및 `-t`, `chmod`/`chown`/`chgrp` `-R`, `tar -x`, `unzip`, `find -delete`/`-exec`, `node`/`deno`/`bun`/`ruby`/`php`/`lua`/`awk` 인라인 쓰기·동적 대상 `analysis_incomplete`, 동적 명령명, `${VAR:-default}`/`${VAR:=default}`, 중괄호·범위 및 글롭 상위 디렉터리 삭제, `env -S`, `arch`/`script`/`builtin` 래퍼, 외부 `sh`/`bash`/`source`/`.` 스크립트, `xargs` 및 출력·실행 플래그가 붙은 `xargs git diff|log|show`, 8단계 초과 중첩 셸 및 분석 불완전 fail-closed)을 차단합니다. `PreToolUse`·`Stop`과 `bug_fix_gate`·`deletion_watch`의 내부 상태 및 감사 로그 쓰기 오류는 `deny`/`ask`/`block` 판정을 삼키지 않고 경고만 남기며, 읽기 전용 상태 디렉터리에서 `stop_hook_active`를 존중해 무한 재시도 루프를 방지합니다. macOS와 Windows에서 유니코드 NFC 및 대소문자 폴딩을 통일하고 Bash/Zsh ANSI-C 인용(`$'...'`, `$"..."`)을 디코딩합니다.
 - 3계층 삭제 및 데이터셋 무결성 감시(`[deletion_watch]`, `[deletion_watch.dataset]`): `PreToolUse`(셸, 스크립트, Git, DB, HTTP, MCP, 대량 덮어쓰기 사전 제어), `PostToolUse`(작업트리와 커밋 간 은밀 삭제, 심볼릭 링크 및 타입 교체, JSON, JSONL, CSV, TSV, SQLite `-wal`/`-shm`/`-journal`, XLSX의 행, 시트, 컬럼, 필드 축소 감지; Unix `inode`+`ctime` 기반 O(1) 스킵 키로 `mtime` 복원 우회 차단), `Stop`(미보고 삭제 및 데이터셋 누락 차단)을 수행합니다.
 - 3계층 버그 수정 완료 게이트(`[bug_fix_gate]`): 신뢰 설정 전용 `[bug_fix_gate]`(비신뢰 `.chain-home.toml` 격리)를 켜면 `Stop` 훅(미수정 diff 버그 패턴 및 일부 수정/보류 응답 차단, `max_retries` 1~3 상한; `permission_mode`/`permissionMode`가 `plan`인 읽기 전용 감사 워커는 최종 보고서 덮어쓰기를 막기 위해 자동 제외), 쓰기 워커(`chain-home run --bug-gate none|p0|p1|p2` 자동 재시도 및 에스컬레이션), `check-automerge`(미수정 버그 수동 검토 승격) 3계층이 동작합니다.
-- 신뢰 정책, OS 커널 샌드박스, CoW 트랜잭션: 신뢰 설정 전용 `[policy]`는 비신뢰 저장소 `.chain-home.toml`과 완전히 격리됩니다. 기본값은 `sandbox_mode = "off"`, `tx_mode = "off"`이며, `fs_write`, `network`, `max_deletions`, `require_human_gate`는 샌드박스(`--sandbox`), 트랜잭션(`--tx`), `pipeline check`를 켰을 때만 강제됩니다. Windows는 OS 커널 샌드박스를 지원하지 않습니다.
+- `[policy]` 설정은 신뢰할 수 있는 사용자 설정에서만 읽습니다. 기본값 `sandbox_mode = "auto"`는 macOS Seatbelt 또는 Linux `bwrap`으로 격리를 시도합니다. Windows에서는 경고 후 격리 없이 실행하므로 격리가 필수라면 `--sandbox enforce`로 실행을 차단하세요. 작업 트랜잭션은 기본적으로 꺼져 있습니다(`tx_mode = "off"`).
 - HMAC-SHA256 서명 영수증과 신뢰 검증 증명: 외부 암호 크레이트 추가 없이 `sha2`와 `subtle`로 영수증(`receipt.key` `0o600`, `combined_protected_paths` 무조건 차단, `CHAIN_HOME_RECEIPT_KEY` 환경 제거)을 서명합니다. 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate`는 참고(`ADVISORY`)로 구분하며, 하위 `.gitignore`/`.gitattributes` 규칙과 `160000` 서브모듈 상태 검증, `--clean-verify` 격리 체크아웃 검증을 지원합니다.
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 - 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
 - 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하고 `--cached` 실행 시 부분 스테이징 커밋을 위해 `GIT_INDEX_FILE`을 보존하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
-- 웹 UI 원클릭 운영 제어, 구형 미연결 엔진 숨김 및 엔진·티어 레이아웃 수정(`v3.7.0`): `POST /api/controls`로 허용된 운영 항목(`claude-opus` 모델 프리셋 전환 및 `claude-opus-api`·Claude `settings.json` 동시 동기화, `[quota]` 프로브 ON/OFF 토글)만 macOS 네이티브 확인 창(`/usr/bin/osascript`, 기본 버튼 `취소`) 승인 후 저장하며, 구조적 불변성 검사·심볼릭 링크 거부·백업/롤백을 적용합니다(비-macOS는 읽기 전용 `501`, 보안 정책·보호 경로는 웹 UI 변경 불가). 웹 UI 스냅샷에서 미설정·미연결 내장 구형 엔진(`openai-api`, `anthropic-api`, `gemini-api`, 미설치 `gemini`, 티어 엔진에 가려지는 bare `agy`)을 완전히 제외하고, `assets/dashboard.{html,css,js}` 분리 및 2열 그리드(`tier-row`/`tier-chips`)로 엔진·티어 현황 가로 넘침을 수정했으며 빈 티어 라벨을 `폴백`으로 정리했습니다.
-- 프롬프트 가드, 저장소별 모델 규칙, Cursor 호스트 및 v3.6.0 워크플로 명령: 신뢰 설정의 `prompt_guard`가 프롬프트의 비밀값 정규식, IIN/BIN 검증 Luhn 카드 번호, 사용자 `extra_patterns`를 검사해 사전 차단하고(일반 프롬프트 인젝션 방어가 아닌 비밀·카드 유출 차단), `policy.repo_model_rules`가 저장소별 모델 허용·제한 규칙을 강제합니다. `init --host cursor`로 Cursor 호스트 훅과 스킬을 명시적으로 설치하며(`Mode::Lite`/`--mode lite`는 훅을 건너뜁니다), `readiness`, `advise`, `arena`, `trail` 명령, 보정된 `fault-inject`(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), 주요 CLI `--help` 사용 예시를 제공합니다.
+- `POST /api/controls`는 macOS 승인 창에서 확인한 모델 프리셋과 쿼터 조회 설정만 저장합니다. 보안 정책과 보호 경로는 수정할 수 없습니다. 심볼릭 링크를 거부하고 변경 전 백업과 실패 시 롤백을 지원합니다. 다른 OS에서는 승인 요청에 `501`을 반환합니다.
+- `prompt_guard`는 폭이 없는 문자를 제거한 전체 입력에서 비밀값과 카드 번호를 검사합니다. `policy.repo_model_rules`는 원격 저장소의 소유자와 이름을 함께 대조하고 알 수 없는 필드나 잘못된 규칙을 거부합니다. Cursor 초기화는 lite와 full 모두 잠금을 사용합니다.
 
 ### Web UI 버튼과 Unix 소켓 제어 채널
 
 - 세션 모드 토글: `Claude UltraCode`와 `GPT Persistent`를 원클릭으로 ON/OFF합니다. 설정은 `~/.config/chain-home/modes.json`에 영구 저장되고 `~/.claude/settings.json`과 `~/.codex/config.toml`에 동기화되며 끄면 이전 값을 복원합니다.
 - 임시 부스트와 원클릭 연장: 2시간, 4시간, 8시간 단위로 풀의 `집중 투입`이나 엔진 이름을 눌러 라우팅 가점과 슬롯 목표를 올립니다. 활성 부스트는 해제하고 다시 넣지 않아도 `+2시간`, `+4시간`, `+8시간` 개별 버튼과 `전체 +N시간` 버튼으로 바로 연장할 수 있습니다.
 - 강제 기상과 새로고침: 공회전 배지가 붙은 세션의 `강제기상` 버튼으로 기상을 요청하고(첫 요청 이후 중단 신호 포함), 3초 자동 갱신 중에도 수동 새로고침을 예약할 수 있습니다. 경보(대기 중, 오래된 조회, 잔여 20% 이하, 공회전, 에스컬레이션)가 뜨면 정상 풀의 시각 비중을 낮춰 경보 대상을 강조하고, 모드, 부스트, 강제기상 처리 직후 3초 확인 알림을 표시합니다.
-- Unix 도메인 소켓 IPC와 보안 헤더: `0o700` 디렉터리 안의 `0o600` 소켓(`ch.sock`, `--socket`/`--no-socket`)을 열고 다중 사용자 Unix 호스트에서는 `--no-tcp`로 TCP 루프백을 끌 수 있습니다. `GET /api/policy`로 정책을 조회하고, TCP와 UDS 모두 동일 포트 `Origin`/`Referer`와 `Sec-Fetch-Site` 검사로 교차 사이트 요청을 차단합니다.
+- Unix에서는 권한 `0700`인 디렉터리에 `0600` 소켓 `ch.sock`을 엽니다. 여러 사용자가 공유하는 호스트에서는 `chain-home ui --no-tcp`로 소켓만 사용할 수 있습니다. TCP 변경 요청에는 실행할 때마다 바뀌는 `X-Chain-Home-Token`이 필요합니다.
 
 ## 3단계 빠른 시작
 
@@ -36,8 +36,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.7.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.7.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 4.0.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 4.0.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -83,21 +83,19 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 ## CLI 명령 지도
 
+`chain-home --help`에 표시되는 공개 최상위 명령은 30개입니다. 도움말과 별칭, 내부 훅은 집계에서 제외했습니다. 워커는 CLI 엔진으로 실행합니다.
+
 ### 실행, 배정, 관제
 
 | 명령 | 용도 |
 | --- | --- |
 | `chain-home run` | `--tier` 또는 `--engine`, `--mode`, `--workdir`, `--prompt`/`--prompt-file`로 워커를 실행합니다. `--sandbox`, `--tx`, `--allowed-path`, `--gate`, `--allow-zero-work`, `--bug-gate`, `--clean-verify`, `--untrusted`, `--isolated`를 지원합니다. |
 | `chain-home preflight` | 작업 디렉터리와 엔진 바이너리 상태를 사전 점검하고 Turn-0 스냅샷을 출력합니다. |
-| `chain-home readiness` | 저장소, 호스트 연동, 검증 도구의 작업 준비 상태를 점검합니다. |
-| `chain-home advise` | 호출자 벤더와 분리된 읽기 전용 교차 벤더 diff 상담(`--checkpoint`, `--caller-pool`, `--error-log`, `--dry-run`)을 수행합니다. |
-| `chain-home arena` | 복수 워커 후보 구현을 격리 환경에서 비교하고 결과를 평가합니다. |
-| `chain-home trail` | 추가 전용 TSV 의사결정 로그 기록과 무결성·참조 검증(`log`, `verify`)을 수행합니다. |
 | `chain-home handoff [RUN_ID]` | 저장된 증거 중심 인계 번들을 조회합니다(생략 시 최신 실행). |
 | `chain-home allocate` | 잔여 한도, 페이스, 가동 워커, 예약을 반영해 병렬 작업을 배정하고 `--reserve --path <dir>`로 예약합니다. |
 | `chain-home ui` (별칭 `dashboard`) | 로컬 Web UI와 Unix 소켓(`ch.sock`) 제어 채널을 열거나 `--json`/`--snapshot <FILE>`로 내보냅니다. |
 | `chain-home watch` | CLI 워커와 Orca 세션의 공회전을 감지하고 `--wake`로 단계별 기상을 요청합니다. |
-| `chain-home engines` | 등록된 CLI, HTTP 엔진의 모델, 등급, 풀, 잔여율, 대기 여부, 별칭, 폴백을 확인합니다. |
+| `chain-home engines` | 등록된 CLI 엔진의 모델, 등급, 풀, 잔여율, 대기 여부, 별칭, 폴백을 확인합니다. |
 | `chain-home quota` | 풀별 잔여 한도, 리셋 시각, 소진 페이스 조회와 `set`, `clear`, `boost`(`--extend`)를 수행합니다. |
 | `chain-home modes` | `Claude UltraCode`와 `GPT Persistent` 모드를 조회, 전환, 전역 동기화(`--sync`)합니다. |
 | `chain-home status` | 로컬 장부의 실행 통계, 무변경률, 강등, 삭제 가드, 공회전 및 최근 이벤트를 조회합니다. |
@@ -129,11 +127,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home slop-audit [PATH]` | 0토큰 리포트 전용 슬롭 감사(내장 Defender 참조 검증, boolean 4개 이상 `implicit_state_machine` 탐지 포함)를 실행합니다. |
 | `chain-home test-audit [PATH]` | 30일 회귀 방지 테스트 보호와 `--cmd`/`--runs` 플래키 검출을 리포트 전용으로 수행합니다. |
 | `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 네이티브 도구(`--tools`, 빌드 스크립트나 린터가 실행되므로 신뢰 저장소에서만 사용)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
-| `chain-home fault-inject [PATH]` | 변이별 독립 격리 사본의 변경 줄에 임시 결함을 주입해 테스트 방어율과 생존 변이를 측정합니다(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`, CI 차단 `--fail-on-survived`). |
-| `chain-home bench-gate` | 교차 반복 ABBA 방식으로 기준선 대비 후보의 지연 및 최대 메모리(RSS) 회귀를 측정하고 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`)을 출력합니다. |
-| `chain-home bisect [PATH]` | 라이브 작업트리를 건드리지 않고 베어 클론과 프로브별 독립 로컬 클론(Git·`CARGO_TARGET_DIR`·임시 디렉터리 격리, `refs/replace` 및 모호한 짧은 참조 거부, 선형 first-parent 검증)으로 fail-closed O(log N) 이분 탐색을 수행합니다(exit 125 스킵·모호 구간 `BrokenPipe` 시에도 종료 코드 1 보존, `--timeout-is-bad`, `1..=1800s`). |
 | `chain-home skill-audit [PATH]` | 0토큰 리포트 전용으로 스킬·규칙 파일의 비대화, 산문 속 기계 규칙, 파일 간 중복 지침을 감사한다. |
-| `chain-home skill-eval` | 이종 벤더 블라인드 심사로 스킬 변경 또는 단일 줄 제거(`--ablate-line`)의 품질 효용성을 평가합니다(`--dry-run` 지원). |
 | `chain-home garden [PATH]` | `audit-history`, `slop-audit`, `test-audit`, `bug-check`, `skill-audit`를 한 번에 요약하는 리포트 전용 정원 가꾸기 점검을 실행합니다. |
 
 ### 설치 및 진단
@@ -143,12 +137,12 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home init` | 저장소와 호스트(Claude, Antigravity, Codex, Cursor `--host cursor`)에 스킬, 훅, 검증 템플릿, `--pre-commit`, `--provider-neutral`을 설치합니다(`init --host cursor`는 Cursor 훅과 스킬을 명시적으로 설치하며 `Mode::Lite`/`--mode lite`는 훅을 건너뜁니다). 주요 명령의 `--help`에는 바로 실행할 수 있는 사용 예시가 포함됩니다. |
 | `chain-home scaffold [DIR]` | `docs/verification/` 검증 표준 템플릿 5종 또는 `--judgment-skills` 핵심 판단 스킬 3종을 생성합니다. |
 | `chain-home check [PATH]` | 지정한 경로에 가드가 적용되는지와 판정 이유를 확인합니다. |
-| `chain-home --self-test` | 임시 저장소에서 기본/엄격 모드, 감사, 라우팅, v3 정책/서명/IPC/샌드박스/파이프라인/감사를 자체 점검합니다. |
+| `chain-home --self-test` | 임시 저장소에서 기본/엄격 모드, 감사, 라우팅, 정책/서명/IPC/샌드박스/파이프라인/감사를 자체 점검합니다. |
 
 ## 알아둘 한계
 
 - Windows 샌드박스 미지원 및 프로세스 트리 종료 한계: OS 커널 샌드박스는 macOS Seatbelt와 Linux `bwrap`만 지원합니다. Windows는 미지원(`unavailable`)으로 판정되므로 `--sandbox enforce`는 즉시 실패(fail-closed)하고 `--sandbox auto`는 경고 후 비격리 상태로 실행됩니다. 또한 이 크레이트는 `unsafe` Win32 FFI를 사용하지 않아 Windows에서 Win32 Job Object 할당 없이 `taskkill /T`로 프로세스 트리를 최선 노력 종료하며, 트리에서 분리된 잔류 하위 프로세스는 파이프 드레인 대기 상한으로 제한합니다.
-- `[policy]` 강제 범위: 기본 설정은 `sandbox_mode = "off"`, `tx_mode = "off"`입니다. `fs_write`, `network`, `max_deletions`, `require_human_gate` 제한은 샌드박스, 트랜잭션, `pipeline check`를 켰을 때만 강제됩니다. `shell`과 `dataset_mutate`는 선언적 메타데이터이며 데이터셋 변경은 `[deletion_watch.dataset]`이 감시합니다. 실행 전 `chain-home policy show`로 실제 유효 권한부터 확인하세요.
+- `[policy]` 강제 범위: 기본 설정은 `sandbox_mode = "auto"`, `tx_mode = "off"`입니다. `fs_write`, `network`, `max_deletions`, `require_human_gate` 제한은 샌드박스, 트랜잭션, `pipeline check`를 켰을 때만 강제됩니다. `shell`과 `dataset_mutate`는 선언적 메타데이터이며 데이터셋 변경은 `[deletion_watch.dataset]`이 감시합니다. 실행 전 `chain-home policy show`로 실제 유효 권한부터 확인하세요.
 - `WorkspaceTx` 연동 워크트리 거부: 트랜잭션 모드는 단독 `.git` 디렉터리만 허용합니다. `git worktree`로 연결된 작업트리는 `.git`이 포인터 파일이라 클론 안의 `git` 명령이 원본 공유 `.git`을 건드릴 수 있으므로 거부합니다(`--tx enforce`는 즉시 실패, `--tx auto`는 `[ORCH-TX] fallback=in_place` 경고 후 제자리 실행). 여러 워크트리로 병렬 실행하는 구성이면 켜기 전에 확인하세요.
 - HMAC-SHA256 영수증과 단일 OS 사용자 승인 경계: 영수증 서명은 대칭키 기반이며 `pipeline approve`, `checklist --attest`, `checklist --record-pass`는 활성/리프 워커와 셸 자가 승인을 차단하지만, 워커 환경·샌드박스 밖에서 동일 OS 사용자로 실행되는 프로세스는 여전히 `receipt.key` 접근 권한을 공유합니다. 외부 제3자용 부인방지 증명이 아닌, 샌드박스로 키 접근을 막은 상태에서 로컬 변조와 워커 자가 승인을 방지하는 용도로 사용하세요.
 - `bug_fix_gate`의 `plan` 모드 읽기 전용 감사 예외: `Stop` 페이로드의 `permission_mode`/`permissionMode`가 `plan`(대소문자 무시)이면 `claude --permission-mode plan`이나 `claude-mythos --mode readonly` 같은 읽기 전용 감사 워커의 최종 감사 보고서가 덮어쓰이지 않도록 `bug_fix_gate` 검사를 건너뜁니다.
@@ -156,7 +150,6 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 - `bug-check --tools` 실행 범위: `--tools` 옵션은 저장소 언어에 따라 `cargo clippy`, `swift build`, `tsc`, `eslint` 등 로컬 컴파일러와 린터를 호출하므로, 빌드 스크립트나 플러그인 코드를 실행할 수 있는 비신뢰 저장소에서는 `--tools` 없이 0토큰 정적 패턴만 실행하세요.
 - 0토큰 및 리포트 전용 감사 범위: `static-audit`은 전체 AST 파싱이 아닌 정규식 및 문자열 기반 1차 검사이며 바이너리, 512 KiB 초과 파일, 서브모듈, 병합 충돌, 읽기 불가 파일은 건너뛰고 `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`로 노출하며, 건너뛴 파일이 있으면 기본으로 fail-closed 처리합니다(`--allow-skipped`로 명시 허용). `audit-history`, `slop-audit`, `test-audit`은 대상 파일을 수정하거나 삭제하지 않는 리포트 전용이며, `audit-history`는 `ledger.jsonl`과 `deletion-audit.jsonl`만 조회해 Claude 세션 이력과 프로젝트 메모리를 제외합니다.
 - 형식 검증 범위: TLA+ 모델(`RunnerGuard`, `TxPipelineGuard`)은 프로토콜 상태 머신을, Kani는 `src/contracts.rs`의 순수 결정 함수를 검증합니다. 임의의 운영체제 런타임이나 하위 프로세스 동작 전체를 자동 증명하지는 않습니다.
-- `chain-home bisect` 전제와 한계: 프로브마다 독립 로컬 클론(`.git/config`, 참조, 인덱스, `.gitignore` 파일 분리)과 정화된 Git/`CARGO_TARGET_DIR`/임시 디렉터리 환경을 사용하며 `refs/replace`와 모호한 짧은 참조를 거부합니다. O(log N) 이분 탐색은 선형 first-parent 구간에서 단조 통과->실패 이력을 가정하고, `alreadyClean`은 `--good`/`--bad` 양 끝단만 확인하며, 프로브 stdout/stderr는 스트림당 16 MiB로 제한됩니다(Zero-Work 가드는 Gradle `10 tests completed` 오탐 방지와 Windows `.exe`/`.cmd`/`.bat` 러너명을 지원).
 - 휴리스틱 추정치와 비안전 증명: `checklist`의 토큰 절감 수치는 고정 기준선 `22,500`토큰 대비 휴리스틱 추정치이며 실측 절감값이 아닙니다. `check-automerge`의 `ELIGIBLE`도 정적 규모 및 위험 규칙 통과만 뜻하며 테스트 통과나 안전 증명이 아닙니다.
 - 의도적으로 채택하지 않은 패턴: Cursor 생태계 패턴 중 `continual-learning`은 Chain Home의 Claude 세션 이력 및 프로젝트 메모리 비활성 규칙(`autoMemoryEnabled: false`, `--no-session-persistence`)과 충돌해 제외했고, 무한 반복형 `ralph-loop` 대신 상한이 고정된 유계 재시도(`--gate-retries`, `max_retries`, `max_empty_rounds = 2`)를 유지합니다.
 
@@ -199,7 +192,7 @@ chain-home init --pre-commit
 
 # E. Cursor (Cursor 훅·스킬 명시 설치; --mode lite는 훅 생략)
 chain-home init --mode full --host cursor
-chain-home readiness
+chain-home preflight --tier fast --workdir . --json
 ```
 
 주요 하위 명령은 `chain-home <명령> --help`에서 실행 예시를 확인할 수 있습니다.
@@ -237,7 +230,7 @@ jobs:
 ```toml
 [policy]
 sandbox_mode = "auto" # off | auto | enforce
-tx_mode = "auto"      # off | auto | enforce
+tx_mode = "off"       # off | auto | enforce
 require_signed_receipts = false
 max_empty_rounds = 2
 
@@ -268,7 +261,7 @@ OS별 샌드박스 지원 현황:
 | GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, 읽기 전용 루트 및 `~/.gemini` 보호, 작업 디렉터리 바인드, `/run/user` 존재 시 `--tmpfs /run/user` 격리, `deny_read_paths`/IPC 디렉터리 `--tmpfs` 격리, 비활성 네트워크 `--unshare-net` |
 | Windows | 미지원 (`unavailable`) | `--sandbox enforce` 실패, `--sandbox auto` 경고 후 비격리 실행 |
 
-먼저 실제 유효 권한과 지원 상태를 확인하고 실행하세요.
+실행 전에 실제 유효 권한과 격리 지원 상태를 확인하세요.
 
 ```sh
 chain-home policy show --tier fast --mode write
@@ -291,7 +284,7 @@ chain-home receipt verify path/to/receipt.json --json
 </details>
 
 <details>
-<summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 4종</summary>
+<summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 5종</summary>
 
 `pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
 
@@ -308,20 +301,22 @@ chain-home pipeline check --workdir . --tier deep --base origin/main \
 
 휴먼 게이트를 `--approve-gate`로 선언해 통과한 영수증은 `humanApprovalMode: "cli_attested"`로 기록되고, 게이트가 없으면 `"none"`으로 기록됩니다.
 
-리포트 전용 감사 엔진 4종은 대상 저장소 파일을 수정하거나 삭제하지 않습니다.
+리포트 전용 감사 엔진 5종은 대상 저장소 파일을 수정하거나 삭제하지 않습니다.
 
 ```sh
 chain-home audit-history --days 30 --limit 15 --json
 chain-home slop-audit . --max-files 500 --min-dup-lines 8 --json
 chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
 chain-home bug-check . --full --tools --fail-on p0
+chain-home skill-audit .
 ```
 
 - `audit-history`: Chain Home의 `ledger.jsonl`과 `deletion-audit.jsonl`(비심볼릭, 16 MiB 상한, 손상 줄 수 보고)만 분석해 엔진 및 작업트리 병목, `write_runs` 기준 무변경률, p95 지연을 순위화합니다. Claude 세션 이력과 프로젝트 메모리는 조회하지 않습니다.
 - `slop-audit`: 항진 테스트(중첩 괄호 및 3인자 `assert_eq!` 포함), 무동작 래퍼, 비중첩 3중 중복 블록(`truncated` 플래그 노출), 코드 재진술 주석, 경고 억제 및 마커, boolean 필드 4개 이상 `implicit_state_machine` 타입을 0토큰으로 찾고 내장 Defender로 단어 경계 기반 진입점 및 교차 참조를 확인합니다.
 - `test-audit`: 최근 N일 회귀 방지 커밋에 등장한 테스트를 `Keep`으로 보호하고 `--cmd`/`--runs`(1~10회, 격리 환경변수 및 프로세스 그룹 타임아웃 종료) 실측으로 플래키 테스트와 중앙값을 측정해 인간 승인 필수 권고안을 출력합니다.
 - `bug-check`: Rust, Swift, Kotlin, JS/TS, HTML, Python, Go, Shell에서 10개 카테고리(`error_handling`, `crash_unwrap`, `encoding_locale`, `concurrency`, `bounds_timeout`, `security_web`, `filesystem_integrity`, `memory_ffi_leak`, `logic_numeric`, `debug_hygiene`) 42개 버그 패턴을 기본 `diff` 모드(또는 `--full`)로 0토큰 검사하고, 비개발자도 이해할 수 있는 한국어 `이유:`와 `조치:`를 출력합니다. `--tools`를 붙이면 설치된 언어별 읽기 전용 컴파일러 및 린터를 타임아웃 보호(`--timeout-sec`) 안에서 함께 실행하며, 기본 `--fail-on none`은 항상 종료 코드 0으로 리포트만 출력하고 `--fail-on p0|p1|p2` 지정 시 해당 심각도 이상이나 도구 실패가 있을 때 0이 아닌 코드로 종료합니다.
-- `garden`: 위 4종 리포트(`bug-check`는 0토큰 `tools: false`)를 한 번의 명령으로 묶어 요약하며 자동 수정이나 삭제를 하지 않습니다(`--days`, `--cmd`, `--runs`, `--json`).
+- `skill-audit`는 스킬·규칙의 분량, 산문에 섞인 기계적 검사, 중복 지침을 확인합니다. 4.0.0 기본 규칙과 스킬에서 `chain-home skill-audit .` 결과는 지적 0건(`findings=0`)입니다.
+- `garden`은 다섯 감사 결과를 함께 요약하며 `bug-check`의 외부 도구 실행은 끕니다.
 
 </details>
 
@@ -417,7 +412,7 @@ chain-home run --tier fast --mode readonly --workdir . --prompt "현재 변경�
 
 사용자 `config.toml`의 `[quota]`에서 프로브를 영구 제어할 수 있습니다.
 
-- `disable_claude_probe = true` (`CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`): Claude 세션과 Orca 한도 조회 중단
+- `disable_claude_probe` (`CHAIN_HOME_DISABLE_CLAUDE_QUOTA_PROBE=1`): Claude 세션과 Orca 한도 조회 중단
 - `disable_orca_quota_probe = true` (`CHAIN_HOME_DISABLE_ORCA_QUOTA_PROBE=1`): Orca 한도 조회만 중단
 - `disable_codex_probe = true` (`CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE=1`): Codex `app-server` 한도 조회 중단
 - `CHAIN_HOME_DISABLE_AGY_PROBE=1`, `CHAIN_HOME_DISABLE_ORCA_PROBE=1`: 각각 agy, Orca 호출 중단
@@ -503,7 +498,9 @@ Claude `stream-json`에서는 메인 세션 `assistant` 프레임만 요청 모�
 
 - 기본 주소 `http://127.0.0.1:7420`(또는 `--port 0`), 3초 자동 갱신, `--snapshot out.html` 오프라인 내보내기, `--json`, `--no-orca`를 지원합니다.
 - Unix에서는 `0o700` 디렉터리 안의 `0o600` 소켓(`ch.sock`, 경로 최대 100바이트)을 함께 엽니다. `--socket <FILE>`, `--no-socket`, `--no-tcp`(Unix 전용, TCP 루프백 비활성화)를 지원합니다.
-- 모든 TCP `POST`와 `/api/snapshot`, `/api/policy` 및 UDS 요청은 동일 포트 HTTP 루프백 `Origin`/`Referer`와 `Sec-Fetch-Site` 검사로 교차 사이트 및 교차 포트 요청을 `403`으로 차단합니다.
+- TCP에서는 `GET /`의 `<meta name="chain-home-token">`에서 서버별 256비트 토큰을 읽습니다. 대시보드는 `/api/controls`, `/api/modes`, `/api/boost`, `/api/wake`에 POST할 때 `X-Chain-Home-Action`과 `X-Chain-Home-Token`을 전송합니다. 토큰이 없거나 다르거나 중복되면 JSON으로 `403 Forbidden`을 반환합니다. 서버 재시작 후에는 페이지를 다시 여세요. `--snapshot`의 토큰 값은 비어 있습니다.
+- `ch.sock`은 소켓 권한으로 접근을 제어하므로 토큰 없이 액션 헤더만 사용합니다. 두 전송 방식 모두 브라우저 출처를 검사하며 TCP는 포트도 대조합니다.
+- `/api/controls`는 승인 후 10초, 거부 또는 시간 초과 후 30초 동안 `429 Too Many Requests`를 반환합니다. 승인 중 `local.toml`이나 동기화 대상 `settings.json`이 바뀌면 두 파일 모두 저장하지 않고 `409 Conflict`를 반환합니다. 새로고침한 뒤 변경 내용을 다시 확인하세요.
 - 선택 사항인 `.chain-home-milestones.json`을 저장소 루트나 작업 디렉터리에 두면 대시보드에 마일스톤 진행도가 표시됩니다.
 
 </details>
@@ -535,14 +532,14 @@ chain-home report --format markdown --coarse-time
 
 `report`는 최근 30일(또는 `--since-days 0`)의 강등, 삭제 가드, 읽기 전용 변경, 캐시 한도를 경로, 코드, 프롬프트, ID 없이 출력합니다. `--coarse-time`은 사건과 리셋 시각을 UTC 날짜로 축소합니다.
 
-CLI/HTTP 워커와 설정 우선순위:
+CLI 워커와 설정 우선순위
 
 ```sh
-chain-home run --engine auto --mode readonly --workdir . --prompt "변경 검토"
-chain-home run --engine openai-api --mode readonly --workdir . --prompt-file CHANGELOG.md
+chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
+chain-home run --tier deep --mode readonly --workdir . --prompt-file task.txt
 ```
 
-HTTP 엔진(`openai-api`: `OPENAI_API_KEY`, `anthropic-api`: `ANTHROPIC_API_KEY`, `gemini-api`: `GEMINI_API_KEY`)으로 쓰려면 `--mode write --apply-patch`를 붙입니다(반환된 unified diff를 `git apply --check` 후 적용). 설정은 기본값, 플러그인 `projects.json`, `~/.config/chain-home/config.toml`, `local.toml`, 저장소 `.chain-home.toml` 순서로 읽으며 저장소 설정은 규칙 강화만 허용합니다. 사용자 설정 디렉터리는 `CHAIN_HOME_CONFIG_DIR` 또는 `XDG_CONFIG_HOME`으로 변경할 수 있습니다.
+설정은 기본값, 플러그인 `projects.json`, `~/.config/chain-home/config.toml`, `local.toml`, 저장소 `.chain-home.toml` 순서로 읽으며 저장소 설정은 규칙 강화만 허용합니다. 사용자 설정 디렉터리는 `CHAIN_HOME_CONFIG_DIR` 또는 `XDG_CONFIG_HOME`으로 변경할 수 있습니다.
 
 ```toml
 [auto_detect]
@@ -555,9 +552,6 @@ args = ["-p"]
 args_readonly = ["--permission-mode", "plan", "--tools", "Read,Grep,Glob"]
 args_write = ["--permission-mode", "acceptEdits"]
 leaf_token = true
-secret_env = "ANTHROPIC_API_KEY"
-secret_cmd = ["pass", "show", "services/anthropic"]
-fallback_engine = "gemini-api"
 limit_pattern = "(?i)rate limit|quota"
 ```
 

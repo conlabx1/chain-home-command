@@ -1,3 +1,5 @@
+mod approval;
+
 use super::*;
 use crate::test_support::TempDir;
 use std::sync::{
@@ -344,7 +346,7 @@ fn apply_control_skips_missing_settings_and_rolls_back_on_corrupt_settings() {
     assert_eq!(state.model_controls[0].current_model, "claude-opus-5-6");
     assert!(!paths.claude_home.join("settings.json").exists());
 
-    // Corrupt settings.json -> fails and rolls back local.toml byte-for-byte.
+    reset_approval_cooldown_for_test();
     let before_rollback = fs::read_to_string(&local_path).expect("read before rollback");
     fs::create_dir_all(&paths.claude_home).expect("mkdir claude");
     let settings_path = paths.claude_home.join("settings.json");
@@ -479,7 +481,7 @@ fn apply_control_serializes_concurrent_approvals_with_in_flight_error() {
     release.wait();
     assert!(handle.join().expect("thread join").is_ok());
 
-    // After guard drop, subsequent call succeeds.
+    reset_approval_cooldown_for_test();
     assert!(apply_control_with_approver(&paths, &req2, |_| Ok(())).is_ok());
 }
 
@@ -891,14 +893,14 @@ fn rejection_cooldown_blocks_subsequent_calls_with_in_flight_without_dialog() {
         disable_orca_quota_probe: None,
     };
 
-    let err = apply_control_with_cooldown_approver(&paths, &req, |_| {
+    let err = apply_control_with_approver(&paths, &req, |_| {
         Err(ControlError::ApprovalDenied("user cancelled".into()))
     })
     .expect_err("first call denied");
     assert!(matches!(err, ControlError::ApprovalDenied(_)));
 
     let second_called = AtomicBool::new(false);
-    let err2 = apply_control_with_cooldown_approver(&paths, &req, |_| {
+    let err2 = apply_control_with_approver(&paths, &req, |_| {
         second_called.store(true, Ordering::SeqCst);
         Ok(())
     })
@@ -943,7 +945,7 @@ fn apply_control_acquires_modes_lock_and_ignores_broken_config_toml_post_commit(
 
     #[cfg(unix)]
     {
-        // Reject symlinked modes.lock before invoking approver.
+        reset_approval_cooldown_for_test();
         fs::remove_file(paths.config_dir.join("modes.lock")).expect("rm modes.lock");
         let outside = tmp.0.join("outside.lock");
         fs::write(&outside, "").expect("write outside lock");

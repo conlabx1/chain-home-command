@@ -22,7 +22,7 @@ description: 출시 전 50개 항목을 로컬에서 판정하고 변경 파일�
 | `--tier deep` | 여러 모듈에 걸친 동작 검토 |
 | `--tier security` | 릴리스 보안 항목 검토 |
 
-예시는 `chain-home run --tier fast --mode readonly --workdir . --prompt "지정한 변경 파일과 테스트를 검토"`이다. .env, 개인 키, 자격 증명 파일은 열지 않는다. 검토 요청과 근거에 비밀값을 넣지 않는다.
+예시는 `chain-home run --tier fast --mode readonly --workdir . --prompt "지정한 변경 파일과 테스트를 검토"`이다. 환경변수 설정 파일, 개인 키, 자격 증명 파일은 열지 않는다. 검토 요청과 근거에 비밀값을 넣지 않는다.
 
 ## 확인 기록
 

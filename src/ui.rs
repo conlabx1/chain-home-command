@@ -1,3 +1,4 @@
+mod auth;
 mod controls;
 mod milestones;
 pub(crate) mod orca;
@@ -41,6 +42,11 @@ pub(crate) fn dashboard() -> &'static str {
     });
     &HTML
 }
+
+fn dashboard_html(ui_token: &str) -> String {
+    dashboard().replace("__CHAIN_HOME_UI_TOKEN__", ui_token)
+}
+
 const MARKER: &str = "<!-- CHAIN_HOME_SNAPSHOT_JSON -->";
 
 #[derive(Args)]
@@ -351,7 +357,8 @@ impl UiArgs {
 }
 
 pub(crate) fn render_snapshot_html(snapshot: &DashboardSnapshot) -> io::Result<String> {
-    let (head, tail) = dashboard()
+    let html = dashboard_html("");
+    let (head, tail) = html
         .split_once(MARKER)
         .ok_or_else(|| io::Error::other("missing dashboard snapshot marker"))?;
     let json = serde_json::to_string(snapshot)?

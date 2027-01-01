@@ -133,7 +133,7 @@ const element = () => ({
 const ids = new Map(Array.from(html.matchAll(/ id="([^"]+)"/g), m => [m[1],element()]));
 ids.get('chain-home-snapshot').textContent = html.split('type="application/json">')[1].split('</script>')[0];
 const document = {documentElement:element(), getElementById:id => ids.get(id),
-                  createElement:element, querySelectorAll:() => []};
+                  createElement:element, querySelector:() => ({content:""}), querySelectorAll:() => []};
 const matchMedia = () => ({addEventListener() {}});
 const script = html.split('<script>')[1].split('</script>')[0];
 const {data, quotas, runCard, agentCard} = new Function('document', 'matchMedia', script + '\nreturn {data, quotas, runCard, agentCard}')(document, matchMedia);
@@ -206,6 +206,10 @@ async function checkLiveRefresh() {
   const extendAll = ids.get('boostExtendAll'), clearAll = ids.get('boostClearAll');
   assert.equal(extendAll.hidden, true);
   ids.delete('chain-home-snapshot');
+  document.querySelector = selector => {
+    assert.equal(selector, 'meta[name="chain-home-token"]');
+    return {content: 'live-token'};
+  };
   data.mode = 'live';
   data.engines = [
     {name:'test', tier:'fast', available:true, provider_pool:'agy-gemini'},
@@ -282,6 +286,7 @@ async function checkLiveRefresh() {
     const {url,opts,resolve} = requests.shift();
     assert.equal(url, '/api/boost');
     assert.equal(opts.method, 'POST');
+    assert.equal(opts.headers['X-Chain-Home-Token'], 'live-token');
     assert.equal(opts.headers['X-Chain-Home-Action'], 'boost');
     assert.equal(opts.headers['Content-Type'], 'application/json');
     assert.deepEqual(JSON.parse(opts.body), expected);
@@ -348,6 +353,7 @@ async function checkLiveRefresh() {
     const {url,opts,resolve} = requests.shift();
     assert.equal(url, '/api/modes');
     assert.equal(opts.method, 'POST');
+    assert.equal(opts.headers['X-Chain-Home-Token'], 'live-token');
     assert.equal(opts.headers['X-Chain-Home-Action'], 'modes');
     assert.equal(opts.headers['Content-Type'], 'application/json');
     assert.deepEqual(JSON.parse(opts.body), expected);
@@ -395,6 +401,8 @@ fn snapshot_exports_and_command_guards() {
     assert!(html.contains(r#"<script id="chain-home-snapshot" type="application/json">"#));
     assert!(html.contains(r"\u003c/script\u003e"));
     assert!(!html.contains("<!-- CHAIN_HOME_SNAPSHOT_JSON -->"));
+    assert!(html.contains(r#"<meta name="chain-home-token" content="">"#));
+    assert!(!html.contains("__CHAIN_HOME_UI_TOKEN__"));
     let audit = json_output(f.run(&["static-audit", ".", "--json"]));
     assert_eq!(audit["passed"], true);
     stdout(&f.run(&["ui", "--json", "--snapshot", "out.html"]), 2);
@@ -604,11 +612,18 @@ fn unavailable_or_slow_orca_does_not_prevent_export() {
 }
 
 fn request(addr: &str, method: &str, path: &str, host: &str) -> (String, String) {
+    exchange(
+        addr,
+        &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    )
+}
+
+fn exchange(addr: &str, wire: &str) -> (String, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    stream.write_all(wire.as_bytes()).unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
@@ -642,8 +657,37 @@ fn live_server_routes_security_headers_and_shutdown() {
         assert!(headers.contains(header));
     }
     assert!(html.contains("Chain Home Control"));
+    let token = html
+        .split_once(r#"<meta name="chain-home-token" content=""#)
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(!html.contains("__CHAIN_HOME_UI_TOKEN__"));
+    let payload = r#"{"action":"clearAll"}"#;
+    for (auth, expected) in [
+        (String::new(), 403),
+        ("X-Chain-Home-Token: wrong\r\n".into(), 403),
+        (format!("X-Chain-Home-Token: {token}\r\n"), 200),
+    ] {
+        let wire = format!(
+            "POST /api/boost HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: boost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (headers, body) = exchange(addr, &wire);
+        assert!(headers.starts_with(&format!("HTTP/1.1 {expected} ")));
+        assert!(headers.contains("application/json"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["ok"],
+            expected == 200
+        );
+    }
     let (headers, body) = request(addr, "GET", "/api/snapshot", addr);
     assert!(headers.contains("application/json"));
+    assert!(!body.contains(token));
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["mode"],
         "live"
