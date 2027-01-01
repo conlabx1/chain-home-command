@@ -1,7 +1,14 @@
+#[cfg(unix)]
+use super::auth::unix_origin_allowed;
 use super::{
-    auth::{self, field},
+    auth::{
+        self, action_allowed, browser_origin_allowed, ensure_json_content_type, field,
+        read_json_body, valid_authority, TIMEOUT,
+    },
     dashboard_html, orca, UiArgs,
 };
+
+pub(super) use super::auth::{control_error_response, read_header, validate_loopback_host};
 use crate::{
     boost,
     config::{load_global_config, state_dir_path},
@@ -21,122 +28,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(2);
-const HEADER_LIMIT: usize = 8192;
 const MAX_CLIENTS: usize = 16;
 const FAILURE_CACHE_TTL: Duration = Duration::from_secs(45);
 const CACHE_TTL: Duration = Duration::from_secs(15);
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 const JSON: &str = "application/json; charset=utf-8";
-
-pub(super) fn validate_loopback_host(host: &str) -> io::Result<&'static str> {
-    match host.to_ascii_lowercase().as_str() {
-        "localhost" | "127.0.0.1" => Ok("127.0.0.1"),
-        "::1" | "[::1]" => Ok("::1"),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ui server only binds to loopback addresses",
-        )),
-    }
-}
-
-fn valid_port(port: &str) -> Option<u16> {
-    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    port.parse::<u16>().ok()
-}
-
-fn valid_authority(value: &str) -> bool {
-    let (host, port) = match value.rsplit_once(':') {
-        Some((host, port)) if !value.ends_with(']') => (host, Some(port)),
-        _ => (value, None),
-    };
-    host != "::1"
-        && validate_loopback_host(host).is_ok()
-        && port.is_none_or(|s| valid_port(s).is_some())
-}
-
-fn authority_port(value: &str) -> Option<u16> {
-    match value.rsplit_once(':') {
-        Some((_, port)) if !value.ends_with(']') => valid_port(port),
-        _ => Some(80),
-    }
-}
-
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    origin
-        .strip_prefix("http://")
-        .is_some_and(|auth| valid_authority(auth) && authority_port(auth) == authority_port(host))
-}
-
-fn referer_matches_host(referer: &str, host: &str) -> bool {
-    let Some(rest) = referer.strip_prefix("http://") else {
-        return false;
-    };
-    let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    valid_authority(auth) && authority_port(auth) == authority_port(host)
-}
-
-fn sec_fetch_site_allowed(header: &str, allow_none: bool) -> bool {
-    match field(header, "Sec-Fetch-Site") {
-        Ok(None) => true,
-        Ok(Some(v)) => {
-            v.eq_ignore_ascii_case("same-origin") || (allow_none && v.eq_ignore_ascii_case("none"))
-        }
-        Err(()) => false,
-    }
-}
-
-fn browser_origin_allowed(
-    header: &str,
-    host: &str,
-    allow_none_fetch_site: bool,
-    check_referer: bool,
-) -> bool {
-    if !sec_fetch_site_allowed(header, allow_none_fetch_site) {
-        return false;
-    }
-    let origin_ok = match field(header, "Origin") {
-        Ok(None) => true,
-        Ok(Some(origin)) => origin_matches_host(origin, host),
-        Err(()) => false,
-    };
-    if !origin_ok {
-        return false;
-    }
-    if !check_referer {
-        return true;
-    }
-    match field(header, "Referer") {
-        Ok(None) => true,
-        Ok(Some(referer)) => referer_matches_host(referer, host),
-        Err(()) => false,
-    }
-}
-
-#[cfg(unix)]
-fn unix_origin_allowed(header: &str) -> bool {
-    if !sec_fetch_site_allowed(header, true) {
-        return false;
-    }
-    let origin_ok = match field(header, "Origin") {
-        Ok(None) => true,
-        Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
-        Err(()) => false,
-    };
-    if !origin_ok {
-        return false;
-    }
-    match field(header, "Referer") {
-        Ok(None) => true,
-        Ok(Some(referer)) => referer.strip_prefix("http://").is_some_and(|rest| {
-            let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-            valid_authority(auth)
-        }),
-        Err(()) => false,
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Transport {
@@ -145,29 +41,37 @@ pub(super) enum Transport {
     UnixSocket,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotRefresh {
+    Cached,
+    OrcaOnly,
+    Full,
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Route {
     Home,
-    Snapshot(bool),
+    Bootstrap,
+    Snapshot(SnapshotRefresh),
     Policy,
     Health,
+    Unlock,
     Wake,
     Boost,
     Modes,
     Controls,
 }
 
-fn action_allowed(header: &str, host: &str, expected: &str) -> bool {
-    field(header, "X-Chain-Home-Action") == Ok(Some(expected))
-        && browser_origin_allowed(header, host, false, true)
+fn default_true() -> bool {
+    true
 }
 
 #[derive(serde::Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WakeRequest {
     address: String,
-    #[serde(default)]
-    interrupt: bool,
+    #[serde(default = "default_true")]
+    pub(super) interrupt: bool,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -272,13 +176,7 @@ pub(super) fn read_controls(
     header: &str,
     stream: &mut impl Read,
 ) -> Result<super::controls::ControlRequest, &'static str> {
-    let content_type = field(header, "Content-Type")
-        .map_err(|_| "400 Bad Request")?
-        .ok_or("415 Unsupported Media Type")?;
-    let media_type = content_type.split(';').next().unwrap_or("").trim();
-    if !media_type.eq_ignore_ascii_case("application/json") {
-        return Err("415 Unsupported Media Type");
-    }
+    ensure_json_content_type(header)?;
     read_json_body(header, stream)
 }
 
@@ -295,39 +193,6 @@ pub(super) fn read_wake(header: &str, stream: &mut impl Read) -> Result<WakeRequ
         return Err("400 Bad Request");
     }
     Ok(request)
-}
-
-fn read_json_body<T: serde::de::DeserializeOwned>(
-    header: &str,
-    stream: &mut impl Read,
-) -> Result<T, &'static str> {
-    const BAD: &str = "400 Bad Request";
-    if field(header, "Transfer-Encoding") != Ok(None) {
-        return Err(BAD);
-    }
-    let size = field(header, "Content-Length")
-        .map_err(|_| BAD)?
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| (1..=4096).contains(n))
-        .ok_or(BAD)?;
-    let mut buf = vec![0; size];
-    let start = Instant::now();
-    let mut pos = 0;
-    while pos < size {
-        if start.elapsed() >= TIMEOUT {
-            return Err(BAD);
-        }
-        let n = stream.read(&mut buf[pos..]).map_err(|_| BAD)?;
-        if n == 0 {
-            return Err(BAD);
-        }
-        pos += n;
-    }
-    if start.elapsed() >= TIMEOUT {
-        return Err(BAD);
-    }
-    serde_json::from_slice(&buf).map_err(|_| BAD)
 }
 
 #[cfg(test)]
@@ -361,6 +226,7 @@ pub(super) fn route_with_transport(
     };
     if method == "POST" {
         let (action, route) = match target {
+            "/api/unlock" => ("unlock", Route::Unlock),
             "/api/wake" => ("wake", Route::Wake),
             "/api/boost" => ("boost", Route::Boost),
             "/api/modes" => ("modes", Route::Modes),
@@ -382,7 +248,21 @@ pub(super) fn route_with_transport(
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let route = match path {
-        "/" => Route::Home,
+        "/" => {
+            if auth::has_bootstrap_query(target) {
+                if method != "GET" {
+                    return Err("405 Method Not Allowed");
+                }
+                if let Some(host) = host_value {
+                    if !browser_origin_allowed(header, host, true, true) {
+                        return Err("403 Forbidden");
+                    }
+                }
+                Route::Bootstrap
+            } else {
+                Route::Home
+            }
+        }
         "/health" => Route::Health,
         "/api/policy" => {
             if let Some(host) = host_value {
@@ -393,72 +273,50 @@ pub(super) fn route_with_transport(
             Route::Policy
         }
         "/api/snapshot" => {
-            let refresh = query.split('&').any(|pair| pair == "refresh=1");
+            let refresh = if query.split('&').any(|pair| pair == "refresh=1") {
+                SnapshotRefresh::Full
+            } else if query.split('&').any(|pair| pair == "refresh=orca") {
+                SnapshotRefresh::OrcaOnly
+            } else {
+                SnapshotRefresh::Cached
+            };
+            let allow_none = refresh == SnapshotRefresh::Cached;
             if let Some(host) = host_value {
-                if !browser_origin_allowed(header, host, !refresh, true) {
+                if !browser_origin_allowed(header, host, allow_none, true) {
                     return Err("403 Forbidden");
                 }
             }
             Route::Snapshot(refresh)
         }
-        "/api/controls" => return Err("405 Method Not Allowed"),
+        "/api/controls" | "/api/unlock" => return Err("405 Method Not Allowed"),
         _ => return Err("404 Not Found"),
     };
     Ok((route, method == "HEAD"))
 }
 
-pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
-    let mut buf = [0; HEADER_LIMIT];
-    let mut len: usize = 0;
-    let start = Instant::now();
-    while len < buf.len() && start.elapsed() < TIMEOUT {
-        if stream.read(&mut buf[len..len + 1])? == 0 {
-            break;
-        }
-        len += 1;
-        if buf[len - 1] == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NUL byte in request headers",
-            ));
-        }
-        if let Some(head) = buf[..len]
-            .strip_suffix(b"\r\n\r\n")
-            .or_else(|| buf[..len].strip_suffix(b"\n\n"))
-        {
-            let text = String::from_utf8(head.to_vec())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            // Reject bare CR or whitespace inside header field names.
-            let bytes = text.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bare CR in request headers",
-                    ));
-                }
-            }
-            for line in text.lines().skip(1).take_while(|l| !l.is_empty()) {
-                let Some((key, _)) = line.split_once(':') else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed header line",
-                    ));
-                };
-                if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid header field name",
-                    ));
-                }
-            }
-            return Ok(text);
-        }
+pub(super) fn respond_with_headers(
+    stream: &mut impl Write,
+    status: &str,
+    mime: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    head: bool,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+         Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n",
+        body.len()
+    )?;
+    for (name, value) in extra_headers {
+        write!(stream, "{name}: {value}\r\n")?;
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid request headers",
-    ))
+    stream.write_all(b"\r\n")?;
+    if !head {
+        stream.write_all(body)?;
+    }
+    Ok(())
 }
 
 pub(super) fn respond(
@@ -468,17 +326,7 @@ pub(super) fn respond(
     body: &[u8],
     head: bool,
 ) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
-         Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    )?;
-    if !head {
-        stream.write_all(body)?;
-    }
-    Ok(())
+    respond_with_headers(stream, status, mime, &[], body, head)
 }
 
 fn forbidden_post(stream: &mut impl Write) -> io::Result<()> {
@@ -504,12 +352,16 @@ impl Drop for OrcaRefreshGuard<'_> {
 }
 
 pub(super) struct Server {
+    bootstrap_token: String,
+    session_secret: String,
     ui_token: String,
+    unlock_cooldown: auth::UnlockCooldown,
     args: UiArgs,
     dir: PathBuf,
     pub(super) state_dir: PathBuf,
     pub(super) mode_paths: modes::ModePaths,
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
+    preserved_orca: Mutex<Option<orca::OrcaSnapshot>>,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
     tcp_clients: AtomicUsize,
@@ -522,62 +374,59 @@ pub(super) enum ApiError {
     Json(&'static str, Cow<'static, [u8]>),
 }
 
-pub(super) fn control_error_response(err: super::controls::ControlError) -> ApiError {
-    use super::controls::ControlError;
-    let json_err = |status: &'static str, msg: &str| {
-        let body = serde_json::to_vec(&serde_json::json!({"ok": false, "error": msg}))
-            .unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
-        ApiError::Json(status, Cow::Owned(body))
-    };
-    match err {
-        ControlError::InvalidInput(_) => json_err("400 Bad Request", "invalid control request"),
-        #[cfg(any(target_os = "macos", test))]
-        ControlError::ApprovalDenied(_) => {
-            json_err("403 Forbidden", "approval denied or timed out")
-        }
-        ControlError::PermissionDenied(_) => json_err("403 Forbidden", "permission denied"),
-        ControlError::Unsupported(_) => {
-            json_err("501 Not Implemented", "controls not supported on this OS")
-        }
-        ControlError::ConfigChanged => json_err("409 Conflict", &err.to_string()),
-        ControlError::InFlight(msg) => json_err("429 Too Many Requests", msg),
-        ControlError::InvalidData(msg) => {
-            eprintln!("chain-home: controls rejected invalid config: {msg}");
-            json_err(
-                "422 Unprocessable Entity",
-                "local config is not safely editable",
-            )
-        }
-        ControlError::RollbackFailed(msg) => {
-            eprintln!("chain-home: controls partial write: {msg}");
-            json_err(
-                "500 Internal Server Error",
-                "partial write; check local.toml",
-            )
-        }
-        ControlError::Io(io_err) => {
-            eprintln!("chain-home: controls update failed: {io_err}");
-            ApiError::Reject("500 Internal Server Error")
-        }
-    }
+fn sanitize_log(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect()
 }
 
 impl Server {
     pub(super) fn new(args: UiArgs, dir: PathBuf) -> io::Result<Self> {
         Ok(Server {
+            bootstrap_token: auth::new_token()?,
+            session_secret: auth::new_token()?,
             ui_token: auth::new_token()?,
+            unlock_cooldown: auth::UnlockCooldown::default(),
             refresh: AtomicBool::new(args.refresh),
             args,
             dir,
             state_dir: state_dir_path(),
             mode_paths: modes::ModePaths::from_env(),
             cache: Mutex::new(None),
+            preserved_orca: Mutex::new(None),
             orca_refreshing: AtomicUsize::new(0),
             tcp_clients: AtomicUsize::new(0),
             #[cfg(unix)]
             ipc_clients: AtomicUsize::new(0),
         })
     }
+
+    pub(super) fn bootstrap_token(&self) -> &str {
+        &self.bootstrap_token
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_secret(&self) -> &str {
+        &self.session_secret
+    }
+
+    #[cfg(test)]
+    pub(super) fn ui_token(&self) -> &str {
+        &self.ui_token
+    }
+
+    pub(super) fn invalidate_orca_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev)) = cache.take() {
+            let mut saved = self
+                .preserved_orca
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *saved = Some(prev);
+        }
+    }
+
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let fallback_cached = if let Some((at, data)) = cache.as_ref() {
@@ -608,11 +457,43 @@ impl Server {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.as_ref().is_none_or(|(at, _)| started >= *at) {
             *cache = Some((started, data.clone()));
+            *self
+                .preserved_orca
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         data
     }
 
-    fn snapshot(&self, force: bool) -> io::Result<Vec<u8>> {
+    fn orca_fast(&self) -> io::Result<Vec<u8>> {
+        let started = Instant::now();
+        let mut snap = orca::inspect_worktrees_only(&self.dir, self.args.no_orca);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev)) = cache.as_ref() {
+            snap.merge_items_from(prev);
+        } else if let Some(prev) = self
+            .preserved_orca
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            snap.merge_items_from(prev);
+        }
+        if cache.as_ref().is_none_or(|(at, _)| started >= *at) {
+            *cache = Some((started, snap.clone()));
+        }
+        drop(cache);
+        let data = self
+            .args
+            .collect(&self.dir, false, snap, &self.mode_paths)?;
+        Ok(serde_json::to_vec(&data)?)
+    }
+
+    fn snapshot(&self, mode: SnapshotRefresh) -> io::Result<Vec<u8>> {
+        if mode == SnapshotRefresh::OrcaOnly {
+            return self.orca_fast();
+        }
+        let force = mode == SnapshotRefresh::Full;
         let refresh = self.refresh.swap(false, Ordering::Relaxed) || force;
         let data = self
             .args
@@ -673,13 +554,17 @@ impl Server {
                 if e.kind() == io::ErrorKind::InvalidInput {
                     ApiError::Reject("400 Bad Request")
                 } else {
-                    eprintln!("chain-home: manual wake failed: {e}");
+                    eprintln!(
+                        "chain-home: manual wake failed: {}",
+                        sanitize_log(&e.to_string())
+                    );
                     ApiError::Json(
                         "502 Bad Gateway",
                         Cow::Borrowed(br#"{"ok":false,"error":"wake failed"}"#),
                     )
                 }
             })?;
+        self.invalidate_orca_cache();
         serde_json::to_vec(&result).map_err(|_| ApiError::Reject("500 Internal Server Error"))
     }
 
@@ -709,11 +594,54 @@ impl Server {
                 route,
                 Route::Controls | Route::Modes | Route::Boost | Route::Wake
             )
-            && !auth::valid_token(&header, &self.ui_token)
+            && !(auth::valid_session_cookie(&header, &self.session_secret)
+                && auth::valid_token(&header, &self.ui_token))
         {
             return forbidden_post(&mut stream);
         }
         let result: Result<(&str, Cow<'static, [u8]>), ApiError> = match route {
+            Route::Bootstrap => {
+                if auth::bootstrap_valid_header(&header, &self.bootstrap_token) {
+                    let cookie = auth::session_cookie_header(&self.session_secret);
+                    return respond_with_headers(
+                        &mut stream,
+                        "303 See Other",
+                        "text/plain; charset=utf-8",
+                        &[("Location", "/"), ("Set-Cookie", &cookie)],
+                        b"",
+                        false,
+                    );
+                }
+                return reject(&mut stream, "403 Forbidden");
+            }
+            Route::Unlock => {
+                let req = match auth::read_unlock(&header, &mut reader) {
+                    Ok(req) => req,
+                    Err(status) => return reject(&mut stream, status),
+                };
+                return match auth::handle_unlock_request(
+                    &req,
+                    &self.bootstrap_token,
+                    &self.ui_token,
+                    &self.unlock_cooldown,
+                ) {
+                    Ok(body) => {
+                        let cookie = auth::session_cookie_header(&self.session_secret);
+                        respond_with_headers(
+                            &mut stream,
+                            "200 OK",
+                            JSON,
+                            &[("Set-Cookie", &cookie)],
+                            &body,
+                            false,
+                        )
+                    }
+                    Err(ApiError::Reject(status)) => reject(&mut stream, status),
+                    Err(ApiError::Json(status, body)) => {
+                        respond(&mut stream, status, JSON, &body, false)
+                    }
+                };
+            }
             Route::Controls => self
                 .handle_controls(&header, &mut reader)
                 .map(|b| (JSON, Cow::Owned(b))),
@@ -726,10 +654,19 @@ impl Server {
             Route::Wake => self
                 .handle_wake(&header, &mut reader)
                 .map(|b| (JSON, Cow::Owned(b))),
-            Route::Home => Ok((
-                "text/html; charset=utf-8",
-                Cow::Owned(dashboard_html(&self.ui_token).into_bytes()),
-            )),
+            Route::Home => {
+                let token = if transport == Transport::Tcp
+                    && !auth::valid_session_cookie(&header, &self.session_secret)
+                {
+                    ""
+                } else {
+                    self.ui_token.as_str()
+                };
+                Ok((
+                    "text/html; charset=utf-8",
+                    Cow::Owned(dashboard_html(token).into_bytes()),
+                ))
+            }
             Route::Health => Ok((JSON, Cow::Borrowed(br#"{"ok":true}"#))),
             Route::Policy => load_global_config()
                 .and_then(|cfg| {
@@ -905,6 +842,17 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
         ));
     }
     let server = Arc::new(Server::new(args, dir)?);
+    let _bootstrap_file = if !server.args.no_tcp {
+        match auth::BootstrapTokenFile::create(&server.state_dir, server.bootstrap_token()) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!("chain-home: warning: bootstrap token file unavailable ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
@@ -913,7 +861,8 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
         println!("Chain Home UI: {url}");
         io::stdout().flush()?;
         if server.args.open {
-            if let Err(e) = open_browser(&url) {
+            let open_url = format!("{url}/?bootstrap={}", server.bootstrap_token());
+            if let Err(e) = open_browser(&open_url) {
                 eprintln!("chain-home: {e}");
             }
         }

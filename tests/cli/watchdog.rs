@@ -205,6 +205,69 @@ fn manual_target_validates_and_rejects_self() {
 }
 
 #[test]
+fn force_wake_defaults_to_interrupt_supports_nudge_term_handles_and_receipts() {
+    let f = Sandbox::new();
+    shell_tool(
+        f.0.join("orca"),
+        r#"
+case "$1 $2" in
+ "orchestration send")
+ echo "$@" >> ../sent
+ echo '{"ok":true,"result":{"interrupted":false,"delivery":"queued","note":"queued for next turn"}}' ;;
+ *) exit 3 ;;
+esac"#,
+    );
+
+    // 1. Bare --force-wake immediately sends --interrupt and surfaces WakeReceipt fields.
+    let immediate = json_output(
+        command(&f)
+            .args(["--target", "term_abc12345", "--force-wake"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(immediate["ok"], true);
+    assert_eq!(immediate["address"], "term_abc12345");
+    assert_eq!(immediate["stage"], "interrupt");
+    assert_eq!(immediate["wakeCount"], 1);
+    assert_eq!(immediate["interrupted"], false);
+    assert_eq!(immediate["delivery"], "queued");
+    assert_eq!(immediate["note"], "queued for next turn");
+
+    // 2. --force-wake --nudge sends nudge without --interrupt.
+    let nudged = json_output(
+        command(&f)
+            .args(["--target", "term_abc12345", "--force-wake", "--nudge"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(nudged["stage"], "nudge");
+    assert_eq!(nudged["wakeCount"], 2);
+
+    // 3. --interrupt and --nudge conflict.
+    let conflict = command(&f)
+        .args([
+            "--target",
+            "term_abc12345",
+            "--force-wake",
+            "--interrupt",
+            "--nudge",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    let log = fs::read_to_string(f.0.join("sent")).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("--to term_abc12345") && lines[0].contains("--interrupt"));
+    assert!(
+        lines[1].contains("--to term_abc12345")
+            && lines[1].contains("--type question")
+            && !lines[1].contains("--interrupt")
+    );
+}
+
+#[test]
 fn transient_failure_does_not_advance_stage() {
     let f = setup();
     fs::write(f.0.join("fail"), "").unwrap();

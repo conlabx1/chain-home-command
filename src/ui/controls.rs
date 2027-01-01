@@ -370,13 +370,14 @@ fn sanitize_dialog_summary(raw: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn request_os_approval(summary: &str) -> Result<(), ControlError> {
+fn request_os_dialog(title: &str, summary: &str) -> Result<(), ControlError> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    let sanitized = sanitize_dialog_summary(summary);
+    let sanitized_summary = sanitize_dialog_summary(summary);
+    let sanitized_title = sanitize_dialog_summary(title);
     let mut child = Command::new("/usr/bin/osascript")
         .args([
             "-e",
@@ -384,7 +385,7 @@ fn request_os_approval(summary: &str) -> Result<(), ControlError> {
             "-e",
             "activate",
             "-e",
-            r#"set r to display dialog (item 1 of argv) with title "Chain Home Control 승인" buttons {"취소", "승인"} default button "취소" cancel button "취소" giving up after 45"#,
+            r#"set r to display dialog (item 1 of argv) with title (item 2 of argv) buttons {"취소", "승인"} default button "취소" cancel button "취소" giving up after 45"#,
             "-e",
             r#"if gave up of r then return "TIMEOUT""#,
             "-e",
@@ -394,7 +395,8 @@ fn request_os_approval(summary: &str) -> Result<(), ControlError> {
             "-e",
             "end run",
             "--",
-            &sanitized,
+            &sanitized_summary,
+            &sanitized_title,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -458,10 +460,56 @@ fn request_os_approval(summary: &str) -> Result<(), ControlError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn request_os_approval(_summary: &str) -> Result<(), ControlError> {
+fn request_os_dialog(_title: &str, _summary: &str) -> Result<(), ControlError> {
     Err(ControlError::Unsupported(
         "UI control approval requires macOS native dialog".into(),
     ))
+}
+
+fn request_os_approval(summary: &str) -> Result<(), ControlError> {
+    request_os_dialog("Chain Home Control 승인", summary)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn request_serialized_os_approval(
+    title: &str,
+    summary: &str,
+) -> Result<(), ControlError> {
+    let _guard = ApprovalInFlightGuard::acquire()?;
+    check_approval_cooldown()?;
+    let decision = request_os_dialog(title, summary);
+    match &decision {
+        Ok(()) => record_cooldown(SUCCESS_COOLDOWN),
+        Err(ControlError::ApprovalDenied(_)) => record_cooldown(REJECTION_COOLDOWN),
+        _ => {}
+    }
+    decision
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn request_serialized_os_approval(
+    _title: &str,
+    _summary: &str,
+) -> Result<(), ControlError> {
+    Err(ControlError::Unsupported(
+        "UI unlock approval requires macOS native dialog".into(),
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn run_serialized_approval_with<F>(approver: F) -> Result<(), ControlError>
+where
+    F: FnOnce() -> Result<(), ControlError>,
+{
+    let _guard = ApprovalInFlightGuard::acquire()?;
+    check_approval_cooldown()?;
+    let decision = approver();
+    match &decision {
+        Ok(()) => record_cooldown(SUCCESS_COOLDOWN),
+        Err(ControlError::ApprovalDenied(_)) => record_cooldown(REJECTION_COOLDOWN),
+        _ => {}
+    }
+    decision
 }
 
 pub(super) enum ClaudeSyncOutcome {

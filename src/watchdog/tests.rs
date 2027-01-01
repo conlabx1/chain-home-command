@@ -46,14 +46,24 @@ fn address_and_caller_boundaries() {
     for valid in [
         "orca_session_id:a_B-9",
         "dispatch:x",
+        "term_abc12345",
         &format!("dispatch:{}", "a".repeat(119)),
+        &format!("term_{}", "a".repeat(123)),
     ] {
-        assert!(orca::is_valid_orca_address(valid));
+        assert!(
+            orca::is_valid_orca_address(valid),
+            "expected valid: {valid}"
+        );
     }
     for invalid in [
         "",
         "orca_session_id:",
         "dispatch:",
+        "term_",
+        "term_ab",
+        "term_../x",
+        "term_a b",
+        " term_abc12345",
         "bot:demo",
         "--help",
         "dispatch:../x",
@@ -64,8 +74,12 @@ fn address_and_caller_boundaries() {
         "dispatch:a$()",
         "dispatch:한",
         &format!("dispatch:{}", "a".repeat(120)),
+        &format!("term_{}", "a".repeat(124)),
     ] {
-        assert!(!orca::is_valid_orca_address(invalid));
+        assert!(
+            !orca::is_valid_orca_address(invalid),
+            "expected invalid: {invalid}"
+        );
     }
     assert!(matches_caller("orca_session_id:x", Some("x"), None));
     assert!(matches_caller("dispatch:y", None, Some("dispatch:y")));
@@ -155,4 +169,35 @@ fn readonly_pass_preserves_records_and_uses_latest_activity() {
         .any(|w| w.run_id == "recent" && !w.stalled));
     assert!(dir.0.join("active-runs/inactive.json").exists());
     assert!(!dir.0.join("watchdog.json").exists());
+}
+
+#[test]
+fn wake_receipt_parses_and_sanitizes_delivery_fields() {
+    let long_msg = format!("hello\x1b[31m\nworld\x00 {}", "a".repeat(250));
+    let receipt = orca::parse_wake_receipt(&json!({
+        "interruptDelivered": false,
+        "deliveryMode": "queued\r\n",
+        "warning": long_msg,
+    }));
+    assert_eq!(receipt.interrupted, Some(false));
+    assert_eq!(receipt.delivery, "queued");
+    assert!(!receipt.note.chars().any(|c| c.is_control()));
+    assert!(receipt.note.starts_with("hello[31m world "));
+    assert_eq!(receipt.note.chars().count(), 200);
+
+    let result = WakeActionResult {
+        ok: true,
+        address: "term_abc12345".into(),
+        stage: "interrupt",
+        wake_count: 1,
+        interrupted: receipt.interrupted,
+        delivery: receipt.delivery,
+        note: receipt.note,
+    };
+    let serialized = serde_json::to_value(&result).unwrap();
+    assert_eq!(serialized["ok"], true);
+    assert_eq!(serialized["wakeCount"], 1);
+    assert_eq!(serialized["interrupted"], false);
+    assert_eq!(serialized["delivery"], "queued");
+    assert!(serialized["note"].as_str().unwrap().len() == 200);
 }

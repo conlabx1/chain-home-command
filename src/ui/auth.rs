@@ -1,6 +1,24 @@
+use super::{controls, server::ApiError};
 use rand::{rngs::OsRng, RngCore};
-use std::{fmt::Write, io};
+use serde::Deserialize;
+use std::{
+    borrow::Cow,
+    fmt::Write as _,
+    fs,
+    io::{self, Read, Write as _},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
+
+pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
+const HEADER_LIMIT: usize = 8192;
+pub(super) const SESSION_COOKIE_NAME: &str = "chain_home_session";
+const UNLOCK_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+const UNLOCK_DIALOG_TITLE: &str = "Chain Home Control 웹 UI 제어 잠금 해제";
+const UNLOCK_DIALOG_SUMMARY: &str =
+    "현재 브라우저 세션의 웹 UI 제어 잠금을 해제하시겠습니까?\n승인 시 부스트, 세션 모드, 강제기상 및 운영 설정 제어가 활성화됩니다.";
 
 pub(super) fn new_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
@@ -12,9 +30,73 @@ pub(super) fn new_token() -> io::Result<String> {
     Ok(token)
 }
 
+pub(super) fn ct_eq_str(a: &str, b: &str) -> bool {
+    !a.is_empty() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
 pub(super) fn valid_token(header: &str, expected: &str) -> bool {
-    matches!(field(header, "X-Chain-Home-Token"), Ok(Some(value))
-        if bool::from(expected.as_bytes().ct_eq(value.as_bytes())))
+    matches!(
+        field(header, "X-Chain-Home-Token"),
+        Ok(Some(value)) if ct_eq_str(expected, value)
+    )
+}
+
+pub(super) fn valid_session_cookie(header: &str, expected: &str) -> bool {
+    let Ok(Some(cookie_header)) = field(header, "Cookie") else {
+        return false;
+    };
+    let mut found: Option<&str> = None;
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if name.trim() == SESSION_COOKIE_NAME {
+            if found.is_some() {
+                return false;
+            }
+            found = Some(value.trim());
+        }
+    }
+    found.is_some_and(|value| ct_eq_str(expected, value))
+}
+
+pub(super) fn session_cookie_header(session_secret: &str) -> String {
+    format!("{SESSION_COOKIE_NAME}={session_secret}; HttpOnly; SameSite=Strict; Path=/")
+}
+
+pub(super) fn has_bootstrap_query(path_and_query: &str) -> bool {
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return false;
+    };
+    path == "/"
+        && query
+            .split('&')
+            .any(|pair| pair == "bootstrap" || pair.starts_with("bootstrap="))
+}
+
+pub(super) fn extract_bootstrap_query(path_and_query: &str) -> Option<&str> {
+    let (path, query) = path_and_query.split_once('?')?;
+    if path != "/" {
+        return None;
+    }
+    let mut found: Option<&str> = None;
+    for pair in query.split('&') {
+        if pair == "bootstrap" {
+            return None;
+        }
+        if let Some(value) = pair.strip_prefix("bootstrap=") {
+            if found.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    found
 }
 
 pub(super) fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
@@ -29,4 +111,496 @@ pub(super) fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, 
         return Err(());
     }
     Ok(value)
+}
+
+pub(super) fn validate_loopback_host(host: &str) -> io::Result<&'static str> {
+    match host.to_ascii_lowercase().as_str() {
+        "localhost" | "127.0.0.1" => Ok("127.0.0.1"),
+        "::1" | "[::1]" => Ok("::1"),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ui server only binds to loopback addresses",
+        )),
+    }
+}
+
+fn valid_port(port: &str) -> Option<u16> {
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok()
+}
+
+pub(super) fn valid_authority(value: &str) -> bool {
+    let (host, port) = match value.rsplit_once(':') {
+        Some((host, port)) if !value.ends_with(']') => (host, Some(port)),
+        _ => (value, None),
+    };
+    host != "::1"
+        && validate_loopback_host(host).is_ok()
+        && port.is_none_or(|s| valid_port(s).is_some())
+}
+
+fn authority_port(value: &str) -> Option<u16> {
+    match value.rsplit_once(':') {
+        Some((_, port)) if !value.ends_with(']') => valid_port(port),
+        _ => Some(80),
+    }
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .is_some_and(|auth| valid_authority(auth) && authority_port(auth) == authority_port(host))
+}
+
+fn referer_matches_host(referer: &str, host: &str) -> bool {
+    let Some(rest) = referer.strip_prefix("http://") else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    valid_authority(auth) && authority_port(auth) == authority_port(host)
+}
+
+fn sec_fetch_site_allowed(header: &str, allow_none: bool) -> bool {
+    match field(header, "Sec-Fetch-Site") {
+        Ok(None) => true,
+        Ok(Some(v)) => {
+            v.eq_ignore_ascii_case("same-origin") || (allow_none && v.eq_ignore_ascii_case("none"))
+        }
+        Err(()) => false,
+    }
+}
+
+pub(super) fn browser_origin_allowed(
+    header: &str,
+    host: &str,
+    allow_none_fetch_site: bool,
+    check_referer: bool,
+) -> bool {
+    if !sec_fetch_site_allowed(header, allow_none_fetch_site) {
+        return false;
+    }
+    let origin_ok = match field(header, "Origin") {
+        Ok(None) => true,
+        Ok(Some(origin)) => origin_matches_host(origin, host),
+        Err(()) => false,
+    };
+    if !origin_ok {
+        return false;
+    }
+    if !check_referer {
+        return true;
+    }
+    match field(header, "Referer") {
+        Ok(None) => true,
+        Ok(Some(referer)) => referer_matches_host(referer, host),
+        Err(()) => false,
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn unix_origin_allowed(header: &str) -> bool {
+    if !sec_fetch_site_allowed(header, true) {
+        return false;
+    }
+    let origin_ok = match field(header, "Origin") {
+        Ok(None) => true,
+        Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
+        Err(()) => false,
+    };
+    if !origin_ok {
+        return false;
+    }
+    match field(header, "Referer") {
+        Ok(None) => true,
+        Ok(Some(referer)) => referer.strip_prefix("http://").is_some_and(|rest| {
+            let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            valid_authority(auth)
+        }),
+        Err(()) => false,
+    }
+}
+
+pub(super) fn action_allowed(header: &str, host: &str, expected: &str) -> bool {
+    field(header, "X-Chain-Home-Action") == Ok(Some(expected))
+        && browser_origin_allowed(header, host, false, true)
+}
+
+fn reject_symlink_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "token directory must be a non-symlink directory",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn reject_symlink_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "token file must be a regular non-symlink file",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) struct BootstrapTokenFile {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    expected_token: String,
+}
+
+impl BootstrapTokenFile {
+    #[cfg(unix)]
+    pub(super) fn create(state_dir: &Path, token: &str) -> io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        reject_symlink_dir(state_dir)?;
+        if !state_dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(state_dir)?;
+        }
+        reject_symlink_dir(state_dir)?;
+        let run_dir = state_dir.join("run");
+        reject_symlink_dir(&run_dir)?;
+        match fs::DirBuilder::new().mode(0o700).create(&run_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        reject_symlink_dir(&run_dir)?;
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
+
+        let path = run_dir.join("ui.token");
+        reject_symlink_file(&path)?;
+
+        let nonce = rand::random::<u64>();
+        let tmp_path = run_dir.join(format!(".ui.token.{nonce:016x}"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+        let (dev, ino) = (meta.dev(), meta.ino());
+        drop(file);
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            .and_then(|()| reject_symlink_file(&path))
+            .and_then(|()| fs::rename(&tmp_path, &path))
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(Self { path, dev, ino })
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn create(state_dir: &Path, token: &str) -> io::Result<Self> {
+        reject_symlink_dir(state_dir)?;
+        fs::create_dir_all(state_dir)?;
+        reject_symlink_dir(state_dir)?;
+        let path = state_dir.join("ui.token");
+        reject_symlink_file(&path)?;
+
+        let nonce = rand::random::<u64>();
+        let tmp_path = state_dir.join(format!(".ui.token.{nonce:016x}"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        drop(file);
+        if path.exists() {
+            reject_symlink_file(&path)?;
+            let _ = fs::remove_file(&path);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(Self {
+            path,
+            expected_token: token.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for BootstrapTokenFile {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                if !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                    && meta.dev() == self.dev
+                    && meta.ino() == self.ino
+                {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    if let Ok(contents) = fs::read_to_string(&self.path) {
+                        if ct_eq_str(&contents, &self.expected_token) {
+                            let _ = fs::remove_file(&self.path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UnlockCooldown {
+    until: Mutex<Option<Instant>>,
+}
+
+impl UnlockCooldown {
+    pub(super) fn is_active(&self) -> bool {
+        let guard = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    pub(super) fn record_failure(&self) {
+        let mut guard = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Instant::now() + UNLOCK_FAILURE_COOLDOWN);
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum UnlockRequest {
+    Token { token: String },
+    MacosApproval {},
+}
+
+fn json_error(status: &'static str, msg: &str) -> ApiError {
+    let body = serde_json::to_vec(&serde_json::json!({"ok": false, "error": msg}))
+        .unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
+    ApiError::Json(status, Cow::Owned(body))
+}
+
+pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
+    let mut buf = [0; HEADER_LIMIT];
+    let mut len: usize = 0;
+    let start = Instant::now();
+    while len < buf.len() && start.elapsed() < TIMEOUT {
+        if stream.read(&mut buf[len..len + 1])? == 0 {
+            break;
+        }
+        len += 1;
+        if buf[len - 1] == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NUL byte in request headers",
+            ));
+        }
+        if let Some(head) = buf[..len]
+            .strip_suffix(b"\r\n\r\n")
+            .or_else(|| buf[..len].strip_suffix(b"\n\n"))
+        {
+            let text = String::from_utf8(head.to_vec())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            // Reject bare CR or whitespace inside header field names.
+            let bytes = text.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bare CR in request headers",
+                    ));
+                }
+            }
+            for line in text.lines().skip(1).take_while(|l| !l.is_empty()) {
+                let Some((key, _)) = line.split_once(':') else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed header line",
+                    ));
+                };
+                if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid header field name",
+                    ));
+                }
+            }
+            return Ok(text);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid request headers",
+    ))
+}
+
+pub(super) fn ensure_json_content_type(header: &str) -> Result<(), &'static str> {
+    let content_type = field(header, "Content-Type")
+        .map_err(|_| "400 Bad Request")?
+        .ok_or("415 Unsupported Media Type")?;
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return Err("415 Unsupported Media Type");
+    }
+    Ok(())
+}
+
+pub(super) fn read_json_body<T: serde::de::DeserializeOwned>(
+    header: &str,
+    stream: &mut impl Read,
+) -> Result<T, &'static str> {
+    const BAD: &str = "400 Bad Request";
+    if field(header, "Transfer-Encoding") != Ok(None) {
+        return Err(BAD);
+    }
+    let size = field(header, "Content-Length")
+        .map_err(|_| BAD)?
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=4096).contains(n))
+        .ok_or(BAD)?;
+    let mut buf = vec![0; size];
+    let start = Instant::now();
+    let mut pos = 0;
+    while pos < size {
+        if start.elapsed() >= TIMEOUT {
+            return Err(BAD);
+        }
+        let n = stream.read(&mut buf[pos..]).map_err(|_| BAD)?;
+        if n == 0 {
+            return Err(BAD);
+        }
+        pos += n;
+    }
+    if start.elapsed() >= TIMEOUT {
+        return Err(BAD);
+    }
+    serde_json::from_slice(&buf).map_err(|_| BAD)
+}
+
+pub(super) fn read_unlock(
+    header: &str,
+    stream: &mut impl Read,
+) -> Result<UnlockRequest, &'static str> {
+    ensure_json_content_type(header)?;
+    read_json_body(header, stream)
+}
+
+pub(super) fn bootstrap_valid_header(header: &str, expected: &str) -> bool {
+    let target = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .unwrap_or("");
+    extract_bootstrap_query(target).is_some_and(|candidate| ct_eq_str(candidate, expected))
+}
+
+pub(super) fn control_error_response(err: controls::ControlError) -> ApiError {
+    use controls::ControlError;
+    match err {
+        ControlError::InvalidInput(_) => json_error("400 Bad Request", "invalid control request"),
+        #[cfg(any(target_os = "macos", test))]
+        ControlError::ApprovalDenied(_) => {
+            json_error("403 Forbidden", "approval denied or timed out")
+        }
+        ControlError::PermissionDenied(_) => json_error("403 Forbidden", "permission denied"),
+        ControlError::Unsupported(_) => {
+            json_error("501 Not Implemented", "controls not supported on this OS")
+        }
+        ControlError::ConfigChanged => json_error("409 Conflict", &err.to_string()),
+        ControlError::InFlight(msg) => json_error("429 Too Many Requests", msg),
+        ControlError::InvalidData(msg) => {
+            eprintln!("chain-home: controls rejected invalid config: {msg}");
+            json_error(
+                "422 Unprocessable Entity",
+                "local config is not safely editable",
+            )
+        }
+        ControlError::RollbackFailed(msg) => {
+            eprintln!("chain-home: controls partial write: {msg}");
+            json_error(
+                "500 Internal Server Error",
+                "partial write; check local.toml",
+            )
+        }
+        ControlError::Io(io_err) => {
+            eprintln!("chain-home: controls update failed: {io_err}");
+            ApiError::Reject("500 Internal Server Error")
+        }
+    }
+}
+
+pub(super) fn handle_unlock_request(
+    req: &UnlockRequest,
+    bootstrap_token: &str,
+    ui_token: &str,
+    cooldown: &UnlockCooldown,
+) -> Result<Vec<u8>, ApiError> {
+    match req {
+        UnlockRequest::Token { token } => {
+            if cooldown.is_active() {
+                return Err(json_error(
+                    "429 Too Many Requests",
+                    "unlock cooldown active",
+                ));
+            }
+            if !ct_eq_str(bootstrap_token, token) {
+                cooldown.record_failure();
+                return Err(json_error("403 Forbidden", "invalid bootstrap token"));
+            }
+        }
+        UnlockRequest::MacosApproval {} => {
+            controls::request_serialized_os_approval(UNLOCK_DIALOG_TITLE, UNLOCK_DIALOG_SUMMARY)
+                .map_err(control_error_response)?;
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({"ok": true, "token": ui_token}))
+        .map_err(|_| ApiError::Reject("500 Internal Server Error"))
 }

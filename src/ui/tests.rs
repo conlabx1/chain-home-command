@@ -5,7 +5,7 @@ use crate::{
     test_support::TempDir,
 };
 use serde_json::{json, Value};
-use server::{route, validate_loopback_host, Route};
+use server::{route, validate_loopback_host, Route, SnapshotRefresh};
 
 fn snapshot_options(root: &std::path::Path) -> SnapshotOptions {
     SnapshotOptions {
@@ -44,12 +44,25 @@ fn server_binds_only_to_numeric_loopback_and_checks_every_host() {
     assert_eq!(request("HEAD /health"), Ok((Route::Health, true)));
     assert_eq!(
         request("GET /api/snapshot"),
-        Ok((Route::Snapshot(false), false))
+        Ok((Route::Snapshot(SnapshotRefresh::Cached), false))
+    );
+    assert_eq!(
+        request("GET /api/snapshot?refresh=orca"),
+        Ok((Route::Snapshot(SnapshotRefresh::OrcaOnly), false))
     );
     assert_eq!(
         request("GET /api/snapshot?refresh=1"),
-        Ok((Route::Snapshot(true), false))
+        Ok((Route::Snapshot(SnapshotRefresh::Full), false))
     );
+    assert_eq!(
+        request("GET /?bootstrap=deadbeef"),
+        Ok((Route::Bootstrap, false))
+    );
+    assert_eq!(
+        request("HEAD /?bootstrap=deadbeef"),
+        Err("405 Method Not Allowed")
+    );
+    assert_eq!(request("GET /api/unlock"), Err("405 Method Not Allowed"));
     assert_eq!(request("POST /"), Err("405 Method Not Allowed"));
     assert_eq!(request("GET /missing"), Err("404 Not Found"));
 }
@@ -89,11 +102,36 @@ fn server_without_orca(tmp: &TempDir) -> server::Server {
     server
 }
 
-fn live_token(server: &server::Server) -> String {
-    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    let mut stream = io::Cursor::new(request.to_vec());
+fn send_http(server: &server::Server, wire: &str) -> String {
+    let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
     server.handle(&mut stream).unwrap();
-    let html = String::from_utf8(stream.into_inner()).unwrap();
+    String::from_utf8(stream.into_inner()[wire.len()..].to_vec()).unwrap()
+}
+
+fn bootstrap_session(server: &server::Server) -> (String, String) {
+    let wire = format!(
+        "GET /?bootstrap={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        server.bootstrap_token()
+    );
+    let redirect = send_http(server, &wire);
+    assert!(
+        redirect.starts_with("HTTP/1.1 303 See Other\r\n"),
+        "{redirect}"
+    );
+    assert!(redirect.contains("Location: /\r\n"), "{redirect}");
+    let cookie = redirect
+        .split_once("Set-Cookie: chain_home_session=")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0
+        .to_owned();
+    assert_eq!(cookie.len(), 64);
+    assert!(cookie.bytes().all(|b| b.is_ascii_hexdigit()));
+    let home_req =
+        format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: chain_home_session={cookie}\r\n\r\n");
+    let html = send_http(server, &home_req);
     let token = html
         .split_once(r#"<meta name="chain-home-token" content=""#)
         .unwrap()
@@ -103,17 +141,23 @@ fn live_token(server: &server::Server) -> String {
         .0;
     assert_eq!(token.len(), 64);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-    token.into()
+    (cookie, token.into())
+}
+
+fn auth_headers(cookie: &str, token: &str) -> String {
+    format!("Cookie: chain_home_session={cookie}\r\nX-Chain-Home-Token: {token}\r\n")
 }
 
 #[test]
 fn mutation_token_is_unique_to_server_and_required_only_for_tcp() -> io::Result<()> {
     let tmp = TempDir::new();
     let server = server_without_orca(&tmp);
-    let token = live_token(&server);
-    let other = live_token(&server_without_orca(&tmp));
-    assert_ne!(token, other);
-    assert_eq!(token, live_token(&server));
+    let (cookie, token) = bootstrap_session(&server);
+    let other_server = server_without_orca(&tmp);
+    let (other_cookie, other_token) = bootstrap_session(&other_server);
+    assert_ne!(token, other_token);
+    assert_ne!(cookie, other_cookie);
+    assert_eq!((cookie.clone(), token.clone()), bootstrap_session(&server));
     let post = |action: &str, headers: &str, transport| -> io::Result<String> {
         let body = r#"{"action":"clearAll"}"#;
         let wire = format!(
@@ -124,25 +168,235 @@ fn mutation_token_is_unique_to_server_and_required_only_for_tcp() -> io::Result<
         server.handle_with_transport(&mut stream, transport)?;
         String::from_utf8(stream.into_inner()[wire.len()..].to_vec()).map_err(io::Error::other)
     };
-    let valid = format!("x-chain-home-token: {token}\r\n");
+    let valid_token = format!("x-chain-home-token: {token}\r\n");
+    let valid_cookie = format!("Cookie: chain_home_session={cookie}\r\n");
+    let valid_both = format!("{valid_cookie}{valid_token}");
     for action in ["wake", "boost", "modes", "controls"] {
         for header in [
             String::new(),
-            format!("X-Chain-Home-Token: {other}\r\n"),
-            format!("{valid}X-Chain-Home-Token: {token}\r\n"),
+            valid_token.clone(),
+            valid_cookie.clone(),
+            format!("{valid_cookie}X-Chain-Home-Token: {other_token}\r\n"),
+            format!("Cookie: chain_home_session={other_cookie}\r\n{valid_token}"),
+            format!("{valid_cookie}{valid_token}X-Chain-Home-Token: {token}\r\n"),
+            format!("{valid_cookie}{valid_cookie}{valid_token}"),
+            format!(
+                "Cookie: chain_home_session={cookie}; chain_home_session={cookie}\r\n{valid_token}"
+            ),
         ] {
             let response = post(action, &header, server::Transport::Tcp)?;
-            assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+            assert!(
+                response.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for {action} with {header:?}, got {response}"
+            );
             assert!(response.contains("Content-Type: application/json"));
             let json: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)?;
             assert_eq!(json["ok"], false);
             assert!(!response.contains(&token));
+            assert!(!response.contains(&cookie));
         }
     }
-    assert!(post("boost", &valid, server::Transport::Tcp)?.starts_with("HTTP/1.1 200 OK"));
+    assert!(post("boost", &valid_both, server::Transport::Tcp)?.starts_with("HTTP/1.1 200 OK"));
     #[cfg(unix)]
     assert!(post("boost", "", server::Transport::UnixSocket)?.starts_with("HTTP/1.1 200 OK"));
     Ok(())
+}
+
+#[test]
+fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+
+    // 1. Unauthenticated GET / emits empty meta token and zero secrets.
+    let home = send_http(&server, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(home.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(home.contains(r#"<meta name="chain-home-token" content="">"#));
+    assert!(!home.contains(server.ui_token()));
+    assert!(!home.contains(server.session_secret()));
+    assert!(!home.contains(server.bootstrap_token()));
+    assert!(home.contains(r#"id="unlockBtn""#));
+
+    // 2. Bad or duplicate bootstrap queries return 403 without Set-Cookie.
+    for bad in [
+        "/?bootstrap=deadbeef",
+        "/?bootstrap=not-hex",
+        "/?bootstrap=",
+        "/?bootstrap",
+        &format!("/?bootstrap={0}&bootstrap={0}", server.bootstrap_token()),
+    ] {
+        let resp = send_http(
+            &server,
+            &format!("GET {bad} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for {bad}, got {resp}"
+        );
+        assert!(!resp.contains("Set-Cookie:"));
+        assert!(!resp.contains(server.ui_token()));
+    }
+
+    // 3. Valid GET /?bootstrap=<token> sets strict HttpOnly cookie and redirects.
+    let valid_redirect = send_http(
+        &server,
+        &format!(
+            "GET /?bootstrap={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            server.bootstrap_token()
+        ),
+    );
+    assert!(valid_redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
+    assert!(valid_redirect.contains("Location: /\r\n"));
+    assert!(valid_redirect.contains(&format!(
+        "Set-Cookie: chain_home_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+        server.session_secret()
+    )));
+    assert!(valid_redirect.contains("Content-Security-Policy:"));
+    assert!(valid_redirect.contains("X-Content-Type-Options: nosniff\r\n"));
+    assert!(valid_redirect.contains("Cache-Control: no-store\r\n"));
+
+    // 4. Authenticated GET / returns the UI CSRF token.
+    let authed_home = send_http(
+        &server,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: chain_home_session={}\r\n\r\n",
+            server.session_secret()
+        ),
+    );
+    assert!(authed_home.contains(&format!(
+        r#"<meta name="chain-home-token" content="{}">"#,
+        server.ui_token()
+    )));
+
+    // 5. POST /api/unlock with valid token sets cookie and returns ui_token.
+    let post_unlock = |extra_headers: &str, body: &str| {
+        let wire = format!(
+            "POST /api/unlock HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: unlock\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        send_http(&server, &wire)
+    };
+    let ok_body = json!({"method":"token","token":server.bootstrap_token()}).to_string();
+    assert!(post_unlock("", &ok_body).starts_with("HTTP/1.1 415"));
+    assert!(post_unlock(
+        "Content-Type: application/json\r\n",
+        r#"{"method":"token","token":"abc","extra":1}"#
+    )
+    .starts_with("HTTP/1.1 400"));
+
+    let unlocked = post_unlock("Content-Type: application/json\r\n", &ok_body);
+    assert!(unlocked.starts_with("HTTP/1.1 200 OK\r\n"), "{unlocked}");
+    assert!(unlocked.contains(&format!(
+        "Set-Cookie: chain_home_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+        server.session_secret()
+    )));
+    let unlocked_json: Value = serde_json::from_str(unlocked.split_once("\r\n\r\n").unwrap().1)?;
+    assert_eq!(unlocked_json["ok"], true);
+    assert_eq!(unlocked_json["token"], server.ui_token());
+
+    // 6. Bad token returns 403 and triggers 30s cooldown (429 on immediate retry).
+    let bad_body = json!({"method":"token","token":"0000"}).to_string();
+    let denied = post_unlock("Content-Type: application/json\r\n", &bad_body);
+    assert!(denied.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{denied}");
+    assert!(!denied.contains("Set-Cookie:"));
+    let throttled = post_unlock("Content-Type: application/json\r\n", &ok_body);
+    assert!(
+        throttled.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+        "{throttled}"
+    );
+    assert!(!throttled.contains("Set-Cookie:"));
+    Ok(())
+}
+
+#[test]
+fn bootstrap_token_file_sets_private_mode_and_drops_safely() -> io::Result<()> {
+    let tmp = TempDir::new();
+    let token = auth::new_token()?;
+    let guard = auth::BootstrapTokenFile::create(&tmp.0, &token)?;
+    let path = guard.path().to_path_buf();
+    assert_eq!(fs::read_to_string(&path)?, token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path, tmp.0.join("run").join("ui.token"));
+        let dir_mode = fs::metadata(path.parent().unwrap())?.permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+    drop(guard);
+    assert!(!path.exists());
+
+    // Replacing ui.token by a newer instance prevents the older guard from deleting it.
+    let first = auth::BootstrapTokenFile::create(&tmp.0, &token)?;
+    let next_token = auth::new_token()?;
+    let second = auth::BootstrapTokenFile::create(&tmp.0, &next_token)?;
+    drop(first);
+    assert_eq!(fs::read_to_string(second.path())?, next_token);
+    drop(second);
+    assert!(!path.exists());
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.0.join("outside.txt");
+        fs::write(&outside, "secret")?;
+        std::os::unix::fs::symlink(&outside, &path)?;
+        assert_eq!(
+            auth::BootstrapTokenFile::create(&tmp.0, &token)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn server_invalidate_orca_cache_preserves_items_for_fast_refresh() {
+    use std::time::Instant;
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let mut cached = orca::parse_worktrees(&json!({"worktrees":[]}));
+    cached.add_items(
+        [json!({"botName":"b","items":[{"number":7,"title":"t","status":"in_progress"}]})]
+            .into_iter(),
+    );
+    *server.cache.lock().unwrap() = Some((Instant::now(), cached));
+    server.invalidate_orca_cache();
+    assert!(server.cache.lock().unwrap().is_none());
+    let resp = send_http(
+        &server,
+        "GET /api/snapshot?refresh=orca HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["orca"]["items"][0]["number"], 7);
+}
+
+#[test]
+fn shared_os_approval_enforces_cooldown_across_unlock_and_controls() {
+    let _lock = controls::CONTROL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    controls::reset_approval_cooldown_for_test();
+    let denied = controls::run_serialized_approval_with(|| {
+        Err(controls::ControlError::ApprovalDenied("cancelled".into()))
+    });
+    assert!(matches!(
+        denied,
+        Err(controls::ControlError::ApprovalDenied(_))
+    ));
+    assert!(matches!(
+        controls::run_serialized_approval_with(|| Ok(())),
+        Err(controls::ControlError::InFlight("approval cooldown active"))
+    ));
+    controls::reset_approval_cooldown_for_test();
+    assert!(controls::run_serialized_approval_with(|| Ok(())).is_ok());
+    assert!(matches!(
+        controls::run_serialized_approval_with(|| Ok(())),
+        Err(controls::ControlError::InFlight("approval cooldown active"))
+    ));
+    controls::reset_approval_cooldown_for_test();
 }
 
 #[test]
@@ -199,20 +453,23 @@ fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
     let wire = format!("{request}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     let mut reader = io::BufReader::new(wire.as_bytes());
     let header = server::read_header(&mut reader).unwrap();
-    assert!(server::read_wake(&header, &mut reader).is_ok());
+    let parsed = server::read_wake(&header, &mut reader).unwrap();
+    assert!(parsed.interrupt);
 }
 
 #[test]
 fn wake_http_statuses_without_network() {
     let tmp = TempDir::new();
     let server = server_without_orca(&tmp);
-    let token = live_token(&server);
+    let (cookie, token) = bootstrap_session(&server);
+    let auth = auth_headers(&cookie, &token);
     let request = |headers: &str, address: &str| {
         let body = json!({"address":address}).to_string();
-        let wire=format!("POST /api/wake HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
-        let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
-        server.handle(&mut stream).unwrap();
-        String::from_utf8(stream.into_inner()[wire.len()..].to_vec()).unwrap()
+        let wire = format!(
+            "POST /api/wake HTTP/1.1\r\nHost: localhost\r\n{auth}{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        send_http(&server, &wire)
     };
     let action = "X-Chain-Home-Action: wake\r\n";
     assert!(request("", "dispatch:abc").starts_with("HTTP/1.1 403"));
@@ -267,9 +524,13 @@ fn boost_http_works_without_orca_and_rejects_invalid_actions() -> io::Result<()>
     let tmp = TempDir::new();
     let mut server = server_without_orca(&tmp);
     server.state_dir = tmp.0.clone();
-    let token = live_token(&server);
+    let (cookie, token) = bootstrap_session(&server);
+    let auth = auth_headers(&cookie, &token);
     let request = |body: &str, code: u16| -> io::Result<Value> {
-        let wire=format!("POST /api/boost HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\nX-Chain-Home-Action: boost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        let wire = format!(
+            "POST /api/boost HTTP/1.1\r\nHost: localhost\r\n{auth}X-Chain-Home-Action: boost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
         let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
         server.handle(&mut stream)?;
         let bytes = stream.into_inner();
@@ -386,10 +647,11 @@ fn modes_http_works_without_orca_validates_payload_and_fails_closed_on_corrupt_f
     fs::create_dir(&server.mode_paths.codex_home)?;
     let claude = server.mode_paths.claude_home.join("settings.json");
     let codex = server.mode_paths.codex_home.join("config.toml");
-    let token = live_token(&server);
+    let (cookie, token) = bootstrap_session(&server);
+    let auth = auth_headers(&cookie, &token);
     let request = |body: &str, code: u16| -> io::Result<Value> {
         let wire = format!(
-            "POST /api/modes HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\nX-Chain-Home-Action: modes\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /api/modes HTTP/1.1\r\nHost: localhost\r\n{auth}X-Chain-Home-Action: modes\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
@@ -733,10 +995,11 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
         let bytes = stream.into_inner();
         String::from_utf8(bytes[wire.len()..].to_vec()).map_err(io::Error::other)
     };
-    let token = live_token(&server);
+    let (cookie, token) = bootstrap_session(&server);
+    let auth = auth_headers(&cookie, &token);
     let post = |headers: &str, body: &str| -> io::Result<String> {
         let wire = format!(
-            "POST /api/controls HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Token: {token}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            "POST /api/controls HTTP/1.1\r\nHost: localhost\r\n{auth}{headers}Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
         send(&wire)
