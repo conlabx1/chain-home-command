@@ -65,37 +65,37 @@ fn detect_launch_failure_matches_stderr_only_and_respects_guards() {
 #[test]
 fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
     for raw in [
-        "\x1b]0;title\x07/Users/alice/secret",
-        "\x1b]0;title\x1b\\/Users/alice/secret",
-        "\u{9b}31m/Users/alice/secret",
-        "\x1b[31m/Users/alice/secret",
-        "\u{9d}0;title\x07/Users/alice/secret",
-        "\x1b]0;title\u{9c}/Users/alice/secret",
-        "\x1b[>4;2m/Users/alice/secret",
-        "\u{9b}38:2:1:2:3m/Users/alice/secret",
-        "\x1bPfoo\x1b\\/Users/alice/secret",
-        "\u{9f}foo\u{9c}/Users/alice/secret",
-        "\x1b(B/Users/alice/secret",
-        "\x1b7/Users/alice/secret",
-        "\x1bM/Users/alice/secret",
-        "\x1b]0;a\x1b]1;b\x07c\x07/Users/alice/secret",
+        "\x1b]0;title\x07/Users/example/secret",
+        "\x1b]0;title\x1b\\/Users/example/secret",
+        "\u{9b}31m/Users/example/secret",
+        "\x1b[31m/Users/example/secret",
+        "\u{9d}0;title\x07/Users/example/secret",
+        "\x1b]0;title\u{9c}/Users/example/secret",
+        "\x1b[>4;2m/Users/example/secret",
+        "\u{9b}38:2:1:2:3m/Users/example/secret",
+        "\x1bPfoo\x1b\\/Users/example/secret",
+        "\u{9f}foo\u{9c}/Users/example/secret",
+        "\x1b(B/Users/example/secret",
+        "\x1b7/Users/example/secret",
+        "\x1bM/Users/example/secret",
+        "\x1b]0;a\x1b]1;b\x07c\x07/Users/example/secret",
     ] {
         assert_eq!(sanitize_reason(raw), "<path>");
     }
     for raw in [
-        "\x1b]0;a\x1b]1;b\x07/Users/alice/secret",
-        "\x1b]0;unterminated/Users/alice/secret",
+        "\x1b]0;a\x1b]1;b\x07/Users/example/secret",
+        "\x1b]0;unterminated/Users/example/secret",
     ] {
         let out = sanitize_reason(raw);
-        assert!(!out.contains("/Users/alice"), "{out}");
+        assert!(!out.contains("/Users/example"), "{out}");
         assert!(!out.contains("secret"), "{out}");
     }
     for prefix in ["err={", "err,", "err;", "err<"] {
-        let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret}}"));
+        let reason = sanitize_reason(&format!("{prefix}/Users/example/secret}}"));
         assert_eq!(reason, format!("{prefix}<path>"));
     }
     for prefix in ["err]", "err}", "err>", "err|", "err\\", "err~"] {
-        let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret"));
+        let reason = sanitize_reason(&format!("{prefix}/Users/example/secret"));
         assert_eq!(reason, format!("{prefix}<path>"));
     }
 }
@@ -103,20 +103,20 @@ fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
 #[test]
 fn sanitize_reason_preserves_path_boundaries_after_terminal_sequences() {
     for raw in [
-        "err\x1b%G/Users/alice/secret",
-        "err\x1b#8/Users/alice/secret",
-        "err\x1b$B/Users/alice/secret",
-        "err\x1b$(B/Users/alice/secret",
-        "err\x1b F/Users/alice/secret",
-        "err\x1b!p/Users/alice/secret",
-        "err\x1b]0;x\x07/Users/alice/secret",
-        "err\x1b[31m/Users/alice/secret",
-        "err\x1b[31m\u{200b}/Users/alice/secret",
-        "err\x1b[31m\x07/Users/alice/secret",
-        "err\x1b[31m\x00/Users/alice/secret",
-        "err\x1b[31m/Users/\x1b[0malice/secret",
-        "err\x1b[31mC:\\Users\\alice\\secret",
-        "err \x1b[31m /Users/alice/secret",
+        "err\x1b%G/Users/example/secret",
+        "err\x1b#8/Users/example/secret",
+        "err\x1b$B/Users/example/secret",
+        "err\x1b$(B/Users/example/secret",
+        "err\x1b F/Users/example/secret",
+        "err\x1b!p/Users/example/secret",
+        "err\x1b]0;x\x07/Users/example/secret",
+        "err\x1b[31m/Users/example/secret",
+        "err\x1b[31m\u{200b}/Users/example/secret",
+        "err\x1b[31m\x07/Users/example/secret",
+        "err\x1b[31m\x00/Users/example/secret",
+        "err\x1b[31m/Users/\x1b[0mexample/secret",
+        "err\x1b[31mC:\\Users\\example\\secret",
+        "err \x1b[31m /Users/example/secret",
     ] {
         assert_eq!(sanitize_reason(raw), "err <path>", "{raw:?}");
     }
@@ -125,13 +125,13 @@ fn sanitize_reason_preserves_path_boundaries_after_terminal_sequences() {
 #[test]
 fn sanitize_reason_ignores_controls_and_format_chars_inside_terminal_sequences() {
     for raw in [
-        "err\x1b\x00[31m/Users/alice/secret",
-        "err\x1b[\x0031m/Users/alice/secret",
-        "err\x1b[3\x001m/Users/alice/secret",
-        "err\x1b[\x7f31m/Users/alice/secret",
-        "err\x1b(\x00B/Users/alice/secret",
-        "err\u{9b}\x0031m/Users/alice/secret",
-        "err\x1b[3\u{200b}1m/Users/alice/secret",
+        "err\x1b\x00[31m/Users/example/secret",
+        "err\x1b[\x0031m/Users/example/secret",
+        "err\x1b[3\x001m/Users/example/secret",
+        "err\x1b[\x7f31m/Users/example/secret",
+        "err\x1b(\x00B/Users/example/secret",
+        "err\u{9b}\x0031m/Users/example/secret",
+        "err\x1b[3\u{200b}1m/Users/example/secret",
     ] {
         assert_eq!(sanitize_reason(raw), "err <path>", "{raw:?}");
     }
@@ -143,14 +143,17 @@ fn sanitize_reason_ignores_controls_and_format_chars_inside_terminal_sequences()
         "[REDACTED]"
     );
     assert_eq!(
-        sanitize_reason("sk-ant-\x1b[3\x001mapi03-abcdefgh123456"),
+        sanitize_reason(concat!("sk-", "ant-\x1b[3\x001mapi03-abcdefgh123456")),
         "[REDACTED]"
     );
 }
 
 #[test]
 fn sanitize_reason_rejoins_paths_and_secrets_split_by_terminal_sequences() {
-    for raw in ["/Users/\x1b[31malice/secret", "/Users/alice\x1b[0m/secret"] {
+    for raw in [
+        "/Users/\x1b[31mexample/secret",
+        "/Users/example\x1b[0m/secret",
+    ] {
         assert_eq!(sanitize_reason(raw), "<path>", "{raw:?}");
     }
     assert_eq!(
@@ -203,11 +206,11 @@ fn sanitize_reason_preserves_utf8_around_separate_matches() {
 #[test]
 fn sanitize_reason_masks_both_glued_paths_and_split_tokens() {
     assert_eq!(
-        sanitize_reason("err\x1b[0m/Users/alice/secret=sk-\x1b[31mant-api03-abcdefgh123456"),
+        sanitize_reason("err\x1b[0m/Users/example/secret=sk-\x1b[31mant-api03-abcdefgh123456"),
         "err <path>=[REDACTED]"
     );
     assert_eq!(
-        sanitize_reason("sk-\x1b[31mant-api03-abcdefgh123456\x1b[0m/Users/alice/secret"),
+        sanitize_reason("sk-\x1b[31mant-api03-abcdefgh123456\x1b[0m/Users/example/secret"),
         "[REDACTED] <path>"
     );
 }
