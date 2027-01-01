@@ -33,7 +33,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 pub const HUMAN_APPROVAL_TTL_SEC: i64 = 86_400;
@@ -79,9 +79,8 @@ pub struct VerifiedRunEvidence {
 }
 
 fn git_cmd(root: &Path, args: &[&str]) -> io::Result<Output> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
-    cmd.arg("-C")
+    crate::paths::git_command()
+        .arg("-C")
         .arg(root)
         .args([
             "-c",

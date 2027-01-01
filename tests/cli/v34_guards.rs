@@ -115,6 +115,7 @@ command = "git"
         "openai",
         "--audit-pool",
         "agy-gemini",
+        "--allow-unattested",
         "--require-live-repro",
         "--unverified-findings",
         "1",

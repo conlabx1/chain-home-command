@@ -19,7 +19,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -47,7 +47,9 @@ jobs:
           set -e
           printf '%s\n' "$audit_json"
           if [[ $audit_rc -ne 0 ]]; then
-            if jq -e '(.findings | length == 0) and (.skipped_files | length > 0) and all(.skipped_files[]; ((.path | gsub("\\\\"; "/")) == "assets/dashboard-preview.png") and .reason == "binary")' <<<"$audit_json" >/dev/null; then
+            if jq -e '(.findings | type == "array" and length == 0) and (.skipped_files | type == "array" and length > 0) and all(.skipped_files[]; ((.path | gsub("\\\\"; "/")) == "assets/dashboard-preview.png") and .reason == "binary")' <<<"$audit_json" >/dev/null \
+              && [[ -f assets/dashboard-preview.png && ! -L assets/dashboard-preview.png ]] \
+              && [[ $(od -An -tx1 -N8 assets/dashboard-preview.png | tr -d ' \t\r\n') == "89504e470d0a1a0a" ]]; then
               echo "static-audit: allowing known binary screenshot asset assets/dashboard-preview.png"
             else
               exit "$audit_rc"
@@ -68,11 +70,20 @@ jobs:
           function Invoke-WebRequest([switch]$UseBasicParsing, [uri]$Uri, [string]$OutFile) {
             Copy-Item -LiteralPath (Join-Path $fixture $Uri.Segments[-1]) -Destination $OutFile
           }
+          "@exit /b 1" | Set-Content (Join-Path $fixture 'gh.cmd')
           $env:LOCALAPPDATA = Join-Path $fixture 'local'
           $bin = Join-Path $env:LOCALAPPDATA 'ChainHome\bin'
           $exe = Join-Path $bin 'chain-home.exe'
           $previousPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $previousProcessPath = $env:Path
           try {
+            $env:Path = "$fixture;$env:Path"
+            try {
+              .\install.ps1 -RequireAttestation
+              throw 'Accepted missing gh attestation support'
+            } catch {
+              if ($_.Exception.Message -notlike 'gh CLI with attestation support is required*') { throw }
+            }
             .\install.ps1
             .\install.ps1
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
@@ -88,13 +99,14 @@ jobs:
             }
             if ((Get-FileHash $exe).Hash -ne $expected) { throw 'Failed update changed the executable' }
           } finally {
+            $env:Path = $previousProcessPath
             [Environment]::SetEnvironmentVariable('Path', $previousPath, 'User')
           }
 
   privacy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: bash -n install.sh
       - run: bash -n scripts/chain-home-updater.sh
       - run: python3 tests/updater.py

@@ -238,9 +238,18 @@ fn contains_luhn_credit_card(text: &str) -> bool {
 fn is_invisible_or_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{00AD}'
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'..='\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'
+            | '\u{00AD}'
             | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{115F}'
             | '\u{1160}'
             | '\u{180B}'..='\u{180F}'
@@ -250,6 +259,12 @@ fn is_invisible_or_format_char(c: char) -> bool {
             | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}'
     )
@@ -294,7 +309,7 @@ fn scan_text_compiled(
     budget.bytes += text.len();
     // Removing a separator can erase a token boundary in the original text.
     detect_categories(text, extras, out);
-    if !text.is_ascii() {
+    if !text.is_ascii() || text.chars().any(is_invisible_or_format_char) {
         let normalized: String = text
             .nfkc()
             .filter(|&c| !is_invisible_or_format_char(c))
@@ -522,5 +537,29 @@ mod tests {
 
         let many_nums = Value::Array(vec![json!(1); MAX_SCAN_STRINGS + 1]);
         assert_eq!(scan_prompt(&many_nums, &cfg), [SCAN_LIMIT_CATEGORY]);
+    }
+
+    #[test]
+    fn strips_ascii_control_and_extended_unicode_cf_chars_splitting_secrets() {
+        let cfg = PromptGuardConfig::default();
+        let suffix = "A".repeat(36);
+        for sep in [
+            '\0',
+            '\x08',
+            '\x1b',
+            '\x7f',
+            '\u{0600}',
+            '\u{13430}',
+            '\u{FFF9}',
+        ] {
+            let split_sk = format!("s{sep}k-{sep}proj-{suffix}");
+            let sk_cats = scan_prompt_text(&split_sk, &cfg);
+            assert_eq!(sk_cats, ["API secret key"], "sep={sep:?}");
+            let split_gh = format!("gh{sep}p_{suffix}");
+            let gh_cats = scan_prompt_text(&split_gh, &cfg);
+            assert_eq!(gh_cats, ["GitHub token"], "sep={sep:?}");
+        }
+        assert!(scan_prompt_text(&format!("sk\n-proj-{suffix}"), &cfg).is_empty());
+        assert!(scan_prompt_text(&format!("sk\t-proj-{suffix}"), &cfg).is_empty());
     }
 }

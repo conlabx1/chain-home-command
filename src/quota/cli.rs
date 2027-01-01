@@ -95,32 +95,61 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-pub fn run_quota_set(
+pub const DEFAULT_MANUAL_QUOTA_TTL_SEC: i64 = 86_400;
+
+fn resolve_manual_resets_at(until: Option<&str>, current_time: i64) -> io::Result<i64> {
+    match until {
+        Some(s) => {
+            let ts = parse_timestamp(s)
+                .ok_or_else(|| invalid("expected Unix seconds or RFC3339 for --until"))?;
+            if ts <= current_time {
+                return Err(invalid("--until must be in the future"));
+            }
+            Ok(ts)
+        }
+        None => Ok(current_time.saturating_add(DEFAULT_MANUAL_QUOTA_TTL_SEC)),
+    }
+}
+
+pub(super) fn set_quota_in(
+    state_dir: &Path,
     pool: &str,
     remaining_percent: f64,
     until: Option<&str>,
     note: Option<&str>,
+    current_time: i64,
 ) -> io::Result<()> {
     if pool.trim().is_empty() || !(0.0..=100.0).contains(&remaining_percent) {
         return Err(invalid(
             "provide a pool and remaining percent between 0 and 100",
         ));
     }
-    let resets_at = until
-        .map(|s| {
-            parse_timestamp(s)
-                .ok_or_else(|| invalid("expected Unix seconds or RFC3339 for --until"))
-        })
-        .transpose()?;
-    let mut cache = PoolCache::new("manual", now());
+    let resets_at = Some(resolve_manual_resets_at(until, current_time)?);
+    let mut cache = PoolCache::new("manual", current_time);
     cache.remaining_percent = Some(remaining_percent);
     cache.resets_at = resets_at;
     cache.cool_if_empty();
     cache.note = note.unwrap_or_default().into();
-    QuotaStore::update(&state_dir_path(), |store| {
+    QuotaStore::update(state_dir, |store| {
         store.pools.insert(pool.into(), cache);
     })?;
     Ok(())
+}
+
+pub fn run_quota_set(
+    pool: &str,
+    remaining_percent: f64,
+    until: Option<&str>,
+    note: Option<&str>,
+) -> io::Result<()> {
+    set_quota_in(
+        &state_dir_path(),
+        pool,
+        remaining_percent,
+        until,
+        note,
+        now(),
+    )
 }
 
 pub fn run_quota_clear(pool: Option<&str>, all: bool) -> io::Result<()> {
@@ -153,4 +182,37 @@ pub(super) fn clear_quota_in(state_dir: &Path, pool: Option<&str>, all: bool) ->
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn quota_set_defaults_to_24h_ttl_and_rejects_past_until() -> io::Result<()> {
+        let dir = TempDir::new();
+        let t0 = 1_700_000_000_i64;
+        set_quota_in(&dir.0, "openai", 50.0, None, Some("default ttl"), t0)?;
+        let saved = QuotaStore::load(&dir.0)?;
+        let resets_at = saved.pools["openai"].resets_at;
+        assert_eq!(resets_at, Some(t0 + DEFAULT_MANUAL_QUOTA_TTL_SEC));
+        for bad in ["1", "1700000000", "2020-01-01T00:00:00Z"] {
+            let err = set_quota_in(&dir.0, "openai", 50.0, Some(bad), None, t0).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            let msg = err.to_string();
+            assert!(msg.contains("--until must be in the future"), "{msg}");
+        }
+        set_quota_in(
+            &dir.0,
+            "openai",
+            75.0,
+            Some("2099-01-01T00:00:00Z"),
+            None,
+            t0,
+        )?;
+        let updated = QuotaStore::load(&dir.0)?;
+        assert_eq!(updated.pools["openai"].resets_at, Some(4_070_908_800));
+        Ok(())
+    }
 }

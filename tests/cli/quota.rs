@@ -93,10 +93,12 @@ fn quota_commands_override_sessions_validate_and_clear() {
     assert_eq!(current["openai"]["source"], "codex-session");
     assert_eq!(current["openai"]["remainingPercent"], 79.0);
     assert_eq!(current["anthropic"]["source"], "manual");
-    stdout(
-        &f.run(&["quota", "set", "anthropic", "12", "--until", "1"]),
-        0,
-    );
+    let past = f.run(&["quota", "set", "anthropic", "12", "--until", "1"]);
+    stdout(&past, 2);
+    let past_err = String::from_utf8_lossy(&past.stderr);
+    assert!(past_err.contains("--until must be in the future"));
+    assert_eq!(status(&f)["anthropic"]["source"], "manual");
+    stdout(&f.run(&["quota", "clear", "anthropic"]), 0);
     assert_eq!(status(&f)["anthropic"]["source"], "claude-session");
     stdout(&f.run(&["quota", "clear", "--all"]), 0);
     assert_eq!(quota_store(&f), json!({"pools":{}}));
@@ -135,8 +137,10 @@ fn agy_manual_quota_survives_probes_until_cleared() {
         {"name":"Gemini","buckets":[{"remaining_fraction":0.8}]}
     ]}}});
     fs::write(f.0.join("home/usage"), usage.to_string()).unwrap();
+    let before_set = now();
     stdout(&f.run(&["quota", "set", "agy-gemini", "35"]), 0);
     let manual = &quota_store(&f)["pools"]["agy-gemini"];
+    assert!(manual["resetsAt"].as_i64().unwrap() >= before_set + 86_400);
     for args in [&["quota"][..], &["quota", "--refresh"]] {
         let out = with_mocks(&f)
             .env_remove("CHAIN_HOME_DISABLE_AGY_PROBE")

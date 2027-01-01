@@ -12,7 +12,7 @@ use clap::Args;
 use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
 };
 
 struct ChildGuard(Option<Child>);
@@ -169,7 +169,7 @@ pub(super) fn prepare_git_before(
         find_git_root(search_dir).ok_or_else(|| invalid_arg("not inside a git repository"))?;
     let rel_posix = posix_rel_path(&root, &after_path)?;
     let spec = format!("{base_ref}:{rel_posix}");
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::paths::git_command();
     runner::process_group(&mut cmd);
     cmd.arg("-C")
         .arg(&root)

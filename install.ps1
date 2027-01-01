@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$Version = 'latest')
+param(
+    [string]$Version = 'latest',
+    [switch]$RequireAttestation
+)
 
 $ErrorActionPreference = 'Stop'
 $releases = 'https://github.com/conlabx1/chain-home-command/releases'
@@ -38,6 +41,39 @@ try {
     $manifest = Join-Path $temp 'SHA256SUMS.txt'
     Invoke-WebRequest -UseBasicParsing -Uri "$download/$asset" -OutFile $zip
     Invoke-WebRequest -UseBasicParsing -Uri "$download/SHA256SUMS.txt" -OutFile $manifest
+
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    $ghSupportsAttestation = $false
+    if ($ghCmd) {
+        $prevErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $ghCmd.Source attestation verify --help *>$null
+            $ghSupportsAttestation = ($LASTEXITCODE -eq 0)
+        } finally {
+            $ErrorActionPreference = $prevErrorAction
+        }
+    }
+    if ($ghSupportsAttestation) {
+        foreach ($targetFile in @($zip, $manifest)) {
+            $targetName = Split-Path -Leaf $targetFile
+            $prevErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & $ghCmd.Source attestation verify $targetFile --repo conlabx1/chain-home-command --deny-self-hosted-runners >$null
+                $attExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevErrorAction
+            }
+            if ($attExit -ne 0) {
+                throw "Attestation verification failed for $targetName."
+            }
+        }
+    } elseif ($RequireAttestation) {
+        throw 'gh CLI with attestation support is required for -RequireAttestation.'
+    } else {
+        [Console]::Error.WriteLine('chain-home: warning: gh attestation verify unavailable; proceeding with SHA-256 verification only')
+    }
     $pattern = '^([A-Fa-f0-9]{64})\s+\*?' + [regex]::Escape($asset) + '$'
     $entries = @(Select-String -LiteralPath $manifest -Pattern $pattern -CaseSensitive)
     if ($entries.Count -ne 1) { throw "Expected one SHA-256 entry for $asset." }

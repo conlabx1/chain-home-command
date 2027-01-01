@@ -260,6 +260,8 @@ impl LedgerEvent {
     }
 }
 
+pub const DEFAULT_LEAF_TOKEN_TTL_SEC: i64 = 14_400;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LeafTokenRecord {
@@ -271,6 +273,10 @@ pub struct LeafTokenRecord {
     #[serde(default)]
     pub workdir: String,
     pub active: bool,
+    #[serde(default)]
+    pub issued_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 pub fn now() -> i64 {
@@ -572,6 +578,7 @@ pub fn issue_leaf_token_for(
             rand::random::<u128>(),
             rand::random::<u128>()
         );
+        let issued_at = now();
         let value = LeafTokenRecord {
             run_id: id.into(),
             token_hash: format!("{:x}", Sha256::digest(token.as_bytes())),
@@ -584,6 +591,8 @@ pub fn issue_leaf_token_for(
                 })
                 .unwrap_or_default(),
             active: true,
+            issued_at,
+            expires_at: issued_at.saturating_add(DEFAULT_LEAF_TOKEN_TTL_SEC),
             ..Default::default()
         };
         atomic_json(&path, &value)?;
@@ -657,7 +666,12 @@ fn verify(dir: &Path, id: &str, token: &str, target: Option<&Path>) -> bool {
     let Ok(r) = serde_json::from_value::<LeafTokenRecord>(value) else {
         return false;
     };
-    if !(r.active || legacy_active) || r.mode != "write" || r.run_id != id {
+    if !(r.active || legacy_active)
+        || r.mode != "write"
+        || r.run_id != id
+        || r.expires_at <= 0
+        || now() > r.expires_at
+    {
         return false;
     }
     if !r.workdir.is_empty() {
@@ -749,22 +763,13 @@ mod tests {
             };
             write_active_run(&dir.0, &record).unwrap();
         };
+        let alive = |id: &str| is_active_run_alive_for_caller(&dir.0, id, other_caller);
         put("live", live_pid);
-        assert!(is_active_run_alive_for_caller(&dir.0, "live", other_caller));
+        assert!(alive("live"));
         assert!(!is_active_run_alive(&dir.0, "live"));
         put("dead", 999_999_999);
-        assert!(!is_active_run_alive_for_caller(
-            &dir.0,
-            "dead",
-            other_caller
-        ));
         assert!(!is_active_run_alive(&dir.0, "dead"));
         put("zero", 0);
-        assert!(!is_active_run_alive_for_caller(
-            &dir.0,
-            "zero",
-            other_caller
-        ));
         let mismatch = ActiveRunRecord {
             run_id: "other".into(),
             pid: live_pid,
@@ -777,28 +782,11 @@ mod tests {
             serde_json::to_vec(&mismatch).unwrap(),
         )
         .unwrap();
-        assert!(!is_active_run_alive_for_caller(
-            &dir.0,
-            "mismatch",
-            other_caller
-        ));
         fs::write(active.join("corrupt.json"), "{").unwrap();
-        assert!(!is_active_run_alive_for_caller(
-            &dir.0,
-            "corrupt",
-            other_caller
-        ));
         assert!(!is_active_run_alive(&dir.0, "corrupt"));
-        assert!(!is_active_run_alive_for_caller(
-            &dir.0,
-            "missing",
-            other_caller
-        ));
-        assert!(!is_active_run_alive_for_caller(
-            &dir.0,
-            "../live",
-            other_caller
-        ));
+        for id in ["dead", "zero", "mismatch", "corrupt", "missing", "../live"] {
+            assert!(!alive(id), "{id}");
+        }
         #[cfg(unix)]
         {
             let parent_pid = std::os::unix::process::parent_id();
@@ -813,19 +801,17 @@ mod tests {
     fn swift_token_records_use_sanitized_names_and_require_matching_identity() {
         let tmp = TempDir::new();
         let path = tmp.0.join("active_workers/run_test.json");
-        atomic_json(
-            &path,
-            &serde_json::json!({"runId":"run.test","token":"fixture","mode":"write"}),
-        )
-        .unwrap();
+        let exp = now() + DEFAULT_LEAF_TOKEN_TTL_SEC;
+        let mut rec = serde_json::json!({
+            "runId": "run.test", "token": "fixture", "mode": "write", "expiresAt": exp
+        });
+        atomic_json(&path, &rec).unwrap();
         assert!(verify(&tmp.0, "run.test", "fixture", None));
         assert!(!verify(&tmp.0, "run_test", "fixture", None));
         assert!(!verify(&tmp.0, "run.test", "other", None));
-        atomic_json(
-            &path,
-            &serde_json::json!({"runId":"run.test","token":"fixture","tokenHash":"invalid","mode":"write","active":true}),
-        )
-        .unwrap();
+        rec["tokenHash"] = serde_json::json!("invalid");
+        rec["active"] = serde_json::json!(true);
+        atomic_json(&path, &rec).unwrap();
         assert!(!verify(&tmp.0, "run.test", "fixture", None));
         revoke_leaf_token(&tmp.0, "run.test").unwrap();
         assert!(!path.exists());
@@ -908,16 +894,14 @@ mod tests {
         assert!(!tmp.0.join("active_workers").exists());
         let text = fs::read_to_string(tmp.0.join("leaf-tokens/run.1.json")).unwrap();
         let record: Value = serde_json::from_str(&text).unwrap();
+        let expected_dir = resolve_path(".", Some(&project))
+            .to_string_lossy()
+            .into_owned();
+        let expected_hash = format!("{:x}", Sha256::digest(token.as_bytes()));
         assert_eq!(record["runId"], "run.1");
         assert_eq!(record["mode"], "write");
-        assert_eq!(
-            record["workdir"],
-            resolve_path(".", Some(&project)).to_string_lossy().as_ref()
-        );
-        assert_eq!(
-            record["tokenHash"],
-            format!("{:x}", Sha256::digest(token.as_bytes()))
-        );
+        assert_eq!(record["workdir"], expected_dir);
+        assert_eq!(record["tokenHash"], expected_hash);
         assert_eq!(record["active"], true);
         assert!(record.get("token").is_none());
         assert!(!text.contains(&token));
@@ -966,6 +950,21 @@ mod tests {
         }
         revoke_leaf_token(&tmp.0, "run").unwrap();
         assert!(!verify(&tmp.0, "run", &write, None));
+    }
+
+    #[test]
+    fn expired_and_missing_expiry_leaf_tokens_are_rejected() {
+        let tmp = TempDir::new();
+        let token = issue_leaf_token(&tmp.0, "ttl", "write").unwrap();
+        let path = tmp.0.join("leaf-tokens/ttl.json");
+        let mut rec: LeafTokenRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(rec.expires_at, rec.issued_at + DEFAULT_LEAF_TOKEN_TTL_SEC);
+        assert!(verify(&tmp.0, "ttl", &token, None));
+        for bad_exp in [0, now() - 1] {
+            rec.expires_at = bad_exp;
+            atomic_json(&path, &rec).unwrap();
+            assert!(!verify(&tmp.0, "ttl", &token, None), "exp={bad_exp}");
+        }
     }
 
     #[cfg(unix)]

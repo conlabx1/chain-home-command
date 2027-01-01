@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Match the release tag to the manifests
         shell: python
         run: |
@@ -44,7 +44,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Set up stable Rust
@@ -79,7 +79,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install the Rust target
         shell: bash
         run: |
@@ -134,19 +134,19 @@ jobs:
           Compress-Archive -LiteralPath $exe, 'LICENSE-MIT', 'LICENSE-APACHE' -DestinationPath "dist/chain-home-$env:TARGET.zip"
       - name: Attest Unix binary and archive
         if: runner.os != 'Windows'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist/chain-home-${{ matrix.target }}.tar.gz
             target/${{ matrix.target }}/release/chain-home
       - name: Attest Windows binary and archive
         if: runner.os == 'Windows'
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist/chain-home-${{ matrix.target }}.zip
             target/${{ matrix.target }}/release/chain-home.exe
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: chain-home-${{ matrix.target }}
           path: dist/*
@@ -160,8 +160,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: chain-home-*
           merge-multiple: true
@@ -200,7 +200,7 @@ jobs:
           sha256sum chain-home-*.tar.gz chain-home-*.zip > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
       - name: Attest checksum manifest and plugin assets
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             dist/SHA256SUMS.txt
@@ -212,7 +212,7 @@ jobs:
             found { print }
           ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
           grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           body_path: ${{ runner.temp }}/release-notes.md
           files: |

@@ -4,13 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
-    let out = cmd
+    let out = crate::paths::git_command()
         .arg("-C")
         .arg(dir)
         .args([
@@ -267,9 +264,7 @@ impl Tree {
     pub(super) fn restore_clean_files(root: &Path, base: &str, paths: &[PathBuf]) -> RestoreReport {
         let mut report = RestoreReport::default();
         for chunk in paths.chunks(100) {
-            let mut cmd = Command::new("git");
-            crate::child_env::scrub_git_env(&mut cmd);
-            let result = cmd
+            let result = crate::paths::git_command()
                 .arg("-C")
                 .arg(root)
                 .args([

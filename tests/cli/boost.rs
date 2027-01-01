@@ -166,3 +166,60 @@ fn boost_routes_to_mock_expands_slots_and_never_rewrites_quota() -> std::io::Res
     assert_eq!(fs::read(file)?, original);
     Ok(())
 }
+
+#[test]
+fn stale_pool_ignores_active_boost_in_allocate_and_routing() -> std::io::Result<()> {
+    let f = fixture()?;
+    let stale_time = chain_home_command::ledger::now() - 3600;
+    fs::create_dir_all(f.0.join("state"))?;
+    fs::write(
+        f.0.join("state/quota.json"),
+        json!({
+            "pools": {
+                "openai": {
+                    "source": "manual",
+                    "updatedAt": stale_time + 3500,
+                    "remainingPercent": 70.0,
+                    "resetsAt": stale_time + 90_000
+                },
+                "anthropic": {
+                    "source": "orca-claude",
+                    "updatedAt": stale_time,
+                    "remainingPercent": 80.0
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    boosts(&f, &["claude-fast", "--until", "30m"]);
+    let plan = json_output(f.run(&["allocate", "--tier", "fast", "--json"]));
+    let anth = plan["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pool"] == "anthropic")
+        .unwrap();
+    assert_eq!(anth["stale"], true);
+    assert_eq!(anth["maxSlots"], 1);
+    assert!(plan["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["engine"] == "normal"));
+    let run = f.run(&[
+        "run",
+        "--tier",
+        "fast",
+        "--mode",
+        "readonly",
+        "--workdir",
+        ".",
+        "--prompt",
+        "test stale",
+    ]);
+    stdout(&run, 0);
+    let log = String::from_utf8_lossy(&run.stderr);
+    let expected = "[ORCH-ROUTE] tier=fast engine=normal pool=openai";
+    assert!(log.contains(expected), "{log}");
+    Ok(())
+}

@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
     sync::LazyLock,
     time::UNIX_EPOCH,
 };
@@ -277,7 +276,7 @@ pub fn detect_deferred_bug_claim(text: &str, dirty: bool) -> Option<String> {
 }
 
 fn has_dirty_changes(repo: &Path) -> io::Result<bool> {
-    let out = Command::new("git")
+    let out = crate::paths::git_command()
         .arg("-C")
         .arg(repo)
         .args([

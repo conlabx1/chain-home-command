@@ -425,6 +425,20 @@ impl Drop for TempWorkDir {
     }
 }
 
+pub fn git_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    crate::child_env::sanitize_path_env(&mut cmd);
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd
+}
+
+pub fn git_command_preserving_index() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    crate::child_env::sanitize_path_env(&mut cmd);
+    crate::child_env::scrub_git_env_preserving_index(&mut cmd);
+    cmd
+}
+
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);

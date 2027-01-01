@@ -17,9 +17,7 @@ pub use probes::record_claude_stream_events;
 use probes::{
     probe_agy_usage, probe_claude_sessions, probe_codex_sessions, probe_orca_claude_usage,
 };
-pub(crate) use routing::{
-    compute_pool_pace, load_penalty, select_tier_candidates_with_boosts, validate_tier,
-};
+pub(crate) use routing::{compute_pool_pace, load_penalty, validate_tier};
 pub use routing::{select_tier_candidates, PoolPace, TierCandidate};
 #[cfg(test)]
 use routing::{select_tier_candidates_with_penalty, window_pace};
@@ -692,6 +690,101 @@ pub fn inspect_pools_with_orca(
             homes,
         },
     )
+}
+
+pub(crate) fn select_tier_candidates_with_boosts(
+    tier: &str,
+    candidates: &[(&str, &EngineConfig)],
+    pools: &BTreeMap<String, PoolStatus>,
+    active_load_penalty: u8,
+    boosts: &crate::boost::BoostStore,
+) -> io::Result<Vec<TierCandidate>> {
+    let fresh_boosts = boosts.filter_out_stale(pools, candidates);
+    routing::select_tier_candidates_with_boosts(
+        tier,
+        candidates,
+        pools,
+        active_load_penalty,
+        &fresh_boosts,
+    )
+}
+
+#[cfg(test)]
+mod stale_boost_tests {
+    use super::*;
+    use crate::boost::{BoostScope, BoostStore, RuntimeBoost};
+
+    #[test]
+    fn stale_pool_ignores_active_pool_and_engine_boosts() -> io::Result<()> {
+        let stale_eng = EngineConfig {
+            tier: "deep".into(),
+            provider_pool: "stale-pool".into(),
+            priority: 100,
+            ..Default::default()
+        };
+        let fresh_eng = EngineConfig {
+            tier: "deep".into(),
+            provider_pool: "fresh-pool".into(),
+            priority: 0,
+            ..Default::default()
+        };
+        let pools = BTreeMap::from([
+            (
+                "stale-pool".into(),
+                PoolStatus {
+                    pool: "stale-pool".into(),
+                    remaining_percent: Some(90.0),
+                    stale: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "fresh-pool".into(),
+                PoolStatus {
+                    pool: "fresh-pool".into(),
+                    remaining_percent: Some(60.0),
+                    stale: false,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let boosts = BoostStore {
+            boosts: vec![
+                RuntimeBoost {
+                    scope: BoostScope::Pool,
+                    target: "stale-pool".into(),
+                    pool: Some("stale-pool".into()),
+                    score_bonus: 80.0,
+                    max_slots: Some(8),
+                    created_at: 1,
+                    expires_at: 3600,
+                    note: String::new(),
+                },
+                RuntimeBoost {
+                    scope: BoostScope::Engine,
+                    target: "stale-eng".into(),
+                    pool: Some("stale-pool".into()),
+                    score_bonus: 80.0,
+                    max_slots: Some(8),
+                    created_at: 1,
+                    expires_at: 3600,
+                    note: String::new(),
+                },
+            ],
+        };
+        let ranked = select_tier_candidates_with_boosts(
+            "deep",
+            &[("stale-eng", &stale_eng), ("fresh-eng", &fresh_eng)],
+            &pools,
+            12,
+            &boosts,
+        )?;
+        assert_eq!(ranked[0].engine, "fresh-eng");
+        assert_eq!(ranked[1].engine, "stale-eng");
+        assert!(!ranked[1].boosted);
+        assert_eq!(ranked[1].boost_bonus, 0.0);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
