@@ -477,6 +477,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
         deny_loopback: true,
         capabilities: eff,
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
     verify(
         "v3 sandbox profile",
@@ -880,6 +881,7 @@ fn check_v41(tmp: &Path) -> io::Result<()> {
         receipt_key_path: tmp.join("v41-cfg").join("receipt.key"),
         capabilities: caps,
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
     let profile = crate::sandbox::render_seatbelt_profile_with_home(&spec, fake_home)?;
     let home_q = crate::sandbox::seatbelt_quote(fake_home)?;

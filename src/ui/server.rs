@@ -358,6 +358,7 @@ impl Drop for OrcaRefreshGuard<'_> {
 
 pub(super) struct Server {
     bootstrap_token: String,
+    open_nonce: auth::OpenNonce,
     session_secret: String,
     ui_token: String,
     unlock_cooldown: auth::UnlockCooldown,
@@ -366,6 +367,7 @@ pub(super) struct Server {
     pub(super) state_dir: PathBuf,
     pub(super) mode_paths: modes::ModePaths,
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
+    orca_refresh_marks: Mutex<(Option<Instant>, Option<Instant>)>,
     preserved_orca: Mutex<Option<orca::OrcaSnapshot>>,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
@@ -390,6 +392,7 @@ impl Server {
     pub(super) fn new(args: UiArgs, dir: PathBuf) -> io::Result<Self> {
         Ok(Server {
             bootstrap_token: auth::new_token()?,
+            open_nonce: auth::OpenNonce::default(),
             session_secret: auth::new_token()?,
             ui_token: auth::new_token()?,
             unlock_cooldown: auth::UnlockCooldown::default(),
@@ -399,6 +402,7 @@ impl Server {
             state_dir: state_dir_path(),
             mode_paths: modes::ModePaths::from_env(),
             cache: Mutex::new(None),
+            orca_refresh_marks: Mutex::new((None, None)),
             preserved_orca: Mutex::new(None),
             orca_refreshing: AtomicUsize::new(0),
             tcp_clients: AtomicUsize::new(0),
@@ -409,6 +413,10 @@ impl Server {
 
     pub(super) fn bootstrap_token(&self) -> &str {
         &self.bootstrap_token
+    }
+
+    pub(super) fn issue_open_nonce(&self) -> io::Result<String> {
+        self.open_nonce.issue()
     }
 
     #[cfg(test)]
@@ -423,12 +431,15 @@ impl Server {
 
     pub(super) fn invalidate_orca_cache(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.orca_refresh_marks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1 = None;
         if let Some((_, prev)) = cache.take() {
-            let mut saved = self
+            *self
                 .preserved_orca
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *saved = Some(prev);
+                .unwrap_or_else(|e| e.into_inner()) = Some(prev);
         }
     }
 
@@ -460,8 +471,17 @@ impl Server {
         let started = Instant::now();
         let data = orca::inspect(&self.dir, self.args.no_orca);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.as_ref().is_none_or(|(at, _)| started >= *at) {
+        let mut marks = self
+            .orca_refresh_marks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cache_is_fast = marks
+            .1
+            .is_some_and(|fast_at| cache.as_ref().is_some_and(|(at, _)| *at == fast_at));
+        let newer_full = marks.0.is_none_or(|at| started >= at);
+        if newer_full && (cache_is_fast || cache.as_ref().is_none_or(|(at, _)| started >= *at)) {
             *cache = Some((started, data.clone()));
+            *marks = (Some(started), None);
             *self
                 .preserved_orca
                 .lock()
@@ -470,39 +490,66 @@ impl Server {
         data
     }
 
-    fn orca_fast(&self) -> io::Result<Vec<u8>> {
+    fn cached_orca_fallback(&self) -> orca::OrcaSnapshot {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, data)) = cache.as_ref() {
+            return data.clone();
+        }
+        drop(cache);
+        self.preserved_orca
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn orca_fast(&self) -> orca::OrcaSnapshot {
+        if self.orca_refreshing.load(Ordering::Acquire) > 0 {
+            return self.cached_orca_fallback();
+        }
+        let prev = self.orca_refreshing.fetch_add(1, Ordering::AcqRel);
+        let _guard = OrcaRefreshGuard(&self.orca_refreshing);
+        if prev > 0 {
+            return self.cached_orca_fallback();
+        }
         let started = Instant::now();
         let mut snap = orca::inspect_worktrees_only(&self.dir, self.args.no_orca);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, prev)) = cache.as_ref() {
-            snap.merge_items_from(prev);
-        } else if let Some(prev) = self
+        if let Some((_, prev_snap)) = cache.as_ref() {
+            snap.merge_items_from(prev_snap);
+        } else if let Some(prev_snap) = self
             .preserved_orca
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            snap.merge_items_from(prev);
+            snap.merge_items_from(prev_snap);
+        }
+        if !snap.available {
+            if let Some((_, prev_snap)) = cache.as_ref().filter(|(_, p)| p.available) {
+                return prev_snap.clone();
+            }
         }
         if cache.as_ref().is_none_or(|(at, _)| started >= *at) {
             *cache = Some((started, snap.clone()));
+            self.orca_refresh_marks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1 = Some(started);
         }
-        drop(cache);
-        let data = self
-            .args
-            .collect(&self.dir, false, snap, &self.mode_paths)?;
-        Ok(serde_json::to_vec(&data)?)
+        snap
     }
 
     fn snapshot(&self, mode: SnapshotRefresh) -> io::Result<Vec<u8>> {
-        if mode == SnapshotRefresh::OrcaOnly {
-            return self.orca_fast();
-        }
-        let force = mode == SnapshotRefresh::Full;
-        let refresh = self.refresh.swap(false, Ordering::Relaxed) || force;
+        let (refresh, orca) = if mode == SnapshotRefresh::OrcaOnly {
+            (false, self.orca_fast())
+        } else {
+            let r = self.refresh.swap(false, Ordering::Relaxed) || mode == SnapshotRefresh::Full;
+            (r, self.orca(r))
+        };
         let data = self
             .args
-            .collect(&self.dir, refresh, self.orca(refresh), &self.mode_paths)?;
+            .collect(&self.dir, refresh, orca, &self.mode_paths)?;
         Ok(serde_json::to_vec(&data)?)
     }
 
@@ -606,7 +653,7 @@ impl Server {
         }
         let result: Result<(&str, Cow<'static, [u8]>), ApiError> = match route {
             Route::Bootstrap => {
-                if auth::bootstrap_valid_header(&header, &self.bootstrap_token) {
+                if self.open_nonce.consume_header(&header) {
                     let cookie = auth::session_cookie_header(&self.session_secret);
                     return respond_with_headers(
                         &mut stream,
@@ -866,9 +913,14 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
         println!("Chain Home UI: {url}");
         io::stdout().flush()?;
         if server.args.open {
-            let open_url = format!("{url}/?bootstrap={}", server.bootstrap_token());
-            if let Err(e) = open_browser(&open_url) {
-                eprintln!("chain-home: {e}");
+            match server.issue_open_nonce() {
+                Ok(nonce) => {
+                    let open_url = format!("{url}/?bootstrap={nonce}");
+                    if let Err(e) = open_browser(&open_url) {
+                        eprintln!("chain-home: {e}");
+                    }
+                }
+                Err(e) => eprintln!("chain-home: {e}"),
             }
         }
     } else {

@@ -19,6 +19,7 @@ fn test_spec(root: &Path, mode: &str, untrusted: bool) -> SandboxSpec {
         receipt_key_path: root.join("cfg/receipt.key"),
         capabilities,
         temp_dir: None,
+        ephemeral_codex_home: false,
     }
 }
 
@@ -328,6 +329,7 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
         receipt_key_path: base.0.join("cfg/receipt.key"),
         capabilities: caps,
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
 
     let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
@@ -667,4 +669,234 @@ fn default_home_read_allows_includes_claude_share_dir_only_for_claude() {
     assert!(!gate_allows.contains(&claude_share));
     let codex_allows = default_home_read_allows(&home, &work, None, Some("codex"), Some("openai"));
     assert!(!codex_allows.contains(&claude_share));
+}
+
+#[test]
+fn ephemeral_codex_home_copies_only_regular_files_and_rejects_symlinks() {
+    let tmp = TempDir::new();
+    let src = tmp.0.join("src-codex");
+    let work_tmp = tmp.0.join("private-tmp");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&work_tmp).unwrap();
+    fs::write(src.join("auth.json"), r#"{"token":"ok"}"#).unwrap();
+    fs::write(src.join("other.txt"), "skip").unwrap();
+    #[cfg(unix)]
+    {
+        let secret = tmp.0.join("outside.toml");
+        fs::write(&secret, "secret = true\n").unwrap();
+        std::os::unix::fs::symlink(&secret, src.join("config.toml")).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(src.join("config.toml"), "model = \"gpt\"\n").unwrap();
+    }
+
+    let created = prepare_ephemeral_codex_home_from(&work_tmp, &src).unwrap();
+    assert_eq!(created, work_tmp.join("codex"));
+    assert_eq!(
+        fs::read_to_string(created.join("auth.json")).unwrap(),
+        r#"{"token":"ok"}"#
+    );
+    assert!(!created.join("other.txt").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(!created.join("config.toml").exists());
+        assert_eq!(
+            fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(created.join("auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(
+            fs::read_to_string(created.join("config.toml")).unwrap(),
+            "model = \"gpt\"\n"
+        );
+    }
+}
+
+#[test]
+fn seatbelt_readonly_allows_private_temp_dir_only_and_ephemeral_codex_home_policy() {
+    assert!(should_use_ephemeral_codex_home(
+        Some("codex"),
+        Some("openai"),
+        false
+    ));
+    assert!(!should_use_ephemeral_codex_home(
+        Some("codex"),
+        Some("openai"),
+        true
+    ));
+    assert!(!should_use_ephemeral_codex_home(
+        Some("claude"),
+        Some("anthropic"),
+        false
+    ));
+    assert!(!should_use_ephemeral_codex_home(
+        Some("agy-deep"),
+        Some("agy-gemini"),
+        false
+    ));
+    assert!(!should_use_ephemeral_codex_home(None, None, false));
+
+    let tmp = TempDir::new();
+    let scratch = tmp.0.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let mut ro = test_spec(&tmp.0, "readonly", false);
+    ro.temp_dir = Some(scratch.clone());
+    let profile = render_seatbelt_profile(&ro).unwrap();
+    let scratch_q = seatbelt_quote(&scratch).unwrap();
+    let wd_q = seatbelt_quote(&ro.workdir).unwrap();
+    assert!(profile.contains(&format!("(allow file-write* (subpath {scratch_q}))")));
+    assert!(!profile.contains(&format!("(allow file-write* (subpath {wd_q}))")));
+}
+
+#[test]
+fn claude_macos_allow_read_files_and_sensitive_cargo_git_credentials() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let work = base.0.join("work");
+    let state = base.0.join("state");
+    let keychains = home.join("Library/Keychains");
+    let prefs = home.join("Library/Preferences");
+    for d in [&work, &state, &keychains, &prefs] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let keychain_db = keychains.join("login.keychain-db");
+    let sec_plist = prefs.join("com.apple.security.plist");
+    fs::write(&keychain_db, "db").unwrap();
+    fs::write(&sec_plist, "plist").unwrap();
+
+    for (eng, pool) in [
+        ("claude", "anthropic"),
+        ("claude-opus", "anthropic"),
+        ("claude-mythos", "anthropic-mythos"),
+    ] {
+        let allowed = default_allow_read_files_for_macos(&home, Some(eng), Some(pool), false);
+        assert_eq!(allowed.len(), 2, "{eng}: {allowed:?}");
+        assert!(allowed.contains(&resolve_path(
+            "Library/Keychains/login.keychain-db",
+            Some(&home)
+        )));
+        assert!(allowed.contains(&resolve_path(
+            "Library/Preferences/com.apple.security.plist",
+            Some(&home)
+        )));
+    }
+    assert!(
+        default_allow_read_files_for_macos(&home, Some("claude"), Some("anthropic"), true)
+            .is_empty()
+    );
+    assert!(
+        default_allow_read_files_for_macos(&home, Some("codex"), Some("openai"), false).is_empty()
+    );
+    assert!(
+        default_allow_read_files_for_macos(&home, Some("agy-deep"), Some("agy-gemini"), false)
+            .is_empty()
+    );
+    assert!(default_allow_read_files_for_macos(&home, None, None, false).is_empty());
+
+    let deny_paths =
+        default_deny_read_paths(&home, &state, &work, Some("claude"), Some("anthropic"));
+    for rel in [
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".config/git/credentials",
+        "Library/Keychains",
+    ] {
+        assert!(
+            deny_paths.contains(&resolve_path(rel, Some(&home))),
+            "missing {rel} in deny_paths"
+        );
+    }
+
+    let mut spec = test_spec(&base.0, "readonly", false);
+    spec.workdir = work;
+    spec.deny_read_paths = deny_paths;
+    spec.allow_read_files =
+        default_allow_read_files_for_macos(&home, Some("claude"), Some("anthropic"), false);
+    let profile = render_seatbelt_profile_with_home(&spec, &home).unwrap();
+    let kc_dir_q = seatbelt_quote(&keychains).unwrap();
+    let kc_file_q = seatbelt_quote(&keychain_db).unwrap();
+    let deny_pos = profile
+        .find(&format!("(deny file-read* (subpath {kc_dir_q}))"))
+        .unwrap();
+    let meta_pos = profile
+        .find(&format!("(allow file-read-metadata (literal {kc_dir_q}))"))
+        .unwrap();
+    let allow_pos = profile
+        .find(&format!("(allow file-read* (literal {kc_file_q}))"))
+        .unwrap();
+    assert!(meta_pos > deny_pos, "{profile}");
+    assert!(allow_pos > meta_pos, "{profile}");
+    assert!(profile.contains("(global-name \"com.apple.authd\")"));
+    assert!(profile.contains("(global-name \"com.apple.security.agent\")"));
+
+    #[cfg(unix)]
+    {
+        let outside = base.0.join("fake-plist");
+        fs::write(&outside, "fake").unwrap();
+        fs::remove_file(&sec_plist).unwrap();
+        std::os::unix::fs::symlink(&outside, &sec_plist).unwrap();
+        let after_symlink =
+            default_allow_read_files_for_macos(&home, Some("claude"), Some("anthropic"), false);
+        assert_eq!(after_symlink.len(), 1);
+        assert!(after_symlink.contains(&resolve_path(
+            "Library/Keychains/login.keychain-db",
+            Some(&home)
+        )));
+    }
+}
+
+#[test]
+fn bwrap_loopback_enforce_untrusted_fails_closed_and_codex_home_binds() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let codex_dir = base.0.join("ephemeral-codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    let mut spec = test_spec(&base.0, "readonly", true);
+    spec.capabilities.capabilities.network = true;
+    spec.deny_loopback = true;
+    let err = wrap_command_with_support(
+        Path::new("/bin/true"),
+        &[],
+        SandboxMode::Enforce,
+        &spec,
+        SandboxSupport::LinuxBwrap,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err
+        .to_string()
+        .contains("linux_bwrap cannot deny loopback while network=true"));
+
+    let args = build_bwrap_args_with_codex_home(
+        Path::new("/bin/true"),
+        &[],
+        &spec,
+        &home,
+        Some(&codex_dir),
+    )
+    .unwrap();
+    let codex_s = canonicalize_existing_ancestor(&codex_dir)
+        .to_string_lossy()
+        .into_owned();
+    assert!(args
+        .windows(3)
+        .any(|w| w == ["--bind", codex_s.as_str(), codex_s.as_str()]));
+    assert!(args
+        .windows(3)
+        .any(|w| w == ["--setenv", "CODEX_HOME", codex_s.as_str()]));
 }

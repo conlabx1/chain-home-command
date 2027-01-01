@@ -160,6 +160,17 @@ fn build_sandbox_spec(
     );
     let deny_ipc_dirs = crate::sandbox::default_deny_ipc_paths(&home, &state_dir);
     let deny_loopback = !capabilities.capabilities.allow_loopback;
+    let allow_read_files = crate::sandbox::default_allow_read_files(
+        &home,
+        Some(engine_name),
+        pool.as_deref(),
+        ctx.untrusted,
+    );
+    let ephemeral_codex_home = crate::sandbox::should_use_ephemeral_codex_home(
+        Some(engine_name),
+        pool.as_deref(),
+        ctx.untrusted,
+    );
     crate::sandbox::SandboxSpec {
         workdir: exec_dir.to_owned(),
         allowed_paths: ctx
@@ -171,12 +182,13 @@ fn build_sandbox_spec(
         deny_write_paths,
         deny_read_paths,
         home_read_allows,
-        allow_read_files: Vec::new(),
+        allow_read_files,
         deny_ipc_dirs,
         deny_loopback,
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities,
         temp_dir: None,
+        ephemeral_codex_home,
     }
 }
 
@@ -210,6 +222,25 @@ pub(super) fn sandbox_spec_for_attempt(
         exec_root,
         Some(canonical),
         Some(pool),
+    );
+    let claude_defaults =
+        crate::sandbox::default_allow_read_files(home, Some("claude"), Some("anthropic"), false);
+    spec.allow_read_files
+        .retain(|p| !claude_defaults.contains(p));
+    for path in crate::sandbox::default_allow_read_files(
+        home,
+        Some(canonical),
+        Some(pool),
+        capabilities.untrusted,
+    ) {
+        if !spec.allow_read_files.contains(&path) {
+            spec.allow_read_files.push(path);
+        }
+    }
+    spec.ephemeral_codex_home = crate::sandbox::should_use_ephemeral_codex_home(
+        Some(canonical),
+        Some(pool),
+        capabilities.untrusted,
     );
     spec
 }
@@ -246,11 +277,12 @@ pub(super) fn build_gate_sandbox_spec(
             deny_write_paths.push(live_git);
         }
     }
+    let allow_loopback = !ctx.untrusted && ctx.cfg.workflow.gate_allow_loopback;
     let mut caps = policy::resolve_capabilities(&ctx.cfg.policy, None, "write", ctx.untrusted);
     caps.sandbox_mode = sandbox_mode;
     caps.capabilities.fs_write = true;
     caps.capabilities.network = !ctx.untrusted && ctx.cfg.workflow.gate_network;
-    caps.capabilities.allow_loopback = false;
+    caps.capabilities.allow_loopback = allow_loopback;
     crate::sandbox::SandboxSpec {
         workdir: run_dir.to_owned(),
         allowed_paths: Vec::new(),
@@ -264,10 +296,11 @@ pub(super) fn build_gate_sandbox_spec(
         ),
         allow_read_files: Vec::new(),
         deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, state_dir),
-        deny_loopback: true,
+        deny_loopback: !allow_loopback,
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities: caps,
         temp_dir,
+        ephemeral_codex_home: false,
     }
 }
 
@@ -305,6 +338,10 @@ pub(super) fn preflight_spec(
     );
     let deny_ipc_dirs = crate::sandbox::default_deny_ipc_paths(&home, &state_dir);
     let deny_loopback = !caps.capabilities.allow_loopback;
+    let allow_read_files =
+        crate::sandbox::default_allow_read_files(&home, Some(engine_name), Some(&pool), false);
+    let ephemeral_codex_home =
+        crate::sandbox::should_use_ephemeral_codex_home(Some(engine_name), Some(&pool), false);
     Some(crate::sandbox::SandboxSpec {
         workdir: dir.to_owned(),
         allowed_paths: Vec::new(),
@@ -312,12 +349,13 @@ pub(super) fn preflight_spec(
         deny_write_paths: vec![state_dir.clone(), base.join(".git")],
         deny_read_paths: default_deny_read_paths(&home, &state_dir, dir, engine_name, Some(&pool)),
         home_read_allows,
-        allow_read_files: Vec::new(),
+        allow_read_files,
         deny_ipc_dirs,
         deny_loopback,
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities: caps,
         temp_dir: None,
+        ephemeral_codex_home,
     })
 }
 
@@ -603,5 +641,21 @@ mod tests {
         assert!(gate_spec
             .deny_read_paths
             .contains(&resolve_path(".gemini", Some(&home))));
+        assert!(!gate_spec.ephemeral_codex_home);
+
+        // Trusted gate_allow_loopback enables loopback only when !untrusted.
+        let mut trusted_ctx = ctx;
+        trusted_ctx.untrusted = false;
+        trusted_ctx.cfg.workflow.gate_allow_loopback = true;
+        let trusted_gate = build_gate_sandbox_spec(
+            &trusted_ctx,
+            &state,
+            &work,
+            Some(&work),
+            None,
+            policy::SandboxMode::Auto,
+        );
+        assert!(trusted_gate.capabilities.capabilities.allow_loopback);
+        assert!(!trusted_gate.deny_loopback);
     }
 }

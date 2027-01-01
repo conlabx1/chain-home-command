@@ -61,10 +61,20 @@ done
 
 if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
     for name in "$asset" SHA256SUMS.txt; do
-        gh attestation verify "$tmp/$name" \
+        att_err=
+        if ! att_err=$(gh attestation verify "$tmp/$name" \
             --repo conlabx1/chain-home-command \
-            --deny-self-hosted-runners >/dev/null \
-            || fail "attestation verification failed for $name"
+            --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml \
+            --deny-self-hosted-runners 2>&1); then
+            if [[ $require_attestation -eq 0 ]] && printf '%s' "$att_err" | grep -Eiq 'gh auth login|not logged in|authentication|unauthenticated|401|no such host|connection refused|timed out|i/o timeout|network is unreachable|offline|could not resolve|temporary failure in name resolution|service unavailable|dial tcp'; then
+                printf 'chain-home: warning: gh attestation verify skipped (unauthenticated or offline); proceeding with SHA-256 verification only\n' >&2
+                break
+            fi
+            if [[ -n $att_err ]]; then
+                printf '%s\n' "$att_err" >&2
+            fi
+            fail "attestation verification failed for $name"
+        fi
     done
 elif [[ $require_attestation -eq 1 ]]; then
     fail "gh CLI with attestation support is required for --require-attestation"

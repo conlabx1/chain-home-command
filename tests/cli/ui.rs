@@ -675,14 +675,28 @@ fn live_server_routes_security_headers_and_shutdown() {
     let bootstrap = bootstrap.trim();
     assert_eq!(bootstrap.len(), 64);
 
-    let (bad_headers, _) = request(addr, "GET", "/?bootstrap=deadbeef", addr);
-    assert!(bad_headers.starts_with("HTTP/1.1 403"));
-    assert!(!bad_headers.to_ascii_lowercase().contains("set-cookie:"));
+    for bad_bootstrap in ["deadbeef", bootstrap] {
+        let (bad_headers, _) = request(addr, "GET", &format!("/?bootstrap={bad_bootstrap}"), addr);
+        assert!(bad_headers.starts_with("HTTP/1.1 403"), "{bad_headers}");
+        assert!(!bad_headers.to_ascii_lowercase().contains("set-cookie:"));
+    }
 
-    let (redir_headers, _) = request(addr, "GET", &format!("/?bootstrap={bootstrap}"), addr);
-    assert!(redir_headers.starts_with("HTTP/1.1 303"));
-    assert!(redir_headers.contains("Location: /"));
-    let cookie = redir_headers
+    let unlock_body = json!({"method":"token","token":bootstrap}).to_string();
+    let unlock_wire = format!(
+        "POST /api/unlock HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{unlock_body}",
+        unlock_body.len()
+    );
+    let (unlock_headers, unlock_resp) = exchange(addr, &unlock_wire);
+    assert!(
+        unlock_headers.starts_with("HTTP/1.1 200 OK"),
+        "{unlock_headers}"
+    );
+    let unlock_json: Value = serde_json::from_str(&unlock_resp).unwrap();
+    assert_eq!(unlock_json["ok"], true);
+    let unlock_token = unlock_json["token"].as_str().unwrap().to_owned();
+    assert_eq!(unlock_token.len(), 64);
+    assert!(unlock_token.bytes().all(|b| b.is_ascii_hexdigit()));
+    let cookie = unlock_headers
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
         .unwrap()
@@ -708,8 +722,7 @@ fn live_server_routes_security_headers_and_shutdown() {
         .split_once('"')
         .unwrap()
         .0;
-    assert_eq!(token.len(), 64);
-    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(token, unlock_token);
     assert!(!auth_html.contains("__CHAIN_HOME_UI_TOKEN__"));
     let payload = r#"{"action":"clearAll"}"#;
     for (auth, expected) in [

@@ -84,6 +84,7 @@ pub struct WorkflowConfig {
     pub max_gate_retries: u32,
     pub escalate_on_gate_fail: bool,
     pub gate_network: bool,
+    pub gate_allow_loopback: bool,
 }
 
 impl Default for WorkflowConfig {
@@ -99,6 +100,7 @@ impl Default for WorkflowConfig {
             max_gate_retries: 1,
             escalate_on_gate_fail: false,
             gate_network: false,
+            gate_allow_loopback: false,
         }
     }
 }
@@ -151,7 +153,7 @@ impl Default for StaticAuditConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutoMergeConfig {
     pub max_files: usize,
     pub max_lines: usize,

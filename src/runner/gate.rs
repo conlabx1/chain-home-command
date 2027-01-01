@@ -867,6 +867,7 @@ mod tests {
             allow_read_files: Vec::new(),
             deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, &state),
             deny_loopback: true,
+            ephemeral_codex_home: false,
             receipt_key_path: state.join("receipt.key"),
             capabilities: caps,
             temp_dir: None,

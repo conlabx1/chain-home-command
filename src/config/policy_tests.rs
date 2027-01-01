@@ -112,6 +112,7 @@ fn strict_config_rejects_unknown_nested_and_top_level_toml_keys_and_preserves_le
         "[static_audit]\nunknown_flag = true\n",
         "[[static_audit.custom_rules]]\nid = \"x\"\npattern = \"y\"\nunknown_rule_key = 1\n",
         "[auto_detect]\nunknown_flag = true\n",
+        "[automerge]\nmax_file = 1\n",
         "[[protected_paths]]\npath = \"a\"\nunknown_flag = true\n",
         "unknown_top_level = true\n",
         "[unknown_section]\nfoo = 1\n",
@@ -160,4 +161,5 @@ fn policy_config_defaults_allow_loopback_false_and_untrusted_off_enforces_sandbo
     let untrusted = crate::policy::resolve_capabilities(&cfg.policy, Some("fast"), "write", true);
     assert_eq!(untrusted.sandbox_mode, SandboxMode::Auto);
     assert!(!untrusted.capabilities.allow_loopback);
+    assert!(!cfg.workflow.gate_allow_loopback);
 }

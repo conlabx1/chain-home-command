@@ -386,6 +386,7 @@ fn untrusted_preflight_gate_fails_closed_when_sandbox_unavailable() {
         receipt_key_path: tmp.0.join("receipt.key"),
         capabilities: caps,
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
     for mode in [
         crate::policy::SandboxMode::Off,
@@ -442,6 +443,7 @@ fn untrusted_preflight_probe_runs_inside_sandbox_and_blocks_writes() {
         receipt_key_path: state.join("receipt.key"),
         capabilities: caps,
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
     let engine = EngineConfig {
         kind: "cli".into(),

@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 const HEADER_LIMIT: usize = 8192;
 pub(super) const SESSION_COOKIE_NAME: &str = "chain_home_session";
+const OPEN_NONCE_TTL: Duration = Duration::from_secs(120);
 const UNLOCK_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const UNLOCK_DIALOG_TITLE: &str = "Chain Home Control 웹 UI 제어 잠금 해제";
 const UNLOCK_DIALOG_SUMMARY: &str =
@@ -259,6 +260,14 @@ fn reject_symlink_file(path: &Path) -> io::Result<()> {
     }
 }
 
+fn remove_file_if_present(path: &Path) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            eprintln!("chain-home: warning: failed to remove token file: {e}");
+        }
+    }
+}
+
 pub(super) struct BootstrapTokenFile {
     path: PathBuf,
     #[cfg(unix)]
@@ -304,14 +313,14 @@ impl BootstrapTokenFile {
             .open(&tmp_path)?;
         if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
             drop(file);
-            let _ = fs::remove_file(&tmp_path);
+            remove_file_if_present(&tmp_path);
             return Err(e);
         }
         let meta = match file.metadata() {
             Ok(meta) => meta,
             Err(e) => {
                 drop(file);
-                let _ = fs::remove_file(&tmp_path);
+                remove_file_if_present(&tmp_path);
                 return Err(e);
             }
         };
@@ -321,7 +330,7 @@ impl BootstrapTokenFile {
             .and_then(|()| reject_symlink_file(&path))
             .and_then(|()| fs::rename(&tmp_path, &path))
         {
-            let _ = fs::remove_file(&tmp_path);
+            remove_file_if_present(&tmp_path);
             return Err(e);
         }
         Ok(Self { path, dev, ino })
@@ -343,16 +352,22 @@ impl BootstrapTokenFile {
             .open(&tmp_path)?;
         if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
             drop(file);
-            let _ = fs::remove_file(&tmp_path);
+            remove_file_if_present(&tmp_path);
             return Err(e);
         }
         drop(file);
-        if path.exists() {
-            reject_symlink_file(&path)?;
-            let _ = fs::remove_file(&path);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                remove_file_if_present(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "token file must be a regular non-symlink file",
+                ));
+            }
+            remove_file_if_present(&path);
         }
         if let Err(e) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
+            remove_file_if_present(&tmp_path);
             return Err(e);
         }
         Ok(Self {
@@ -378,7 +393,7 @@ impl Drop for BootstrapTokenFile {
                     && meta.dev() == self.dev
                     && meta.ino() == self.ino
                 {
-                    let _ = fs::remove_file(&self.path);
+                    remove_file_if_present(&self.path);
                 }
             }
         }
@@ -388,12 +403,50 @@ impl Drop for BootstrapTokenFile {
                 if !meta.file_type().is_symlink() && meta.file_type().is_file() {
                     if let Ok(contents) = fs::read_to_string(&self.path) {
                         if ct_eq_str(&contents, &self.expected_token) {
-                            let _ = fs::remove_file(&self.path);
+                            remove_file_if_present(&self.path);
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OpenNonce {
+    slot: Mutex<Option<(String, Instant)>>,
+}
+
+impl OpenNonce {
+    pub(super) fn issue(&self) -> io::Result<String> {
+        let token = new_token()?;
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((token.clone(), Instant::now()));
+        Ok(token)
+    }
+
+    pub(super) fn consume_header(&self, header: &str) -> bool {
+        let target = header
+            .lines()
+            .next()
+            .and_then(|line| line.split_ascii_whitespace().nth(1))
+            .unwrap_or("");
+        let Some(candidate) = extract_bootstrap_query(target) else {
+            return false;
+        };
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((expected, issued_at)) = guard.as_ref() else {
+            return false;
+        };
+        if issued_at.elapsed() >= OPEN_NONCE_TTL {
+            *guard = None;
+            return false;
+        }
+        if ct_eq_str(candidate, expected) {
+            *guard = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -531,15 +584,6 @@ pub(super) fn read_unlock(
 ) -> Result<UnlockRequest, &'static str> {
     ensure_json_content_type(header)?;
     read_json_body(header, stream)
-}
-
-pub(super) fn bootstrap_valid_header(header: &str, expected: &str) -> bool {
-    let target = header
-        .lines()
-        .next()
-        .and_then(|line| line.split_ascii_whitespace().nth(1))
-        .unwrap_or("");
-    extract_bootstrap_query(target).is_some_and(|candidate| ct_eq_str(candidate, expected))
 }
 
 pub(super) fn control_error_response(err: controls::ControlError) -> ApiError {

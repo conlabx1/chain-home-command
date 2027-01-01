@@ -707,7 +707,7 @@ fn untrusted_deletion_guard_reports_counts_without_filenames() {
     assert!(!out.contains("DELETE_CANARY") && !err.contains("DELETE_CANARY"));
 }
 
-fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &Path) {
+fn assert_untrusted_isolation_modes(f: &Sandbox) {
     // Fail-closed: untrusted write without --isolated or CHAIN_HOME_ISOLATED=1 must not spawn worker.
     let blocked_write = f
         .command()
@@ -729,7 +729,8 @@ fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &
     assert_eq!(blocked_write.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&blocked_write.stderr)
         .contains("untrusted write or gate execution requires confirmed isolation"));
-    assert!(!hits.exists());
+    assert!(!f.repo().join("work.txt").exists());
+    assert!(!String::from_utf8_lossy(&blocked_write.stdout).contains("ok"));
 
     // Fail-closed: untrusted readonly with --gate without isolation must not spawn worker.
     let blocked_gate = f
@@ -752,7 +753,8 @@ fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &
         .output()
         .unwrap();
     assert_eq!(blocked_gate.status.code(), Some(2));
-    assert!(!hits.exists());
+    assert!(!f.repo().join("work.txt").exists());
+    assert!(!String::from_utf8_lossy(&blocked_gate.stdout).contains("ok"));
 
     // Untrusted readonly without gate works without isolation and forces Turn-0 off.
     let readonly_ok = f
@@ -780,7 +782,6 @@ fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &
     let prompt_ro = stdout(&readonly_ok, 0);
     assert!(!prompt_ro.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
     assert!(prompt_ro.contains("safe review"));
-    let _ = captured_prompt;
 
     // Untrusted write succeeds with --isolated flag as well.
     let isolated_flag_ok = f
@@ -807,8 +808,6 @@ fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &
 #[test]
 fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output() {
     let f = Sandbox::new();
-    let hits = f.0.join("worker.hits");
-    let captured_prompt = f.0.join("captured-prompt.txt");
     #[cfg(unix)]
     let engine_cfg = "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '/bin/sh'\nargs = ['-c', \"cat; printf 'draft\\\\n' >> work.txt; printf 'ok\\\\n'\"]\n".to_owned();
     #[cfg(not(unix))]
@@ -828,7 +827,7 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
     )
     .unwrap();
 
-    assert_untrusted_isolation_modes(&f, &hits, &captured_prompt);
+    assert_untrusted_isolation_modes(&f);
     if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
         return;
     }

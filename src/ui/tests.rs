@@ -109,10 +109,8 @@ fn send_http(server: &server::Server, wire: &str) -> String {
 }
 
 fn bootstrap_session(server: &server::Server) -> (String, String) {
-    let wire = format!(
-        "GET /?bootstrap={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        server.bootstrap_token()
-    );
+    let nonce = server.issue_open_nonce().unwrap();
+    let wire = format!("GET /?bootstrap={nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let redirect = send_http(server, &wire);
     assert!(
         redirect.starts_with("HTTP/1.1 303 See Other\r\n"),
@@ -216,13 +214,15 @@ fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::
     assert!(!home.contains(server.bootstrap_token()));
     assert!(home.contains(r#"id="unlockBtn""#));
 
-    // 2. Bad or duplicate bootstrap queries return 403 without Set-Cookie.
+    // 2. Bad, duplicate, or reusable ui.token bootstrap queries return 403 without Set-Cookie.
+    let open_nonce = server.issue_open_nonce()?;
     for bad in [
         "/?bootstrap=deadbeef",
         "/?bootstrap=not-hex",
         "/?bootstrap=",
         "/?bootstrap",
-        &format!("/?bootstrap={0}&bootstrap={0}", server.bootstrap_token()),
+        &format!("/?bootstrap={}", server.bootstrap_token()),
+        &format!("/?bootstrap={open_nonce}&bootstrap={open_nonce}"),
     ] {
         let resp = send_http(
             &server,
@@ -236,13 +236,11 @@ fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::
         assert!(!resp.contains(server.ui_token()));
     }
 
-    // 3. Valid GET /?bootstrap=<token> sets strict HttpOnly cookie and redirects.
+    // 3. Valid GET /?bootstrap=<open_nonce> sets strict HttpOnly cookie and redirects once;
+    //    replaying the consumed nonce returns 403 without Set-Cookie.
     let valid_redirect = send_http(
         &server,
-        &format!(
-            "GET /?bootstrap={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            server.bootstrap_token()
-        ),
+        &format!("GET /?bootstrap={open_nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
     );
     assert!(valid_redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
     assert!(valid_redirect.contains("Location: /\r\n"));
@@ -253,6 +251,16 @@ fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::
     assert!(valid_redirect.contains("Content-Security-Policy:"));
     assert!(valid_redirect.contains("X-Content-Type-Options: nosniff\r\n"));
     assert!(valid_redirect.contains("Cache-Control: no-store\r\n"));
+
+    let replayed = send_http(
+        &server,
+        &format!("GET /?bootstrap={open_nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    );
+    assert!(
+        replayed.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 on open_nonce replay, got {replayed}"
+    );
+    assert!(!replayed.contains("Set-Cookie:"));
 
     // 4. Authenticated GET / returns the UI CSRF token.
     let authed_home = send_http(
@@ -371,6 +379,50 @@ fn server_invalidate_orca_cache_preserves_items_for_fast_refresh() {
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
     let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["orca"]["items"][0]["number"], 7);
+}
+
+#[test]
+fn orca_fast_failure_does_not_poison_healthy_cache_and_respects_in_flight_guard() {
+    use std::{sync::atomic::Ordering, time::Instant};
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let mut healthy = orca::parse_worktrees(&json!({"worktrees":[]}));
+    healthy.add_items(
+        [json!({"botName":"b","items":[{"number":11,"title":"keep","status":"in_progress"}]})]
+            .into_iter(),
+    );
+    assert!(healthy.available);
+    let cached_at = Instant::now();
+    *server.cache.lock().unwrap() = Some((cached_at, healthy));
+
+    // Failed fast refresh (--no-orca returns available=false) must not overwrite healthy cache.
+    let resp = send_http(
+        &server,
+        "GET /api/snapshot?refresh=orca HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["orca"]["available"], true);
+    assert_eq!(body["orca"]["items"][0]["number"], 11);
+    {
+        let guard = server.cache.lock().unwrap();
+        let (at, snap) = guard.as_ref().unwrap();
+        assert_eq!(*at, cached_at);
+        assert!(snap.available);
+    }
+
+    // While another refresh is in flight, orca_fast returns cached snapshot immediately.
+    server.orca_refreshing.store(1, Ordering::Release);
+    let busy = send_http(
+        &server,
+        "GET /api/snapshot?refresh=orca HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(busy.starts_with("HTTP/1.1 200 OK\r\n"));
+    let busy_body: Value = serde_json::from_str(busy.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(busy_body["orca"]["available"], true);
+    assert_eq!(busy_body["orca"]["items"][0]["number"], 11);
+    assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
+    server.orca_refreshing.store(0, Ordering::Release);
 }
 
 #[test]

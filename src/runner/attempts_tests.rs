@@ -35,6 +35,7 @@ fn fallback_attempt_recomputes_sandbox_deny_read_paths_per_engine() {
         receipt_key_path: tmp.0.join("receipt.key"),
         capabilities: caps.clone(),
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
     let codex_auth = resolve_path(".codex/auth.json", Some(&home));
     let claude_cred = resolve_path(".claude/.credentials.json", Some(&home));
@@ -44,9 +45,13 @@ fn fallback_attempt_recomputes_sandbox_deny_read_paths_per_engine() {
     let fc = sandbox_spec_for_attempt(&base, &caps, &home, &state, &work, "claude", "anthropic");
     assert!(fc.deny_read_paths.contains(&codex_auth) && !fc.deny_read_paths.contains(&claude_cred));
     assert!(fc.deny_read_paths.contains(&gemini_dir));
+    assert!(!fc.ephemeral_codex_home);
+    let fo = sandbox_spec_for_attempt(&base, &caps, &home, &state, &work, "codex", "openai");
+    assert!(fo.ephemeral_codex_home);
     let fg = sandbox_spec_for_attempt(&base, &caps, &home, &state, &work, "gemini", "google");
     assert!(fg.deny_read_paths.contains(&codex_auth) && fg.deny_read_paths.contains(&claude_cred));
     assert!(!fg.deny_read_paths.contains(&gemini_dir));
+    assert!(!fg.ephemeral_codex_home);
 }
 
 #[test]
@@ -91,6 +96,7 @@ fn escalation_fast_to_deep_drops_network_and_never_widens_capabilities() {
         receipt_key_path: tmp.0.join("receipt.key"),
         capabilities: caps.clone(),
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
 
     escalate_capabilities(

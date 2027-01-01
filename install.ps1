@@ -60,12 +60,19 @@ try {
             $prevErrorAction = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                & $ghCmd.Source attestation verify $targetFile --repo conlabx1/chain-home-command --deny-self-hosted-runners >$null
+                $attOutput = (& $ghCmd.Source attestation verify $targetFile --repo conlabx1/chain-home-command --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml --deny-self-hosted-runners 2>&1 | Out-String)
                 $attExit = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevErrorAction
             }
             if ($attExit -ne 0) {
+                if (-not $RequireAttestation -and $attOutput -imatch 'gh auth login|not logged in|authentication|unauthenticated|401|no such host|connection refused|timed out|i/o timeout|network is unreachable|offline|could not resolve|temporary failure in name resolution|service unavailable|dial tcp') {
+                    [Console]::Error.WriteLine('chain-home: warning: gh attestation verify skipped (unauthenticated or offline); proceeding with SHA-256 verification only')
+                    break
+                }
+                if ($attOutput) {
+                    [Console]::Error.WriteLine($attOutput.TrimEnd())
+                }
                 throw "Attestation verification failed for $targetName."
             }
         }

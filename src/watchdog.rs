@@ -339,13 +339,19 @@ impl Pass<'_> {
             match stage {
                 WakeStage::Interrupt | WakeStage::Nudge => {
                     match send(self.workdir, address, stage) {
-                        Ok(_receipt) => {
+                        Ok(receipt) => {
                             state.mark(stage, now());
                             executed = true;
                             eprintln!(
                                 "[ORCH-SESSION-WAKE] stage={} address={address} idle_sec={idle}",
                                 label(stage)
                             );
+                            if receipt.interrupted == Some(false) || receipt.delivery == "queued" {
+                                eprintln!(
+                                    "[ORCH-SESSION-WAKE-NOTE] address={address} interrupted={:?} delivery={} note={}",
+                                    receipt.interrupted, receipt.delivery, receipt.note
+                                );
+                            }
                         }
                         Err(e) => eprintln!("chain-home: wake failed for {address}: {e}"),
                     }
@@ -478,7 +484,8 @@ pub(crate) fn wake_target(
     validate_target(address)?;
     let stage = manual_stage(interrupt);
     let receipt = send(workdir, address, stage)?;
-    locked(state_dir, || {
+    let mut wake_count = 1;
+    if let Err(e) = locked(state_dir, || {
         let mut store = WatchdogStore::load(state_dir)?;
         let mut state = store.sessions.get(address).cloned().unwrap_or_default();
         let time = now();
@@ -487,18 +494,22 @@ pub(crate) fn wake_target(
         // A manual wake has no fresh session snapshot. Ignore older observations until new progress.
         state.last_observed_progress_at = time;
         state.mark(stage, time);
+        wake_count = state.wake_count;
         store.sessions.insert(address.into(), state.clone());
         store.save(state_dir)?;
         state.event(state_dir, "session_stall_wake", time, idle)?;
-        Ok(WakeActionResult {
-            ok: true,
-            address: address.into(),
-            stage: label(stage),
-            wake_count: state.wake_count,
-            interrupted: receipt.interrupted,
-            delivery: receipt.delivery,
-            note: receipt.note,
-        })
+        Ok(())
+    }) {
+        eprintln!("chain-home: wake delivered but state persistence failed: {e}");
+    }
+    Ok(WakeActionResult {
+        ok: true,
+        address: address.into(),
+        stage: label(stage),
+        wake_count,
+        interrupted: receipt.interrupted,
+        delivery: receipt.delivery,
+        note: receipt.note,
     })
 }
 

@@ -1,7 +1,10 @@
+mod bwrap;
+
 use crate::{
     paths::{home_dir, is_path_equal_or_inside, resolve_path},
     policy::{EffectiveCapabilities, SandboxMode},
 };
+use bwrap::*;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use std::{
@@ -78,6 +81,61 @@ fn classify_provider(engine_name: Option<&str>, pool: Option<&str>) -> (bool, bo
     let allow_codex = !is_agy && (engine_fam == "openai" || pool_fam == "openai");
     let allow_gemini = is_agy || engine_fam == "google" || pool_fam == "google";
     (allow_claude, allow_codex, allow_gemini)
+}
+
+pub fn should_use_ephemeral_codex_home(
+    engine_name: Option<&str>,
+    pool: Option<&str>,
+    untrusted: bool,
+) -> bool {
+    let (_, allow_codex, _) = classify_provider(engine_name, pool);
+    allow_codex && !untrusted
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn default_allow_read_files_for_macos(
+    home: &Path,
+    engine_name: Option<&str>,
+    pool: Option<&str>,
+    untrusted: bool,
+) -> Vec<PathBuf> {
+    let (allow_claude, _, _) = classify_provider(engine_name, pool);
+    if !allow_claude || untrusted {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    for rel in [
+        "Library/Keychains/login.keychain-db",
+        "Library/Preferences/com.apple.security.plist",
+    ] {
+        let candidate = home.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_file() {
+                let resolved = resolve_path(&candidate.to_string_lossy(), None);
+                if !files.contains(&resolved) {
+                    files.push(resolved);
+                }
+            }
+        }
+    }
+    files
+}
+
+pub fn default_allow_read_files(
+    home: &Path,
+    engine_name: Option<&str>,
+    pool: Option<&str>,
+    untrusted: bool,
+) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        default_allow_read_files_for_macos(home, engine_name, pool, untrusted)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (home, engine_name, pool, untrusted);
+        Vec::new()
+    }
 }
 
 pub fn default_home_read_allows(
@@ -192,6 +250,9 @@ pub(crate) fn default_deny_read_paths(
         ".docker",
         ".netrc",
         ".git-credentials",
+        ".config/git/credentials",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
         ".npmrc",
         ".pypirc",
         ".config/gh",
@@ -234,6 +295,7 @@ pub struct SandboxSpec {
     pub receipt_key_path: PathBuf,
     pub capabilities: EffectiveCapabilities,
     pub temp_dir: Option<PathBuf>,
+    pub ephemeral_codex_home: bool,
 }
 
 fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
@@ -357,13 +419,6 @@ fn emit_home_read_allowlist(
     for target in &targets {
         collect_home_ancestors(target, canon_home, &mut ancestors);
     }
-    for allow_file in &spec.allow_read_files {
-        collect_home_ancestors(
-            &canonicalize_existing_ancestor(allow_file),
-            canon_home,
-            &mut ancestors,
-        );
-    }
     for anc in ancestors {
         push_rule(profile, "allow file-read-metadata", "literal", &anc)?;
     }
@@ -415,9 +470,9 @@ pub(crate) fn render_seatbelt_profile_with_home(
                 push_rule(&mut profile, "allow file-write*", "subpath", allowed)?;
             }
         }
-        if let Some(temp_dir) = &spec.temp_dir {
-            push_rule(&mut profile, "allow file-write*", "subpath", temp_dir)?;
-        }
+    }
+    if let Some(temp_dir) = &spec.temp_dir {
+        push_rule(&mut profile, "allow file-write*", "subpath", temp_dir)?;
     }
     // Seatbelt evaluates matching rules in order with last-match precedence.
     for protected in &spec.protected_paths {
@@ -456,6 +511,17 @@ pub(crate) fn render_seatbelt_profile_with_home(
     for denied_read in &spec.deny_read_paths {
         push_rule(&mut profile, "deny file-read*", "subpath", denied_read)?;
     }
+    let mut allow_file_ancestors = BTreeSet::new();
+    for allowed_read in &spec.allow_read_files {
+        collect_home_ancestors(
+            &canonicalize_existing_ancestor(allowed_read),
+            &canon_home,
+            &mut allow_file_ancestors,
+        );
+    }
+    for anc in allow_file_ancestors {
+        push_rule(&mut profile, "allow file-read-metadata", "literal", &anc)?;
+    }
     for allowed_read in &spec.allow_read_files {
         push_rule(&mut profile, "allow file-read*", "literal", allowed_read)?;
     }
@@ -484,15 +550,17 @@ pub(crate) fn render_seatbelt_profile_with_home(
 }
 
 pub struct SandboxGuard {
-    profile_path: PathBuf,
+    profile_path: Option<PathBuf>,
     temp_dir: Option<PathBuf>,
 }
 
 impl Drop for SandboxGuard {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_file(&self.profile_path) {
-            if e.kind() != io::ErrorKind::NotFound {
-                eprintln!("chain-home: sandbox profile cleanup failed: {e}");
+        if let Some(profile) = &self.profile_path {
+            if let Err(e) = fs::remove_file(profile) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    eprintln!("chain-home: sandbox profile cleanup failed: {e}");
+                }
             }
         }
         if let Some(dir) = &self.temp_dir {
@@ -530,7 +598,57 @@ fn create_private_temp_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn write_temp_profile(content: &str, temp_dir: Option<PathBuf>) -> io::Result<SandboxGuard> {
+pub(crate) fn prepare_ephemeral_codex_home_from(
+    temp_dir: &Path,
+    source_dir: &Path,
+) -> io::Result<PathBuf> {
+    let codex_dir = temp_dir.join("codex");
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    builder.create(&codex_dir)?;
+    for name in ["auth.json", "config.toml"] {
+        let src = source_dir.join(name);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let bytes = fs::read(&src)?;
+        let dst = codex_dir.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&dst)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    Ok(codex_dir)
+}
+
+pub(crate) fn prepare_ephemeral_codex_home(temp_dir: &Path, home: &Path) -> io::Result<PathBuf> {
+    let source_dir = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    prepare_ephemeral_codex_home_from(temp_dir, &source_dir)
+}
+
+fn write_temp_profile(
+    content: &str,
+    temp_dir: Option<PathBuf>,
+) -> io::Result<(SandboxGuard, PathBuf)> {
     let path =
         std::env::temp_dir().join(format!("chain-home-sb-{:016x}.sb", rand::random::<u64>()));
     let mut opts = OpenOptions::new();
@@ -551,237 +669,13 @@ fn write_temp_profile(content: &str, temp_dir: Option<PathBuf>) -> io::Result<Sa
         }
         return Err(e);
     }
-    Ok(SandboxGuard {
-        profile_path: path,
-        temp_dir,
-    })
-}
-
-fn bwrap_protect_path(
-    args: &mut Vec<String>,
-    path: &Path,
-    writable_roots: &[PathBuf],
-) -> io::Result<()> {
-    let canon = canonicalize_existing_ancestor(path);
-    let inside_writable = writable_roots.iter().any(|root| canon.starts_with(root));
-    if canon.exists() {
-        let s = canon.to_string_lossy().into_owned();
-        args.extend(["--ro-bind".into(), s.clone(), s]);
-        return Ok(());
-    }
-    if inside_writable {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "bwrap cannot protect a non-existent path inside a writable mount",
-        ));
-    }
-    Ok(())
-}
-
-fn bwrap_mount_restrictions(
-    args: &mut Vec<String>,
-    spec: &SandboxSpec,
-    writable_roots: &[PathBuf],
-    post_denies: Vec<&PathBuf>,
-) -> io::Result<()> {
-    for path in &spec.protected_paths {
-        bwrap_protect_path(args, path, writable_roots)?;
-    }
-    for path in post_denies {
-        let canon = canonicalize_existing_ancestor(path);
-        // Non-git workdirs have no .git directory to bind-mount read-only in bwrap.
-        if !canon.exists() && canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
-            continue;
-        }
-        bwrap_protect_path(args, path, writable_roots)?;
-    }
-    let gemini = home_dir().join(".gemini");
-    if gemini.exists() {
-        let s = gemini.to_string_lossy().into_owned();
-        args.extend(["--ro-bind".into(), s.clone(), s]);
-    }
-    let key_canon = canonicalize_existing_ancestor(&spec.receipt_key_path);
-    if key_canon.exists() {
-        args.extend([
-            "--ro-bind".into(),
-            "/dev/null".into(),
-            key_canon.to_string_lossy().into_owned(),
-        ]);
-    } else if writable_roots
-        .iter()
-        .any(|root| key_canon.starts_with(root))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "receipt key path must not reside inside a writable sandbox root",
-        ));
-    }
-    let mut seen_masks = BTreeSet::new();
-    for denied_read in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
-        let canon = canonicalize_existing_ancestor(denied_read);
-        if !seen_masks.insert(canon.clone()) {
-            continue;
-        }
-        if canon.is_dir() {
-            args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
-        } else if canon.exists() {
-            args.extend([
-                "--ro-bind".into(),
-                "/dev/null".into(),
-                canon.to_string_lossy().into_owned(),
-            ]);
-        } else if writable_roots.iter().any(|root| canon.starts_with(root)) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "bwrap cannot mask a non-existent path inside a writable mount",
-            ));
-        }
-    }
-    for allowed_read in &spec.allow_read_files {
-        let canon = canonicalize_existing_ancestor(allowed_read);
-        if canon.is_file() {
-            let s = canon.to_string_lossy().into_owned();
-            args.extend(["--ro-bind".into(), s.clone(), s]);
-        }
-    }
-    if !spec.capabilities.capabilities.network {
-        args.push("--unshare-net".into());
-    }
-    Ok(())
-}
-
-fn is_forbidden_bwrap_writable_root(path: &Path) -> bool {
-    let canon = canonicalize_existing_ancestor(path);
-    [path, canon.as_path()].iter().any(|p| {
-        *p == Path::new("/")
-            || *p == Path::new("/tmp")
-            || *p == Path::new("/private/tmp")
-            || *p == Path::new("/run/user")
-    })
-}
-
-fn needs_bwrap_tmp_ro_bind(canon_wd: &Path, spec: &SandboxSpec) -> bool {
-    let under = |root: &Path| canon_wd != root && canon_wd.starts_with(root);
-    (under(Path::new("/tmp")) || under(Path::new("/run/user")))
-        && (!spec.capabilities.capabilities.fs_write || !spec.allowed_paths.is_empty())
-}
-
-fn bwrap_workdir_binds(
-    args: &mut Vec<String>,
-    spec: &SandboxSpec,
-    canon_wd: &Path,
-) -> io::Result<Vec<PathBuf>> {
-    let mut writable_roots = Vec::new();
-    if needs_bwrap_tmp_ro_bind(canon_wd, spec) && canon_wd.exists() {
-        let s = canon_wd.to_string_lossy().into_owned();
-        args.extend(["--ro-bind".into(), s.clone(), s]);
-    }
-    if spec.capabilities.capabilities.fs_write {
-        let binds = if spec.allowed_paths.is_empty() {
-            std::slice::from_ref(&spec.workdir)
-        } else {
-            spec.allowed_paths.as_slice()
-        };
-        for bind in binds {
-            if is_forbidden_bwrap_writable_root(bind) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "bwrap refuses to mount /, /tmp, or /run/user as a writable root",
-                ));
-            }
-            let canon = canonicalize_existing_ancestor(bind);
-            let s = canon.to_string_lossy().into_owned();
-            args.extend(["--bind".into(), s.clone(), s]);
-            writable_roots.push(canon);
-        }
-    }
-    Ok(writable_roots)
-}
-
-fn build_bwrap_args(
-    cmd_path: &Path,
-    argv: &[String],
-    spec: &SandboxSpec,
-    home: &Path,
-) -> io::Result<Vec<String>> {
-    let mut args = vec![
-        "--die-with-parent".into(),
-        "--new-session".into(),
-        "--unshare-pid".into(),
-        "--unshare-ipc".into(),
-        "--unshare-uts".into(),
-        "--ro-bind".into(),
-        "/".into(),
-        "/".into(),
-        "--dev".into(),
-        "/dev".into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--tmpfs".into(),
-        "/tmp".into(),
-    ];
-    if Path::new("/run/user").exists() {
-        args.extend(["--tmpfs".into(), "/run/user".into()]);
-    }
-    let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
-    let canon_home = canonicalize_existing_ancestor(home);
-    if canon_home != Path::new("/")
-        && canon_home != canon_wd
-        && canon_home.exists()
-        && !canon_home.starts_with("/tmp")
-        && !canon_home.starts_with("/run/user")
-    {
-        args.extend(["--tmpfs".into(), canon_home.to_string_lossy().into_owned()]);
-        let mut seen_allows = BTreeSet::new();
-        for allow in &spec.home_read_allows {
-            let canon_allow = canonicalize_existing_ancestor(allow);
-            if canon_allow != canon_home
-                && canon_allow.starts_with(&canon_home)
-                && canon_allow.exists()
-                && seen_allows.insert(canon_allow.clone())
-            {
-                let s = canon_allow.to_string_lossy().into_owned();
-                args.extend(["--ro-bind".into(), s.clone(), s]);
-            }
-        }
-    }
-    let mut post_denies = Vec::new();
-    for path in &spec.deny_write_paths {
-        let canon_d = canonicalize_existing_ancestor(path);
-        if canon_wd != canon_d && canon_wd.starts_with(&canon_d) {
-            bwrap_protect_path(&mut args, path, &[])?;
-        } else {
-            post_denies.push(path);
-        }
-    }
-    let writable_roots = bwrap_workdir_binds(&mut args, spec, &canon_wd)?;
-    bwrap_mount_restrictions(&mut args, spec, &writable_roots, post_denies)?;
-    args.push("--".into());
-    args.push(cmd_path.to_string_lossy().into_owned());
-    args.extend(argv.iter().cloned());
-    Ok(args)
-}
-
-fn wrap_linux_bwrap(
-    cmd_path: &Path,
-    argv: &[String],
-    spec: &SandboxSpec,
-) -> io::Result<WrappedCommand> {
-    let Some(bwrap) = crate::runner::executable("bwrap", Path::new("/")) else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "bwrap binary unavailable",
-        ));
-    };
-    let args = build_bwrap_args(cmd_path, argv, spec, &home_dir())?;
-    Ok(WrappedCommand {
-        program: bwrap,
-        args,
-        env_overrides: Vec::new(),
-        active: true,
-        backend: "linux_bwrap",
-        _guard: None,
-    })
+    Ok((
+        SandboxGuard {
+            profile_path: Some(path.clone()),
+            temp_dir,
+        },
+        path,
+    ))
 }
 
 fn wrap_command_with_support(
@@ -805,7 +699,7 @@ fn wrap_command_with_support(
         SandboxSupport::MacOsSeatbelt => {
             let mut owned_spec = spec.clone();
             let mut env_overrides = Vec::new();
-            let owned_temp = if spec.capabilities.capabilities.fs_write && spec.temp_dir.is_none() {
+            let owned_temp = if spec.temp_dir.is_none() {
                 let dir = create_private_temp_dir()?;
                 env_overrides.push(("TMPDIR".into(), dir.to_string_lossy().into_owned()));
                 owned_spec.temp_dir = Some(dir.clone());
@@ -813,6 +707,22 @@ fn wrap_command_with_support(
             } else {
                 None
             };
+            if owned_spec.ephemeral_codex_home {
+                if let Some(ref t) = owned_spec.temp_dir {
+                    match prepare_ephemeral_codex_home(t, &home_dir()) {
+                        Ok(codex_dir) => env_overrides.push((
+                            "CODEX_HOME".into(),
+                            codex_dir.to_string_lossy().into_owned(),
+                        )),
+                        Err(e) => {
+                            if let Some(dir) = &owned_temp {
+                                drop(fs::remove_dir_all(dir));
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            }
             let profile = match render_seatbelt_profile(&owned_spec) {
                 Ok(p) => p,
                 Err(e) => {
@@ -822,10 +732,10 @@ fn wrap_command_with_support(
                     return Err(e);
                 }
             };
-            let guard = write_temp_profile(&profile, owned_temp)?;
+            let (guard, profile_path) = write_temp_profile(&profile, owned_temp)?;
             let mut args = vec![
                 "-f".into(),
-                guard.profile_path.to_string_lossy().into_owned(),
+                profile_path.to_string_lossy().into_owned(),
                 "--".into(),
                 cmd_path.to_string_lossy().into_owned(),
             ];
@@ -839,7 +749,7 @@ fn wrap_command_with_support(
                 _guard: Some(guard),
             })
         }
-        SandboxSupport::LinuxBwrap => wrap_linux_bwrap(cmd_path, argv, spec),
+        SandboxSupport::LinuxBwrap => wrap_linux_bwrap(cmd_path, argv, mode, spec),
         SandboxSupport::Unavailable(reason) => {
             if mode == SandboxMode::Enforce
                 || (spec.capabilities.untrusted && mode == SandboxMode::Auto)
@@ -943,6 +853,7 @@ pub fn run(args: SandboxArgs) -> io::Result<()> {
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities,
         temp_dir: None,
+        ephemeral_codex_home: false,
     };
     let profile = if print_profile {
         Some(render_seatbelt_profile(&spec)?)
