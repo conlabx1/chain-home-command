@@ -289,6 +289,12 @@ impl OrcaSnapshot {
         counts
     }
 
+    pub(super) fn merge_items_from(&mut self, other: &OrcaSnapshot) {
+        if self.items.is_empty() && !other.items.is_empty() {
+            self.items = other.items.clone();
+        }
+    }
+
     pub(super) fn add_items(&mut self, results: impl Iterator<Item = Value>) {
         let mut items = BTreeMap::<u64, Item>::new();
         for result in results {
@@ -389,15 +395,19 @@ fn bots(names: impl Iterator<Item = String>) -> Vec<String> {
     distinct
 }
 
-pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
-    if disabled || env::var("CHAIN_HOME_DISABLE_ORCA_PROBE").ok().as_deref() == Some("1") {
+pub(super) fn inspect_worktrees_only(workdir: &Path, disabled: bool) -> OrcaSnapshot {
+    if disabled || self::disabled() {
         return OrcaSnapshot::default();
     }
     let args = ["worktree", "ps", "--since", "24h", "--limit", "40"];
     let Some(result) = query_cli(workdir, &args, TIMEOUT) else {
         return OrcaSnapshot::default();
     };
-    let mut snapshot = parse_worktrees(&result);
+    parse_worktrees(&result)
+}
+
+pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
+    let mut snapshot = inspect_worktrees_only(workdir, disabled);
     if !snapshot.available {
         return snapshot;
     }
@@ -507,12 +517,54 @@ pub(crate) fn inspect_sessions(workdir: &Path, disabled: bool) -> Option<Vec<Orc
     Some(parse_sessions(&result))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WakeReceipt {
+    pub interrupted: Option<bool>,
+    pub delivery: String,
+    pub note: String,
+}
+
+fn sanitize_receipt_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+pub(crate) fn parse_wake_receipt(value: &Value) -> WakeReceipt {
+    let interrupted = value["interrupted"]
+        .as_bool()
+        .or_else(|| value["interruptDelivered"].as_bool());
+    let delivery = sanitize_receipt_text(&text(value, &["delivery", "deliveryMode", "status"]), 64);
+    let note = sanitize_receipt_text(&text(value, &["warning", "note", "message"]), 200);
+    WakeReceipt {
+        interrupted,
+        delivery,
+        note,
+    }
+}
+
 pub(crate) fn is_valid_orca_address(address: &str) -> bool {
     address == address.trim()
         && (8..=128).contains(&address.len())
         && address
             .strip_prefix("orca_session_id:")
             .or_else(|| address.strip_prefix("dispatch:"))
+            .or_else(|| address.strip_prefix("term_"))
             .is_some_and(|id| {
                 !id.is_empty()
                     && id
@@ -529,7 +581,7 @@ pub(crate) fn send_wake(
     priority: &str,
     subject: &str,
     body: &str,
-) -> io::Result<()> {
+) -> io::Result<WakeReceipt> {
     let bot = to.strip_prefix("bot:").is_some_and(|name| {
         !name.trim().is_empty()
             && !name.trim_start().starts_with('-')
@@ -564,9 +616,9 @@ pub(crate) fn send_wake(
     if interrupt {
         args.push("--interrupt");
     }
-    query_cli(workdir, &args, Duration::from_secs(10))
+    let response = query_cli(workdir, &args, Duration::from_secs(10))
         .ok_or_else(|| io::Error::other("Orca CLI unavailable or wake delivery failed"))?;
-    Ok(())
+    Ok(parse_wake_receipt(&response))
 }
 
 pub(crate) fn annotate_session_workflows(

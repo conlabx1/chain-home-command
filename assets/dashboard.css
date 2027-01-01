@@ -25,6 +25,10 @@ button:enabled:hover,select:hover,summary:hover { color:var(--accent); border-co
 a { color:var(--accent); text-underline-offset:3px }
 #refresh { background:var(--accent); color:var(--surface); border-color:transparent }
 #refresh:enabled:hover { filter:brightness(1.1) }
+#unlockBtn { color:var(--accent); border-color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,var(--surface)) }
+#unlockPanel { padding-top:8px }
+#unlockPanel .strip { margin-top:0 }
+#unlockTokenInput { width:min(280px,100%); font-family:var(--mono) }
 #project { max-width:min(220px,100%) }
 .wrap { width:min(1540px,94%); margin:auto }
 header { background:var(--surface); border-bottom:1px solid var(--border) }

@@ -17,6 +17,7 @@
     </div>
     <div class="row">
       <select id="project" aria-label="프로젝트 필터"><option value="">전체 프로젝트</option></select>
+      <button type="button" id="unlockBtn" hidden>제어 잠금 해제</button>
       <button id="pause">일시정지</button>
       <button id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>새로고침</button>
       <button id="theme" aria-label="화면 테마 전환" title="화면 테마 전환"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 14a9 9 0 0 1-11-11 9.2 9.2 0 1 0 11 11Z"/></svg></button>
@@ -24,6 +25,19 @@
   </div>
 </header>
 <div class="wrap" id="notice" role="alert"></div>
+<div class="wrap" id="unlockPanel" hidden>
+  <form class="strip mode-bar" id="unlockForm">
+    <div class="row">
+      <span class="mode-title">토큰으로 제어 잠금 해제</span>
+      <small>상태 디렉터리의 ui.token 파일 값을 입력하세요.</small>
+    </div>
+    <div class="row">
+      <input type="password" id="unlockTokenInput" autocomplete="off" spellcheck="false" aria-label="부트스트랩 토큰" placeholder="ui.token 값 입력">
+      <button type="submit" id="unlockSubmit">잠금 해제</button>
+      <button type="button" id="unlockCancel">닫기</button>
+    </div>
+  </form>
+</div>
 <main class="wrap">
   <section>
     <div class="section-title split">

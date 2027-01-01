@@ -55,6 +55,13 @@ pub struct WatchArgs {
     force_wake: bool,
     #[arg(long, requires = "force_wake", help = "수동 기상 시 중단 신호 포함")]
     interrupt: bool,
+    #[arg(
+        long,
+        requires = "force_wake",
+        conflicts_with = "interrupt",
+        help = "수동 기상 시 중단 없이 일반 점검 메시지만 전송"
+    )]
+    nudge: bool,
     #[arg(long, help = "Orca 조회 없이 CLI 워커만 점검")]
     no_orca: bool,
     #[arg(long, help = "결과를 JSON으로 출력")]
@@ -149,10 +156,18 @@ pub struct WatchReport {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct WakeActionResult {
     ok: bool,
     address: String,
     stage: &'static str,
+    wake_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interrupted: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    delivery: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    note: String,
 }
 
 pub(crate) fn elapsed(now_ts: i64, progress: i64) -> u64 {
@@ -245,7 +260,7 @@ impl SessionWatchState {
     }
 }
 
-fn send(dir: &Path, address: &str, stage: WakeStage) -> io::Result<()> {
+fn send(dir: &Path, address: &str, stage: WakeStage) -> io::Result<orca::WakeReceipt> {
     let body =
         "현재 작업 상태와 진행 상황을 확인하고, 안전하게 계속할 수 있으면 작업을 재개하세요.";
     match stage {
@@ -324,7 +339,7 @@ impl Pass<'_> {
             match stage {
                 WakeStage::Interrupt | WakeStage::Nudge => {
                     match send(self.workdir, address, stage) {
-                        Ok(()) => {
+                        Ok(_receipt) => {
                             state.mark(stage, now());
                             executed = true;
                             eprintln!(
@@ -396,14 +411,26 @@ pub fn run_pass(
     if opts.no_orca || orca::disabled() {
         return Ok(report);
     }
+    let Some(mut sessions) = orca::inspect_sessions(workdir, false) else {
+        return Ok(report);
+    };
+    report.orca_available = true;
+    let check_time = now();
+    orca::annotate_session_workflows(&mut sessions, &modes::claude_home_dir(), check_time);
+    let mut latest = BTreeMap::<String, OrcaSession>::new();
+    for s in sessions {
+        if s.progress() <= 0 || !orca::is_valid_orca_address(&s.address) {
+            continue;
+        }
+        if latest
+            .get(&s.address)
+            .is_none_or(|prev| s.progress() >= prev.progress())
+        {
+            latest.insert(s.address.clone(), s);
+        }
+    }
     let execute = opts.wake && !opts.dry_run && cfg.enabled;
     let inspect = || {
-        let Some(mut sessions) = orca::inspect_sessions(workdir, false) else {
-            return Ok(report);
-        };
-        report.orca_available = true;
-        let check_time = now();
-        orca::annotate_session_workflows(&mut sessions, &modes::claude_home_dir(), check_time);
         let mut store = WatchdogStore::load(state_dir)?;
         let pass = Pass {
             workdir,
@@ -412,18 +439,6 @@ pub fn run_pass(
             time: check_time,
             execute,
         };
-        let mut latest = BTreeMap::<String, OrcaSession>::new();
-        for s in sessions {
-            if s.progress() <= 0 || !orca::is_valid_orca_address(&s.address) {
-                continue;
-            }
-            if latest
-                .get(&s.address)
-                .is_none_or(|prev| s.progress() >= prev.progress())
-            {
-                latest.insert(s.address.clone(), s);
-            }
-        }
         for s in latest.values() {
             report.sessions.push(pass.check(s, &mut store)?);
         }
@@ -462,10 +477,10 @@ pub(crate) fn wake_target(
 ) -> io::Result<WakeActionResult> {
     validate_target(address)?;
     let stage = manual_stage(interrupt);
+    let receipt = send(workdir, address, stage)?;
     locked(state_dir, || {
         let mut store = WatchdogStore::load(state_dir)?;
         let mut state = store.sessions.get(address).cloned().unwrap_or_default();
-        send(workdir, address, stage)?;
         let time = now();
         state.address = address.into();
         let idle = elapsed(time, state.last_observed_progress_at);
@@ -479,6 +494,10 @@ pub(crate) fn wake_target(
             ok: true,
             address: address.into(),
             stage: label(stage),
+            wake_count: state.wake_count,
+            interrupted: receipt.interrupted,
+            delivery: receipt.delivery,
+            note: receipt.note,
         })
     })
 }
@@ -549,14 +568,19 @@ pub fn run(args: WatchArgs) -> io::Result<()> {
     let dir = state_dir_path();
     if let Some(address) = args.target {
         validate_target(&address)?;
+        let interrupt = args.interrupt || !args.nudge;
         let result = if args.dry_run {
             WakeActionResult {
                 ok: false,
                 address,
-                stage: label(manual_stage(args.interrupt)),
+                stage: label(manual_stage(interrupt)),
+                wake_count: 0,
+                interrupted: None,
+                delivery: String::new(),
+                note: String::new(),
             }
         } else {
-            wake_target(&workdir, &dir, &address, args.interrupt)?
+            wake_target(&workdir, &dir, &address, interrupt)?
         };
         if args.json {
             return print_json(&result);

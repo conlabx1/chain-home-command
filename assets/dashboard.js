@@ -1,7 +1,7 @@
 'use strict';
 const byId = id => document.getElementById(id);
 const embedded = byId('chain-home-snapshot');
-const uiToken = document.querySelector('meta[name="chain-home-token"]')?.content ?? '';
+let uiToken = document.querySelector('meta[name="chain-home-token"]')?.content ?? '';
 const postHeaders = action => ({
   'Content-Type': 'application/json',
   'X-Chain-Home-Action': action,
@@ -64,6 +64,101 @@ const boosting = new Set();
 const togglingModes = new Set();
 let pendingRefresh = false;
 const isLive = () => !embedded && data && data.mode === 'live';
+const isAuthed = () => isLive() && Boolean(uiToken);
+const unlockBtn = byId('unlockBtn');
+const unlockPanel = byId('unlockPanel');
+const unlockForm = byId('unlockForm');
+const unlockTokenInput = byId('unlockTokenInput');
+const unlockSubmit = byId('unlockSubmit');
+const unlockCancel = byId('unlockCancel');
+let unlocking = false;
+function renderUnlockControl() {
+  const locked = isLive() && !uiToken;
+  if (unlockBtn) {
+    unlockBtn.hidden = !locked;
+    unlockBtn.disabled = unlocking;
+  }
+  if (unlockSubmit) unlockSubmit.disabled = unlocking;
+  if (!locked && unlockPanel) unlockPanel.hidden = true;
+}
+async function submitUnlock(payload, fallbackOn501) {
+  if (!isLive() || unlocking) return;
+  unlocking = true;
+  renderUnlockControl();
+  if (fallbackOn501) showNotice('macOS 승인 창에서 잠금 해제를 확인해 주세요...', 'pending');
+  try {
+    const response = await fetch('/api/unlock', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Chain-Home-Action': 'unlock'
+      },
+      body: JSON.stringify(payload)
+    });
+    if (response.status === 501 && fallbackOn501) {
+      if (unlockPanel) unlockPanel.hidden = false;
+      if (unlockTokenInput) unlockTokenInput.focus();
+      showNotice('macOS 승인 창을 사용할 수 없습니다. ui.token 값을 입력해 잠금을 해제하세요.', '', 6);
+      return;
+    }
+    if (response.status === 429) {
+      showNotice('잠금 해제 대기 중입니다. 잠시 후 다시 시도하세요.', '', 5);
+      return;
+    }
+    if (!response.ok) {
+      showNotice(
+        fallbackOn501
+          ? '승인이 취소되었거나 잠금 해제에 실패했습니다.'
+          : '토큰이 올바르지 않습니다.',
+        '',
+        5
+      );
+      return;
+    }
+    const result = await response.json();
+    if (!result || !result.ok || typeof result.token !== 'string' || !result.token) {
+      throw Error('unlock');
+    }
+    uiToken = result.token;
+    const meta = document.querySelector('meta[name="chain-home-token"]');
+    if (meta) meta.content = uiToken;
+    if (unlockTokenInput) unlockTokenInput.value = '';
+    if (unlockPanel) unlockPanel.hidden = true;
+    renderedControls = null;
+    renderUnlockControl();
+    showNotice('제어 잠금 해제 완료', 'ok');
+    quotas();
+    renderSessionModes();
+    renderOpsControls();
+    workers();
+    tick();
+  } catch {
+    showNotice('잠금 해제 요청에 실패했습니다. 로컬 서버 연결을 확인하세요.', '', 5);
+  } finally {
+    unlocking = false;
+    renderUnlockControl();
+  }
+}
+if (unlockBtn) {
+  unlockBtn.addEventListener('click', () => submitUnlock({method: 'macos_approval'}, true));
+}
+if (unlockForm) {
+  unlockForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const token = unlockTokenInput ? unlockTokenInput.value.trim() : '';
+    if (!token) {
+      showNotice('토큰을 입력하세요.', '', 4);
+      return;
+    }
+    submitUnlock({method: 'token', token}, false);
+  });
+}
+if (unlockCancel) {
+  unlockCancel.addEventListener('click', () => {
+    if (unlockPanel) unlockPanel.hidden = true;
+    if (unlockTokenInput) unlockTokenInput.value = '';
+  });
+}
 const toggleUltracode = byId('toggleUltracode');
 const togglePersistent = byId('togglePersistent');
 function renderSessionModes() {
@@ -82,11 +177,11 @@ function renderSessionModes() {
     btn.textContent = label + ' · ' + (on ? 'ON' : 'OFF');
     btn.className = on ? 'mode-toggle active' : 'mode-toggle';
     btn.setAttribute('aria-pressed', String(on));
-    btn.disabled = !isLive() || togglingModes.has(key);
+    btn.disabled = !isAuthed() || togglingModes.has(key);
   }
 }
 async function toggleMode(key) {
-  if (!isLive() || togglingModes.has(key)) return;
+  if (!isAuthed() || togglingModes.has(key)) return;
   const modes = data.sessionModes || {claudeUltracode:false, gptAstraPersistent:false};
   const next = !Boolean(modes[key]);
   togglingModes.add(key);
@@ -115,7 +210,7 @@ if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMod
 
 let controlsBusy = false, controlsRefreshLocked = false, renderedControls;
 function renderOpsControls() {
-  const controls = isLive() && data.controls;
+  const controls = isAuthed() && data.controls;
   const key = JSON.stringify({controls: controls || null, busy: controlsBusy, locked: controlsRefreshLocked});
   if (key === renderedControls) return;
   renderedControls = key;
@@ -186,7 +281,7 @@ function setControlsBusy(busy) {
   renderOpsControls();
 }
 async function postControls(request) {
-  if (!isLive() || !data.controls?.supported || controlsBusy || controlsRefreshLocked) return;
+  if (!isAuthed() || !data.controls?.supported || controlsBusy || controlsRefreshLocked) return;
   setControlsBusy(true);
   showNotice('macOS 승인 창에서 확인해 주세요...', 'pending');
   const failure = '운영 설정 변경에 실패했습니다. 서버 연결을 확인하세요.';
@@ -242,7 +337,7 @@ const boostClearAll = byId('boostClearAll');
 boostClearAll.onclick = () => postBoost({action:'clearAll'});
 async function postBoost(request) {
   const key = (request.action === 'clearAll' || request.action === 'extendAll') ? 'all' : request.scope + ':' + request.target;
-  if (!isLive() || boosting.has('all') || boosting.has(key) || (key === 'all' && boosting.size)) return;
+  if (!isAuthed() || boosting.has('all') || boosting.has(key) || (key === 'all' && boosting.size)) return;
   boosting.add(key);
   quotas();
   tick();
@@ -289,7 +384,7 @@ function boostBadge(parent, boost) {
   const item = add(parent, 'span', 'badge blue', text);
   item.title = '만료 ' + timestamp(boost.expiresAt);
   add(item, 'span', 'expiry').dataset.reset = boost.expiresAt;
-  if (engine && isLive()) {
+  if (engine && isAuthed()) {
     extendButton(item, 'mini-extend', '+' + durationLabel(), 'engine', boost.target);
     boostButton(item, 'mini-clear', '해제', 'engine', boost.target, true);
   }
@@ -417,7 +512,7 @@ function drawPool(parent, pool) {
   if (poolBoost || engineBoosts.length) card.className += ' boosted';
   const head = add(card, 'div', 'pool-head');
   add(head, 'h3', '', poolLabel(pool.pool)).title = poolLabel(pool.pool);
-  if (isLive()) {
+  if (isAuthed()) {
     if (poolBoost) {
       const actions = add(head, 'div', 'pool-actions');
       extendButton(actions, 'boost-btn extend-btn', '+' + durationLabel(), 'pool', pool.pool);
@@ -498,10 +593,10 @@ function drawPool(parent, pool) {
   }
 }
 function quotas() {
-  byId('boostControls').hidden = !isLive();
-  boostExtendAll.hidden = !isLive() || !(data.boosts || []).length;
+  byId('boostControls').hidden = !isAuthed();
+  boostExtendAll.hidden = !isAuthed() || !(data.boosts || []).length;
   boostExtendAll.disabled = boosting.size > 0;
-  boostClearAll.hidden = !isLive() || !(data.boosts || []).length;
+  boostClearAll.hidden = !isAuthed() || !(data.boosts || []).length;
   boostClearAll.disabled = boosting.size > 0;
   const pools = clear('pools');
   const standard = ['openai','agy-gemini','agy-3p','anthropic'];
@@ -535,7 +630,7 @@ function quotas() {
     for (const engine of group) {
       const state = engine.in_cooldown ? '대기' : engine.available ? '가능' : '미연결';
       const label = [engine.name, engine.model, state].filter(Boolean).join(' · ');
-      if (isLive() && tier !== '' && engine.available && !engine.in_cooldown) {
+      if (isAuthed() && tier !== '' && engine.available && !engine.in_cooldown) {
         const active = (data.boosts || []).some(b => b.scope === 'engine' && b.target === engine.name);
         if (active) {
           const item = add(chips, 'span', 'engine-item');
@@ -600,26 +695,36 @@ function stallBadge(tags, idle) {
 const waking = new Set();
 async function wakeAgent(agent, button) {
   const address = agent.address;
-  if (waking.has(address)) return;
+  if (!isAuthed() || waking.has(address)) return;
   waking.add(address);
   button.disabled = true;
+  button.textContent = '기상 전송 중...';
+  showNotice('강제기상(즉시 중단) 요청을 전송 중입니다...', 'ok');
   try {
     const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
       ? AbortSignal.timeout(15000) : undefined;
     const response = await fetch('/api/wake', {
       method: 'POST', signal,
       headers: postHeaders('wake'),
-      body: JSON.stringify({address, interrupt: agent.wakeCount > 0})
+      body: JSON.stringify({address, interrupt: true})
     });
-    if (!response.ok || !(await response.json()).ok) throw Error('wake');
-    showNotice('강제기상 요청 전송 완료', 'ok');
-    await load(true);
+    const result = response.ok ? await response.json() : null;
+    if (!response.ok || !result || !result.ok) throw Error('wake');
+    waking.delete(address);
+    agent.wakeCount = result.wakeCount ?? ((agent.wakeCount || 0) + 1);
+    agent.wakeStage = result.stage || 'interrupt';
+    workers();
+    if (result.interrupted === false || result.delivery === 'queued') {
+      showNotice('강제기상 전송 완료 · 즉시 중단 미지원 세션으로 일반 메일 대기열에 등록됨', 'ok', 6);
+    } else {
+      showNotice('강제기상(즉시 중단) 전송 완료', 'ok', 4);
+    }
+    loadOrca();
+    setTimeout(() => loadOrca(), 2000);
   } catch {
     showNotice('기상 요청 실패. Orca 연결과 세션 주소를 확인하세요.');
   } finally {
-    waking.delete(address);
-    button.disabled = false;
-    workers();
+    if (waking.delete(address)) workers();
   }
 }
 function workflowBox(parent, wf) {
@@ -665,9 +770,10 @@ function agentCard(parent, tree, agent) {
   if (agent.escalated) badge(tags, '에스컬레이션', 'bad');
   else if (agent.wakeCount > 0) badge(tags, '기상 ' + agent.wakeCount + '/' + data.watchdog.maxWakesPerSession, 'warn');
   const addr = agent.address || '';
-  if (isLive() && (state === 'working' || agent.stalled)
-      && addr.length <= 128 && /^(orca_session_id:|dispatch:)[a-zA-Z0-9_-]+$/.test(addr)) {
-    const button = add(tags, 'button', '', '강제기상');
+  if (isAuthed() && (state === 'working' || agent.stalled)
+      && addr.length >= 8 && addr.length <= 128
+      && /^(orca_session_id:|dispatch:|term_)[a-zA-Z0-9_-]+$/.test(addr)) {
+    const button = add(tags, 'button', '', waking.has(addr) ? '기상 전송 중...' : '강제기상');
     button.disabled = waking.has(addr);
     button.onclick = () => wakeAgent(agent, button);
   }
@@ -829,12 +935,32 @@ function display(snapshot) {
   data = snapshot;
   byId('version').textContent = 'v' + data.version;
   byId('updated').textContent = '기준 ' + timestamp(data.generatedAt);
+  renderUnlockControl();
   projects();
   quotas();
   renderSessionModes();
   renderOpsControls();
   workspace();
   statusLabel();
+}
+let orcaLoading = null;
+function loadOrca() {
+  if (embedded || orcaLoading) return orcaLoading;
+  orcaLoading = (async () => {
+    try {
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(12000) : undefined;
+      const response = await fetch('/api/snapshot?refresh=orca',
+        signal ? {cache:'no-store', signal} : {cache:'no-store'});
+      if (!response.ok) return;
+      const next = await response.json();
+      if (!pendingRefresh) { controlsRefreshLocked = false; display(next); }
+    } catch (err) {
+      // Keep optimistic state on transient fast refresh failure.
+      console.debug('fast orca refresh failed:', err);
+    }
+  })().finally(() => { orcaLoading = null; });
+  return orcaLoading;
 }
 function load(force = false) {
   if (embedded || (!force && !pendingRefresh && (paused || document.hidden))) return;
