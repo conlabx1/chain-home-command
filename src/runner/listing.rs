@@ -26,6 +26,32 @@ impl EngineRow {
     pub(crate) fn engine_pool(&self) -> (&str, &str) {
         (&self.name, &self.provider_pool)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_fixture(
+        name: &str,
+        provider_pool: &str,
+        available: bool,
+        model: &str,
+        tier: &str,
+        configured: bool,
+        command_stem: &str,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: "cli".into(),
+            available,
+            aliases: Vec::new(),
+            fallback_engine: String::new(),
+            model: model.into(),
+            tier: tier.into(),
+            provider_pool: provider_pool.into(),
+            remaining_percent: None,
+            in_cooldown: false,
+            configured,
+            command_stem: command_stem.into(),
+        }
+    }
 }
 
 pub(crate) fn engine_list(dir: &Path) -> io::Result<Vec<EngineRow>> {
@@ -61,7 +87,13 @@ pub(crate) fn engine_list(dir: &Path) -> io::Result<Vec<EngineRow>> {
 pub(crate) fn filter_ui_engines(rows: Vec<EngineRow>) -> Vec<EngineRow> {
     let configured_stems: BTreeSet<String> = rows
         .iter()
-        .filter(|row| row.configured && !row.command_stem.is_empty())
+        .filter(|row| {
+            row.configured
+                && row.available
+                && !row.tier.is_empty()
+                && row.tier != "security"
+                && !row.command_stem.is_empty()
+        })
         .map(|row| row.command_stem.clone())
         .collect();
     rows.into_iter()
@@ -209,5 +241,42 @@ mod tests {
         assert!(serialized.get("configured").is_none());
         assert!(serialized.get("command_stem").is_none());
         assert!(serialized.get("commandStem").is_none());
+    }
+
+    #[test]
+    fn filter_ui_engines_keeps_bare_cli_when_only_unavailable_or_security_tier_configured() {
+        let rows = vec![
+            row("codex", "cli", true, "", "", false, "codex"),
+            row(
+                "codex-sec",
+                "cli",
+                true,
+                "gpt-5-sec",
+                "security",
+                true,
+                "codex",
+            ),
+            row("codex-down", "cli", false, "gpt-5", "deep", true, "codex"),
+        ];
+        let kept = filter_ui_engines(rows);
+        let names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["codex", "codex-sec", "codex-down"]);
+
+        let rows_with_active = vec![
+            row("codex", "cli", true, "", "", false, "codex"),
+            row(
+                "codex-sec",
+                "cli",
+                true,
+                "gpt-5-sec",
+                "security",
+                true,
+                "codex",
+            ),
+            row("codex-deep", "cli", true, "gpt-5", "deep", true, "codex"),
+        ];
+        let kept_active = filter_ui_engines(rows_with_active);
+        let active_names: Vec<&str> = kept_active.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(active_names, vec!["codex-sec", "codex-deep"]);
     }
 }

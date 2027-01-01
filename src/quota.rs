@@ -544,7 +544,7 @@ fn codex_session_reading(
     codex
 }
 
-fn probe_flags_with(
+pub(crate) fn probe_flags_with(
     quota_cfg: &crate::config::QuotaConfig,
     env_var: impl Fn(&str) -> Option<String>,
 ) -> (bool, bool, bool) {

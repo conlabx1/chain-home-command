@@ -714,6 +714,125 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
     // Offline snapshot must never include interactive controls.
     let offline = collect_snapshot(&tmp.0, &tmp.0, 0, snapshot_options(&tmp.0))?;
     assert!(serde_json::to_value(&offline)?.get("controls").is_none());
+
+    // Content-Type validation on POST /api/controls.
+    let probe_body = r#"{"action":"set_quota_probes","disableClaudeProbe":true}"#;
+    let bad_ct = post(
+        "X-Chain-Home-Action: controls\r\nContent-Type: text/plain\r\n",
+        probe_body,
+    )?;
+    assert!(
+        bad_ct.starts_with("HTTP/1.1 415"),
+        "expected 415, got {bad_ct}"
+    );
+    assert!(server::read_controls(
+        &format!(
+            "POST /api/controls HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}",
+            probe_body.len()
+        ),
+        &mut probe_body.as_bytes()
+    )
+    .is_ok());
+
+    // Cooldown maps to HTTP 429 Too Many Requests with clear message.
+    {
+        let _lock = controls::CONTROL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        controls::record_approval_rejection_for_test();
+        let resp = post(
+            "X-Chain-Home-Action: controls\r\nContent-Type: application/json\r\n",
+            probe_body,
+        )?;
+        controls::reset_approval_cooldown_for_test();
+        assert!(
+            resp.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "expected 429, got {resp}"
+        );
+        assert!(resp.contains("approval cooldown active"), "got {resp}");
+    }
+    Ok(())
+}
+
+#[test]
+fn partition_ui_engines_computes_engine_pools_before_filtering_for_boost_overlay() -> io::Result<()>
+{
+    let tmp = TempDir::new();
+    let rows = vec![
+        EngineRow::test_fixture("claude", "anthropic", true, "", "", false, "claude"),
+        EngineRow::test_fixture(
+            "claude-opus",
+            "anthropic",
+            true,
+            "claude-opus-5-6",
+            "deep",
+            true,
+            "claude",
+        ),
+    ];
+    let (filtered, engine_pools_owned) = partition_ui_engines(rows);
+    let filtered_names: Vec<&str> = filtered.iter().map(|r| r.engine_pool().0).collect();
+    assert_eq!(filtered_names, vec!["claude-opus"]);
+    assert!(engine_pools_owned
+        .iter()
+        .any(|(engine, pool)| engine == "claude" && pool == "anthropic"));
+
+    let now_ts = crate::ledger::now();
+    crate::boost::set_boost(
+        &tmp.0,
+        Some(crate::boost::BoostScope::Engine),
+        "claude",
+        Some(25.0),
+        Some(4),
+        None,
+        Some(3600),
+        None,
+        now_ts,
+    )?;
+    let boosts = crate::boost::BoostStore::load(&tmp.0, now_ts)?;
+    let mut pools = std::collections::BTreeMap::new();
+    pools.insert(
+        "anthropic".to_owned(),
+        PoolStatus {
+            pool: "anthropic".into(),
+            ..Default::default()
+        },
+    );
+    let borrowed: Vec<(&str, &str)> = engine_pools_owned
+        .iter()
+        .map(|(e, p)| (e.as_str(), p.as_str()))
+        .collect();
+    crate::allocate::overlay_live_occupancy_with_orca(
+        &tmp.0,
+        &mut pools,
+        &ChainHomeConfig::default(),
+        &OrcaSnapshot::default(),
+        &boosts,
+        &borrowed,
+    )?;
+    assert_eq!(pools["anthropic"].max_slots, Some(4));
+    assert_eq!(pools["anthropic"].available_slots, Some(4));
+
+    // Verify passing only filtered engines would miss the bare-engine boost.
+    let mut filtered_pools = std::collections::BTreeMap::new();
+    filtered_pools.insert(
+        "anthropic".to_owned(),
+        PoolStatus {
+            pool: "anthropic".into(),
+            ..Default::default()
+        },
+    );
+    let filtered_borrowed: Vec<(&str, &str)> =
+        filtered.iter().map(EngineRow::engine_pool).collect();
+    crate::allocate::overlay_live_occupancy_with_orca(
+        &tmp.0,
+        &mut filtered_pools,
+        &ChainHomeConfig::default(),
+        &OrcaSnapshot::default(),
+        &boosts,
+        &filtered_borrowed,
+    )?;
+    assert_ne!(filtered_pools["anthropic"].max_slots, Some(4));
     Ok(())
 }
 

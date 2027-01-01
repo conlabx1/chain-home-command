@@ -107,10 +107,10 @@ async function toggleMode(key) {
 if (toggleUltracode) toggleUltracode.addEventListener('click', () => toggleMode('claudeUltracode'));
 if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMode('gptAstraPersistent'));
 
-let controlsBusy = false, renderedControls;
+let controlsBusy = false, controlsRefreshLocked = false, renderedControls;
 function renderOpsControls() {
   const controls = isLive() && data.controls;
-  const key = JSON.stringify(controls || null);
+  const key = JSON.stringify({controls: controls || null, busy: controlsBusy, locked: controlsRefreshLocked});
   if (key === renderedControls) return;
   renderedControls = key;
   const bar = clear('opsControls');
@@ -122,47 +122,65 @@ function renderOpsControls() {
     ? 'macOS 확인 창 승인 후 적용 · 보안 정책·보호 경로는 웹 UI 변경 불가'
     : '이 OS에서는 승인 창 미지원으로 읽기 전용');
   const actions = add(bar, 'div', 'ops-actions');
-  function controlButton(parent, cls, label, active, request) {
+  function controlButton(parent, cls, label, active, extraDisabled, request) {
     const button = add(parent, 'button', cls, label);
     button.type = 'button';
-    button.disabled = !controls.supported || controlsBusy;
+    button.disabled = !controls.supported || controlsBusy || controlsRefreshLocked || !!extraDisabled;
     button.setAttribute('aria-pressed', String(active));
     button.onclick = () => request && postControls(request);
   }
   for (const item of controls.modelControls || []) {
     const group = add(actions, 'div', 'ops-group');
     add(group, 'span', 'mono', item.engine);
-    if (item.claudeSettingsModel != null && item.claudeSettingsModel !== item.currentModel + '[1m]') {
+    const editable = item.editable !== false;
+    if (!editable) badge(group, 'local.toml 편집 불가', 'warn');
+    if (item.settingsStatus === 'invalid') {
+      badge(group, 'settings.json 손상', 'warn');
+    } else if (item.settingsStatus === 'missing_model') {
+      badge(group, 'settings.json model 미설정');
+    } else if (item.claudeSettingsModel != null && item.claudeSettingsModel !== item.currentModel + '[1m]') {
       badge(group, 'settings.json: ' + item.claudeSettingsModel);
     }
+    const syncSettings = item.settingsStatus
+      ? (item.settingsStatus === 'ok' || item.settingsStatus === 'missing_model')
+      : item.claudeSettingsModel != null;
     const seg = add(group, 'div', 'seg');
     seg.setAttribute('role', 'group');
     seg.setAttribute('aria-label', item.engine);
     for (const preset of item.presets) {
       const active = preset === item.currentModel;
-      controlButton(seg, '', preset, active, active ? null : {
+      controlButton(seg, '', preset, active, !editable, active ? null : {
         action:'set_engine_model', engine:item.engine, model:preset,
-        syncApiFallback:!!item.hasApiFallback, syncClaudeSettings:item.claudeSettingsModel != null
+        syncApiFallback:!!item.hasApiFallback, syncClaudeSettings:syncSettings
       });
     }
   }
   const qp = controls.quotaProbes;
   if (!qp) return;
   const probes = add(actions, 'div', 'row');
-  for (const [field, label] of [['disableClaudeProbe','클로드 사용량 트래킹'], ['disableCodexProbe','Codex 프로브']]) {
+  const probeDefs = [
+    ['disableClaudeProbe', 'effectiveDisableClaudeProbe', '클로드 사용량 트래킹', false],
+    ['disableCodexProbe', 'effectiveDisableCodexProbe', 'Codex 프로브', false],
+    ['disableOrcaQuotaProbe', 'effectiveDisableOrcaQuotaProbe', 'Orca 클로드 프로브', !!qp.disableClaudeProbe]
+  ];
+  for (const [field, effField, label, parentDisabled] of probeDefs) {
+    if (qp[field] === undefined) continue;
     const on = !qp[field];
-    controlButton(probes, on ? 'mode-toggle active' : 'mode-toggle', label + ' · ' + (on ? 'ON' : 'OFF'),
-      on, {action:'set_quota_probes', [field]:on});
+    const effVal = qp[effField];
+    const overridden = effVal !== undefined && !!effVal !== !!qp[field];
+    const suffix = overridden ? (effVal ? ' (환경변수 OFF)' : ' (환경변수 ON)') : '';
+    controlButton(probes, on && !parentDisabled ? 'mode-toggle active' : 'mode-toggle',
+      label + ' · ' + (on ? 'ON' : 'OFF') + suffix,
+      on, parentDisabled, {action:'set_quota_probes', [field]:on});
   }
 }
 function setControlsBusy(busy) {
   controlsBusy = busy;
-  for (const button of document.querySelectorAll('#opsControls button')) {
-    button.disabled = busy || !data.controls?.supported;
-  }
+  renderedControls = null;
+  renderOpsControls();
 }
 async function postControls(request) {
-  if (!isLive() || !data.controls?.supported || controlsBusy) return;
+  if (!isLive() || !data.controls?.supported || controlsBusy || controlsRefreshLocked) return;
   setControlsBusy(true);
   showNotice('macOS 승인 창에서 확인해 주세요...', 'pending');
   const failure = '운영 설정 변경에 실패했습니다. 서버 연결을 확인하세요.';
@@ -175,14 +193,23 @@ async function postControls(request) {
     if (response.status !== 200) {
       const errors = {
         403:'승인이 취소되었거나 보안 정책에 의해 차단되었습니다.',
-        429:'다른 승인 창이 이미 열려 있습니다.',
-        400:'허용되지 않은 운영 설정 요청입니다.'
+        415:'JSON 요청 형식이 필요합니다.',
+        422:'local.toml 또는 settings.json 형식을 안전하게 수정할 수 없습니다.',
+        429:'승인 창이 열려 있거나 거부 후 대기 시간(30초)입니다.',
+        400:'허용되지 않은 운영 설정 요청입니다.',
+        501:'이 OS에서는 웹 UI 운영 설정 승인을 지원하지 않습니다.'
       };
       showNotice(errors[response.status] || failure, '', 5);
       return;
     }
     const res = await response.json();
-    showNotice(res.summary || '설정이 적용되었습니다.', 'ok');
+    if (res.controls) {
+      data.controls = res.controls;
+      controlsRefreshLocked = false;
+    } else {
+      controlsRefreshLocked = true;
+    }
+    showNotice(res.summary || '설정이 적용되었습니다.', 'ok', 5);
     pendingRefresh = true;
     await load(true);
   } catch {
@@ -825,7 +852,7 @@ async function fetchSnapshot(force) {
       signal ? {cache:'no-store', signal} : {cache:'no-store'});
     if (!response.ok) throw Error(String(response.status));
     const next = await response.json();
-    if (!pendingRefresh) display(next);
+    if (!pendingRefresh) { controlsRefreshLocked = false; display(next); }
     if (!noticeUntil && !controlsBusy) { clear('notice'); byId('notice').className = 'wrap'; }
   } catch {
     if (!controlsBusy) showNotice('갱신 실패. 로컬 서버 연결을 확인하세요.');

@@ -283,6 +283,12 @@ pub(super) fn read_controls(
     header: &str,
     stream: &mut impl Read,
 ) -> Result<super::controls::ControlRequest, &'static str> {
+    if let Some(content_type) = field(header, "Content-Type").map_err(|_| "400 Bad Request")? {
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
+            return Err("415 Unsupported Media Type");
+        }
+    }
     read_json_body(header, stream)
 }
 
@@ -525,7 +531,39 @@ pub(super) struct Server {
 
 enum ApiError {
     Reject(&'static str),
-    Json(&'static str, &'static [u8]),
+    Json(&'static str, Cow<'static, [u8]>),
+}
+
+fn control_error_response(err: super::controls::ControlError) -> ApiError {
+    use super::controls::ControlError;
+    let json_err = |status: &'static str, msg: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({"ok": false, "error": msg}))
+            .unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
+        ApiError::Json(status, Cow::Owned(body))
+    };
+    match err {
+        ControlError::InvalidInput(_) => json_err("400 Bad Request", "invalid control request"),
+        #[cfg(any(target_os = "macos", test))]
+        ControlError::ApprovalDenied(_) => {
+            json_err("403 Forbidden", "approval denied or timed out")
+        }
+        ControlError::PermissionDenied(_) => json_err("403 Forbidden", "permission denied"),
+        ControlError::Unsupported(_) => {
+            json_err("501 Not Implemented", "controls not supported on this OS")
+        }
+        ControlError::InFlight(msg) => json_err("429 Too Many Requests", msg),
+        ControlError::InvalidData(msg) => {
+            eprintln!("chain-home: controls rejected invalid config: {msg}");
+            json_err(
+                "422 Unprocessable Entity",
+                "local config is not safely editable",
+            )
+        }
+        ControlError::Io(io_err) => {
+            eprintln!("chain-home: controls update failed: {io_err}");
+            ApiError::Reject("500 Internal Server Error")
+        }
+    }
 }
 
 impl Server {
@@ -587,24 +625,8 @@ impl Server {
 
     fn handle_controls(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
         let req = read_controls(header, reader).map_err(ApiError::Reject)?;
-        let (summary, controls) =
-            super::controls::apply_control(&self.mode_paths, &req).map_err(|e| match e {
-                super::controls::ControlError::InvalidInput(_) => {
-                    ApiError::Reject("400 Bad Request")
-                }
-                super::controls::ControlError::ApprovalDenied(_)
-                | super::controls::ControlError::Unsupported(_)
-                | super::controls::ControlError::PermissionDenied(_) => {
-                    ApiError::Reject("403 Forbidden")
-                }
-                super::controls::ControlError::InFlight => {
-                    ApiError::Reject("429 Too Many Requests")
-                }
-                other => {
-                    eprintln!("chain-home: controls update failed: {other}");
-                    ApiError::Reject("500 Internal Server Error")
-                }
-            })?;
+        let (summary, controls) = super::controls::apply_control(&self.mode_paths, &req)
+            .map_err(control_error_response)?;
         serde_json::to_vec(&serde_json::json!({"ok":true,"summary":summary,"controls":controls}))
             .map_err(|_| ApiError::Reject("500 Internal Server Error"))
     }
@@ -655,7 +677,10 @@ impl Server {
                     ApiError::Reject("400 Bad Request")
                 } else {
                     eprintln!("chain-home: manual wake failed: {e}");
-                    ApiError::Json("502 Bad Gateway", br#"{"ok":false,"error":"wake failed"}"#)
+                    ApiError::Json(
+                        "502 Bad Gateway",
+                        Cow::Borrowed(br#"{"ok":false,"error":"wake failed"}"#),
+                    )
                 }
             })?;
         serde_json::to_vec(&result).map_err(|_| ApiError::Reject("500 Internal Server Error"))
@@ -718,7 +743,7 @@ impl Server {
         match result {
             Ok((mime, body)) => respond(&mut stream, "200 OK", mime, &body, head),
             Err(ApiError::Reject(status)) => reject(&mut stream, status),
-            Err(ApiError::Json(status, body)) => respond(&mut stream, status, JSON, body, false),
+            Err(ApiError::Json(status, body)) => respond(&mut stream, status, JSON, &body, false),
         }
     }
 }

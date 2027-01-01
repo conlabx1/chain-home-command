@@ -194,13 +194,24 @@ fn watchdog_summary(
     }
 }
 
+fn partition_ui_engines(rows: Vec<EngineRow>) -> (Vec<EngineRow>, Vec<(String, String)>) {
+    let engine_pools = rows
+        .iter()
+        .map(|row| {
+            let (engine, pool) = row.engine_pool();
+            (engine.to_owned(), pool.to_owned())
+        })
+        .collect();
+    (runner::filter_ui_engines(rows), engine_pools)
+}
+
 pub(crate) fn collect_snapshot(
     workdir: &Path,
     state_dir: &Path,
     limit: usize,
     mut options: SnapshotOptions,
 ) -> io::Result<DashboardSnapshot> {
-    let (cfg, mut pools, engines) = if let Some(refresh) = options.refresh {
+    let (cfg, mut pools, engines, engine_pools_owned) = if let Some(refresh) = options.refresh {
         let cfg = load_config(find_git_root(workdir).as_deref())?;
         let mut rows = runner::engine_list(workdir)?;
         let pools = runner::inspect_engine_pools(
@@ -210,12 +221,12 @@ pub(crate) fn collect_snapshot(
             refresh,
             !options.disable_orca,
         )?;
-        let rows = runner::filter_ui_engines(rows);
-        (cfg, pools, rows)
+        let (rows, engine_pools) = partition_ui_engines(rows);
+        (cfg, pools, rows, engine_pools)
     } else {
         let pools =
             quota::QuotaStore::load(state_dir)?.statuses(&Default::default(), state_dir, now())?;
-        (Default::default(), pools, Vec::new())
+        (Default::default(), pools, Vec::new(), Vec::new())
     };
     let mythos = "anthropic-mythos";
     pools.entry(mythos.into()).or_insert_with(|| PoolStatus {
@@ -232,7 +243,10 @@ pub(crate) fn collect_snapshot(
         None => modes::detected_persistent_models(&modes::codex_home_dir()),
     };
     let boosts = crate::boost::BoostStore::load(state_dir, generated_at)?;
-    let engine_pools: Vec<(&str, &str)> = engines.iter().map(EngineRow::engine_pool).collect();
+    let engine_pools: Vec<(&str, &str)> = engine_pools_owned
+        .iter()
+        .map(|(engine, pool)| (engine.as_str(), pool.as_str()))
+        .collect();
     let (mut s, active_runs) = crate::allocate::overlay_live_occupancy_with_orca(
         state_dir,
         &mut pools,
