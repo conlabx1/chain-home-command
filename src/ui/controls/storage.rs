@@ -244,6 +244,7 @@ pub(super) fn annotate_rollback_error(err: ControlError, note: &str) -> ControlE
         ControlError::PermissionDenied(msg) => {
             ControlError::PermissionDenied(format!("{msg} ({note})"))
         }
+        ControlError::ConfigChanged => ControlError::ConfigChanged,
         ControlError::InFlight(msg) => ControlError::InFlight(msg),
         ControlError::InvalidData(msg) => ControlError::InvalidData(format!("{msg} ({note})")),
         ControlError::Io(io_err) => {
@@ -263,8 +264,8 @@ pub(super) fn check_target_symlinks(
     reject_symlink_file(&mode_paths.config_dir.join("local.toml"))?;
     reject_symlink_file(&mode_paths.config_dir.join("controls.lock"))?;
     reject_symlink_dir(&mode_paths.config_dir.join("backups"))?;
+    reject_symlink_file(&mode_paths.config_dir.join("modes.lock"))?;
     if check_claude {
-        reject_symlink_file(&mode_paths.config_dir.join("modes.lock"))?;
         reject_symlink_dir(&mode_paths.claude_home)?;
         reject_symlink_file(&mode_paths.claude_home.join("settings.json"))?;
     }
@@ -369,10 +370,10 @@ impl PreparedClaudeSettings {
 pub(super) fn prepare_claude_settings(
     claude_home: &Path,
     model: &str,
+    existing: super::ConfigFile,
 ) -> Result<PreparedClaudeSettings, ControlError> {
-    reject_symlink_dir(claude_home)?;
     let settings_path = claude_home.join("settings.json");
-    let Some((raw, meta)) = read_regular_file_nofollow(&settings_path, MAX_CONFIG_BYTES)? else {
+    let Some((raw, meta)) = existing else {
         return Ok(PreparedClaudeSettings::SkippedMissing);
     };
     let mut root: serde_json::Value = serde_json::from_str(&raw)

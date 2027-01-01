@@ -1,4 +1,7 @@
-use super::{dashboard, orca, UiArgs};
+use super::{
+    auth::{self, field},
+    dashboard_html, orca, UiArgs,
+};
 use crate::{
     boost,
     config::{load_global_config, state_dir_path},
@@ -152,20 +155,6 @@ pub(super) enum Route {
     Boost,
     Modes,
     Controls,
-}
-
-fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
-    let mut matches = header
-        .lines()
-        .skip(1)
-        .take_while(|l| !l.is_empty())
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name));
-    let value = matches.next().map(|(_, v)| v.trim());
-    if matches.next().is_some() {
-        return Err(());
-    }
-    Ok(value)
 }
 
 fn action_allowed(header: &str, host: &str, expected: &str) -> bool {
@@ -358,23 +347,10 @@ pub(super) fn route_with_transport(
         return Err("400 Bad Request");
     }
     let host_value = match transport {
-        Transport::Tcp => {
-            let mut hosts = lines
-                .take_while(|line| !line.is_empty())
-                .filter_map(|line| line.split_once(':'))
-                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"));
-            let host = hosts
-                .next()
-                .map(|(_, value)| value.trim())
-                .filter(|value| valid_authority(value));
-            let Some(host) = host else {
-                return Err("403 Forbidden");
-            };
-            if hosts.next().is_some() {
-                return Err("403 Forbidden");
-            }
-            Some(host)
-        }
+        Transport::Tcp => match field(header, "Host") {
+            Ok(Some(host)) if valid_authority(host) => Some(host),
+            _ => return Err("403 Forbidden"),
+        },
         #[cfg(unix)]
         Transport::UnixSocket => {
             if !unix_origin_allowed(header) {
@@ -505,6 +481,16 @@ pub(super) fn respond(
     Ok(())
 }
 
+fn forbidden_post(stream: &mut impl Write) -> io::Result<()> {
+    respond(
+        stream,
+        "403 Forbidden",
+        JSON,
+        br#"{"ok":false,"error":"forbidden"}"#,
+        false,
+    )
+}
+
 fn reject(stream: &mut impl Write, status: &str) -> io::Result<()> {
     respond(stream, status, "text/plain; charset=utf-8", &[], false)
 }
@@ -518,6 +504,7 @@ impl Drop for OrcaRefreshGuard<'_> {
 }
 
 pub(super) struct Server {
+    ui_token: String,
     args: UiArgs,
     dir: PathBuf,
     pub(super) state_dir: PathBuf,
@@ -530,12 +517,12 @@ pub(super) struct Server {
     ipc_clients: AtomicUsize,
 }
 
-enum ApiError {
+pub(super) enum ApiError {
     Reject(&'static str),
     Json(&'static str, Cow<'static, [u8]>),
 }
 
-fn control_error_response(err: super::controls::ControlError) -> ApiError {
+pub(super) fn control_error_response(err: super::controls::ControlError) -> ApiError {
     use super::controls::ControlError;
     let json_err = |status: &'static str, msg: &str| {
         let body = serde_json::to_vec(&serde_json::json!({"ok": false, "error": msg}))
@@ -552,6 +539,7 @@ fn control_error_response(err: super::controls::ControlError) -> ApiError {
         ControlError::Unsupported(_) => {
             json_err("501 Not Implemented", "controls not supported on this OS")
         }
+        ControlError::ConfigChanged => json_err("409 Conflict", &err.to_string()),
         ControlError::InFlight(msg) => json_err("429 Too Many Requests", msg),
         ControlError::InvalidData(msg) => {
             eprintln!("chain-home: controls rejected invalid config: {msg}");
@@ -575,8 +563,9 @@ fn control_error_response(err: super::controls::ControlError) -> ApiError {
 }
 
 impl Server {
-    pub(super) fn new(args: UiArgs, dir: PathBuf) -> Self {
-        Server {
+    pub(super) fn new(args: UiArgs, dir: PathBuf) -> io::Result<Self> {
+        Ok(Server {
+            ui_token: auth::new_token()?,
             refresh: AtomicBool::new(args.refresh),
             args,
             dir,
@@ -587,7 +576,7 @@ impl Server {
             tcp_clients: AtomicUsize::new(0),
             #[cfg(unix)]
             ipc_clients: AtomicUsize::new(0),
-        }
+        })
     }
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,8 +699,20 @@ impl Server {
         };
         let (route, head) = match route_with_transport(&header, transport) {
             Ok(request) => request,
+            Err("403 Forbidden") if header.split_ascii_whitespace().next() == Some("POST") => {
+                return forbidden_post(&mut stream);
+            }
             Err(status) => return reject(&mut stream, status),
         };
+        if transport == Transport::Tcp
+            && matches!(
+                route,
+                Route::Controls | Route::Modes | Route::Boost | Route::Wake
+            )
+            && !auth::valid_token(&header, &self.ui_token)
+        {
+            return forbidden_post(&mut stream);
+        }
         let result: Result<(&str, Cow<'static, [u8]>), ApiError> = match route {
             Route::Controls => self
                 .handle_controls(&header, &mut reader)
@@ -727,7 +728,7 @@ impl Server {
                 .map(|b| (JSON, Cow::Owned(b))),
             Route::Home => Ok((
                 "text/html; charset=utf-8",
-                Cow::Borrowed(dashboard().as_bytes()),
+                Cow::Owned(dashboard_html(&self.ui_token).into_bytes()),
             )),
             Route::Health => Ok((JSON, Cow::Borrowed(br#"{"ok":true}"#))),
             Route::Policy => load_global_config()
@@ -903,6 +904,7 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
             "--no-tcp requires an active Unix socket listener",
         ));
     }
+    let server = Arc::new(Server::new(args, dir)?);
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
@@ -910,7 +912,7 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
         let url = format!("http://{addr}");
         println!("Chain Home UI: {url}");
         io::stdout().flush()?;
-        if args.open {
+        if server.args.open {
             if let Err(e) = open_browser(&url) {
                 eprintln!("chain-home: {e}");
             }
@@ -923,8 +925,7 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
     if let Some(ref sock) = unix_socket {
         eprintln!("Chain Home IPC: {}", sock.path().display());
     }
-    let monitor = spawn_watchdog(&args, &dir, &shutdown)?;
-    let server = Arc::new(Server::new(args, dir));
+    let monitor = spawn_watchdog(&server.args, &server.dir, &shutdown)?;
     let mut result = Ok(());
     while !shutdown.load(Ordering::Relaxed) {
         let mut did_work = false;
