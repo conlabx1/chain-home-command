@@ -605,6 +605,7 @@ fn bwrap_denies_ipc_under_rebound_run_workdir_and_refuses_denied_ancestors() {
 }
 
 #[test]
+#[cfg(unix)]
 fn bwrap_rejects_shared_roots_even_for_readonly_workdirs() {
     let temp = TempDir::new();
     let home = temp.0.join("home");
@@ -1733,6 +1734,7 @@ fn toolchain_and_git_symlinks_do_not_expand_home_allows() {
 }
 
 #[test]
+#[cfg(unix)]
 fn seatbelt_denies_sensitive_reads_and_writes_outside_and_inside_home() {
     let tmp = TempDir::new();
     let home = tmp.0.join("home");

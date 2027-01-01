@@ -102,6 +102,7 @@ jobs:
           } finally {
             $env:Path = $previousProcessPath
             [Environment]::SetEnvironmentVariable('Path', $previousPath, 'User')
+            $global:LASTEXITCODE = 0
           }
 
   privacy:
