@@ -665,18 +665,22 @@ fn untrusted_deletion_guard_reports_counts_without_filenames() {
             .unwrap(),
         0,
     );
-    let worker = mock(
-        &f,
-        "deletion",
-        "cat >/dev/null\ngit rm -q DELETE_CANARY_*.txt",
-        "",
+    #[cfg(unix)]
+    let engine_cfg = "[engines.stub]\nkind='cli'\nprovider_pool='anthropic'\ncommand='/bin/sh'\nargs=['-c', 'cat >/dev/null; rm -f DELETE_CANARY_*.txt']\n".to_owned();
+    #[cfg(not(unix))]
+    let engine_cfg = format!(
+        "[engines.stub]\nkind='cli'\nprovider_pool='anthropic'\ncommand='{}'\n",
+        mock(
+            &f,
+            "deletion",
+            "cat >/dev/null\nrm -f DELETE_CANARY_*.txt",
+            "",
+        )
+        .display()
     );
     fs::write(
         f.0.join("settings/config.toml"),
-        format!(
-            "[policy]\nsandbox_mode = \"off\"\n[engines.stub]\nkind='cli'\nprovider_pool='anthropic'\ncommand='{}'\n",
-            worker.display()
-        ),
+        format!("[policy]\nsandbox_mode = \"off\"\n[policy.capabilities.untrusted]\nfs_write = true\n{engine_cfg}"),
     )
     .unwrap();
     let result = f.run(&[
@@ -692,6 +696,10 @@ fn untrusted_deletion_guard_reports_counts_without_filenames() {
         "--untrusted",
         "--isolated",
     ]);
+    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+        assert_eq!(result.status.code(), Some(2));
+        return;
+    }
     let out = stdout(&result, 2);
     let err = String::from_utf8_lossy(&result.stderr);
     assert!(out.contains("EXCESSIVE_DELETION"));
@@ -765,10 +773,14 @@ fn assert_untrusted_isolation_modes(f: &Sandbox, hits: &Path, captured_prompt: &
         ])
         .output()
         .unwrap();
-    assert_eq!(readonly_ok.status.code(), Some(0));
-    let prompt_ro = fs::read_to_string(captured_prompt).unwrap();
+    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+        assert_eq!(readonly_ok.status.code(), Some(2));
+        return;
+    }
+    let prompt_ro = stdout(&readonly_ok, 0);
     assert!(!prompt_ro.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
     assert!(prompt_ro.contains("safe review"));
+    let _ = captured_prompt;
 
     // Untrusted write succeeds with --isolated flag as well.
     let isolated_flag_ok = f
@@ -797,26 +809,29 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
     let f = Sandbox::new();
     let hits = f.0.join("worker.hits");
     let captured_prompt = f.0.join("captured-prompt.txt");
-    let worker = mock(
-        &f,
-        "untrusted-cli",
-        &format!(
-            "echo hit >> '{}'\ncat > '{}'\nprintf 'draft\\n' >> work.txt\nprintf 'ok\\n'",
-            hits.display(),
-            captured_prompt.display()
-        ),
-        "",
+    #[cfg(unix)]
+    let engine_cfg = "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '/bin/sh'\nargs = ['-c', \"cat; printf 'draft\\\\n' >> work.txt; printf 'ok\\\\n'\"]\n".to_owned();
+    #[cfg(not(unix))]
+    let engine_cfg = format!(
+        "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
+        mock(
+            &f,
+            "untrusted-cli",
+            "cat\nprintf 'draft\\n' >> work.txt\nprintf 'ok\\n'",
+            "",
+        )
+        .display()
     );
     fs::write(
         f.0.join("settings/config.toml"),
-        format!(
-            "[policy]\nsandbox_mode = \"off\"\n[engines.untrusted-eng]\nkind = 'cli'\ncommand = '{}'\n",
-            worker.display()
-        ),
+        format!("[policy]\nsandbox_mode = \"off\"\n[policy.capabilities.untrusted]\nfs_write = true\n{engine_cfg}"),
     )
     .unwrap();
 
     assert_untrusted_isolation_modes(&f, &hits, &captured_prompt);
+    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+        return;
+    }
 
     // Untrusted write+gate succeeds with CHAIN_HOME_ISOLATED=1 and suppresses raw gate canary.
     let isolated_out = f
@@ -841,12 +856,11 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
         ])
         .output()
         .unwrap();
-    assert_eq!(isolated_out.status.code(), Some(1));
+    let retry_prompt = stdout(&isolated_out, 1);
     let err = String::from_utf8_lossy(&isolated_out.stderr);
     assert!(err.contains("[ORCH-GATE-OUTPUT-SUPPRESSED]"), "{err}");
     assert!(!err.contains("GATE_CANARY_INJECTION"), "{err}");
 
-    let retry_prompt = fs::read_to_string(&captured_prompt).unwrap();
     assert!(retry_prompt.contains("untrusted_target: true"));
     assert!(retry_prompt.contains("gate_exit_code: 2"));
     assert!(!retry_prompt.contains("GATE_CANARY_INJECTION"));

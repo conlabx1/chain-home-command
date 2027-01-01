@@ -11,19 +11,19 @@ mod imp {
     use super::MAX_UNIX_SOCKET_PATH_BYTES;
     use crate::ledger::with_lock;
     use std::{
-        fs,
-        io::{self, Read, Write},
+        fs, io,
         os::unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
-        time::Duration,
     };
 
+    #[cfg(test)]
     const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-    const CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
+    #[cfg(test)]
+    const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     pub struct UnixSocketServer {
         listener: UnixListener,
@@ -56,6 +56,7 @@ mod imp {
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
     }
 
+    #[cfg(test)]
     fn reject_crlf_or_nul(value: &str, name: &str) -> io::Result<()> {
         if value.contains(['\r', '\n', '\0']) {
             return Err(io::Error::new(
@@ -152,6 +153,7 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
     pub fn request_unix(
         path: &Path,
         method: &str,
@@ -159,6 +161,7 @@ mod imp {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> io::Result<(u16, Vec<u8>)> {
+        use std::io::{Read, Write};
         reject_crlf_or_nul(method, "method")?;
         reject_crlf_or_nul(target, "target")?;
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\n");
@@ -239,7 +242,9 @@ mod imp {
     }
 }
 
-pub use imp::{request_unix, UnixSocketServer};
+#[cfg(test)]
+pub use imp::request_unix;
+pub use imp::UnixSocketServer;
 
 #[cfg(all(test, unix))]
 mod tests {

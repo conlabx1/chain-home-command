@@ -69,6 +69,15 @@ fn enforce_fails_closed_when_mocked_profile_rendered_for_readonly() {
     ] {
         assert!(profile.contains(needle), "missing {needle}");
     }
+    let mach_deny_line = profile
+        .lines()
+        .find(|line| line.starts_with("(deny mach-lookup "))
+        .expect("missing (deny mach-lookup ...) rule");
+    assert!(
+        mach_deny_line.contains("(global-name \"com.apple.authd\")")
+            && mach_deny_line.contains("(global-name \"com.apple.security.agent\")"),
+        "missing authd/security.agent in {mach_deny_line}"
+    );
     for absent in [
         "/dev/tty",
         "(deny file-read-data",
@@ -453,7 +462,7 @@ fn run_sh(script: &str, spec: &SandboxSpec) -> std::process::Output {
     )
     .unwrap();
     let mut cmd = Command::new(&wrapped.program);
-    cmd.args(&wrapped.args);
+    cmd.current_dir(&spec.workdir).args(&wrapped.args);
     for (k, v) in &wrapped.env_overrides {
         cmd.env(k, v);
     }
@@ -603,17 +612,20 @@ fn macos_seatbelt_live_blocks_home_outside_allowlist_and_loopback_tcp() {
     let connect_cmd = format!(
         "{py} -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), 2); s.close()\""
     );
+    let mut net_deny_loopback = spec.clone();
+    net_deny_loopback.capabilities.capabilities.network = true;
+    net_deny_loopback.deny_loopback = true;
     assert!(
-        !run_sh(&connect_cmd, &spec).status.success(),
-        "expected Seatbelt deny_loopback to block 127.0.0.1:{port}"
+        !run_sh(&connect_cmd, &net_deny_loopback).status.success(),
+        "expected Seatbelt deny_loopback to block 127.0.0.1:{port} even when network=true"
     );
     let allow_loopback_spec = SandboxSpec {
         deny_loopback: false,
-        ..spec
+        ..net_deny_loopback
     };
     assert!(
         run_sh(&connect_cmd, &allow_loopback_spec).status.success(),
-        "expected 127.0.0.1:{port} to succeed when deny_loopback=false"
+        "expected 127.0.0.1:{port} to succeed when network=true and deny_loopback=false"
     );
     drop(listener);
 }
@@ -639,4 +651,20 @@ fn sandbox_check_default_deny_read_paths_covers_sensitive_home_and_provider_cred
         );
     }
     assert!(paths.contains(&resolve_path("leaf-tokens", Some(&state))));
+}
+
+#[test]
+fn default_home_read_allows_includes_claude_share_dir_only_for_claude() {
+    let tmp = TempDir::new();
+    let (home, work) = (tmp.0.join("home"), tmp.0.join("work"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(home.join(".local/share/claude")).unwrap();
+    let claude_share = resolve_path(".local/share/claude", Some(&home));
+    let claude_allows =
+        default_home_read_allows(&home, &work, None, Some("claude"), Some("anthropic"));
+    assert!(claude_allows.contains(&claude_share));
+    let gate_allows = default_home_read_allows(&home, &work, None, None, None);
+    assert!(!gate_allows.contains(&claude_share));
+    let codex_allows = default_home_read_allows(&home, &work, None, Some("codex"), Some("openai"));
+    assert!(!codex_allows.contains(&claude_share));
 }

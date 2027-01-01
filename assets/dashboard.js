@@ -720,7 +720,6 @@ async function wakeAgent(agent, button) {
       showNotice('강제기상(즉시 중단) 전송 완료', 'ok', 4);
     }
     loadOrca();
-    setTimeout(() => loadOrca(), 2000);
   } catch {
     showNotice('기상 요청 실패. Orca 연결과 세션 주소를 확인하세요.');
   } finally {

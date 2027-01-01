@@ -657,7 +657,51 @@ fn live_server_routes_security_headers_and_shutdown() {
         assert!(headers.contains(header));
     }
     assert!(html.contains("Chain Home Control"));
-    let token = html
+    let unauth_token = html
+        .split_once(r#"<meta name="chain-home-token" content=""#)
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    assert_eq!(unauth_token, "");
+    assert!(!html.contains("__CHAIN_HOME_UI_TOKEN__"));
+
+    #[cfg(unix)]
+    let bootstrap_path = f.0.join("state/run/ui.token");
+    #[cfg(not(unix))]
+    let bootstrap_path = f.0.join("state/ui.token");
+    let bootstrap = fs::read_to_string(&bootstrap_path).unwrap();
+    let bootstrap = bootstrap.trim();
+    assert_eq!(bootstrap.len(), 64);
+
+    let (bad_headers, _) = request(addr, "GET", "/?bootstrap=deadbeef", addr);
+    assert!(bad_headers.starts_with("HTTP/1.1 403"));
+    assert!(!bad_headers.to_ascii_lowercase().contains("set-cookie:"));
+
+    let (redir_headers, _) = request(addr, "GET", &format!("/?bootstrap={bootstrap}"), addr);
+    assert!(redir_headers.starts_with("HTTP/1.1 303"));
+    assert!(redir_headers.contains("Location: /"));
+    let cookie = redir_headers
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(cookie.starts_with("chain_home_session="));
+
+    let (auth_headers, auth_html) = exchange(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    assert!(auth_headers.starts_with("HTTP/1.1 200 OK"));
+    let token = auth_html
         .split_once(r#"<meta name="chain-home-token" content=""#)
         .unwrap()
         .1
@@ -666,12 +710,17 @@ fn live_server_routes_security_headers_and_shutdown() {
         .0;
     assert_eq!(token.len(), 64);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert!(!html.contains("__CHAIN_HOME_UI_TOKEN__"));
+    assert!(!auth_html.contains("__CHAIN_HOME_UI_TOKEN__"));
     let payload = r#"{"action":"clearAll"}"#;
     for (auth, expected) in [
         (String::new(), 403),
         ("X-Chain-Home-Token: wrong\r\n".into(), 403),
-        (format!("X-Chain-Home-Token: {token}\r\n"), 200),
+        (format!("X-Chain-Home-Token: {token}\r\n"), 403),
+        (format!("Cookie: {cookie}\r\n"), 403),
+        (
+            format!("Cookie: {cookie}\r\nX-Chain-Home-Token: {token}\r\n"),
+            200,
+        ),
     ] {
         let wire = format!(
             "POST /api/boost HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: boost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",

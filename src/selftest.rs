@@ -471,8 +471,10 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
         receipt_key_path: key_path,
         deny_write_paths: vec![],
         deny_read_paths: vec![],
+        home_read_allows: vec![],
         allow_read_files: vec![],
         deny_ipc_dirs: vec![],
+        deny_loopback: true,
         capabilities: eff,
         temp_dir: None,
     };
@@ -517,6 +519,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     check_v35(tmp)?;
     check_v36(tmp)?;
     check_v40(tmp)?;
+    check_v41(tmp)?;
     Ok(())
 }
 
@@ -851,6 +854,62 @@ fn check_v40(tmp: &Path) -> io::Result<()> {
     verify(
         "v40 sandbox default, repo rule strictness, and prompt guard",
         default_sandbox_auto && typo_rejected && pg_v40_ok,
+    )
+}
+
+fn check_v41(tmp: &Path) -> io::Result<()> {
+    let fake_home = Path::new("/home/example");
+    let fake_allow = fake_home.join(".cargo");
+    let docker_sock = PathBuf::from("/var/run/docker.sock");
+    let caps = crate::policy::resolve_capabilities(
+        &crate::policy::PolicyConfig::default(),
+        Some("fast"),
+        "write",
+        false,
+    );
+    let spec = crate::sandbox::SandboxSpec {
+        workdir: fake_home.join("repo"),
+        allowed_paths: vec![],
+        protected_paths: vec![],
+        deny_write_paths: vec![],
+        deny_read_paths: vec![],
+        home_read_allows: vec![fake_allow.clone()],
+        allow_read_files: vec![],
+        deny_ipc_dirs: vec![docker_sock.clone()],
+        deny_loopback: true,
+        receipt_key_path: tmp.join("v41-cfg").join("receipt.key"),
+        capabilities: caps,
+        temp_dir: None,
+    };
+    let profile = crate::sandbox::render_seatbelt_profile_with_home(&spec, fake_home)?;
+    let home_q = crate::sandbox::seatbelt_quote(fake_home)?;
+    let allow_q = crate::sandbox::seatbelt_quote(&fake_allow)?;
+    let docker_q = crate::sandbox::seatbelt_quote(&docker_sock)?;
+    let home_ok = profile.contains(&format!("(deny file-read* (subpath {home_q}))"))
+        && profile.contains(&format!("(allow file-read* (subpath {allow_q}))"));
+    let loopback_ok = profile.contains("(deny network-outbound (remote ip \"localhost:*\"))");
+    let docker_ok = profile.contains(&format!(
+        "(deny network-outbound (remote unix-socket (literal {docker_q})))"
+    ));
+    let mach_ok = profile.lines().any(|line| {
+        line.starts_with("(deny mach-lookup ")
+            && line.contains("(global-name \"com.apple.authd\")")
+            && line.contains("(global-name \"com.apple.security.agent\")")
+    });
+
+    let pg_cfg = crate::config::PromptGuardConfig::default();
+    let suffix = "A".repeat(36);
+    let pg_v41_ok = ['\0', '\x1b', '\u{0600}'].into_iter().all(|sep| {
+        let split = format!("gh{sep}p_{suffix}");
+        crate::hooks::prompt_guard::scan_prompt_text(&split, &pg_cfg)
+            .iter()
+            .any(|c| c == "GitHub token")
+    });
+
+    let wake_default_ok = crate::ui::wake_request_default_interrupt();
+    verify(
+        "v41 sandbox home/loopback/ipc/keychain, prompt guard, and wake default",
+        home_ok && loopback_ok && docker_ok && mach_ok && pg_v41_ok && wake_default_ok,
     )
 }
 

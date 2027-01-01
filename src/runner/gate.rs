@@ -308,6 +308,7 @@ fn build_gate_command(cmd: &str) -> Command {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_gate(
     dir: &Path,
     cmd: &str,

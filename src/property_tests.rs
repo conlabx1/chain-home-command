@@ -165,6 +165,7 @@ fn random_cap(rng: &mut StdRng) -> CapabilitySet {
     CapabilitySet {
         fs_write: rng.gen_bool(0.5),
         network: rng.gen_bool(0.5),
+        allow_loopback: rng.gen_bool(0.5),
         shell: rng.gen_bool(0.5),
         dataset_mutate: rng.gen_bool(0.5),
         max_deletions: rng.gen_range(0..=10),
@@ -186,6 +187,10 @@ fn prop_policy_lattice_and_fail_closed_ceilings() {
         let aa = a.intersect(&a);
         assert_eq!(aa.fs_write, a.fs_write, "seed={seed} case={case}");
         assert_eq!(aa.network, a.network, "seed={seed} case={case}");
+        assert_eq!(
+            aa.allow_loopback, a.allow_loopback,
+            "seed={seed} case={case}"
+        );
         assert_eq!(aa.shell, a.shell, "seed={seed} case={case}");
         assert_eq!(
             aa.dataset_mutate, a.dataset_mutate,
@@ -210,6 +215,15 @@ fn prop_policy_lattice_and_fail_closed_ceilings() {
         assert_eq!(aa_gates, a_gates, "seed={seed} case={case}");
         assert_eq!(ab.fs_write, ba.fs_write, "seed={seed} case={case}");
         assert_eq!(ab.network, ba.network, "seed={seed} case={case}");
+        assert_eq!(
+            ab.allow_loopback,
+            a.allow_loopback && b.allow_loopback,
+            "seed={seed} case={case}"
+        );
+        assert_eq!(
+            ab.allow_loopback, ba.allow_loopback,
+            "seed={seed} case={case}"
+        );
         assert_eq!(ab.shell, ba.shell, "seed={seed} case={case}");
         assert_eq!(
             ab.dataset_mutate, ba.dataset_mutate,

@@ -102,6 +102,7 @@ pub fn default_home_read_allows(
     if allow_claude {
         push_unique(home.join(".claude"));
         push_unique(home.join(".claude.json"));
+        push_unique(home.join(".local/share/claude"));
     }
     if allow_codex {
         push_unique(home.join(".codex"));
@@ -381,11 +382,14 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> io::Result<String> {
     render_seatbelt_profile_with_home(spec, &home_dir())
 }
 
-fn render_seatbelt_profile_with_home(spec: &SandboxSpec, home: &Path) -> io::Result<String> {
+pub(crate) fn render_seatbelt_profile_with_home(
+    spec: &SandboxSpec,
+    home: &Path,
+) -> io::Result<String> {
     let mut profile = String::from(
         "(version 1)\n(allow default)\n(deny file-write*)\n\
          (deny lsopen)\n\
-         (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\"))\n",
+         (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.authd\") (global-name \"com.apple.security.agent\"))\n",
     );
     for dev in ["/dev/null", "/dev/dtracehelper"] {
         push_rule(&mut profile, "allow file-write*", "literal", Path::new(dev))?;

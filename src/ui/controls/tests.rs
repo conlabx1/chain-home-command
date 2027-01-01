@@ -23,7 +23,7 @@ fn sample_local_toml(nl: &str) -> String {
         "allow_exceptions = [\"docs\"]",
         "",
         "[policy]",
-        "default_sandbox = \"auto\"",
+        "sandbox_mode = \"auto\"",
         "",
         "[deletion_watch]",
         "enabled = true",
@@ -219,7 +219,7 @@ fn structural_immutability_rejects_any_unrelated_field_change() {
 
     for (find, replace) in [
         ("path = \"/secret/vault\"", "path = \"/tmp/other\""),
-        ("default_sandbox = \"auto\"", "default_sandbox = \"off\""),
+        ("sandbox_mode = \"auto\"", "sandbox_mode = \"off\""),
         ("mode = \"deny\"", "mode = \"off\""),
         ("max_retries = 2", "max_retries = 1"),
         ("excluded_pools = [\"google\"]", "excluded_pools = []"),

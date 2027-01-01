@@ -226,12 +226,10 @@ pub(super) fn build_gate_sandbox_spec(
     let base = root.unwrap_or(run_dir);
     let mut protected_paths = Vec::new();
     for entry in ctx.protected_paths.iter().filter(|p| !p.path.is_empty()) {
-        for anchor in [Some(base), ctx.root.as_deref()] {
-            if let Some(a) = anchor {
-                let p = resolve_path(&entry.path, Some(a));
-                if !protected_paths.contains(&p) {
-                    protected_paths.push(p);
-                }
+        for a in [Some(base), ctx.root.as_deref()].into_iter().flatten() {
+            let p = resolve_path(&entry.path, Some(a));
+            if !protected_paths.contains(&p) {
+                protected_paths.push(p);
             }
         }
     }

@@ -5,6 +5,7 @@ pub(crate) mod orca;
 mod server;
 #[cfg(test)]
 pub(crate) use server::fuzz_parse_and_route;
+pub(crate) use server::wake_request_default_interrupt;
 #[cfg(test)]
 mod tests;
 pub(crate) mod workflows;

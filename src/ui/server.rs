@@ -74,6 +74,11 @@ pub(super) struct WakeRequest {
     pub(super) interrupt: bool,
 }
 
+pub(crate) fn wake_request_default_interrupt() -> bool {
+    serde_json::from_str::<WakeRequest>(r#"{"address":"dispatch:demo"}"#)
+        .is_ok_and(|req| req.address == "dispatch:demo" && req.interrupt)
+}
+
 #[derive(serde::Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 enum BoostAction {
