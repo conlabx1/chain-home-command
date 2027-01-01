@@ -99,6 +99,9 @@ const CREDENTIAL_EXACT: &[&str] = &[
     "TWINE_PASSWORD",
     "CARGO_REGISTRY_TOKEN",
     "DOCKER_PASSWORD",
+    "DOCKER_HOST",
+    "CONTAINER_HOST",
+    "PODMAN_SOCK",
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
     "GPG_AGENT_INFO",
@@ -307,6 +310,9 @@ mod tests {
             "GITHUB_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
             "SSH_AUTH_SOCK",
+            "DOCKER_HOST",
+            "CONTAINER_HOST",
+            "PODMAN_SOCK",
             "CUSTOM_API_KEY",
             "MY_SERVICE_PASSWORD",
             "DATABASE_URL",
@@ -344,6 +350,9 @@ mod tests {
         assert!(!present("CUSTOM_API_KEY"));
         assert!(!present("AWS_SECRET_ACCESS_KEY"));
         assert!(!present("SSH_AUTH_SOCK"));
+        assert!(!present("DOCKER_HOST"));
+        assert!(!present("CONTAINER_HOST"));
+        assert!(!present("PODMAN_SOCK"));
         assert!(!present("MY_SERVICE_PASSWORD"));
         assert!(!present("DATABASE_URL"));
         assert!(!present("STRIPE_SECRET_KEY"));

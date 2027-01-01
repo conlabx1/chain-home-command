@@ -6,13 +6,13 @@ use crate::paths::home_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs, io,
     path::{Path, PathBuf},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutoDetectConfig {
     pub enabled: bool,
     pub min_git_tracked_files: usize,
@@ -32,7 +32,7 @@ impl Default for AutoDetectConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WatchdogConfig {
     pub enabled: bool,
     pub stall_timeout_sec: u64,
@@ -72,7 +72,7 @@ pub struct RegisteredProject {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorkflowConfig {
     pub preflight_probe: bool,
     pub preflight_timeout_sec: u64,
@@ -83,6 +83,7 @@ pub struct WorkflowConfig {
     pub gate_log_max_chars: usize,
     pub max_gate_retries: u32,
     pub escalate_on_gate_fail: bool,
+    pub gate_network: bool,
 }
 
 impl Default for WorkflowConfig {
@@ -97,19 +98,20 @@ impl Default for WorkflowConfig {
             gate_log_max_chars: 4000,
             max_gate_retries: 1,
             escalate_on_gate_fail: false,
+            gate_network: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProtectedPathConfig {
     pub path: String,
     pub allow_exceptions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CustomAuditRule {
     #[serde(alias = "name")]
     pub id: String,
@@ -121,7 +123,7 @@ pub struct CustomAuditRule {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StaticAuditConfig {
     pub new_md: bool,
     pub allowed_new_md_prefixes: Vec<String>,
@@ -306,7 +308,7 @@ impl EngineConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AllocationConfig {
     pub max_concurrent_per_pool: usize,
     pub max_total_concurrent: usize,
@@ -764,6 +766,10 @@ pub(crate) fn load_engine_config() -> io::Result<BTreeMap<String, EngineConfig>>
 
 fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     let mut settings = serde_json::to_value(ChainHomeConfig::default())?;
+    let known_top_level: BTreeSet<String> = settings
+        .as_object()
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
     for (path, extend) in files {
         let Some(data) = read_layer(&path)? else {
             continue;
@@ -777,7 +783,13 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
         let mut layer = if path.extension().is_some_and(|x| x == "json") {
             legacy(serde_json::from_str(&data).map_err(|e| invalid(e.to_string()))?)
         } else {
-            serde_json::to_value(parse_toml::<toml::Value>(&path, &data)?)?
+            let val = serde_json::to_value(parse_toml::<toml::Value>(&path, &data)?)?;
+            if let Some(obj) = val.as_object() {
+                if let Some(unknown) = obj.keys().find(|k| !known_top_level.contains(k.as_str())) {
+                    return Err(invalid(format!("unknown top-level key '{unknown}'")));
+                }
+            }
+            val
         };
         if let Some(caps) = layer
             .pointer_mut("/allocation/pool_max_concurrent")
@@ -790,7 +802,7 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
         }
         merge(&mut settings, layer, extend);
         serde_json::from_value::<ChainHomeConfig>(settings.clone())
-            .map_err(|_| invalid("invalid configuration field".into()))?;
+            .map_err(|e| invalid(format!("invalid configuration field: {e}")))?;
     }
     let cfg: ChainHomeConfig = serde_json::from_value(settings)?;
     let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);

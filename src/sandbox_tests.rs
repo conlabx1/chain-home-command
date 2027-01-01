@@ -3,17 +3,43 @@ use crate::policy::{resolve_capabilities, PolicyConfig};
 use crate::test_support::TempDir;
 
 fn test_spec(root: &Path, mode: &str, untrusted: bool) -> SandboxSpec {
+    let capabilities =
+        resolve_capabilities(&PolicyConfig::default(), Some("fast"), mode, untrusted);
+    let deny_loopback = !capabilities.capabilities.allow_loopback;
     SandboxSpec {
         workdir: root.join("work"),
         allowed_paths: vec![],
         protected_paths: vec![],
         deny_write_paths: vec![],
         deny_read_paths: vec![],
+        home_read_allows: vec![],
         allow_read_files: vec![],
         deny_ipc_dirs: vec![],
+        deny_loopback,
         receipt_key_path: root.join("cfg/receipt.key"),
-        capabilities: resolve_capabilities(&PolicyConfig::default(), Some("fast"), mode, untrusted),
+        capabilities,
         temp_dir: None,
+    }
+}
+
+struct NonTmpDir(PathBuf);
+
+impl NonTmpDir {
+    fn new() -> Self {
+        let base = if std::env::temp_dir().starts_with("/tmp") && Path::new("/var/tmp").is_dir() {
+            PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let path = base.join(format!("chain-home-sbtest-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for NonTmpDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -194,6 +220,26 @@ fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
         Path::new("/tmp/repo/work"),
         &write_with_allowed_spec
     ));
+    assert!(needs_bwrap_tmp_ro_bind(
+        Path::new("/run/user/1000/work"),
+        &readonly_spec
+    ));
+    assert!(!needs_bwrap_tmp_ro_bind(
+        Path::new("/run/user"),
+        &readonly_spec
+    ));
+    assert!(!needs_bwrap_tmp_ro_bind(
+        Path::new("/run/user2/work"),
+        &readonly_spec
+    ));
+    assert!(!needs_bwrap_tmp_ro_bind(
+        Path::new("/run/user/1000/work"),
+        &write_no_allowed_spec
+    ));
+    assert!(needs_bwrap_tmp_ro_bind(
+        Path::new("/run/user/1000/work"),
+        &write_with_allowed_spec
+    ));
 
     #[cfg(target_os = "linux")]
     {
@@ -203,14 +249,15 @@ fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
         if canon_wd != Path::new("/tmp") && canon_wd.starts_with("/tmp") {
             let wd_s = canon_wd.to_string_lossy().into_owned();
             let mut ro_args = Vec::new();
-            let ro_roots = bwrap_workdir_binds(&mut ro_args, &readonly_spec, &canon_wd);
+            let ro_roots = bwrap_workdir_binds(&mut ro_args, &readonly_spec, &canon_wd).unwrap();
             assert!(ro_roots.is_empty());
             assert!(ro_args
                 .windows(3)
                 .any(|w| w == ["--ro-bind", wd_s.as_str(), wd_s.as_str()]));
 
             let mut rw_args = Vec::new();
-            let rw_roots = bwrap_workdir_binds(&mut rw_args, &write_no_allowed_spec, &canon_wd);
+            let rw_roots =
+                bwrap_workdir_binds(&mut rw_args, &write_no_allowed_spec, &canon_wd).unwrap();
             assert_eq!(rw_roots, vec![canon_wd.clone()]);
             assert!(!rw_args
                 .windows(3)
@@ -219,7 +266,7 @@ fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
             let mut scoped = test_spec(&temp.0, "write", false);
             scoped.allowed_paths = vec![workdir.join("src")];
             let mut scoped_args = Vec::new();
-            let scoped_roots = bwrap_workdir_binds(&mut scoped_args, &scoped, &canon_wd);
+            let scoped_roots = bwrap_workdir_binds(&mut scoped_args, &scoped, &canon_wd).unwrap();
             assert_eq!(
                 scoped_roots,
                 vec![canonicalize_existing_ancestor(&workdir.join("src"))]
@@ -228,6 +275,170 @@ fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
                 .windows(3)
                 .any(|w| w == ["--ro-bind", wd_s.as_str(), wd_s.as_str()]));
         }
+    }
+}
+
+#[test]
+fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let cargo_dir = home.join(".cargo");
+    let workdir = home.join("repo");
+    let protected = workdir.join("protected");
+    let state = base.0.join("state");
+    let run_dir = state.join("run");
+    let tokens_dir = state.join("leaf-tokens");
+    let own_token = tokens_dir.join("own.json");
+    let ipc_dir = base.0.join("ipc");
+    let docker_sock = ipc_dir.join("docker.sock");
+    let ssh_sock = ipc_dir.join("agent.123");
+    for d in [&cargo_dir, &protected, &run_dir, &tokens_dir, &ipc_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(&own_token, "{}").unwrap();
+    fs::write(&docker_sock, "").unwrap();
+    fs::write(&ssh_sock, "").unwrap();
+
+    let mut caps = resolve_capabilities(&PolicyConfig::default(), Some("fast"), "write", false);
+    caps.capabilities.network = false;
+    let spec = SandboxSpec {
+        workdir: workdir.clone(),
+        allowed_paths: vec![],
+        protected_paths: vec![protected.clone()],
+        deny_write_paths: vec![state.clone()],
+        deny_read_paths: vec![tokens_dir.clone()],
+        home_read_allows: vec![cargo_dir.clone()],
+        allow_read_files: vec![own_token.clone()],
+        deny_ipc_dirs: vec![
+            run_dir.clone(),
+            docker_sock.clone(),
+            ssh_sock.clone(),
+            PathBuf::from("/var/run/nonexistent-docker-test.sock"),
+        ],
+        deny_loopback: true,
+        receipt_key_path: base.0.join("cfg/receipt.key"),
+        capabilities: caps,
+        temp_dir: None,
+    };
+
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+    let canon_s = |p: &Path| {
+        canonicalize_existing_ancestor(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let find_pair = |a: &str, b: &str| {
+        args.windows(2)
+            .position(|w| w == [a, b])
+            .unwrap_or_else(|| panic!("missing [{a}, {b}] in {args:?}"))
+    };
+    let find_triple = |a: &str, b: &str, c: &str| {
+        args.windows(3)
+            .position(|w| w == [a, b, c])
+            .unwrap_or_else(|| panic!("missing [{a}, {b}, {c}] in {args:?}"))
+    };
+
+    let home_s = canon_s(&home);
+    let cargo_s = canon_s(&cargo_dir);
+    let work_s = canon_s(&workdir);
+    let prot_s = canon_s(&protected);
+    let run_s = canon_s(&run_dir);
+    let docker_s = canon_s(&docker_sock);
+    let ssh_s = canon_s(&ssh_sock);
+    let own_s = canon_s(&own_token);
+
+    let p_root = find_triple("--ro-bind", "/", "/");
+    let p_tmp = find_pair("--tmpfs", "/tmp");
+    let p_home = find_pair("--tmpfs", &home_s);
+    let p_allow = find_triple("--ro-bind", &cargo_s, &cargo_s);
+    let p_work = find_triple("--bind", &work_s, &work_s);
+    let p_prot = find_triple("--ro-bind", &prot_s, &prot_s);
+    let p_ipc_run = find_pair("--tmpfs", &run_s);
+    let p_ipc_docker = find_triple("--ro-bind", "/dev/null", &docker_s);
+    let p_ipc_ssh = find_triple("--ro-bind", "/dev/null", &ssh_s);
+    let p_own = find_triple("--ro-bind", &own_s, &own_s);
+    let p_unshare = args.iter().position(|a| a == "--unshare-net").unwrap();
+
+    assert!(p_root < p_tmp, "{args:?}");
+    assert!(p_tmp < p_home, "{args:?}");
+    assert!(p_home < p_allow, "{args:?}");
+    assert!(p_allow < p_work, "{args:?}");
+    assert!(p_work < p_prot, "{args:?}");
+    assert!(p_prot < p_ipc_run, "{args:?}");
+    assert!(p_ipc_run < p_ipc_docker, "{args:?}");
+    assert!(p_ipc_docker < p_ipc_ssh, "{args:?}");
+    assert!(p_ipc_ssh < p_own, "{args:?}");
+    assert!(p_own < p_unshare, "{args:?}");
+}
+
+#[test]
+fn bwrap_rejects_exact_root_tmp_and_run_user_as_writable_root() {
+    let temp = TempDir::new();
+    let home = temp.0.join("home");
+    for forbidden in ["/", "/tmp", "/run/user"] {
+        let mut spec = test_spec(&temp.0, "write", false);
+        spec.workdir = PathBuf::from(forbidden);
+        let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{forbidden}");
+    }
+    let mut scoped = test_spec(&temp.0, "write", false);
+    scoped.allowed_paths = vec![PathBuf::from("/tmp")];
+    let err = build_bwrap_args(Path::new("/bin/true"), &[], &scoped, &home).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let mut ro = test_spec(&temp.0, "readonly", false);
+    ro.workdir = PathBuf::from("/");
+    assert!(build_bwrap_args(Path::new("/bin/true"), &[], &ro, &home).is_ok());
+}
+
+#[test]
+fn seatbelt_profile_enforces_home_allowlist_loopback_and_ipc_socket_deny() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let workdir = home.join("projects/repo");
+    let state = base.0.join("state");
+    let claude_dir = home.join(".claude");
+    let claude_json = home.join(".claude.json");
+    let cargo_dir = home.join(".cargo");
+    for d in [&workdir, &state, &claude_dir, &cargo_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(&claude_json, "{}").unwrap();
+
+    let mut spec = test_spec(&base.0, "write", false);
+    spec.workdir = workdir.clone();
+    spec.home_read_allows =
+        default_home_read_allows(&home, &workdir, None, Some("claude"), Some("anthropic"));
+    spec.deny_ipc_dirs = default_deny_ipc_paths(&home, &state);
+    spec.deny_loopback = true;
+
+    let profile = render_seatbelt_profile_with_home(&spec, &home).unwrap();
+    let home_q = seatbelt_quote(&home).unwrap();
+    let projects_q = seatbelt_quote(&home.join("projects")).unwrap();
+    let claude_dir_q = seatbelt_quote(&claude_dir).unwrap();
+    let claude_json_q = seatbelt_quote(&claude_json).unwrap();
+    let cargo_q = seatbelt_quote(&cargo_dir).unwrap();
+    let docker_q = seatbelt_quote(Path::new("/var/run/docker.sock")).unwrap();
+
+    assert!(profile.contains(&format!("(deny file-read* (subpath {home_q}))")));
+    assert!(profile.contains(&format!("(allow file-read* (literal {home_q}))")));
+    assert!(profile.contains(&format!(
+        "(allow file-read-metadata (literal {projects_q}))"
+    )));
+    assert!(profile.contains(&format!("(allow file-read* (subpath {claude_dir_q}))")));
+    assert!(profile.contains(&format!("(allow file-read* (literal {claude_json_q}))")));
+    assert!(profile.contains(&format!("(allow file-read* (subpath {cargo_q}))")));
+    assert!(profile.contains(&format!(
+        "(deny network-outbound (remote unix-socket (literal {docker_q})))"
+    )));
+    assert!(profile.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
+
+    let gate_allows = default_home_read_allows(&home, &workdir, None, None, None);
+    for cred in [".claude", ".claude.json", ".codex", ".gemini"] {
+        assert!(
+            !gate_allows.contains(&resolve_path(cred, Some(&home))),
+            "gate allowlist must not include {cred}"
+        );
     }
 }
 
@@ -287,6 +498,7 @@ fn macos_seatbelt_blocks_outside_protected_git_state_key_and_hardlink() {
     let sock_path = PathBuf::from(format!("/tmp/ch-sbipc-{:08x}.sock", rand::random::<u32>()));
     let ipc_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
     let mut write_spec = test_spec(&temp.0, "write", false);
+    write_spec.home_read_allows = default_home_read_allows(&home_dir(), &workdir, None, None, None);
     write_spec.protected_paths = vec![protected.clone()];
     write_spec.deny_write_paths = vec![state_dir.clone(), git_dir.clone()];
     write_spec.deny_read_paths = vec![tokens_dir];
@@ -337,6 +549,73 @@ fn macos_seatbelt_blocks_outside_protected_git_state_key_and_hardlink() {
         format!("echo no > '{}'", workdir.join("ro.txt").display()),
         &ro_spec
     ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_live_blocks_home_outside_allowlist_and_loopback_tcp() {
+    if !detect_sandbox_support().is_supported() {
+        return;
+    }
+    let temp = TempDir::new();
+    let workdir = temp.0.join("work");
+    fs::create_dir_all(&workdir).unwrap();
+    let home = home_dir();
+    let mut spec = test_spec(&temp.0, "write", false);
+    spec.home_read_allows = default_home_read_allows(&home, &workdir, None, None, None);
+    spec.deny_loopback = true;
+
+    let canon_home = canonicalize_existing_ancestor(&home);
+    if canon_home != Path::new("/")
+        && !canon_home.starts_with("/tmp")
+        && !canon_home.starts_with("/private/tmp")
+    {
+        if let Some(denied_entry) = [
+            "Library",
+            "Library/Preferences",
+            ".zshrc",
+            ".bash_profile",
+            "Applications",
+        ]
+        .into_iter()
+        .map(|rel| home.join(rel))
+        .find(|p| p.exists() && !spec.home_read_allows.iter().any(|a| p.starts_with(a)))
+        {
+            let probe = if denied_entry.is_dir() {
+                format!("ls '{}'", denied_entry.display())
+            } else {
+                format!("cat '{}'", denied_entry.display())
+            };
+            assert!(
+                !run_sh(&probe, &spec).status.success(),
+                "expected Seatbelt to block reading HOME entry outside allowlist: {probe}"
+            );
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let py = if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let connect_cmd = format!(
+        "{py} -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), 2); s.close()\""
+    );
+    assert!(
+        !run_sh(&connect_cmd, &spec).status.success(),
+        "expected Seatbelt deny_loopback to block 127.0.0.1:{port}"
+    );
+    let allow_loopback_spec = SandboxSpec {
+        deny_loopback: false,
+        ..spec
+    };
+    assert!(
+        run_sh(&connect_cmd, &allow_loopback_spec).status.success(),
+        "expected 127.0.0.1:{port} to succeed when deny_loopback=false"
+    );
+    drop(listener);
 }
 
 #[test]

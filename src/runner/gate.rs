@@ -314,22 +314,71 @@ pub(crate) fn run_gate(
     timeout: Duration,
     max_chars: usize,
 ) -> io::Result<GateResult> {
+    run_gate_sandboxed(dir, cmd, timeout, max_chars, None)
+}
+
+pub(crate) fn run_gate_sandboxed(
+    dir: &Path,
+    cmd: &str,
+    timeout: Duration,
+    max_chars: usize,
+    sandbox: Option<(&crate::sandbox::SandboxSpec, crate::policy::SandboxMode)>,
+) -> io::Result<GateResult> {
     let started = Instant::now();
     let gate_tmp = GateTempDir::create()?;
-    let mut command = build_gate_command(cmd);
+    let wrapped = match sandbox {
+        Some((spec, mode)) if mode != crate::policy::SandboxMode::Off => {
+            let mut effective = spec.clone();
+            if effective.temp_dir.is_none() {
+                effective.temp_dir = Some(gate_tmp.path().to_owned());
+            }
+            #[cfg(unix)]
+            let (prog, argv) = (Path::new("/bin/sh"), vec!["-c".to_owned(), cmd.to_owned()]);
+            #[cfg(not(unix))]
+            let (prog, argv) = (
+                Path::new("cmd"),
+                vec![
+                    "/D".to_owned(),
+                    "/S".to_owned(),
+                    "/C".to_owned(),
+                    cmd.to_owned(),
+                ],
+            );
+            Some(crate::sandbox::wrap_command(prog, &argv, mode, &effective)?)
+        }
+        _ => None,
+    };
+    let mut command = match wrapped.as_ref().filter(|w| w.active) {
+        Some(w) => {
+            let mut c = Command::new(&w.program);
+            c.args(&w.args);
+            c
+        }
+        None => build_gate_command(cmd),
+    };
     command
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     clean_with_credentials(&mut command, &[], &[]);
+    let tmp_target = match wrapped.as_ref().filter(|w| w.active) {
+        Some(w) if w.backend == "linux_bwrap" => Path::new("/tmp"),
+        _ => gate_tmp.path(),
+    };
     command
-        .env("TMPDIR", gate_tmp.path())
-        .env("TEMP", gate_tmp.path())
-        .env("TMP", gate_tmp.path());
+        .env("TMPDIR", tmp_target)
+        .env("TEMP", tmp_target)
+        .env("TMP", tmp_target);
+    if let Some(w) = wrapped.as_ref() {
+        for (k, v) in &w.env_overrides {
+            command.env(k, v);
+        }
+    }
     process::process_group(&mut command);
     let mut child = command.spawn()?;
     let collected = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)?;
+    drop(wrapped);
     let stdout = String::from_utf8_lossy(&collected.stdout);
     let stderr = String::from_utf8_lossy(&collected.stderr);
     let mut combined = stdout.into_owned();
@@ -435,8 +484,37 @@ pub(super) fn run_gate_with_attestation(
     timeout: Duration,
     max_chars: usize,
 ) -> io::Result<(GateResult, bool)> {
+    let sandbox_mode = match cfg.preflight_sandbox {
+        Some((_, mode)) if cfg.ctx.untrusted && mode == crate::policy::SandboxMode::Off => {
+            crate::policy::SandboxMode::Auto
+        }
+        Some((_, mode)) => mode,
+        None if cfg.ctx.untrusted => crate::policy::SandboxMode::Auto,
+        None => crate::policy::SandboxMode::Off,
+    };
+    let run_with_sandbox = |run_dir: &Path, run_root: Option<&Path>| {
+        if sandbox_mode == crate::policy::SandboxMode::Off {
+            run_gate_sandboxed(run_dir, gate_cmd, timeout, max_chars, None)
+        } else {
+            let spec = super::tx_flow::build_gate_sandbox_spec(
+                cfg.ctx,
+                state_dir,
+                run_dir,
+                run_root,
+                None,
+                sandbox_mode,
+            );
+            run_gate_sandboxed(
+                run_dir,
+                gate_cmd,
+                timeout,
+                max_chars,
+                Some((&spec, sandbox_mode)),
+            )
+        }
+    };
     let Some(root) = policy.root else {
-        let mut res = run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
+        let mut res = run_with_sandbox(policy.dir, None)?;
         if !cfg.allow_zero_work && res.zero_work_reason.is_some() {
             res.passed = false;
         }
@@ -457,11 +535,11 @@ pub(super) fn run_gate_with_attestation(
             .map(|rel| checkout.path().join(rel))
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| checkout.path().to_path_buf());
-        let res = run_gate(&run_dir, gate_cmd, timeout, max_chars)?;
+        let res = run_with_sandbox(&run_dir, Some(checkout.path()))?;
         (fp, res)
     } else {
         let fp = attestation::capture_tree_fingerprint(root)?;
-        let res = run_gate(policy.dir, gate_cmd, timeout, max_chars)?;
+        let res = run_with_sandbox(policy.dir, Some(root))?;
         (fp, res)
     };
     let zero_work_blocked = !cfg.allow_zero_work && result.zero_work_reason.is_some();
@@ -744,5 +822,99 @@ mod tests {
             detect_zero_work_output("pnpm.cmd test", "Tests: 0 total\n"),
             Some("js_test_zero_tests")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gate_sandboxed_blocks_outside_and_dot_git_writes() {
+        if !crate::sandbox::detect_sandbox_support().is_supported() {
+            return;
+        }
+        let tmp = TempDir::new();
+        let run_dir = tmp.0.join("repo");
+        let git_dir = run_dir.join(".git");
+        let outside = tmp.0.join("outside");
+        let state = tmp.0.join("state");
+        for d in [&run_dir, &git_dir, &outside, &state] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let home = crate::paths::home_dir();
+        let mut caps = crate::policy::resolve_capabilities(
+            &crate::policy::PolicyConfig::default(),
+            None,
+            "write",
+            false,
+        );
+        caps.capabilities.fs_write = true;
+        caps.capabilities.network = false;
+        caps.capabilities.allow_loopback = false;
+        let spec = crate::sandbox::SandboxSpec {
+            workdir: run_dir.clone(),
+            allowed_paths: Vec::new(),
+            protected_paths: Vec::new(),
+            deny_write_paths: vec![state.clone(), git_dir.clone()],
+            deny_read_paths: crate::sandbox::default_deny_read_paths(
+                &home, &state, &run_dir, None, None,
+            ),
+            home_read_allows: crate::sandbox::default_home_read_allows(
+                &home,
+                &run_dir,
+                Some(&run_dir),
+                None,
+                None,
+            ),
+            allow_read_files: Vec::new(),
+            deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, &state),
+            deny_loopback: true,
+            receipt_key_path: state.join("receipt.key"),
+            capabilities: caps,
+            temp_dir: None,
+        };
+        for mode in [
+            crate::policy::SandboxMode::Auto,
+            crate::policy::SandboxMode::Enforce,
+        ] {
+            let ok = run_gate_sandboxed(
+                &run_dir,
+                "echo ok > inside.txt && touch \"$TMPDIR/scratch.tmp\"",
+                Duration::from_secs(5),
+                500,
+                Some((&spec, mode)),
+            )
+            .unwrap();
+            assert!(
+                ok.passed,
+                "legitimate gate should pass: {}",
+                ok.output_summary
+            );
+
+            let esc = outside.join("escaped.txt");
+            let outside_res = run_gate_sandboxed(
+                &run_dir,
+                &format!("echo bad > '{}'", esc.display()),
+                Duration::from_secs(5),
+                500,
+                Some((&spec, mode)),
+            )
+            .unwrap();
+            assert!(
+                !outside_res.passed && !esc.exists(),
+                "gate must not write outside run_dir in mode {mode:?}"
+            );
+
+            let git_cfg = git_dir.join("pwned");
+            let git_res = run_gate_sandboxed(
+                &run_dir,
+                &format!("echo bad > '{}'", git_cfg.display()),
+                Duration::from_secs(5),
+                500,
+                Some((&spec, mode)),
+            )
+            .unwrap();
+            assert!(
+                !git_res.passed && !git_cfg.exists(),
+                "gate must not write into .git in mode {mode:?}"
+            );
+        }
     }
 }

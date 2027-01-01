@@ -93,3 +93,71 @@ fn engine_config_rejects_legacy_http_option_keys_with_migration_guidance() {
     let ok = load_from(&dir.0, &dir.0, None).unwrap();
     assert_eq!(ok.engines["custom"].secret_env, "OPENAI_API_KEY");
 }
+
+#[test]
+fn strict_config_rejects_unknown_nested_and_top_level_toml_keys_and_preserves_legacy_json() {
+    let dir = TempDir::new();
+    for invalid_toml in [
+        "[policy]\nsandboxmode = \"enforce\"\n",
+        "[policy.capabilities.fast]\nallowloopback = true\n",
+        "[workflow]\ngatenetwork = true\n",
+        "[watchdog]\nstalltimeout = 10\n",
+        "[allocation]\nmaxtotal = 4\n",
+        "[quota]\ndisable_unknown = true\n",
+        "[deletion_guard]\nunknown_flag = true\n",
+        "[deletion_watch]\nunknown_flag = true\n",
+        "[deletion_watch.dataset]\nunknown_flag = true\n",
+        "[bug_fix_gate]\nunknown_flag = true\n",
+        "[prompt_guard]\nunknown_flag = true\n",
+        "[static_audit]\nunknown_flag = true\n",
+        "[[static_audit.custom_rules]]\nid = \"x\"\npattern = \"y\"\nunknown_rule_key = 1\n",
+        "[auto_detect]\nunknown_flag = true\n",
+        "[[protected_paths]]\npath = \"a\"\nunknown_flag = true\n",
+        "unknown_top_level = true\n",
+        "[unknown_section]\nfoo = 1\n",
+    ] {
+        fs::write(dir.0.join("config.toml"), invalid_toml).unwrap();
+        let err = load_from(&dir.0, &dir.0, None).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for:\n{invalid_toml}\ngot: {err}"
+        );
+    }
+    fs::remove_file(dir.0.join("config.toml")).unwrap();
+
+    fs::write(
+        dir.0.join("projects.json"),
+        r#"{"legacyVersion":1,"registeredProjects":{"p":{"paths":["/home/example/p"],"extra":1}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join(".chain-home.toml"),
+        "[policy]\nsandbox_mode = \"off\"\n[watchdog]\nenabled = false\n[allocation]\nmax_total_concurrent = 99\n",
+    )
+    .unwrap();
+    let ok = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap();
+    assert_eq!(ok.registered_projects["p"].paths, ["/home/example/p"]);
+    assert_eq!(ok.policy.sandbox_mode, SandboxMode::Auto);
+}
+
+#[test]
+fn policy_config_defaults_allow_loopback_false_and_untrusted_off_enforces_sandbox() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.0.join("config.toml"),
+        "[policy]\nsandbox_mode = \"off\"\n[policy.capabilities.fast]\nfs_write = true\nnetwork = true\n",
+    )
+    .unwrap();
+    let cfg = load_from(&dir.0, &dir.0, None).unwrap();
+    assert_eq!(cfg.policy.sandbox_mode, SandboxMode::Off);
+    assert!(!cfg.policy.capability_for("fast").allow_loopback);
+
+    let trusted = crate::policy::resolve_capabilities(&cfg.policy, Some("fast"), "write", false);
+    assert_eq!(trusted.sandbox_mode, SandboxMode::Off);
+    assert!(!trusted.capabilities.allow_loopback);
+
+    let untrusted = crate::policy::resolve_capabilities(&cfg.policy, Some("fast"), "write", true);
+    assert_eq!(untrusted.sandbox_mode, SandboxMode::Auto);
+    assert!(!untrusted.capabilities.allow_loopback);
+}

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct QuotaConfig {
     pub disable_claude_probe: bool,
     pub disable_orca_quota_probe: bool,
@@ -20,7 +20,7 @@ pub enum DeletionWatchMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DatasetWatchConfig {
     pub enabled: bool,
     pub max_file_bytes: usize,
@@ -54,7 +54,7 @@ impl Default for DatasetWatchConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DeletionWatchConfig {
     pub enabled: bool,
     pub mode: DeletionWatchMode,
@@ -99,7 +99,7 @@ impl Default for DeletionWatchConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DeletionGuardConfig {
     pub enabled: bool,
     pub pools: Vec<String>,
@@ -141,7 +141,7 @@ pub(super) fn validate_watch(dw: &DeletionWatchConfig) -> io::Result<()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BugFixGateConfig {
     pub enabled: bool,
     pub hosts: Vec<String>,
@@ -179,7 +179,7 @@ pub(super) fn validate_bug_fix_gate(cfg: &BugFixGateConfig) -> io::Result<()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PromptGuardConfig {
     pub enabled: bool,
     pub extra_patterns: Vec<String>,

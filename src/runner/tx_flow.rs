@@ -28,11 +28,14 @@ pub(super) fn prepare_tx_and_sandbox(
 ) -> io::Result<TxSandboxSetup> {
     let effective_caps =
         policy::resolve_capabilities(&ctx.cfg.policy, Some(tier), &ctx.mode, ctx.untrusted);
-    let sandbox_mode = match cli_sandbox {
+    let mut sandbox_mode = match cli_sandbox {
         Some(m) if !ctx.untrusted || m.rank() >= effective_caps.sandbox_mode.rank() => m,
         Some(_) => effective_caps.sandbox_mode,
         None => effective_caps.sandbox_mode,
     };
+    if ctx.untrusted && sandbox_mode == policy::SandboxMode::Off {
+        sandbox_mode = policy::SandboxMode::Auto;
+    }
     let tx_mode = match cli_tx {
         Some(m) if !ctx.untrusted || m.rank() >= effective_caps.tx_mode.rank() => m,
         Some(_) => effective_caps.tx_mode,
@@ -148,6 +151,15 @@ fn build_sandbox_spec(
         .map(|cfg| cfg.effective_pool(engine_name));
     let deny_read_paths =
         default_deny_read_paths(&home, &state_dir, exec_dir, engine_name, pool.as_deref());
+    let home_read_allows = crate::sandbox::default_home_read_allows(
+        &home,
+        exec_dir,
+        exec_root,
+        Some(engine_name),
+        pool.as_deref(),
+    );
+    let deny_ipc_dirs = crate::sandbox::default_deny_ipc_paths(&home, &state_dir);
+    let deny_loopback = !capabilities.capabilities.allow_loopback;
     crate::sandbox::SandboxSpec {
         workdir: exec_dir.to_owned(),
         allowed_paths: ctx
@@ -158,11 +170,106 @@ fn build_sandbox_spec(
         protected_paths,
         deny_write_paths,
         deny_read_paths,
+        home_read_allows,
         allow_read_files: Vec::new(),
-        deny_ipc_dirs: vec![state_dir.join("run")],
+        deny_ipc_dirs,
+        deny_loopback,
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities,
         temp_dir: None,
+    }
+}
+
+pub(super) fn sandbox_spec_for_attempt(
+    base_spec: &crate::sandbox::SandboxSpec,
+    capabilities: &policy::EffectiveCapabilities,
+    home: &Path,
+    state_dir: &Path,
+    exec_dir: &Path,
+    canonical: &str,
+    pool: &str,
+) -> crate::sandbox::SandboxSpec {
+    let mut spec = base_spec.clone();
+    spec.capabilities = capabilities.clone();
+    spec.deny_loopback = !capabilities.capabilities.allow_loopback;
+    spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
+        home,
+        state_dir,
+        exec_dir,
+        Some(canonical),
+        Some(pool),
+    );
+    let exec_root = base_spec
+        .home_read_allows
+        .iter()
+        .find(|p| exec_dir != p.as_path() && exec_dir.starts_with(p))
+        .map(PathBuf::as_path);
+    spec.home_read_allows = crate::sandbox::default_home_read_allows(
+        home,
+        exec_dir,
+        exec_root,
+        Some(canonical),
+        Some(pool),
+    );
+    spec
+}
+
+pub(super) fn build_gate_sandbox_spec(
+    ctx: &RunContext,
+    state_dir: &Path,
+    run_dir: &Path,
+    root: Option<&Path>,
+    temp_dir: Option<PathBuf>,
+    sandbox_mode: policy::SandboxMode,
+) -> crate::sandbox::SandboxSpec {
+    let home = home_dir();
+    let base = root.unwrap_or(run_dir);
+    let mut protected_paths = Vec::new();
+    for entry in ctx.protected_paths.iter().filter(|p| !p.path.is_empty()) {
+        for anchor in [Some(base), ctx.root.as_deref()] {
+            if let Some(a) = anchor {
+                let p = resolve_path(&entry.path, Some(a));
+                if !protected_paths.contains(&p) {
+                    protected_paths.push(p);
+                }
+            }
+        }
+    }
+    let mut deny_write_paths = vec![state_dir.to_owned(), run_dir.join(".git")];
+    if let Some(r) = root.filter(|r| *r != run_dir) {
+        let r_git = r.join(".git");
+        if !deny_write_paths.contains(&r_git) {
+            deny_write_paths.push(r_git);
+        }
+    }
+    if let Some(live_root) = ctx.root.as_deref() {
+        let live_git = live_root.join(".git");
+        if !deny_write_paths.contains(&live_git) {
+            deny_write_paths.push(live_git);
+        }
+    }
+    let mut caps = policy::resolve_capabilities(&ctx.cfg.policy, None, "write", ctx.untrusted);
+    caps.sandbox_mode = sandbox_mode;
+    caps.capabilities.fs_write = true;
+    caps.capabilities.network = !ctx.untrusted && ctx.cfg.workflow.gate_network;
+    caps.capabilities.allow_loopback = false;
+    crate::sandbox::SandboxSpec {
+        workdir: run_dir.to_owned(),
+        allowed_paths: Vec::new(),
+        protected_paths,
+        deny_write_paths,
+        deny_read_paths: crate::sandbox::default_deny_read_paths(
+            &home, state_dir, run_dir, None, None,
+        ),
+        home_read_allows: crate::sandbox::default_home_read_allows(
+            &home, run_dir, root, None, None,
+        ),
+        allow_read_files: Vec::new(),
+        deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, state_dir),
+        deny_loopback: true,
+        receipt_key_path: crate::receipt::default_key_path(),
+        capabilities: caps,
+        temp_dir,
     }
 }
 
@@ -177,6 +284,7 @@ pub(super) fn preflight_spec(
         return None;
     }
     let state_dir = state_dir_path();
+    let home = home_dir();
     let mut protected = Vec::new();
     for entry in protected_paths.iter().filter(|p| !p.path.is_empty()) {
         let p = resolve_path(&entry.path, Some(base));
@@ -190,20 +298,25 @@ pub(super) fn preflight_spec(
         .map(|e| (e.effective_pool(engine_name), e.tier.as_str()))
         .unwrap_or_else(|| (engine_name.to_owned(), "readonly"));
     let caps = policy::resolve_capabilities(&cfg.policy, Some(tier), "readonly", false);
+    let home_read_allows = crate::sandbox::default_home_read_allows(
+        &home,
+        dir,
+        (base != dir).then_some(base),
+        Some(engine_name),
+        Some(&pool),
+    );
+    let deny_ipc_dirs = crate::sandbox::default_deny_ipc_paths(&home, &state_dir);
+    let deny_loopback = !caps.capabilities.allow_loopback;
     Some(crate::sandbox::SandboxSpec {
         workdir: dir.to_owned(),
         allowed_paths: Vec::new(),
         protected_paths: protected,
         deny_write_paths: vec![state_dir.clone(), base.join(".git")],
-        deny_read_paths: default_deny_read_paths(
-            &home_dir(),
-            &state_dir,
-            dir,
-            engine_name,
-            Some(&pool),
-        ),
+        deny_read_paths: default_deny_read_paths(&home, &state_dir, dir, engine_name, Some(&pool)),
+        home_read_allows,
         allow_read_files: Vec::new(),
-        deny_ipc_dirs: vec![state_dir.join("run")],
+        deny_ipc_dirs,
+        deny_loopback,
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities: caps,
         temp_dir: None,
@@ -422,5 +535,75 @@ mod tests {
             "(deny file-write* (subpath {}))",
             crate::sandbox::seatbelt_quote(&non_git.join(".git")).unwrap()
         )));
+    }
+
+    #[test]
+    fn untrusted_off_policy_enforces_auto_sandbox_and_gate_spec_has_zero_provider_creds() {
+        let tmp = TempDir::new();
+        let work = tmp.0.join("work");
+        let state = tmp.0.join("state");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let mut cfg = crate::config::ChainHomeConfig::default();
+        cfg.policy.sandbox_mode = policy::SandboxMode::Off;
+        let ctx = RunContext {
+            name: "codex".into(),
+            mode: "readonly".into(),
+            dir: work.clone(),
+            root: Some(work.clone()),
+            _repo_lock: None,
+            cfg,
+            excluded: std::collections::BTreeSet::new(),
+            protected_paths: vec![],
+            prompt_file: None,
+            verify_cmd: None,
+            untrusted: true,
+            allowed_paths: vec![],
+        };
+        let (_tx, sb_mode, spec, _max_del, _root, _dir) = prepare_tx_and_sandbox(
+            &ctx,
+            "codex",
+            Some(policy::SandboxMode::Off),
+            None,
+            "fast",
+            "ORCH-test-untrusted",
+        )
+        .unwrap();
+        assert_eq!(sb_mode, policy::SandboxMode::Auto);
+        assert!(spec.deny_loopback);
+        assert!(spec
+            .deny_ipc_dirs
+            .contains(&PathBuf::from("/var/run/docker.sock")));
+
+        let gate_spec = build_gate_sandbox_spec(
+            &ctx,
+            &state,
+            &work,
+            Some(&work),
+            None,
+            policy::SandboxMode::Auto,
+        );
+        let home = home_dir();
+        assert!(gate_spec.capabilities.capabilities.fs_write);
+        assert!(!gate_spec.capabilities.capabilities.network);
+        assert!(!gate_spec.capabilities.capabilities.allow_loopback);
+        assert!(gate_spec.deny_loopback);
+        for cred in [".claude", ".claude.json", ".codex", ".gemini"] {
+            assert!(
+                !gate_spec
+                    .home_read_allows
+                    .contains(&resolve_path(cred, Some(&home))),
+                "gate must not allow reading {cred}"
+            );
+        }
+        assert!(gate_spec
+            .deny_read_paths
+            .contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(gate_spec
+            .deny_read_paths
+            .contains(&resolve_path(".codex/auth.json", Some(&home))));
+        assert!(gate_spec
+            .deny_read_paths
+            .contains(&resolve_path(".gemini", Some(&home))));
     }
 }

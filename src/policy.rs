@@ -74,10 +74,11 @@ fn default_max_empty_rounds() -> u32 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CapabilitySet {
     pub fs_write: bool,
     pub network: bool,
+    pub allow_loopback: bool,
     pub shell: bool,
     pub dataset_mutate: bool,
     pub max_deletions: usize,
@@ -95,6 +96,7 @@ impl CapabilitySet {
         Self {
             fs_write: false,
             network: false,
+            allow_loopback: false,
             shell: false,
             dataset_mutate: false,
             max_deletions: 0,
@@ -106,6 +108,7 @@ impl CapabilitySet {
         Self {
             fs_write: false,
             network: true,
+            allow_loopback: false,
             shell: false,
             dataset_mutate: false,
             max_deletions: 0,
@@ -117,6 +120,7 @@ impl CapabilitySet {
         Self {
             fs_write: true,
             network: true,
+            allow_loopback: false,
             shell: true,
             dataset_mutate: false,
             max_deletions: 3,
@@ -135,6 +139,7 @@ impl CapabilitySet {
         Self {
             fs_write: self.fs_write && ceiling.fs_write,
             network: self.network && ceiling.network,
+            allow_loopback: self.allow_loopback && ceiling.allow_loopback,
             shell: self.shell && ceiling.shell,
             dataset_mutate: self.dataset_mutate && ceiling.dataset_mutate,
             max_deletions: self.max_deletions.min(ceiling.max_deletions),
@@ -155,7 +160,7 @@ pub fn default_capabilities() -> BTreeMap<String, CapabilitySet> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
     pub sandbox_mode: SandboxMode,
     pub tx_mode: TxMode,
@@ -240,11 +245,16 @@ pub fn resolve_capabilities(
         let ceiling = policy.capability_for("untrusted");
         caps = caps.intersect(&ceiling);
     }
+    let sandbox_mode = if untrusted && policy.sandbox_mode == SandboxMode::Off {
+        SandboxMode::Auto
+    } else {
+        policy.sandbox_mode
+    };
     EffectiveCapabilities {
         tier: tier_norm,
         mode: mode_norm.into(),
         untrusted,
-        sandbox_mode: policy.sandbox_mode,
+        sandbox_mode,
         tx_mode: policy.tx_mode,
         require_signed_receipts: policy.require_signed_receipts,
         max_empty_rounds: policy.clamped_max_empty_rounds(),
@@ -475,9 +485,10 @@ pub fn run(args: PolicyArgs) -> io::Result<()> {
                 );
                 let c = &effective.capabilities;
                 println!(
-                    "capabilities fs_write={} network={} shell={} dataset_mutate={} max_deletions={} human_gates={}",
+                    "capabilities fs_write={} network={} allow_loopback={} shell={} dataset_mutate={} max_deletions={} human_gates={}",
                     c.fs_write,
                     c.network,
+                    c.allow_loopback,
                     c.shell,
                     c.dataset_mutate,
                     c.max_deletions,
@@ -546,6 +557,21 @@ mod tests {
             resolve_capabilities(&explicit_off, Some("deep"), "write", false).sandbox_mode,
             SandboxMode::Off
         );
+        assert_eq!(
+            resolve_capabilities(&explicit_off, Some("deep"), "write", true).sandbox_mode,
+            SandboxMode::Auto
+        );
+        assert!(!write_fast.capabilities.allow_loopback);
+        let loopback_on = CapabilitySet {
+            allow_loopback: true,
+            ..CapabilitySet::worker_default()
+        };
+        assert!(
+            !loopback_on
+                .intersect(&CapabilitySet::worker_default())
+                .allow_loopback
+        );
+        assert!(loopback_on.intersect(&loopback_on).allow_loopback);
         let enforced = PolicyConfig {
             sandbox_mode: SandboxMode::Enforce,
             ..Default::default()

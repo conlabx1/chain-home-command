@@ -8,6 +8,7 @@ use super::{
     process::{Invocation, Output},
     registry::{Engines, CLIS},
     tree::Tree,
+    tx_flow::sandbox_spec_for_attempt,
     RunContext,
 };
 use crate::{
@@ -839,27 +840,6 @@ fn handle_guards_and_finish(
         }
     }
     handle_completed_attempt(env, st, canonical, engine, output, policy)
-}
-
-fn sandbox_spec_for_attempt(
-    base_spec: &crate::sandbox::SandboxSpec,
-    capabilities: &crate::policy::EffectiveCapabilities,
-    home: &Path,
-    state_dir: &Path,
-    exec_dir: &Path,
-    canonical: &str,
-    pool: &str,
-) -> crate::sandbox::SandboxSpec {
-    let mut spec = base_spec.clone();
-    spec.capabilities = capabilities.clone();
-    spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
-        home,
-        state_dir,
-        exec_dir,
-        Some(canonical),
-        Some(pool),
-    );
-    spec
 }
 
 pub(super) fn attempts(

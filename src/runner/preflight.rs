@@ -439,16 +439,17 @@ fn prepare_probe_command(
 ) -> Result<(Command, Option<crate::sandbox::WrappedCommand>), String> {
     let wrapped = sandbox
         .map(|(spec, mode)| {
-            let mut probe_spec = spec.clone();
-            probe_spec.workdir = dir.to_path_buf();
             let pool = engine.effective_pool(canonical);
-            probe_spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
+            let mut probe_spec = super::tx_flow::sandbox_spec_for_attempt(
+                spec,
+                &spec.capabilities,
                 &crate::paths::home_dir(),
                 state_dir,
                 dir,
-                Some(canonical),
-                Some(&pool),
+                canonical,
+                &pool,
             );
+            probe_spec.workdir = dir.to_path_buf();
             let eff_mode =
                 if probe_spec.capabilities.untrusted && mode == crate::policy::SandboxMode::Off {
                     crate::policy::SandboxMode::Enforce
