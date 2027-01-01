@@ -293,10 +293,10 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
         let mut own_ancestors = BTreeSet::new();
         collect_home_ancestors(&canon_own, &canon_home, &mut own_ancestors);
         for anc in own_ancestors {
-            push_rule(&mut profile, "allow file-read-metadata", "literal", &anc)?;
+            push_exact_rule(&mut profile, "allow file-read-metadata", "literal", &anc)?;
         }
-        push_rule(&mut profile, "allow file-read*", "subpath", &canon_own)?;
-        push_rule(&mut profile, "allow file-write*", "subpath", &canon_own)?;
+        push_exact_rule(&mut profile, "allow file-read*", "subpath", &canon_own)?;
+        push_exact_rule(&mut profile, "allow file-write*", "subpath", &canon_own)?;
     }
     let mut allow_file_ancestors = BTreeSet::new();
     for allowed_read in &spec.allow_read_files {
@@ -337,7 +337,7 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
         } else {
             "subpath"
         };
-        let quoted = seatbelt_quote(&canon_ipc)?;
+        let quoted = seatbelt_quote_resolved(&canon_ipc)?;
         if seen_ipc.insert((matcher, quoted.clone())) {
             profile.push_str(&format!(
                 "(deny network-outbound (remote unix-socket ({matcher} {quoted})))\n"

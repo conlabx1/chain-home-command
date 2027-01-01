@@ -214,8 +214,17 @@ pub(in crate::runner) fn sanitize_reason_with_secrets(raw: &str, secrets: Vec<St
     let (Some(seq), Some(ctrl), Some(end)) = (&*ANSI_SEQ, &*ANSI_STR, &*ANSI_END) else {
         return "<redacted>".into();
     };
-    let raw_no_us = raw.replace('\x1f', "");
-    let mut stripped = seq.replace_all(&raw_no_us, "\x1f").into_owned();
+    // Handle ASCII separately because the shared filter also removes ESC and BEL.
+    let precleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            let b = c as u32;
+            !(b == 0x7f
+                || (b < 0x20 && !c.is_whitespace() && !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b))
+                || (!c.is_ascii() && crate::hooks::prompt_guard::is_invisible_or_format_char(c)))
+        })
+        .collect();
+    let mut stripped = seq.replace_all(&precleaned, "\x1f").into_owned();
     for _ in 0..4 {
         match ctrl.replace_all(&stripped, "\x1f") {
             Cow::Borrowed(_) => break,

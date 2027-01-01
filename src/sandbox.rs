@@ -336,15 +336,14 @@ pub(crate) fn default_deny_read_paths_with_env(
     }
     let mut push_provider_dir = |dir: PathBuf, files: &[&str]| {
         let (resolved, outside) = push_if_outside(dir);
-        if outside {
-            // The primary credential may itself be a symlink outside the denied directory.
-            if let Some(primary) = files.first() {
-                push_if_outside(resolved.join(primary));
+        for (idx, file) in files.iter().enumerate() {
+            let entry = resolved.join(file);
+            let entry_resolved = resolve_path(&entry.to_string_lossy(), None);
+            // When the directory is denied, keep the primary credential and escaping
+            // symlink targets explicit. Other entries need no extra bwrap tmpfs stubs.
+            if !outside || idx == 0 || !is_path_equal_or_inside(&entry_resolved, &resolved) {
+                push_if_outside(entry);
             }
-            return;
-        }
-        for file in files {
-            push_if_outside(resolved.join(file));
         }
     };
     let mut deny_provider = |keys: [&str; 2], default: &str, files: &[&str]| {
@@ -382,15 +381,33 @@ pub(crate) fn default_deny_read_paths_with_env(
             ],
         );
     }
+    const GEMINI_SENSITIVE_ENTRIES: &[&str] = &[
+        "oauth_creds.json",
+        "google_accounts.json",
+        "settings.json",
+        "installation_id",
+        "antigravity",
+        "tmp",
+        "sessions",
+        "history",
+    ];
+    const AGY_SENSITIVE_ENTRIES: &[&str] = &[
+        "credentials.json",
+        "oauth_creds.json",
+        "settings.json",
+        "config.json",
+        "auth.json",
+        "sessions",
+    ];
     if !allow_gemini {
-        push_if_outside(home.join(".gemini"));
-        push_if_outside(home.join(".config/antigravity"));
-        push_if_outside(home.join(".config/agy"));
+        push_provider_dir(home.join(".gemini"), GEMINI_SENSITIVE_ENTRIES);
+        push_provider_dir(home.join(".config/antigravity"), AGY_SENSITIVE_ENTRIES);
+        push_provider_dir(home.join(".config/agy"), AGY_SENSITIVE_ENTRIES);
     }
     if let Some(dir) = env_path("XDG_CONFIG_HOME") {
         if !allow_gemini {
-            push_if_outside(dir.join("antigravity"));
-            push_if_outside(dir.join("agy"));
+            push_provider_dir(dir.join("antigravity"), AGY_SENSITIVE_ENTRIES);
+            push_provider_dir(dir.join("agy"), AGY_SENSITIVE_ENTRIES);
         }
         for rel in ["gh", "gcloud", "stripe", "git/credentials"] {
             push_if_outside(dir.join(rel));

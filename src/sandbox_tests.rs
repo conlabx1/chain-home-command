@@ -1459,6 +1459,79 @@ fn default_provider_symlinks_deny_external_targets_for_gates_and_other_providers
 
 #[test]
 #[cfg(unix)]
+fn denied_provider_dirs_also_deny_external_entry_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let work = tmp.0.join("work");
+    fs::create_dir(&work).unwrap();
+    for (name, entry, other) in [
+        (".claude", "settings.json", "codex"),
+        (".codex", "config.toml", "claude"),
+        (".gemini", "oauth_creds.json", "codex"),
+    ] {
+        let dir = home.join(name);
+        let target = work.join(entry);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&target, "{}").unwrap();
+        symlink(&target, dir.join(entry)).unwrap();
+        for engine in [None, Some(other)] {
+            let denied = default_deny_read_paths_with_env(
+                &home,
+                &tmp.0.join("state"),
+                &work,
+                engine,
+                None,
+                |_| None,
+            );
+            for path in [&dir, &target] {
+                assert!(
+                    denied.contains(&fs::canonicalize(path).unwrap()),
+                    "{engine:?} {path:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn nested_gemini_workdir_keeps_sensitive_entries_denied() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let gemini = home.join(".gemini");
+    let work = gemini.join("sub");
+    fs::create_dir_all(&work).unwrap();
+    let parent = fs::canonicalize(&gemini).unwrap();
+    for engine in [None, Some("codex")] {
+        let denied = default_deny_read_paths_with_env(
+            &home,
+            &tmp.0.join("state"),
+            &work,
+            engine,
+            None,
+            |_| None,
+        );
+        assert!(!denied.contains(&parent));
+        assert!(!denied.contains(&parent.join("sub")));
+        for entry in [
+            "oauth_creds.json",
+            "google_accounts.json",
+            "settings.json",
+            "installation_id",
+            "antigravity",
+            "tmp",
+            "sessions",
+            "history",
+        ] {
+            assert!(denied.contains(&parent.join(entry)), "{engine:?} {entry}");
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn nested_workdirs_in_symlinked_provider_homes_deny_sensitive_entries_only() {
     use std::os::unix::fs::symlink;
 

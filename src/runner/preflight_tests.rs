@@ -123,6 +123,32 @@ fn sanitize_reason_preserves_path_boundaries_after_terminal_sequences() {
 }
 
 #[test]
+fn sanitize_reason_ignores_controls_and_format_chars_inside_terminal_sequences() {
+    for raw in [
+        "err\x1b\x00[31m/Users/alice/secret",
+        "err\x1b[\x0031m/Users/alice/secret",
+        "err\x1b[3\x001m/Users/alice/secret",
+        "err\x1b[\x7f31m/Users/alice/secret",
+        "err\x1b(\x00B/Users/alice/secret",
+        "err\u{9b}\x0031m/Users/alice/secret",
+        "err\x1b[3\u{200b}1m/Users/alice/secret",
+    ] {
+        assert_eq!(sanitize_reason(raw), "err <path>", "{raw:?}");
+    }
+    assert_eq!(
+        sanitize_reason_with_secrets(
+            "abcd1234\x1b[3\x001m/efgh5678",
+            vec!["abcd1234/efgh5678".into()]
+        ),
+        "[REDACTED]"
+    );
+    assert_eq!(
+        sanitize_reason("sk-ant-\x1b[3\x001mapi03-abcdefgh123456"),
+        "[REDACTED]"
+    );
+}
+
+#[test]
 fn sanitize_reason_rejoins_paths_and_secrets_split_by_terminal_sequences() {
     for raw in ["/Users/\x1b[31malice/secret", "/Users/alice\x1b[0m/secret"] {
         assert_eq!(sanitize_reason(raw), "<path>", "{raw:?}");
