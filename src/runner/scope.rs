@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
 };
 
@@ -187,7 +187,7 @@ fn collect_untracked_changed(root: &Path, changed_files: &[String]) -> io::Resul
     if changed_files.is_empty() {
         return Ok(Vec::new());
     }
-    let out = Command::new("git")
+    let out = crate::paths::git_command()
         .arg("-C")
         .arg(root)
         .args([
@@ -262,7 +262,7 @@ fn scope_diff(root: &Path, base: &str, changed_files: &[String]) -> io::Result<V
     if base.starts_with('-') {
         return Err(invalid_path("invalid scope patch base"));
     }
-    let mut child = Command::new("git")
+    let mut child = crate::paths::git_command()
         .arg("-C")
         .arg(root)
         .args([

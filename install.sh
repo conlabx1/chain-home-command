@@ -5,6 +5,7 @@ fail() { printf 'chain-home: %s\n' "$*" >&2; exit 1; }
 
 prefix=${CHAIN_HOME_INSTALL_DIR:-"$HOME/.local/bin"}
 version=latest
+require_attestation=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --prefix|--version)
@@ -12,8 +13,12 @@ while [[ $# -gt 0 ]]; do
             if [[ $1 == --prefix ]]; then prefix=$2; else version=$2; fi
             shift 2
             ;;
+        --require-attestation)
+            require_attestation=1
+            shift
+            ;;
         --help|-h)
-            printf 'Usage: bash install.sh [--version latest|vX.Y.Z] [--prefix BIN_DIR]\n'
+            printf 'Usage: bash install.sh [--version latest|vX.Y.Z] [--prefix BIN_DIR] [--require-attestation]\n'
             exit 0
             ;;
         *) fail "unknown option: $1" ;;
@@ -53,6 +58,19 @@ for name in "$asset" SHA256SUMS.txt; do
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
         --output "$tmp/$name" "$download/$name"
 done
+
+if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
+    for name in "$asset" SHA256SUMS.txt; do
+        gh attestation verify "$tmp/$name" \
+            --repo conlabx1/chain-home-command \
+            --deny-self-hosted-runners >/dev/null \
+            || fail "attestation verification failed for $name"
+    done
+elif [[ $require_attestation -eq 1 ]]; then
+    fail "gh CLI with attestation support is required for --require-attestation"
+else
+    printf 'chain-home: warning: gh attestation verify unavailable; proceeding with SHA-256 verification only\n' >&2
+fi
 
 expected=$(awk -v asset="$asset" '{sub(/\r$/, ""); sub(/^\*/, "", $2)} NF == 2 && $2 == asset {print tolower($1)}' "$tmp/SHA256SUMS.txt")
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || fail "expected one SHA-256 entry for $asset"

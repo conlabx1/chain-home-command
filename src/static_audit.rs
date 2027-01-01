@@ -6,7 +6,7 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 const FILE_LIMIT: u64 = 512 * 1024;
@@ -80,12 +80,11 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 fn git(dir: &Path, args: &[&OsStr], preserve_index: bool) -> io::Result<Output> {
-    let mut cmd = Command::new("git");
-    if preserve_index {
-        crate::child_env::scrub_git_env_preserving_index(&mut cmd);
+    let mut cmd = if preserve_index {
+        crate::paths::git_command_preserving_index()
     } else {
-        crate::child_env::scrub_git_env(&mut cmd);
-    }
+        crate::paths::git_command()
+    };
     cmd.arg("--literal-pathspecs")
         .arg("-C")
         .arg(dir)

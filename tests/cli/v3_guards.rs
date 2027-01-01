@@ -121,6 +121,7 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         "openai",
         "--audit-pool",
         "agy-gemini",
+        "--allow-unattested",
         "--json",
     ]);
     assert_eq!(gated.status.code(), Some(1));
@@ -144,6 +145,7 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         "agy-gemini",
         "--approve-gate",
         "auth",
+        "--allow-unattested",
         "--json",
     ]);
     assert_eq!(legacy_fail.status.code(), Some(1));
@@ -222,6 +224,7 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         "openai",
         "--audit-pool",
         "agy-gemini",
+        "--allow-unattested",
         "--require-verify",
         "--json",
     ]);
@@ -520,6 +523,7 @@ fn pipeline_check_matches_login_but_not_author() {
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--json",
         ]);
         let result: Value = serde_json::from_str(&stdout(&out, code)).unwrap();
@@ -545,6 +549,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--emit-receipt",
             &receipt_out.to_string_lossy(),
             "--json",
@@ -572,6 +577,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
             "agy-gemini",
             "--audit-run-id",
             "ORCH-SAME-FAM",
+            "--allow-unattested",
             "--json",
         ]);
         let lied_body: Value = serde_json::from_str(&stdout(&lied, 1)).unwrap();
@@ -596,6 +602,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--emit-receipt",
             &receipt_out.to_string_lossy(),
             "--json",
@@ -634,6 +641,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--emit-receipt",
             &receipt_out.to_string_lossy(),
             "--json",
@@ -687,6 +695,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
             "ORCH-AUDIT-4",
             "--approve-gate",
             "auth",
+            "--allow-unattested",
             "--emit-receipt",
             &receipt_out.to_string_lossy(),
             "--json",
@@ -722,6 +731,7 @@ fn pipeline_wave2_ledger_audit_base_ref_binary_and_signed_approval_regressions()
             "ORCH-IMPL-4",
             "--audit-run-id",
             "ORCH-AUDIT-4",
+            "--allow-unattested",
             "--emit-receipt",
             &receipt_out.to_string_lossy(),
             "--json",
@@ -775,6 +785,7 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--json",
         ]);
         let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
@@ -807,6 +818,7 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
             "ORCH-IMPL-MISMATCH",
             "--audit-run-id",
             "ORCH-AUDIT-CLAUDE",
+            "--allow-unattested",
             "--json",
         ]);
         let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
@@ -833,6 +845,7 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--json",
         ]);
         let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
@@ -862,6 +875,7 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--emit-receipt",
             &inside_path.to_string_lossy(),
             "--json",
@@ -880,6 +894,7 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--emit-receipt",
             &outside_path.to_string_lossy(),
             "--json",
@@ -949,6 +964,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "ORCH-FORGE-IMPL",
             "--audit-run-id",
             "ORCH-FORGE-AUDIT",
+            "--allow-unattested",
             "--emit-receipt",
             &receipt_out.to_string_lossy(),
             "--json",
@@ -976,6 +992,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--emit-receipt",
             "~/wave5a-merge-receipt.json",
             "--json",
@@ -1001,6 +1018,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "ORCH-5A-IMPL",
             "--audit-run-id",
             "ORCH-5A-AUDIT",
+            "--allow-unattested",
             "--json",
         ]);
         let stale_body: Value = serde_json::from_str(&stdout(&stale, 1)).unwrap();
@@ -1054,6 +1072,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "ORCH-IMPL-RO",
             "--audit-run-id",
             "ORCH-AUDIT-OK",
+            "--allow-unattested",
             "--json",
         ]);
         assert_eq!(
@@ -1094,6 +1113,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "ORCH-IMPL-WR",
             "--audit-run-id",
             "ORCH-AUDIT-CHANGED",
+            "--allow-unattested",
             "--json",
         ]);
         assert_eq!(
@@ -1125,6 +1145,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "ORCH-IMPL-WR",
             "--audit-run-id",
             "ORCH-AUDIT-3P-GPT",
+            "--allow-unattested",
             "--json",
         ]);
         let same_body: Value = serde_json::from_str(&stdout(&same_model_fam, 1)).unwrap();
@@ -1157,6 +1178,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "ORCH-IMPL-WR",
             "--audit-run-id",
             "ORCH-AUDIT-3P-CLAUDE",
+            "--allow-unattested",
             "--json",
         ]);
         let distinct_body: Value = serde_json::from_str(&stdout(&distinct, 0)).unwrap();
@@ -1212,6 +1234,7 @@ fn pipeline_wave5a_signed_ledger_tree_mode_model_family_base_config_and_receipt_
             "openai",
             "--audit-pool",
             "agy-gemini",
+            "--allow-unattested",
             "--json",
         ]);
         let body: Value = serde_json::from_str(&stdout(&res, 1)).unwrap();
@@ -1333,4 +1356,73 @@ fn broken_pipe_on_stdout_exits_silently_without_panic() {
             "args={args:?} stderr={err}"
         );
     }
+}
+
+#[test]
+fn pipeline_check_defaults_to_requiring_attestation_and_static_audit_allow_skipped_banner() {
+    let f = Sandbox::new();
+    fs::create_dir_all(f.repo().join("src")).unwrap();
+    fs::write(f.repo().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+    seed_ledger_worker_run_mode(&f, "ORCH-DEF-IMPL", "codex", "write");
+    seed_ledger_worker_run(&f, "ORCH-DEF-AUDIT", "agy-deep");
+
+    // Default pipeline check (neither flag) blocks SignedMergeReady when attestation is absent.
+    let default_res = f.run(&[
+        "pipeline",
+        "check",
+        "--workdir",
+        ".",
+        "--impl-pool",
+        "openai",
+        "--audit-pool",
+        "agy-gemini",
+        "--json",
+    ]);
+    let default_body: Value = serde_json::from_str(&stdout(&default_res, 1)).unwrap();
+    assert_eq!(default_body["stage"], "deterministic_gate");
+    assert_eq!(default_body["ready"], false);
+    assert!(default_body["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "official fresh signed attestation required"));
+
+    // Conflicting flags fail clap validation.
+    let conflict = f.run(&[
+        "pipeline",
+        "check",
+        "--workdir",
+        ".",
+        "--impl-pool",
+        "openai",
+        "--audit-pool",
+        "agy-gemini",
+        "--require-attestation",
+        "--allow-unattested",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // Explicit opt-out allows SignedMergeReady.
+    let opt_out = f.run(&[
+        "pipeline",
+        "check",
+        "--workdir",
+        ".",
+        "--impl-pool",
+        "openai",
+        "--audit-pool",
+        "agy-gemini",
+        "--allow-unattested",
+        "--json",
+    ]);
+    let opt_out_body: Value = serde_json::from_str(&stdout(&opt_out, 0)).unwrap();
+    assert_eq!(opt_out_body["stage"], "signed_merge_ready");
+    assert_eq!(opt_out_body["ready"], true);
+
+    // static-audit --allow-skipped prints PASS (skipped allowed) instead of FAIL (0건).
+    fs::write(f.repo().join("sample.bin"), b"a\0b").unwrap();
+    let allowed = stdout(&f.run(&["static-audit", "--allow-skipped"]), 0);
+    let pass_msg = "[STATIC-DIFF-AUDIT] PASS (skipped allowed)";
+    assert!(allowed.contains(pass_msg), "{allowed}");
+    assert!(!allowed.contains("FAIL (0건)"), "{allowed}");
 }

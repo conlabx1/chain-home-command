@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Component, Path},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 const MAX_SCAN_FILE_BYTES: u64 = 512 * 1024;
@@ -41,9 +41,17 @@ fn is_safe_rel_path(rel: &str) -> bool {
         && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn git_cmd(root: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
+fn git_cmd_with(
+    root: &Path,
+    args: &[&str],
+    preserve_index: bool,
+) -> io::Result<std::process::Output> {
+    let mut cmd = if preserve_index {
+        crate::paths::git_command_preserving_index()
+    } else {
+        crate::paths::git_command()
+    };
+    cmd.arg("-C")
         .arg(root)
         .args([
             "-c",
@@ -57,8 +65,12 @@ fn git_cmd(root: &Path, args: &[&str]) -> io::Result<std::process::Output> {
         .output()
 }
 
+fn git_cmd(root: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    git_cmd_with(root, args, false)
+}
+
 fn has_git_head(root: &Path) -> bool {
-    Command::new("git")
+    crate::paths::git_command()
         .arg("-C")
         .arg(root)
         .args([
@@ -135,7 +147,7 @@ fn collect_diff_targets(
     } else if has_git_head(root) {
         args.push("HEAD");
     }
-    let out = git_cmd(root, &args)?;
+    let out = git_cmd_with(root, &args, opts.cached)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr.lines().next().unwrap_or("git diff failed");
@@ -239,7 +251,7 @@ fn read_cached_file(root: &Path, rel: &str) -> Option<String> {
         return None;
     }
     let spec = format!(":{norm}");
-    let mut child = Command::new("git")
+    let mut child = crate::paths::git_command_preserving_index()
         .arg("-C")
         .arg(root)
         .args([

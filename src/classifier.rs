@@ -6,7 +6,6 @@ use serde::Serialize;
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -128,9 +127,12 @@ fn repo_root_is_enforced(root: &Path, config: &ChainHomeConfig) -> Option<&'stat
         return Some("marker_file");
     }
     if auto.enabled {
-        let mut cmd = Command::new("git");
-        crate::child_env::scrub_git_env(&mut cmd);
-        if let Ok(out) = cmd.arg("-C").arg(root).args(["ls-files", "-z"]).output() {
+        if let Ok(out) = crate::paths::git_command()
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z"])
+            .output()
+        {
             if out.status.success()
                 && out.stdout.iter().filter(|&&b| b == 0).count() >= auto.min_git_tracked_files
             {
@@ -266,7 +268,7 @@ mod tests {
         config::{ProtectedPathConfig, RegisteredProject},
         test_support::TempDir,
     };
-    use std::fs;
+    use std::{fs, process::Command};
 
     #[test]
     fn precedence_and_protected_exceptions() {

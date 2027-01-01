@@ -414,13 +414,14 @@ fn set_capacity(
         pool.pace.status == "fast",
         max,
     );
+    let effective_boost_slots = if pool.stale { None } else { boost_max_slots };
     let cap = compute_boosted_pool_slot_cap(
         base_cap,
         pool.in_cooldown,
         pool.stale,
         remaining_known,
         remaining_pct,
-        boost_max_slots,
+        effective_boost_slots,
         MAX_BOOST_SLOTS,
     );
     pool.max_slots = Some(cap);
@@ -469,7 +470,11 @@ fn populate(
         pool.pool.clone_from(name);
         pool.active_workers = active.get(name).copied().unwrap_or_default();
         pool.reserved_slots = reserved.get(name).copied().unwrap_or_default();
-        let added = set_capacity(pool, cfg, boosts.pool_slot_boost(name, active_engines));
+        let added = set_capacity(
+            pool,
+            cfg,
+            boosts.pool_slot_boost_if_fresh(name, pool.stale, active_engines),
+        );
         if added > 0 {
             extra.insert(name.clone(), added);
         }
@@ -610,7 +615,8 @@ fn distribute(
                 if row.assigned_here >= row.available_slots {
                     return None;
                 }
-                let eff = boosts.effective_for_engine(&c.tier.engine, &c.tier.pool);
+                let eff =
+                    boosts.effective_for_engine_if_fresh(&c.tier.engine, &c.tier.pool, row.stale);
                 let boost_active = eff.active && !is_boost_hard_floored(c.tier.remaining_percent);
                 let overrides_priority = boost_overrides_priority(boost_active, eff.score_bonus);
                 let overflow = c.emergency() && !args.include_emergency && !overrides_priority;
@@ -681,8 +687,9 @@ fn plan_allocations(
             continue;
         }
         let tier = TierCandidate::from_engine(name, engine, &pools);
+        let stale = pools.get(&tier.pool).is_some_and(|s| s.stale);
         if engine.priority >= 100 && args.tasks.is_none() && !args.include_emergency {
-            let eff = boosts.effective_for_engine(name, &tier.pool);
+            let eff = boosts.effective_for_engine_if_fresh(name, &tier.pool, stale);
             let boost_promotes = boost_overrides_priority(
                 eff.active && !is_boost_hard_floored(tier.remaining_percent),
                 eff.score_bonus,

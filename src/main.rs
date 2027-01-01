@@ -438,12 +438,15 @@ fn print_automerge(
 fn print_static_audit(
     r: &chain_home_command::static_audit::AuditResult,
     json: bool,
+    allow_skipped: bool,
 ) -> io::Result<()> {
     if json {
         return status::print_json(r);
     }
     let mut text = if r.passed {
         "[STATIC-DIFF-AUDIT] PASS\n".to_owned()
+    } else if allow_skipped && r.findings.is_empty() && !r.coverage_complete {
+        "[STATIC-DIFF-AUDIT] PASS (skipped allowed)\n".to_owned()
     } else {
         format!("[STATIC-DIFF-AUDIT] FAIL ({}건)\n", r.findings.len())
     };
@@ -515,7 +518,7 @@ impl AuditArgs {
             Ok(r.eligible)
         } else {
             let r = evaluate_static_audit(&root, &options, &cfg.static_audit)?;
-            print_static_audit(&r, self.json)?;
+            print_static_audit(&r, self.json, allow_skipped)?;
             Ok(r.findings.is_empty() && (r.coverage_complete || allow_skipped))
         }
     }

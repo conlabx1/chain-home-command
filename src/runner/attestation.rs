@@ -10,7 +10,6 @@ use std::{
     io::{self, Read},
     ops::Deref,
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 const MAX_EXCLUDE_BYTES: u64 = 256 * 1024;
@@ -128,8 +127,7 @@ impl Drop for TempCheckoutDir {
 }
 
 fn git_with_index_bytes(root: &Path, index: Option<&Path>, args: &[&str]) -> io::Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
+    let mut cmd = crate::paths::git_command();
     cmd.arg("-C")
         .arg(root)
         .args([
@@ -317,9 +315,7 @@ fn verify_submodules_clean(root: &Path, index: &Path) -> io::Result<()> {
                 "unsafe submodule gitdir cannot be attested",
             ));
         }
-        let mut sub_cmd = Command::new("git");
-        crate::child_env::scrub_git_env(&mut sub_cmd);
-        let out = sub_cmd
+        let out = crate::paths::git_command()
             .arg("-C")
             .arg(&sub_path)
             .args([

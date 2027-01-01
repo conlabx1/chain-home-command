@@ -1,6 +1,8 @@
 use crate::paths::{find_git_root, resolve_path};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io, path::Path, process::Command};
+#[cfg(test)]
+use std::process::Command;
+use std::{collections::BTreeSet, io, path::Path};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -234,9 +236,8 @@ fn push_url_candidates(candidates: &mut Vec<String>, url: &str) {
 }
 
 fn git_cmd_output(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
-    cmd.arg("-C")
+    crate::paths::git_command()
+        .arg("-C")
         .arg(dir)
         .args([
             "-c",

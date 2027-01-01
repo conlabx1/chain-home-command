@@ -578,8 +578,17 @@ enum PipelineCommand {
             help = "레거시 플래그(서명된 pipeline approve 영수증 없이는 승인 불가)"
         )]
         approve_gate: Vec<String>,
-        #[arg(long, help = "서명된 최신 공식 attestation 필수 여부")]
+        #[arg(
+            long,
+            help = "서명된 최신 공식 attestation 필수 여부(기본 활성화, 호환용 플래그)"
+        )]
         require_attestation: bool,
+        #[arg(
+            long,
+            conflicts_with = "require_attestation",
+            help = "서명된 최신 공식 attestation 검증을 명시적으로 건너뜀"
+        )]
+        allow_unattested: bool,
         #[arg(long, help = "형식 검증(chain-home verify --strict) 통과 필수 여부")]
         require_verify: bool,
         #[arg(long, help = "리뷰 지적 사항의 실행 재현(live repro) 검증 필수 여부")]
@@ -729,7 +738,8 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             exclude_pool,
             empty_rounds,
             approve_gate,
-            require_attestation,
+            require_attestation: _,
+            allow_unattested,
             require_verify,
             require_live_repro,
             unverified_findings,
@@ -746,7 +756,7 @@ pub fn run(args: PipelineArgs) -> io::Result<i32> {
             exclude_pool,
             empty_rounds,
             approve_gate,
-            require_attestation,
+            require_attestation: !allow_unattested,
             require_verify,
             require_live_repro,
             unverified_findings,

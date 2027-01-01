@@ -354,6 +354,61 @@ impl BoostStore {
             .filter_map(|b| b.max_slots)
             .max()
     }
+
+    pub fn effective_for_engine_if_fresh(
+        &self,
+        engine: &str,
+        pool: &str,
+        stale: bool,
+    ) -> EffectiveBoost {
+        if stale {
+            EffectiveBoost::default()
+        } else {
+            self.effective_for_engine(engine, pool)
+        }
+    }
+
+    pub fn pool_slot_boost_if_fresh(
+        &self,
+        pool: &str,
+        stale: bool,
+        active_engines: &[(&str, &str)],
+    ) -> Option<usize> {
+        if stale {
+            None
+        } else {
+            self.pool_slot_boost(pool, active_engines)
+        }
+    }
+
+    pub(crate) fn filter_out_stale(
+        &self,
+        pools: &BTreeMap<String, crate::quota::PoolStatus>,
+        candidates: &[(&str, &EngineConfig)],
+    ) -> Self {
+        let is_stale_pool = |pool: &str| {
+            pools
+                .iter()
+                .any(|(name, status)| status.stale && name.eq_ignore_ascii_case(pool))
+        };
+        let stale_engines: Vec<&str> = candidates
+            .iter()
+            .filter(|(name, cfg)| is_stale_pool(&cfg.effective_pool(name)))
+            .map(|(name, _)| *name)
+            .collect();
+        let boosts = self
+            .boosts
+            .iter()
+            .filter(|b| match b.scope {
+                BoostScope::Pool => !is_stale_pool(&b.target),
+                BoostScope::Engine => !stale_engines
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&b.target)),
+            })
+            .cloned()
+            .collect();
+        Self { boosts }
+    }
 }
 
 fn update(
@@ -591,4 +646,50 @@ pub fn run_quota_boost(args: BoostArgs, json: bool) -> io::Result<()> {
     }
     summary(&boosts);
     Ok(())
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    #[test]
+    fn stale_pool_disables_score_and_slot_boosts() {
+        let store = BoostStore {
+            boosts: vec![
+                RuntimeBoost {
+                    scope: BoostScope::Pool,
+                    target: "openai".into(),
+                    pool: Some("openai".into()),
+                    score_bonus: 80.0,
+                    max_slots: Some(8),
+                    created_at: 1,
+                    expires_at: 3600,
+                    note: String::new(),
+                },
+                RuntimeBoost {
+                    scope: BoostScope::Engine,
+                    target: "claude".into(),
+                    pool: Some("anthropic".into()),
+                    score_bonus: 80.0,
+                    max_slots: Some(8),
+                    created_at: 1,
+                    expires_at: 3600,
+                    note: String::new(),
+                },
+            ],
+        };
+        let active = [("claude", "anthropic")];
+        let eff_openai = store.effective_for_engine_if_fresh("codex", "openai", true);
+        assert_eq!(eff_openai, EffectiveBoost::default());
+        let slots_openai = store.pool_slot_boost_if_fresh("openai", true, &active);
+        assert_eq!(slots_openai, None);
+        let eff_claude = store.effective_for_engine_if_fresh("claude", "anthropic", true);
+        assert_eq!(eff_claude, EffectiveBoost::default());
+        let slots_anth = store.pool_slot_boost_if_fresh("anthropic", true, &active);
+        assert_eq!(slots_anth, None);
+        let fresh = store.effective_for_engine_if_fresh("codex", "openai", false);
+        assert!(fresh.active);
+        let fresh_slots = store.pool_slot_boost_if_fresh("openai", false, &active);
+        assert_eq!(fresh_slots, Some(8));
+    }
 }
