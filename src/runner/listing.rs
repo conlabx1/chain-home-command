@@ -88,7 +88,8 @@ pub(crate) fn filter_ui_engines(rows: Vec<EngineRow>) -> Vec<EngineRow> {
     let configured_stems: BTreeSet<String> = rows
         .iter()
         .filter(|row| {
-            row.configured
+            row.kind == "cli"
+                && row.configured
                 && row.available
                 && !row.tier.is_empty()
                 && row.tier != "security"
@@ -99,7 +100,8 @@ pub(crate) fn filter_ui_engines(rows: Vec<EngineRow>) -> Vec<EngineRow> {
     rows.into_iter()
         .filter(|row| {
             let unconfigured_unavailable = !row.configured && !row.available;
-            let bare_shadowed = !row.configured
+            let bare_shadowed = row.kind == "cli"
+                && !row.configured
                 && row.tier.is_empty()
                 && row.model.is_empty()
                 && configured_stems.contains(&row.command_stem);

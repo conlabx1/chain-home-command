@@ -99,6 +99,7 @@ pub(crate) enum ControlError {
     PermissionDenied(String),
     InFlight(&'static str),
     InvalidData(String),
+    RollbackFailed(String),
     Io(io::Error),
 }
 
@@ -108,7 +109,8 @@ impl fmt::Display for ControlError {
             Self::InvalidInput(msg)
             | Self::Unsupported(msg)
             | Self::PermissionDenied(msg)
-            | Self::InvalidData(msg) => f.write_str(msg),
+            | Self::InvalidData(msg)
+            | Self::RollbackFailed(msg) => f.write_str(msg),
             #[cfg(any(target_os = "macos", test))]
             Self::ApprovalDenied(msg) => f.write_str(msg),
             Self::InFlight(msg) => f.write_str(msg),
@@ -678,21 +680,24 @@ fn commit_prepared(
     if let Some(PreparedClaudeSettings::Update(ref update)) = claude {
         if let Err(err) = commit_claude_settings(update, &backups_dir, ts, &nonce) {
             if plan.local_changed {
-                let rollback_note = match restore_local_toml(
-                    &plan.local_path,
-                    plan.had_local.then_some(plan.raw_before.as_str()),
-                    plan.orig_perms,
-                ) {
-                    Ok(()) => "local.toml rolled back".to_owned(),
-                    Err(rb_err) => {
-                        eprintln!(
-                            "chain-home: failed to roll back {}: {rb_err}",
-                            plan.local_path.display()
-                        );
-                        format!("local.toml rollback ALSO failed: {rb_err}")
-                    }
-                };
-                return Err(annotate_rollback_error(err, &rollback_note));
+                return Err(
+                    match restore_local_toml(
+                        &plan.local_path,
+                        plan.had_local.then_some(plan.raw_before.as_str()),
+                        plan.orig_perms,
+                    ) {
+                        Ok(()) => annotate_rollback_error(err, "local.toml rolled back"),
+                        Err(rb_err) => {
+                            eprintln!(
+                                "chain-home: failed to roll back {}: {rb_err}",
+                                plan.local_path.display()
+                            );
+                            ControlError::RollbackFailed(format!(
+                                "{err} (local.toml rollback ALSO failed: {rb_err})"
+                            ))
+                        }
+                    },
+                );
             }
             return Err(err);
         }

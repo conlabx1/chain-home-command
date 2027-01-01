@@ -808,16 +808,19 @@ fn backup_pruning_keeps_newest_20_per_prefix_and_ignores_symlinks() {
 
     for i in 1..=25u64 {
         fs::write(
-            backups.join(format!("local.toml.pre-ui-{i:04}-aaaa")),
+            backups.join(format!("local.toml.pre-ui-{i:04}-0123456789abcdef")),
             format!("v{i}"),
         )
         .expect("write local backup");
         fs::write(
-            backups.join(format!("claude-settings.json.pre-ui-{i:04}-bbbb")),
+            backups.join(format!(
+                "claude-settings.json.pre-ui-{i:04}-fedcba9876543210"
+            )),
             format!("s{i}"),
         )
         .expect("write settings backup");
     }
+    fs::write(backups.join("local.toml.pre-ui-manual"), "manual").expect("write manual backup");
     fs::write(
         backups.join("claude-settings.json.initial-before-sync"),
         "keep",
@@ -828,8 +831,11 @@ fn backup_pruning_keeps_newest_20_per_prefix_and_ignores_symlinks() {
     {
         let outside = tmp.0.join("outside.txt");
         fs::write(&outside, "secret").expect("write outside");
-        std::os::unix::fs::symlink(&outside, backups.join("local.toml.pre-ui-0000-symlink"))
-            .expect("symlink");
+        std::os::unix::fs::symlink(
+            &outside,
+            backups.join("local.toml.pre-ui-0000-0123456789abcdef"),
+        )
+        .expect("symlink");
     }
 
     prune_backups(&backups, LOCAL_BACKUP_PREFIX);
@@ -846,7 +852,8 @@ fn backup_pruning_keeps_newest_20_per_prefix_and_ignores_symlinks() {
         })
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(local_kept.len(), 20);
+    assert_eq!(local_kept.len(), 21);
+    assert!(backups.join("local.toml.pre-ui-manual").is_file());
     assert!(local_kept.iter().any(|n| n.contains("-0025-")));
     assert!(local_kept.iter().any(|n| n.contains("-0006-")));
     assert!(!local_kept.iter().any(|n| n.contains("-0005-")));
@@ -866,7 +873,7 @@ fn backup_pruning_keeps_newest_20_per_prefix_and_ignores_symlinks() {
         .exists());
     #[cfg(unix)]
     assert!(backups
-        .join("local.toml.pre-ui-0000-symlink")
+        .join("local.toml.pre-ui-0000-0123456789abcdef")
         .symlink_metadata()
         .is_ok());
 }

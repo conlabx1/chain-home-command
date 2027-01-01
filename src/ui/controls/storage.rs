@@ -179,7 +179,17 @@ pub(super) fn ensure_backups_dir(config_dir: &Path) -> Result<PathBuf, ControlEr
     let backups = config_dir.join("backups");
     reject_symlink_dir(&backups)?;
     match fs::symlink_metadata(&backups) {
-        Ok(_) => Ok(backups),
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = fs::Permissions::from_mode(0o700);
+                if let Err(e) = fs::set_permissions(&backups, perms) {
+                    return Err(ControlError::Io(e));
+                }
+            }
+            Ok(backups)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             create_dir_private(&backups, false)?;
             reject_symlink_dir(&backups)?;
@@ -239,6 +249,9 @@ pub(super) fn annotate_rollback_error(err: ControlError, note: &str) -> ControlE
         ControlError::Io(io_err) => {
             ControlError::Io(io::Error::new(io_err.kind(), format!("{io_err} ({note})")))
         }
+        ControlError::RollbackFailed(msg) => {
+            ControlError::RollbackFailed(format!("{msg} ({note})"))
+        }
     }
 }
 
@@ -258,6 +271,20 @@ pub(super) fn check_target_symlinks(
     Ok(())
 }
 
+fn parse_generated_backup_ts(rest: &str) -> Option<i64> {
+    let (ts_str, nonce) = rest.split_once('-')?;
+    if ts_str.is_empty()
+        || !ts_str.bytes().all(|b| b.is_ascii_digit())
+        || nonce.len() != 16
+        || !nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    ts_str.parse::<i64>().ok()
+}
+
 pub(super) fn prune_backups(backups_dir: &Path, prefix: &str) {
     let Ok(entries) = fs::read_dir(backups_dir) else {
         return;
@@ -268,6 +295,9 @@ pub(super) fn prune_backups(backups_dir: &Path, prefix: &str) {
         let Some(rest) = name.strip_prefix(prefix) else {
             continue;
         };
+        let Some(ts) = parse_generated_backup_ts(rest) else {
+            continue;
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -275,11 +305,6 @@ pub(super) fn prune_backups(backups_dir: &Path, prefix: &str) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
-        let ts = rest
-            .split('-')
-            .next()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(i64::MIN);
         let mtime = meta.modified().ok();
         matching.push((ts, mtime, name, path));
     }
@@ -356,8 +381,17 @@ pub(super) fn prepare_claude_settings(
         ControlError::InvalidData("settings.json root must be a JSON object".into())
     })?;
     let expected_model = format!("{model}[1m]");
-    if map.get("model").and_then(serde_json::Value::as_str) == Some(expected_model.as_str()) {
-        return Ok(PreparedClaudeSettings::Unchanged(expected_model));
+    match map.get("model") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(existing)) if existing == &expected_model => {
+            return Ok(PreparedClaudeSettings::Unchanged(expected_model));
+        }
+        Some(serde_json::Value::String(_)) => {}
+        Some(_) => {
+            return Err(ControlError::InvalidData(
+                "settings.json model must be a string".into(),
+            ));
+        }
     }
 
     let original_map = map.clone();

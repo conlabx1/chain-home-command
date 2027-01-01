@@ -283,11 +283,12 @@ pub(super) fn read_controls(
     header: &str,
     stream: &mut impl Read,
 ) -> Result<super::controls::ControlRequest, &'static str> {
-    if let Some(content_type) = field(header, "Content-Type").map_err(|_| "400 Bad Request")? {
-        let media_type = content_type.split(';').next().unwrap_or("").trim();
-        if !media_type.eq_ignore_ascii_case("application/json") {
-            return Err("415 Unsupported Media Type");
-        }
+    let content_type = field(header, "Content-Type")
+        .map_err(|_| "400 Bad Request")?
+        .ok_or("415 Unsupported Media Type")?;
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return Err("415 Unsupported Media Type");
     }
     read_json_body(header, stream)
 }
@@ -557,6 +558,13 @@ fn control_error_response(err: super::controls::ControlError) -> ApiError {
             json_err(
                 "422 Unprocessable Entity",
                 "local config is not safely editable",
+            )
+        }
+        ControlError::RollbackFailed(msg) => {
+            eprintln!("chain-home: controls partial write: {msg}");
+            json_err(
+                "500 Internal Server Error",
+                "partial write; check local.toml",
             )
         }
         ControlError::Io(io_err) => {

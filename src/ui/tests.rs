@@ -704,7 +704,10 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
         r#"{"action":"set_engine_model","engine":"claude-opus","model":"claude-opus-5-6","extra":1}"#,
         r#"{"action":"set_quota_probes"}"#,
     ] {
-        let resp = post("X-Chain-Home-Action: controls\r\n", bad_body)?;
+        let resp = post(
+            "X-Chain-Home-Action: controls\r\nContent-Type: application/json\r\n",
+            bad_body,
+        )?;
         assert!(
             resp.starts_with("HTTP/1.1 400"),
             "expected 400 for {bad_body}, got {resp}"
@@ -715,8 +718,13 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
     let offline = collect_snapshot(&tmp.0, &tmp.0, 0, snapshot_options(&tmp.0))?;
     assert!(serde_json::to_value(&offline)?.get("controls").is_none());
 
-    // Content-Type validation on POST /api/controls.
+    // Content-Type validation on POST /api/controls (missing or non-JSON -> 415).
     let probe_body = r#"{"action":"set_quota_probes","disableClaudeProbe":true}"#;
+    let missing_ct = post("X-Chain-Home-Action: controls\r\n", probe_body)?;
+    assert!(
+        missing_ct.starts_with("HTTP/1.1 415"),
+        "expected 415 for missing Content-Type, got {missing_ct}"
+    );
     let bad_ct = post(
         "X-Chain-Home-Action: controls\r\nContent-Type: text/plain\r\n",
         probe_body,

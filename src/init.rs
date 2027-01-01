@@ -527,7 +527,7 @@ impl Layout {
         if options.dry || (!lock_cursor && !lock_claude && !lock_agents) {
             return apply();
         }
-        let claude = self.config.join("init-claude.lock");
+        let claude = self.config.join("modes.lock");
         let agents = self.config.join("init-agents.lock");
         let cursor = self.config.join("init-cursor.lock");
         for (need, lock) in [
@@ -816,7 +816,7 @@ mod tests {
         assert!(!layout.home.exists());
         assert!(!target.exists());
         full(false);
-        for name in ["init-claude.lock", "init-agents.lock"] {
+        for name in ["modes.lock", "init-agents.lock"] {
             assert!(layout.config.join(name).is_file());
         }
         let binary = format!("chain-home{}", std::env::consts::EXE_SUFFIX);
@@ -839,7 +839,7 @@ mod tests {
     #[test]
     fn full_init_requires_each_selected_merge_lock_before_installing() {
         for (host, name) in [
-            (TargetHost::Claude, "init-claude.lock"),
+            (TargetHost::Claude, "modes.lock"),
             (TargetHost::Codex, "init-agents.lock"),
             (TargetHost::All, "init-agents.lock"),
         ] {

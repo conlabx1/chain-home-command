@@ -167,7 +167,7 @@ function renderOpsControls() {
     if (qp[field] === undefined) continue;
     const on = !qp[field];
     const effVal = qp[effField];
-    const overridden = effVal !== undefined && !!effVal !== !!qp[field];
+    const overridden = effVal !== undefined && !parentDisabled && !!effVal !== !!qp[field];
     const suffix = overridden ? (effVal ? ' (환경변수 OFF)' : ' (환경변수 ON)') : '';
     controlButton(probes, on && !parentDisabled ? 'mode-toggle active' : 'mode-toggle',
       label + ' · ' + (on ? 'ON' : 'OFF') + suffix,
@@ -184,6 +184,7 @@ async function postControls(request) {
   setControlsBusy(true);
   showNotice('macOS 승인 창에서 확인해 주세요...', 'pending');
   const failure = '운영 설정 변경에 실패했습니다. 서버 연결을 확인하세요.';
+  let gotOk = false;
   try {
     const response = await fetch('/api/controls', {
       method:'POST',
@@ -191,6 +192,13 @@ async function postControls(request) {
       body:JSON.stringify(request)
     });
     if (response.status !== 200) {
+      let partial = false;
+      try {
+        const err = await response.json();
+        partial = typeof err?.error === 'string' && err.error.includes('partial write');
+      } catch (parseErr) {
+        console.warn('control error body was not json', parseErr);
+      }
       const errors = {
         403:'승인이 취소되었거나 보안 정책에 의해 차단되었습니다.',
         415:'JSON 요청 형식이 필요합니다.',
@@ -199,13 +207,16 @@ async function postControls(request) {
         400:'허용되지 않은 운영 설정 요청입니다.',
         501:'이 OS에서는 웹 UI 운영 설정 승인을 지원하지 않습니다.'
       };
-      showNotice(errors[response.status] || failure, '', 5);
+      showNotice(partial ? '부분 저장이 발생했습니다. local.toml과 settings.json을 확인하세요.' : (errors[response.status] || failure), '', 5);
       return;
     }
+    gotOk = true;
     const res = await response.json();
     if (res.controls) {
       data.controls = res.controls;
       controlsRefreshLocked = false;
+      renderedControls = null;
+      renderOpsControls();
     } else {
       controlsRefreshLocked = true;
     }
@@ -213,6 +224,7 @@ async function postControls(request) {
     pendingRefresh = true;
     await load(true);
   } catch {
+    if (gotOk) controlsRefreshLocked = true;
     showNotice(failure, '', 5);
   } finally {
     setControlsBusy(false);
