@@ -182,7 +182,7 @@ fn strip_absolute_paths(text: &str) -> String {
     static WIN_PATH: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
     static UNIX_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?P<prefix>^|[\s:'\x22(=])(?P<path>/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*)")
+        Regex::new(r"(?P<prefix>^|[\s:'\x22(=`\[])(?P<path>/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*)")
             .ok()
     });
     let s = match WIN_PATH.as_ref() {
@@ -202,9 +202,10 @@ fn display_command_name(command: &str) -> &str {
         .unwrap_or(command)
 }
 
-fn sanitize_reason(raw: &str) -> String {
+pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     let redact = process::redactor(process::env_secrets());
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.retain(|c| !c.is_control());
     let redacted = strip_absolute_paths(&redact(collapsed));
     redacted.chars().take(MAX_REASON_CHARS).collect()
 }

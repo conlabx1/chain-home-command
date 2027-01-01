@@ -12,33 +12,44 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+fn private_run_dir(state_dir: &Path) -> io::Result<PathBuf> {
+    reject_symlink_dir(state_dir)?;
+    let run_dir = state_dir.join("run");
+    reject_symlink_dir(&run_dir)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&run_dir)?;
+    reject_symlink_dir(state_dir)?;
+    reject_symlink_dir(&run_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(run_dir)
+}
+
 #[cfg(unix)]
 pub(super) fn validate_unix_socket_path(state_dir: &Path, socket_path: &Path) -> io::Result<()> {
-    use std::{os::unix::fs::DirBuilderExt, path::Component};
+    use std::path::Component;
     let denied = || {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             "unix socket path must reside inside state_dir/run",
         )
     };
-    let run_dir = state_dir.join("run");
-    match fs::symlink_metadata(&run_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&run_dir)?;
-        }
-        Err(e) => return Err(e),
-        Ok(_) => {}
-    }
-    if !fs::symlink_metadata(&run_dir)?.is_dir() {
+    if socket_path.as_os_str().is_empty()
+        || !socket_path.is_absolute()
+        || socket_path.components().any(|c| c == Component::ParentDir)
+    {
         return Err(denied());
     }
+    let run_dir = private_run_dir(state_dir)?;
     let canon_run = fs::canonicalize(&run_dir)?;
-    if !socket_path.is_absolute() || socket_path.components().any(|c| c == Component::ParentDir) {
-        return Err(denied());
-    }
     let parent = socket_path.parent().ok_or_else(denied)?;
     let rel = parent
         .strip_prefix(&run_dir)
@@ -374,6 +385,60 @@ fn remove_file_if_present(path: &Path) {
     }
 }
 
+pub(super) fn write_open_redirect_html(
+    state_dir: &Path,
+    open_url: &str,
+) -> io::Result<BootstrapTokenFile> {
+    // Only the server-generated loopback URL and hexadecimal nonce belong in this document.
+    if !open_url.starts_with("http://") || open_url.contains(['"', '<', '>', '\\', '\r', '\n']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid browser redirect URL",
+        ));
+    }
+    let path = private_run_dir(state_dir)?.join(format!("open-{}.html", new_token()?));
+    let html = format!(
+        r#"<!doctype html><meta http-equiv="refresh" content="0;url={open_url}"><script>location.replace("{open_url}")</script>"#
+    );
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    let result = file
+        .write_all(html.as_bytes())
+        .and_then(|()| file.metadata());
+    drop(file);
+    let meta = result.inspect_err(|_| remove_file_if_present(&path))?;
+    #[cfg(unix)]
+    let guard = {
+        use std::os::unix::fs::MetadataExt;
+        BootstrapTokenFile {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    };
+    #[cfg(not(unix))]
+    let guard = {
+        let _ = meta;
+        BootstrapTokenFile {
+            path,
+            expected_token: html,
+        }
+    };
+    let cleanup = guard.clone();
+    std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        drop(cleanup);
+    })?;
+    Ok(guard)
+}
+
+#[derive(Clone)]
 pub(super) struct BootstrapTokenFile {
     path: PathBuf,
     #[cfg(unix)]
@@ -387,26 +452,9 @@ pub(super) struct BootstrapTokenFile {
 impl BootstrapTokenFile {
     #[cfg(unix)]
     pub(super) fn create(state_dir: &Path, token: &str) -> io::Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        reject_symlink_dir(state_dir)?;
-        if !state_dir.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(state_dir)?;
-        }
-        reject_symlink_dir(state_dir)?;
-        let run_dir = state_dir.join("run");
-        reject_symlink_dir(&run_dir)?;
-        match fs::DirBuilder::new().mode(0o700).create(&run_dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        reject_symlink_dir(&run_dir)?;
-        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
-
+        let run_dir = private_run_dir(state_dir)?;
         let path = run_dir.join("ui.token");
         reject_symlink_file(&path)?;
 
@@ -482,7 +530,6 @@ impl BootstrapTokenFile {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

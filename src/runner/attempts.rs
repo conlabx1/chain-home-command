@@ -537,7 +537,7 @@ fn handle_stall(
             "stalled with excessive deletion",
         )?;
         save_handoff_logged(&env.state_dir, &bundle);
-        output.print();
+        output.print_for_trust(env.wf.ctx.untrusted);
         return Ok(StepAction::Done(AttemptOutcome::DeletionBlocked));
     }
     let note = format!("worker stalled after {idle_sec}s");
@@ -561,7 +561,7 @@ fn handle_stall(
     else {
         eprintln!("[ORCH-STALL-HALT] engine={canonical} idle_sec={idle_sec} mode={mode}");
         env.run.lock().worker.stalled = true;
-        output.print();
+        output.print_for_trust(env.wf.ctx.untrusted);
         return Ok(StepAction::Done(AttemptOutcome::Completed(
             output.code,
             policy.after.take(),
@@ -589,7 +589,13 @@ fn handle_launch_failure(
     policy: &mut AttemptPolicy<'_>,
 ) -> io::Result<StepAction> {
     let cooldown = env.wf.ctx.cfg.workflow.broken_engine_cooldown_sec;
-    EngineHealthStore::record_unhealthy(&env.state_dir, canonical, cooldown, reason, now())?;
+    let reason = if env.wf.ctx.untrusted {
+        "untrusted_launch_failure".to_owned()
+    } else {
+        let reason = preflight::sanitize_reason(reason);
+        EngineHealthStore::record_unhealthy(&env.state_dir, canonical, cooldown, &reason, now())?;
+        reason
+    };
     eprintln!("[ORCH-ENGINE-UNHEALTHY] engine={canonical} reason={reason}");
     let bundle = build_handoff_bundle(
         env.run,
@@ -598,7 +604,7 @@ fn handle_launch_failure(
         canonical,
         None,
         None,
-        reason,
+        &reason,
     )?;
     save_handoff_logged(&env.state_dir, &bundle);
     if !st.active_queue.is_empty() {
@@ -609,7 +615,7 @@ fn handle_launch_failure(
             return Ok(StepAction::Continue);
         }
     }
-    output.print();
+    output.print_for_trust(env.wf.ctx.untrusted);
     Ok(StepAction::Done(AttemptOutcome::Completed(
         output.code,
         policy.after.take(),
@@ -755,7 +761,7 @@ fn handle_deletion_and_downgrade(
                 return Ok(Some(StepAction::Continue));
             }
         }
-        output.print();
+        output.print_for_trust(env.wf.ctx.untrusted);
         return Ok(Some(StepAction::Done(AttemptOutcome::DeletionBlocked)));
     }
     if let Some(actual) = mismatch {
@@ -814,7 +820,7 @@ fn handle_guards_and_finish(
     {
         return Ok(action);
     }
-    output.print();
+    output.print_for_trust(env.wf.ctx.untrusted);
     if limited {
         let cooldown = env.wf.ctx.cfg.workflow.broken_engine_cooldown_sec;
         let current = now();

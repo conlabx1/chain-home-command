@@ -70,9 +70,16 @@ fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
 const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
 
 impl Output {
-    pub(in crate::runner) fn print(&self) {
+    pub(in crate::runner) fn print_for_trust(&self, untrusted: bool) {
         print!("{}", self.stdout);
-        eprint!("{}", self.stderr);
+        if !untrusted {
+            eprint!("{}", self.stderr);
+        } else if !self.stderr.is_empty() {
+            eprintln!(
+                "[ORCH-UNTRUSTED-STDERR] suppressed bytes={}",
+                self.stderr.len()
+            );
+        }
     }
 
     pub(in crate::runner) fn limit_hit(

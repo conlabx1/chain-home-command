@@ -211,6 +211,7 @@ fn wake_receipt_parses_and_sanitizes_delivery_fields() {
 #[test]
 fn active_claim_suppresses_duplicate_automatic_wakes() {
     let tmp = TempDir::new();
+    let expires = now() + 60;
     let address = "dispatch:claimed".to_owned();
     let session = OrcaSession {
         address: address.clone(),
@@ -223,7 +224,7 @@ fn active_claim_suppresses_duplicate_automatic_wakes() {
         address.clone(),
         SessionWatchState {
             in_flight_id: 42,
-            in_flight_until: 760,
+            in_flight_until: expires,
             ..Default::default()
         },
     );
@@ -234,5 +235,73 @@ fn active_claim_suppresses_duplicate_automatic_wakes() {
     assert!(!checks[0].executed);
     let saved = WatchdogStore::load(&tmp.0).unwrap();
     assert_eq!(saved.sessions[&address].in_flight_id, 42);
-    assert_eq!(saved.sessions[&address].in_flight_until, 760);
+    assert_eq!(saved.sessions[&address].in_flight_until, expires);
+}
+
+#[test]
+fn claims_only_current_session_and_respects_superseding_wake() {
+    let tmp = TempDir::new();
+    let latest = ["dispatch:a", "dispatch:b", "dispatch:c"]
+        .into_iter()
+        .map(|address| {
+            (
+                address.to_owned(),
+                OrcaSession {
+                    address: address.to_owned(),
+                    state: "working".into(),
+                    started_at: 100,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let checks = execute_pass_with(
+        &tmp.0,
+        &WatchdogConfig::default(),
+        700,
+        &latest,
+        |s, stage, _, _| {
+            assert_eq!(stage, WakeStage::Nudge);
+            locked(&tmp.0, || {
+                let mut store = WatchdogStore::load(&tmp.0)?;
+                let current = &store.sessions[&s.address];
+                assert!(current.in_flight_until > now());
+                assert_ne!(current.in_flight_id, 0);
+                assert_eq!(
+                    store
+                        .sessions
+                        .values()
+                        .filter(|v| v.in_flight_id != 0)
+                        .count(),
+                    1
+                );
+                if s.address == "dispatch:a" {
+                    assert!(!store.sessions.contains_key("dispatch:b"));
+                } else {
+                    assert_eq!(store.sessions["dispatch:a"].wake_count, 1);
+                }
+                if s.address == "dispatch:b" {
+                    let state = store.sessions.get_mut(&s.address).unwrap();
+                    state.in_flight_id = 0;
+                    state.in_flight_until = 0;
+                    state.mark(WakeStage::Interrupt, now());
+                    store.save(&tmp.0)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.address != "dispatch:c"
+        },
+    )
+    .unwrap();
+    assert!(checks[0].executed);
+    assert!(!checks[1].executed && !checks[2].executed);
+    let saved = WatchdogStore::load(&tmp.0).unwrap();
+    assert_eq!(saved.sessions["dispatch:b"].last_stage, "interrupt");
+    assert_eq!(saved.sessions["dispatch:b"].wake_count, 1);
+    assert_eq!(saved.sessions["dispatch:c"].wake_count, 0);
+    assert!(saved
+        .sessions
+        .values()
+        .all(|v| v.in_flight_id == 0 && v.in_flight_until == 0));
 }

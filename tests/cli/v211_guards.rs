@@ -984,3 +984,52 @@ fn trusted_verify_cmd_vs_cli_gate_clean_verify_test_changes_and_staleness() {
     assert!(dirty_err.contains("[ORCH-GATE] status=FAIL"), "{dirty_err}");
     assert_eq!(latest_worker_event(&f)["attestationOfficial"], false);
 }
+
+#[cfg(unix)]
+#[test]
+fn untrusted_launch_failure_suppresses_stderr_and_preserves_engine_health() {
+    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+        return;
+    }
+    let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        r#"
+[engines.stub]
+kind = 'cli'
+command = '/bin/sh'
+args = ['-c', 'cat >/dev/null; echo "Cannot find module STDERR_CANARY_999" >&2; exit 1']
+"#,
+    )
+    .unwrap();
+    let failed = f.run(&[
+        "run",
+        "--engine",
+        "stub",
+        "--mode",
+        "readonly",
+        "--workdir",
+        ".",
+        "--prompt",
+        "review",
+        "--untrusted",
+        "--isolated",
+    ]);
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert!(!err.contains("STDERR_CANARY_999"), "{err}");
+    assert!(
+        err.contains("[ORCH-UNTRUSTED-STDERR] suppressed bytes="),
+        "{err}"
+    );
+    assert!(
+        err.contains("[ORCH-ENGINE-UNHEALTHY] engine=stub reason=untrusted_launch_failure"),
+        "{err}"
+    );
+    assert!(!f.0.join("state/engine-health.json").exists());
+    let id = extract_run_id(&stdout(&failed, 1));
+    let saved = fs::read_to_string(f.0.join(format!("state/handoffs/{id}.json"))).unwrap();
+    assert!(!saved.contains("STDERR_CANARY_999"));
+    let handoff: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(handoff["reason"], "launch_failure");
+    assert_eq!(handoff["untrustedTarget"], true);
+}

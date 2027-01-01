@@ -817,13 +817,18 @@ async function wakeAgent(agent, button) {
       live.wakeStage = result.stage || 'interrupt';
     }
     workers();
+    let message;
     if (result.interrupted === true) {
-      showNotice('강제기상(즉시 중단) 확인 완료', 'ok', 4);
-    } else if (result.interrupted === false || result.delivery === 'queued') {
-      showNotice('강제기상 전송 완료 · 즉시 중단 미지원 세션으로 일반 메일 대기열에 등록됨', 'ok', 6);
+      message = '강제기상(즉시 중단) 확인 완료';
+    } else if (result.delivery === 'queued') {
+      message = '강제기상 전송 완료 · 일반 메일 대기열에 등록됨';
+    } else if (result.interrupted === false) {
+      message = '즉시 중단되지 않았습니다. 대체 전달 여부는 확인되지 않았습니다.';
     } else {
-      showNotice('강제기상 요청 전송 완료 (중단 확인 응답 없음)', 'ok', 5);
+      message = '강제기상 요청 전송 완료 (중단 확인 응답 없음)';
     }
+    if (result.persisted === false) message += ' (주의: 기상 상태 저장 실패)';
+    showNotice(message, result.persisted === false ? '' : 'ok', result.interrupted === true ? 4 : 6);
     loadOrca();
   } catch {
     showNotice('기상 요청 실패. Orca 연결과 세션 주소를 확인하세요.');

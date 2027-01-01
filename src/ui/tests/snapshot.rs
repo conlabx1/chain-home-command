@@ -244,9 +244,15 @@ fn server_returns_stale_orca_snapshot_immediately_during_refresh() {
         Some(at)
     );
     assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
-    assert!(!server.orca(true).available);
+    // Single-flight guard also protects forced refreshes while another Orca fetch is running.
+    assert!(server.orca(true).available);
+    assert_eq!(
+        server.cache.lock().expect("cache").as_ref().map(|v| v.0),
+        Some(at)
+    );
     assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
 
+    server.orca_refreshing.store(0, Ordering::Release);
     let future = Instant::now() + Duration::from_secs(60);
     let mut newer = OrcaSnapshot::default();
     newer.available = true;
@@ -262,7 +268,7 @@ fn server_returns_stale_orca_snapshot_immediately_during_refresh() {
             .1
             .available
     );
-    assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
+    assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 0);
 }
 
 #[test]

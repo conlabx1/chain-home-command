@@ -2,7 +2,7 @@ mod watch;
 
 pub use watch::*;
 
-use crate::paths::home_dir;
+use crate::{hooks::prompt_guard::is_invisible_or_format_char, paths::home_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -769,19 +769,27 @@ pub(crate) fn load_engine_config() -> io::Result<BTreeMap<String, EngineConfig>>
 fn sanitize_config_key(key: &str) -> String {
     key.chars()
         .take(64)
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || is_invisible_or_format_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
 fn sanitize_serde_error(err: &serde_json::Error) -> String {
-    let message = err.to_string();
-    if let Some(rest) = message.strip_prefix("unknown field `") {
-        if let Some((field, expected)) = rest.rsplit_once("`, expected ") {
-            return format!(
-                "unknown field `{}`, expected {}",
-                sanitize_config_key(field),
-                expected
-            );
+    let mut message = err.to_string();
+    message.retain(|c| !c.is_control() && !is_invisible_or_format_char(c));
+    for prefix in ["unknown variant `", "unknown field `"] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            let suffix = rest
+                .rsplit_once("`, expected ")
+                .map_or(String::new(), |(_, expected)| {
+                    format!(", expected {expected}")
+                });
+            return format!("{prefix}<redacted>`{suffix}");
         }
     }
     let mut remaining = message.as_str();

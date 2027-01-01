@@ -302,7 +302,7 @@ fn send(dir: &Path, address: &str, stage: WakeStage) -> io::Result<orca::WakeRec
     }
 }
 
-fn escalate(workdir: &Path, s: &OrcaSession, idle: u64, wakes: u32) {
+fn escalate(workdir: &Path, s: &OrcaSession, idle: u64, wakes: u32) -> bool {
     eprintln!(
         "[ORCH-STALL-ESCALATE] address={} idle_sec={idle} wakes={wakes}",
         s.address
@@ -310,7 +310,7 @@ fn escalate(workdir: &Path, s: &OrcaSession, idle: u64, wakes: u32) {
     if !s.bot_home && !s.bot.is_empty() {
         let target = format!("bot:{}", s.bot);
         if is_self(&target) {
-            return;
+            return true;
         }
         let body = format!(
             "{} 세션의 공회전이 {idle}초 지속되어 자동 기상을 중단했습니다.",
@@ -326,17 +326,10 @@ fn escalate(workdir: &Path, s: &OrcaSession, idle: u64, wakes: u32) {
             &body,
         ) {
             eprintln!("chain-home: escalation notice failed: {e}");
+            return false;
         }
     }
-}
-
-struct PlannedSession<'a> {
-    session: &'a OrcaSession,
-    idle: u64,
-    stage: WakeStage,
-    wake_count_snapshot: u32,
-    claim_id: u64,
-    recovered_on_claim: bool,
+    true
 }
 
 fn execute_pass(
@@ -346,142 +339,121 @@ fn execute_pass(
     check_time: i64,
     latest: &BTreeMap<String, OrcaSession>,
 ) -> io::Result<Vec<SessionCheck>> {
-    // Reserve deliveries before releasing the lock for IPC.
-    let plans = locked(state_dir, || {
-        let mut store = WatchdogStore::load(state_dir)?;
-        let mut dirty = false;
-        let mut plans = Vec::with_capacity(latest.len());
-        for s in latest.values() {
-            let mut state = store.sessions.get(&s.address).cloned().unwrap_or_default();
-            let (stage, recovered) = if state.in_flight_until > check_time {
-                (WakeStage::Cooldown, false)
-            } else {
-                state.observe(s, cfg, check_time)
-            };
+    execute_pass_with(
+        state_dir,
+        cfg,
+        check_time,
+        latest,
+        |s, stage, idle, wakes| {
+            if stage == WakeStage::Escalate {
+                return escalate(workdir, s, idle, wakes);
+            }
+            let address = &s.address;
+            match send(workdir, address, stage) {
+                Ok(receipt) => {
+                    eprintln!(
+                        "[ORCH-SESSION-WAKE] stage={} address={address} idle_sec={idle}",
+                        label(stage)
+                    );
+                    if receipt.interrupted == Some(false) || receipt.delivery == "queued" {
+                        eprintln!(
+                            "[ORCH-SESSION-WAKE-NOTE] address={address} interrupted={:?} delivery={} note={}",
+                            receipt.interrupted, receipt.delivery, receipt.note
+                        );
+                    }
+                    true
+                }
+                Err(e) => {
+                    eprintln!("chain-home: wake failed for {address}: {e}");
+                    false
+                }
+            }
+        },
+    )
+}
+
+fn execute_pass_with(
+    state_dir: &Path,
+    cfg: &WatchdogConfig,
+    check_time: i64,
+    latest: &BTreeMap<String, OrcaSession>,
+    mut deliver: impl FnMut(&OrcaSession, WakeStage, u64, u32) -> bool,
+) -> io::Result<Vec<SessionCheck>> {
+    let mut checks = Vec::with_capacity(latest.len());
+    for s in latest.values() {
+        let address = &s.address;
+        let idle = elapsed(check_time, s.progress());
+        let (mut state, stage, recovered, claim_id) = locked(state_dir, || {
+            let mut store = WatchdogStore::load(state_dir)?;
+            let mut state = store.sessions.get(address).cloned().unwrap_or_default();
+            if state.in_flight_until > now() {
+                return Ok((state, WakeStage::Cooldown, false, 0));
+            }
+            let (stage, recovered) = state.observe(s, cfg, check_time);
+            if recovered {
+                state.event(state_dir, "session_stall_recovered", check_time, idle)?;
+            }
             let mut claim_id = 0;
             if matches!(
                 stage,
                 WakeStage::Nudge | WakeStage::Interrupt | WakeStage::Escalate
             ) {
                 claim_id = rand::random::<u64>().max(1);
-                state.in_flight_until = check_time.saturating_add(60);
+                state.in_flight_until = now().saturating_add(60);
                 state.in_flight_id = claim_id;
-                store.sessions.insert(s.address.clone(), state.clone());
-                dirty = true;
             }
-            plans.push(PlannedSession {
-                session: s,
-                idle: elapsed(check_time, s.progress()),
-                stage,
-                wake_count_snapshot: state.wake_count,
-                claim_id,
-                recovered_on_claim: claim_id != 0 && recovered,
-            });
-        }
-        if dirty {
-            store.save(state_dir)?;
-        }
-        Ok(plans)
-    })?;
-
-    // Phase 2: perform all network/IPC send() and escalate() calls outside watchdog.lock.
-    let mut outcomes = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        if plan.claim_id == 0 {
-            outcomes.push(None);
-            continue;
-        }
-        let address = &plan.session.address;
-        let mut sent_at = None;
-        match plan.stage {
-            WakeStage::Interrupt | WakeStage::Nudge => match send(workdir, address, plan.stage) {
-                Ok(receipt) => {
-                    sent_at = Some(now());
-                    eprintln!(
-                        "[ORCH-SESSION-WAKE] stage={} address={address} idle_sec={}",
-                        label(plan.stage),
-                        plan.idle
-                    );
-                    if receipt.interrupted == Some(false) || receipt.delivery == "queued" {
-                        eprintln!(
-                                "[ORCH-SESSION-WAKE-NOTE] address={address} interrupted={:?} delivery={} note={}",
-                                receipt.interrupted, receipt.delivery, receipt.note
-                            );
-                    }
-                }
-                Err(e) => eprintln!("chain-home: wake failed for {address}: {e}"),
-            },
-            WakeStage::Escalate => {
-                escalate(workdir, plan.session, plan.idle, plan.wake_count_snapshot);
-            }
-            WakeStage::Cooldown | WakeStage::None => (),
-        }
-        outcomes.push(sent_at);
-    }
-
-    // Phase 3: re-acquire watchdog.lock briefly to persist WatchdogStore and append ledger events.
-    locked(state_dir, || {
-        let mut store = WatchdogStore::load(state_dir)?;
-        let mut checks = Vec::with_capacity(plans.len());
-        for (plan, sent_at) in plans.iter().zip(outcomes) {
-            let s = plan.session;
-            let address = &s.address;
-            let mut state = store.sessions.get(address).cloned().unwrap_or_default();
-            let owns_claim = plan.claim_id != 0 && state.in_flight_id == plan.claim_id;
-            let superseded = plan.claim_id != 0 && !owns_claim;
-            let mut observed = state.clone();
-            let (fresh_stage, mut recovered) = observed.observe(s, cfg, check_time);
-            if superseded || (!owns_claim && state.in_flight_until > check_time) {
-                // A manual wake or another pass owns the persisted state.
-                recovered = false;
-            } else {
-                state = observed;
-                recovered |= plan.recovered_on_claim;
-            }
-            if recovered {
-                state.event(state_dir, "session_stall_recovered", check_time, plan.idle)?;
-            }
-            let mut executed = false;
-            if owns_claim {
-                state.in_flight_until = 0;
-                state.in_flight_id = 0;
-                if let Some(at) = sent_at {
-                    state.mark(plan.stage, at);
-                    executed = true;
-                } else if plan.stage == WakeStage::Escalate && fresh_stage == WakeStage::Escalate {
-                    state.mark(WakeStage::Escalate, check_time);
-                    executed = true;
-                }
-            }
-            if !superseded && store.sessions.get(address) != Some(&state) {
+            if store.sessions.get(address) != Some(&state) {
                 store.sessions.insert(address.clone(), state.clone());
                 store.save(state_dir)?;
             }
-            if executed {
-                let event = if plan.stage == WakeStage::Escalate {
-                    "session_stall_escalated"
-                } else {
-                    "session_stall_wake"
-                };
-                state.event(state_dir, event, now(), plan.idle)?;
-            }
-            checks.push(SessionCheck {
-                address: address.clone(),
-                idle_sec: plan.idle,
-                stalled: s.state == "working"
-                    && cfg.enabled
-                    && cfg.stall_timeout_sec > 0
-                    && plan.idle >= cfg.stall_timeout_sec,
-                stage: label(plan.stage),
-                wake_count: state.wake_count,
-                escalated: state.escalated,
-                executed,
-                recovered,
-                workflow: s.workflow.clone(),
-            });
+            Ok((state, stage, recovered, claim_id))
+        })?;
+
+        let mut executed = false;
+        if claim_id != 0 {
+            // Claim only the session being delivered. IPC must never hold watchdog.lock.
+            let success = deliver(s, stage, idle, state.wake_count);
+            let at = now();
+            (state, executed) = locked(state_dir, || {
+                let mut store = WatchdogStore::load(state_dir)?;
+                let mut state = store.sessions.get(address).cloned().unwrap_or_default();
+                if state.in_flight_id != claim_id {
+                    return Ok((state, false));
+                }
+                state.in_flight_until = 0;
+                state.in_flight_id = 0;
+                if success {
+                    state.mark(stage, at);
+                }
+                store.sessions.insert(address.clone(), state.clone());
+                store.save(state_dir)?;
+                if success {
+                    let event = if stage == WakeStage::Escalate {
+                        "session_stall_escalated"
+                    } else {
+                        "session_stall_wake"
+                    };
+                    state.event(state_dir, event, at, idle)?;
+                }
+                Ok((state, success))
+            })?;
         }
-        Ok(checks)
-    })
+        checks.push(SessionCheck {
+            address: address.clone(),
+            idle_sec: idle,
+            stalled: s.state == "working"
+                && cfg.enabled
+                && cfg.stall_timeout_sec > 0
+                && idle >= cfg.stall_timeout_sec,
+            stage: label(stage),
+            wake_count: state.wake_count,
+            escalated: state.escalated,
+            executed,
+            recovered,
+            workflow: s.workflow.clone(),
+        });
+    }
+    Ok(checks)
 }
 
 fn locked<T>(dir: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {

@@ -54,6 +54,13 @@ pub(crate) const GIT_SCRUB_ENVS: &[&str] = &[
 
 const ALWAYS_STRIP_EXACT: &[&str] = &[
     // Internal / orchestration isolation vars
+    "TMUX",
+    "STY",
+    "NVIM",
+    "VSCODE_IPC_HOOK_CLI",
+    "KITTY_LISTEN_ON",
+    "EMACS_SOCKET_NAME",
+    "ITERM_SESSION_ID",
     "CLAUDECODE",
     "CLAUDE_SESSION_ID",
     "CHAIN_HOME_CONVERSATION_ID",

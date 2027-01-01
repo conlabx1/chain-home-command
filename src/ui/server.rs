@@ -383,7 +383,7 @@ impl Server {
 
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let fallback_cached = if let Some((worktree_at, data)) = cache.as_ref() {
+        if let Some((worktree_at, data)) = cache.as_ref() {
             let items_at = data.items_at.unwrap_or(*worktree_at);
             let ttl = if data.available {
                 CACHE_TTL
@@ -393,19 +393,16 @@ impl Server {
             if !refresh && items_at.elapsed() < ttl {
                 return data.clone();
             }
-            Some(data.clone())
-        } else {
-            None
-        };
+        }
         drop(cache);
 
         if !refresh && self.orca_refreshing.load(Ordering::Acquire) > 0 {
-            return fallback_cached.unwrap_or_default();
+            return self.cached_orca_fallback();
         }
         let prev = self.orca_refreshing.fetch_add(1, Ordering::AcqRel);
         let _guard = OrcaRefreshGuard(&self.orca_refreshing);
-        if prev > 0 && !refresh {
-            return fallback_cached.unwrap_or_default();
+        if prev > 0 {
+            return self.cached_orca_fallback();
         }
         let generation = self.orca_generation.load(Ordering::Acquire);
         let started = Instant::now();
@@ -465,16 +462,15 @@ impl Server {
             .preserved_orca
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let preserved_items_at = if let Some((worktree_at, prev_snap)) = cache.as_ref() {
+        if let Some((_, prev_snap)) = cache.as_ref().or(preserved.as_ref()) {
             snap.merge_items_from(prev_snap);
-            prev_snap.items_at.unwrap_or(*worktree_at)
-        } else if let Some((items_at, prev_snap)) = preserved.as_ref() {
-            snap.merge_items_from(prev_snap);
-            *items_at
+            snap.items_at = prev_snap.items_at;
         } else {
-            started
-        };
-        snap.items_at = Some(preserved_items_at);
+            snap.items_at = None;
+            if !snap.available {
+                return snap;
+            }
+        }
         if !snap.available {
             if let Some((_, prev_snap)) = cache.as_ref().filter(|(_, p)| p.available) {
                 return prev_snap.clone();
@@ -719,7 +715,7 @@ fn accept(server: &Arc<Server>, mut stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn open_browser(url: &str) -> io::Result<()> {
+fn open_browser(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut cmd = Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -730,7 +726,7 @@ fn open_browser(url: &str) -> io::Result<()> {
         cmd.args(["/C", "start", ""]);
         cmd
     };
-    let mut child = cmd.arg(url).spawn()?;
+    let mut child = cmd.arg(path).spawn()?;
     thread::spawn(move || {
         if let Err(e) = child.wait() {
             eprintln!("chain-home: browser wait failed: {e}");
@@ -848,18 +844,19 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&shutdown);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed)).map_err(io::Error::other)?;
+    let mut _open_redirect = None;
     if let Some(addr) = local_addr {
         let url = format!("http://{addr}");
         println!("Chain Home UI: {url}");
         io::stdout().flush()?;
         if server.args.open {
-            match server.issue_open_nonce() {
-                Ok(nonce) => {
-                    let open_url = format!("{url}/#bootstrap={nonce}");
-                    if let Err(e) = open_browser(&open_url) {
-                        eprintln!("chain-home: {e}");
-                    }
-                }
+            match server.issue_open_nonce().and_then(|nonce| {
+                let open_url = format!("{url}/#bootstrap={nonce}");
+                let file = auth::write_open_redirect_html(&server.state_dir, &open_url)?;
+                open_browser(file.path())?;
+                Ok(file)
+            }) {
+                Ok(file) => _open_redirect = Some(file),
                 Err(e) => eprintln!("chain-home: {e}"),
             }
         }

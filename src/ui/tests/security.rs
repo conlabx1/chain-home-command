@@ -236,6 +236,21 @@ fn socket_path_stays_under_private_run_directory() {
     let temp = TempDir::new();
     let state = temp.0.join("state");
     let run = state.join("run");
+    for invalid in [
+        PathBuf::new(),
+        "relative.sock".into(),
+        run.join("../escape.sock"),
+    ] {
+        assert!(auth::validate_unix_socket_path(&state, &invalid).is_err());
+        assert!(!run.exists());
+    }
+    let alias = temp.0.join("alias");
+    fs::create_dir(&state).unwrap();
+    symlink(&state, &alias).unwrap();
+    assert!(auth::validate_unix_socket_path(&alias, &alias.join("run/custom.sock")).is_err());
+    assert!(!run.exists());
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
     auth::validate_unix_socket_path(&state, &run.join("custom.sock")).unwrap();
     assert_eq!(
         fs::metadata(&run).unwrap().permissions().mode() & 0o777,
@@ -262,4 +277,27 @@ fn socket_path_stays_under_private_run_directory() {
             "{path:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_redirect_is_private_and_removed_on_drop() -> io::Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = TempDir::new();
+    let url = "http://127.0.0.1:47821/#bootstrap=deadbeef";
+    let guard = auth::write_open_redirect_html(&tmp.0, url)?;
+    let path = guard.path().to_owned();
+    let run = tmp.0.join("run");
+    assert_eq!(path.parent(), Some(run.as_path()));
+    assert_eq!(fs::metadata(&run)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    let html = fs::read_to_string(&path)?;
+    assert!(html.contains(&format!(r#"content="0;url={url}""#)));
+    assert!(html.contains(&format!(r#"location.replace("{url}")"#)));
+    drop(guard);
+    assert!(!path.exists());
+    fs::remove_dir(&run)?;
+    symlink(&tmp.0, &run)?;
+    assert!(auth::write_open_redirect_html(&tmp.0, url).is_err());
+    Ok(())
 }

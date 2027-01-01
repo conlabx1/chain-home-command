@@ -186,3 +186,17 @@ fn typed_configuration_errors_redact_secret_strings() {
         );
     }
 }
+
+#[test]
+fn sandbox_mode_error_redacts_unknown_variant() {
+    let tmp = TempDir::new();
+    fs::write(
+        tmp.0.join("config.toml"),
+        "[policy]\nsandbox_mode = \"SUPER_SECRET_CANARY_999\"\n",
+    )
+    .unwrap();
+    let err = load_from(&tmp.0, &tmp.0, None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(!err.to_string().contains("SUPER_SECRET_CANARY_999"));
+    assert!(err.to_string().contains("expected"), "{err}");
+}

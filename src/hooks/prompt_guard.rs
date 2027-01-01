@@ -235,7 +235,7 @@ fn contains_luhn_credit_card(text: &str) -> bool {
     false
 }
 
-fn is_invisible_or_format_char(c: char) -> bool {
+pub(crate) fn is_invisible_or_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{0000}'..='\u{0008}'

@@ -537,12 +537,7 @@ pub(crate) fn sanitize_receipt_text(raw: &str, max_chars: usize) -> String {
                 c
             }
         })
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(c,
-            '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' |
-            '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
-        })
+        .filter(|&c| !c.is_control() && !crate::hooks::prompt_guard::is_invisible_or_format_char(c))
         .collect();
     cleaned
         .split_whitespace()

@@ -7,9 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $releases = 'https://github.com/conlabx1/chain-home-command/releases'
 if ($Version -ceq 'latest') {
-    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/conlabx1/chain-home-command/releases/latest'
+    $release = Invoke-RestMethod -TimeoutSec 120 -Uri 'https://api.github.com/repos/conlabx1/chain-home-command/releases/latest'
     $tag = [string]$release.tag_name
-    if ($tag -cnotmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?\z') {
+    if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z') {
         throw 'Invalid latest release tag.'
     }
 } elseif ($Version -cmatch '^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z') {
@@ -45,8 +45,8 @@ $pending = Join-Path $bin ('.chain-home-' + [Guid]::NewGuid().ToString('N') + '.
 try {
     $zip = Join-Path $temp $asset
     $manifest = Join-Path $temp 'SHA256SUMS.txt'
-    Invoke-WebRequest -UseBasicParsing -Uri "$download/$asset" -OutFile $zip
-    Invoke-WebRequest -UseBasicParsing -Uri "$download/SHA256SUMS.txt" -OutFile $manifest
+    Invoke-WebRequest -TimeoutSec 120 -UseBasicParsing -Uri "$download/$asset" -OutFile $zip
+    Invoke-WebRequest -TimeoutSec 120 -UseBasicParsing -Uri "$download/SHA256SUMS.txt" -OutFile $manifest
 
     $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
     $ghSupportsAttestation = $false
@@ -58,7 +58,7 @@ try {
             & $ghCmd.Source attestation verify --help *>$null
             $ghSupportsAttestation = ($LASTEXITCODE -eq 0)
             if ($ghSupportsAttestation) {
-                & $ghCmd.Source auth status --hostname github.com *>$null
+                & $ghCmd.Source auth token --hostname github.com *>$null
                 $ghAuthenticated = ($LASTEXITCODE -eq 0)
             }
         } finally {

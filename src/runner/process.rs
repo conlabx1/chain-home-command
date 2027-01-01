@@ -509,8 +509,13 @@ impl Invocation<'_> {
                 };
                 prepare_masked_dirs(effective_spec);
                 let mut sandbox_argv = prepared.argv.clone();
-                if crate::modes::is_claude_cli(engine) {
-                    crate::modes::apply_claude_disable_hooks(&mut sandbox_argv);
+                if crate::modes::is_claude_cli(engine)
+                    && !crate::modes::apply_claude_disable_hooks(&mut sandbox_argv)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing sandboxed claude launch without disableAllHooks",
+                    ));
                 }
                 let w = crate::sandbox::wrap_command(&cmd, &sandbox_argv, mode, effective_spec)?;
                 if w.active {

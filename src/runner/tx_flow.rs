@@ -117,6 +117,22 @@ fn default_deny_read_paths(
     crate::sandbox::default_deny_read_paths(home, state_dir, exec_dir, Some(engine_name), pool)
 }
 
+impl crate::sandbox::SandboxSpec {
+    pub(crate) fn isolate_staged_codex_home(&mut self, home: &Path, exec_dir: &Path) {
+        if !self.ephemeral_codex_home {
+            return;
+        }
+        let codex = resolve_path(&home.join(".codex").to_string_lossy(), None);
+        self.home_read_allows.retain(|p| p != &codex);
+        let exec_dir = resolve_path(&exec_dir.to_string_lossy(), None);
+        if !crate::paths::is_path_equal_or_inside(&exec_dir, &codex)
+            && !self.deny_read_paths.contains(&codex)
+        {
+            self.deny_read_paths.push(codex);
+        }
+    }
+}
+
 fn build_sandbox_spec(
     ctx: &RunContext,
     engine_name: &str,
@@ -171,7 +187,7 @@ fn build_sandbox_spec(
         pool.as_deref(),
         ctx.untrusted,
     );
-    crate::sandbox::SandboxSpec {
+    let mut spec = crate::sandbox::SandboxSpec {
         workdir: exec_dir.to_owned(),
         allowed_paths: ctx
             .allowed_paths
@@ -191,7 +207,9 @@ fn build_sandbox_spec(
         ephemeral_codex_home,
         workspace_root: exec_root.map(Path::to_owned),
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
-    }
+    };
+    spec.isolate_staged_codex_home(&home, exec_dir);
+    spec
 }
 
 pub(super) fn sandbox_spec_for_attempt(
@@ -244,6 +262,7 @@ pub(super) fn sandbox_spec_for_attempt(
         Some(pool),
         capabilities.untrusted,
     );
+    spec.isolate_staged_codex_home(home, exec_dir);
     spec.codex_staging_root = Some(state_dir.join("ephemeral-codex"));
     spec
 }

@@ -279,6 +279,12 @@ pub(super) fn bwrap_mount_restrictions(
     }
     for denied_ipc in &spec.deny_ipc_dirs {
         let canon = canonicalize_existing_ancestor(denied_ipc);
+        if canon_wd.starts_with(&canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sandbox workdir must not reside inside denied IPC directory",
+            ));
+        }
         let needs_parent_mask =
             !canon.exists() || canon.file_name() == Some(std::ffi::OsStr::new("run"));
         if needs_parent_mask {
@@ -324,17 +330,21 @@ pub(super) fn bwrap_mount_restrictions(
         }
     }
     let staging_root = canonicalize_existing_ancestor(&effective_codex_staging_root(spec));
-    let staging_overlaps_writable = writable_roots
+    if canon_wd.starts_with(&staging_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sandbox workdir must not reside inside codex staging root",
+        ));
+    }
+    let staging_hidden_by_home = !writable_roots
         .iter()
-        .any(|root| staging_root.starts_with(root) || root.starts_with(&staging_root));
-    let staging_hidden_by_home = hidden_home.is_some_and(|h| staging_root == h)
-        || is_hidden_in_home(&staging_root, hidden_home, mounted_home_allows);
+        .any(|root| staging_root.starts_with(root))
+        && (hidden_home.is_some_and(|h| staging_root == h)
+            || is_hidden_in_home(&staging_root, hidden_home, mounted_home_allows));
     let staging_already_masked = seen_masks
         .iter()
         .any(|m| staging_root == *m || staging_root.starts_with(m));
     if staging_root.is_dir()
-        && !staging_overlaps_writable
-        && !canon_wd.starts_with(&staging_root)
         && !staging_hidden_by_home
         && !staging_already_masked
         && seen_masks.insert(staging_root.clone())
@@ -508,11 +518,11 @@ pub(super) fn build_bwrap_args(
 pub(super) fn wrap_linux_bwrap(
     cmd_path: &Path,
     argv: &[String],
-    mode: SandboxMode,
+    _mode: SandboxMode,
     spec: &SandboxSpec,
 ) -> io::Result<WrappedCommand> {
     if spec.capabilities.capabilities.network && spec.deny_loopback {
-        if spec.capabilities.untrusted && mode == SandboxMode::Enforce {
+        if spec.capabilities.untrusted {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "linux_bwrap cannot deny loopback while network=true",

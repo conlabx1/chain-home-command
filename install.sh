@@ -29,8 +29,9 @@ releases=https://github.com/conlabx1/chain-home-command/releases
 if [[ $version == latest ]]; then
     effective=$(curl --fail --silent --show-error --location --head --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
         -o /dev/null -w '%{url_effective}' "$releases/latest")
+    [[ $effective == "$releases/tag/"* ]] || fail "invalid latest release URL"
     resolved_tag=${effective##*/}
-    [[ $resolved_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || fail "invalid latest release tag"
+    [[ $resolved_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || fail "invalid latest release tag"
     tag=$resolved_tag
 else
     version=${version#v}
@@ -65,7 +66,7 @@ for name in "$asset" SHA256SUMS.txt; do
 done
 
 if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
-    if [[ $require_attestation -eq 0 ]] && ! gh auth status --hostname github.com >/dev/null 2>&1; then
+    if [[ $require_attestation -eq 0 ]] && ! gh auth token --hostname github.com >/dev/null 2>&1; then
         printf 'chain-home: warning: gh CLI is not authenticated; skipping attestation verify and proceeding with SHA-256 verification only\n' >&2
     else
         verify_args=(

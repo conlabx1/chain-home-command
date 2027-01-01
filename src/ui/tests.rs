@@ -388,6 +388,14 @@ fn server_invalidate_orca_cache_preserves_items_for_fast_refresh() {
         before_gen + 1
     );
     assert!(server.cache.lock().unwrap().is_none());
+    use std::sync::atomic::Ordering;
+    server.orca_refreshing.store(1, Ordering::Release);
+    for refresh in [true, false] {
+        let fallback = serde_json::to_value(server.orca(refresh)).unwrap();
+        assert_eq!(fallback["items"][0]["number"], 7);
+        assert_eq!(server.orca_refreshing.load(Ordering::Acquire), 1);
+    }
+    server.orca_refreshing.store(0, Ordering::Release);
     let resp = send_http(
         &server,
         "GET /api/snapshot?refresh=orca HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -396,6 +404,18 @@ fn server_invalidate_orca_cache_preserves_items_for_fast_refresh() {
     let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(body["orca"]["available"], true);
     assert_eq!(body["orca"]["items"][0]["number"], 7);
+    assert!(server.cache.lock().unwrap().is_none());
+}
+
+#[test]
+fn cold_orca_fast_failure_does_not_fill_cache() {
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let resp = send_http(
+        &server,
+        "GET /api/snapshot?refresh=orca HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
     assert!(server.cache.lock().unwrap().is_none());
 }
 

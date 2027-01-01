@@ -65,6 +65,7 @@ fn enforce_fails_closed_when_mocked_profile_rendered_for_readonly() {
     let profile = render_seatbelt_profile(&spec).unwrap();
     for needle in [
         "(deny file-write*)",
+        "(deny file-read* file-write* file-ioctl (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
         "(deny lsopen)",
         "com.apple.coreservices.launchservicesd",
         "com.apple.lsd.mapdb",
@@ -82,7 +83,6 @@ fn enforce_fails_closed_when_mocked_profile_rendered_for_readonly() {
         "missing authd/security.agent in {mach_deny_line}"
     );
     for absent in [
-        "/dev/tty",
         "(deny file-read-data",
         "(deny network-outbound)\n",
         "(allow file-write* (subpath",
@@ -907,6 +907,13 @@ fn bwrap_loopback_enforce_untrusted_fails_closed_and_codex_home_binds() {
         .to_string()
         .contains("linux_bwrap cannot deny loopback while network=true"));
 
+    assert_eq!(
+        wrap_linux_bwrap(Path::new("/bin/true"), &[], SandboxMode::Auto, &spec)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
     let args = build_bwrap_args_with_codex_home(
         Path::new("/bin/true"),
         &[],
@@ -1265,4 +1272,192 @@ fn toolchain_and_git_symlinks_do_not_expand_home_allows() {
     }
     let allows = default_home_read_allows(&tmp.0, &tmp.0.join("work"), None, Some("codex"), None);
     assert!(!allows.contains(&canonicalize_existing_ancestor(&private)));
+}
+
+#[test]
+fn seatbelt_denies_sensitive_reads_and_writes_outside_and_inside_home() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let state = tmp.0.join("state");
+    let xdg = tmp.0.join("xdg");
+    let mut spec = test_spec(&tmp.0, "write", false);
+    spec.deny_read_paths =
+        default_deny_read_paths_with_env(&home, &state, &spec.workdir, None, None, |k| {
+            (k == "XDG_CONFIG_HOME").then(|| xdg.clone().into_os_string())
+        });
+    let profile = render_seatbelt_profile_with_home(&spec, &home).unwrap();
+    for path in [
+        state.join("run"),
+        home.join("Library/LaunchAgents"),
+        home.join(".ssh"),
+        xdg.join("antigravity"),
+        xdg.join("agy"),
+    ] {
+        let q = seatbelt_quote(&path).unwrap();
+        for op in ["file-read*", "file-write*"] {
+            assert!(profile.contains(&format!("(deny {op} (subpath {q}))")));
+        }
+    }
+}
+
+#[test]
+fn seatbelt_rejects_implicit_shared_writable_roots_and_home_ancestors() {
+    let tmp = TempDir::new();
+    let home = Path::new("/Users/example");
+    for wd in [
+        "/tmp",
+        "/private/tmp",
+        "/run/user",
+        "/",
+        "/Users",
+        "/Users/example",
+    ] {
+        let mut spec = test_spec(&tmp.0, "write", false);
+        spec.workdir = wd.into();
+        assert_eq!(
+            render_seatbelt_profile_with_home(&spec, home)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+            "{wd}"
+        );
+    }
+    let mut spec = test_spec(&tmp.0, "readonly", false);
+    spec.workdir = "/Users".into();
+    spec.capabilities.sandbox_mode = SandboxMode::Enforce;
+    assert_eq!(
+        render_seatbelt_profile_with_home(&spec, home)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_ipc_sockets_are_denied_after_private_temp_allow() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let state = tmp.0.join("state");
+    let paths = |root: &str| {
+        default_deny_ipc_paths_with_env(&home, &state, |k| match k {
+            "DOCKER_HOST" => Some(format!("unix://{root}/custom/docker.sock").into()),
+            "TMUX" => Some(format!("{root}/tmp/tmux-501/default,123,0").into()),
+            "DOCKER_CONFIG" => Some(format!("{root}/custom/docker").into()),
+            "CONTAINER_HOST" => Some("tcp://example.invalid".into()),
+            _ => None,
+        })
+    };
+    let raw = paths("");
+    let mut spec = test_spec(&tmp.0, "readonly", false);
+    spec.temp_dir = Some(tmp.0.clone());
+    spec.deny_ipc_dirs = paths(tmp.0.to_str().unwrap());
+    let rels = [
+        "custom/docker.sock",
+        "tmp/tmux-501/default",
+        "custom/docker",
+        "custom/docker/run/docker.sock",
+    ];
+    for rel in rels {
+        assert!(raw.contains(&Path::new("/").join(rel)));
+        let p = tmp.0.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        if rel != "custom/docker" {
+            fs::write(p, "").unwrap();
+        }
+    }
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+    let profile = render_seatbelt_profile_with_home(&spec, &home).unwrap();
+    let deny = profile
+        .find("(deny network-outbound (remote unix-socket))\n")
+        .unwrap();
+    let allow = profile
+        .find(&format!(
+            "(allow network-outbound (remote unix-socket (subpath {})))",
+            seatbelt_quote(&tmp.0).unwrap()
+        ))
+        .unwrap();
+    assert!(deny < allow);
+    assert!(profile.contains(r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))"#));
+    for rel in rels {
+        let path = canonicalize_existing_ancestor(&tmp.0.join(rel));
+        let dest = path.to_str().unwrap();
+        let matcher = if path.is_dir() {
+            assert!(args.windows(2).any(|w| w == ["--tmpfs", dest]));
+            "subpath"
+        } else {
+            assert!(args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", dest]));
+            "literal"
+        };
+        assert!(profile[allow..].contains(&format!(
+            "(deny network-outbound (remote unix-socket ({matcher} {})))",
+            seatbelt_quote(&path).unwrap()
+        )));
+    }
+}
+
+#[test]
+fn bwrap_masks_staging_and_run_after_writable_workspace() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let mut spec = test_spec(&home, "write", false);
+    spec.receipt_key_path = tmp.0.join("cfg/key");
+    let state = spec.workdir.join("state");
+    let staging = state.join("ephemeral-codex");
+    let run = state.join("run");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&run).unwrap();
+    spec.codex_staging_root = Some(staging.clone());
+    spec.deny_ipc_dirs = vec![run.clone()];
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+    let pos = |op: &str, p: &Path| {
+        args.windows(2)
+            .position(|w| w == [op, canonicalize_existing_ancestor(p).to_str().unwrap()])
+            .unwrap()
+    };
+    let bind = pos("--bind", &spec.workdir);
+    for dir in [staging, run] {
+        assert!(pos("--tmpfs", &dir) > bind);
+        spec.workdir = dir;
+        let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_provider_and_toolchain_symlinks_do_not_expose_private_home() {
+    let tmp = TempDir::new();
+    let private = tmp.0.join("Private");
+    for rel in ["bin", "share/claude", "git", "agy"] {
+        fs::create_dir_all(private.join(rel)).unwrap();
+    }
+    for rel in [".local", ".config"] {
+        std::os::unix::fs::symlink(&private, tmp.0.join(rel)).unwrap();
+    }
+    for engine in ["claude", "agy"] {
+        let allows =
+            default_home_read_allows(&tmp.0, &tmp.0.join("work"), None, Some(engine), None);
+        assert!(!allows
+            .iter()
+            .any(|p| p.starts_with(canonicalize_existing_ancestor(&private))));
+    }
+}
+
+#[test]
+fn staged_codex_excludes_real_session_history() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let mut spec = test_spec(&tmp.0, "readonly", false);
+    spec.ephemeral_codex_home = should_use_ephemeral_codex_home(Some("codex"), None, false);
+    spec.home_read_allows =
+        default_home_read_allows(&home, &spec.workdir, None, Some("codex"), None);
+    let codex = resolve_path(&home.join(".codex").to_string_lossy(), None);
+    assert!(spec.home_read_allows.contains(&codex));
+    let exec_dir = spec.workdir.clone();
+    spec.isolate_staged_codex_home(&home, &exec_dir);
+    assert!(!spec.home_read_allows.contains(&codex));
+    assert!(spec.deny_read_paths.contains(&codex));
 }
