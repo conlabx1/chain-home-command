@@ -142,6 +142,15 @@ impl crate::sandbox::SandboxSpec {
         exec_dir: &Path,
         get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) {
+        const CODEX_SENSITIVE_ENTRIES: &[&str] = &[
+            "auth.json",
+            "config.toml",
+            "history.jsonl",
+            "sessions",
+            "archived_sessions",
+            "log",
+            "shell_snapshots",
+        ];
         if !self.ephemeral_codex_home {
             return;
         }
@@ -153,10 +162,29 @@ impl crate::sandbox::SandboxSpec {
             .map(PathBuf::from);
         for candidate in std::iter::once(home.join(".codex")).chain(relocated) {
             let path = resolve_path(&candidate.to_string_lossy(), None);
+            self.home_read_allows.retain(|p| p != &path);
             if !crate::paths::is_path_equal_or_inside(&exec_dir, &path) {
-                self.home_read_allows.retain(|p| p != &path);
                 if !self.deny_read_paths.contains(&path) {
                     self.deny_read_paths.push(path);
+                }
+                continue;
+            }
+            // Keep the execution directory and its ancestors readable.
+            let mut deny_child = |child: PathBuf| {
+                if !crate::paths::is_path_equal_or_inside(&exec_dir, &child)
+                    && !self.deny_read_paths.contains(&child)
+                {
+                    self.deny_read_paths.push(child);
+                }
+            };
+            for name in CODEX_SENSITIVE_ENTRIES {
+                deny_child(path.join(name));
+            }
+            if !crate::paths::same_path(&exec_dir, &path) {
+                if let Ok(entries) = fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        deny_child(resolve_path(&entry.path().to_string_lossy(), None));
+                    }
                 }
             }
         }
@@ -656,6 +684,35 @@ mod tests {
         assert!(!spec
             .deny_read_paths
             .contains(&resolve_path(".", Some(&tmp.0))));
+
+        let home = resolve_path("home", Some(&tmp.0));
+        let relocated = resolve_path("codex_home", Some(&tmp.0));
+        for path in [home.join(".codex"), relocated.clone()] {
+            let exec_dir = path.join("sub");
+            fs::create_dir_all(&exec_dir).unwrap();
+            fs::write(path.join("state.sqlite"), "").unwrap();
+            let mut nested = spec.clone();
+            nested.home_read_allows = vec![path.clone()];
+            nested.deny_read_paths.clear();
+            nested.isolate_staged_codex_home_with_env(&home, &exec_dir, |key| {
+                (key == "CODEX_HOME").then(|| relocated.clone().into_os_string())
+            });
+            assert!(!nested.home_read_allows.contains(&path));
+            assert!(!nested.deny_read_paths.contains(&path));
+            assert!(!nested.deny_read_paths.contains(&exec_dir));
+            for name in [
+                "auth.json",
+                "config.toml",
+                "history.jsonl",
+                "sessions",
+                "archived_sessions",
+                "log",
+                "shell_snapshots",
+                "state.sqlite",
+            ] {
+                assert!(nested.deny_read_paths.contains(&path.join(name)), "{name}");
+            }
+        }
     }
 
     #[test]

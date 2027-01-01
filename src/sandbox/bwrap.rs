@@ -228,6 +228,13 @@ pub(super) fn bwrap_mount_restrictions(
     mounted_home_allows: &[PathBuf],
 ) -> io::Result<()> {
     for path in &spec.protected_paths {
+        let canon = canonicalize_existing_ancestor(path);
+        if writable_roots.iter().any(|root| root.starts_with(&canon)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sandbox writable root cannot reside inside a protected path",
+            ));
+        }
         bwrap_protect_path(args, path, writable_roots)?;
     }
     for path in post_denies {

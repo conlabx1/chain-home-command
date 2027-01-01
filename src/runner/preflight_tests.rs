@@ -101,6 +101,36 @@ fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
 }
 
 #[test]
+fn sanitize_reason_preserves_path_boundaries_after_terminal_sequences() {
+    for raw in [
+        "err\x1b%G/Users/alice/secret",
+        "err\x1b#8/Users/alice/secret",
+        "err\x1b$B/Users/alice/secret",
+        "err\x1b$(B/Users/alice/secret",
+        "err\x1b F/Users/alice/secret",
+        "err\x1b!p/Users/alice/secret",
+        "err\x1b]0;x\x07/Users/alice/secret",
+        "err\x1b[31m/Users/alice/secret",
+        "err\x1b[31m/Users/\x1b[0malice/secret",
+        "err\x1b[31mC:\\Users\\alice\\secret",
+        "err \x1b[31m /Users/alice/secret",
+    ] {
+        assert_eq!(sanitize_reason(raw), "err <path>", "{raw:?}");
+    }
+}
+
+#[test]
+fn sanitize_reason_rejoins_paths_and_secrets_split_by_terminal_sequences() {
+    for raw in ["/Users/\x1b[31malice/secret", "/Users/alice\x1b[0m/secret"] {
+        assert_eq!(sanitize_reason(raw), "<path>", "{raw:?}");
+    }
+    assert_eq!(
+        sanitize_reason("key=sk-\x1b[31mant-api03-abcdefgh123456"),
+        "key=[REDACTED]"
+    );
+}
+
+#[test]
 fn sanitize_reason_strips_unix_and_windows_paths_and_secrets() {
     let unix = sanitize_reason(concat!(
         "dyld: Library not loaded: '/opt/homebrew/lib/foo.dylib' token sk-",

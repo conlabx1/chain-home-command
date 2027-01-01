@@ -89,11 +89,41 @@ fn strip_absolute_paths(text: &str) -> String {
     unix.replace_all(&text, "$prefix<path>").into_owned()
 }
 
+fn starts_like_abs_path(s: &str) -> bool {
+    let s = s.trim_start_matches([
+        '\'', '"', '(', '=', ':', '`', '[', ',', ';', '{', '<', ']', '}', '>', '|', '~',
+    ]);
+    let bytes = s.as_bytes();
+    s.starts_with('/')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+// Preserve a boundary before a new path, but reassemble split paths and secrets.
+fn rejoin_ansi_boundaries(token: &str) -> String {
+    let mut parts = token.split('\x1f').filter(|part| !part.is_empty());
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mut out = first.to_owned();
+    let mut in_path = starts_like_abs_path(first);
+    for part in parts {
+        if !in_path && starts_like_abs_path(part) {
+            out.push(' ');
+            in_path = true;
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     static ANSI_SEQ: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:\x1b\[|\x9b)[0-9:;<=>?]*[ -/]*[@-~]",
-            r"|\x1b[(-/][ -~]",
+            r"|\x1b[ -/]+[0-~]",
             r"|\x1b[0-9A-OQ-WYZa-z=>]",
         ))
         .ok()
@@ -110,9 +140,9 @@ pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     let (Some(seq), Some(ctrl), Some(end)) = (&*ANSI_SEQ, &*ANSI_STR, &*ANSI_END) else {
         return "<redacted>".into();
     };
-    let mut stripped = seq.replace_all(raw, "").into_owned();
+    let mut stripped = seq.replace_all(raw, "\x1f").into_owned();
     for _ in 0..4 {
-        match ctrl.replace_all(&stripped, "") {
+        match ctrl.replace_all(&stripped, "\x1f") {
             Cow::Borrowed(_) => break,
             Cow::Owned(next) => stripped = next,
         }
@@ -120,8 +150,13 @@ pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     if let Some(m) = end.find(&stripped) {
         stripped.truncate(m.start());
     }
-    let stripped = seq.replace_all(&stripped, "");
-    let mut collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = seq.replace_all(&stripped, "\x1f");
+    let mut collapsed = stripped
+        .split_whitespace()
+        .map(rejoin_ansi_boundaries)
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     collapsed.retain(|c| {
         !(c.is_control() || crate::hooks::prompt_guard::is_invisible_or_format_char(c))
     });

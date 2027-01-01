@@ -1144,6 +1144,57 @@ fn bwrap_loopback_enforce_untrusted_fails_closed_and_codex_home_binds() {
 }
 
 #[test]
+fn bwrap_rejects_writable_workdir_at_or_below_protected_path() {
+    let base = TempDir::new();
+    let home = base.0.join("home");
+    let mut spec = test_spec(&base.0, "write", false);
+    fs::create_dir_all(&spec.workdir).unwrap();
+    for protected in [spec.workdir.clone(), base.0.clone()] {
+        spec.protected_paths = vec![protected];
+        let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn bwrap_rejects_allowed_path_at_or_below_protected_path() {
+    let base = TempDir::new();
+    let home = base.0.join("home");
+    let mut spec = test_spec(&base.0, "write", false);
+    let protected = spec.workdir.join("secret");
+    let sub = protected.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    spec.protected_paths = vec![protected.clone()];
+    for allowed in [protected, sub] {
+        spec.allowed_paths = vec![allowed];
+        let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn bwrap_allows_readonly_workdir_inside_protected_path() {
+    let base = TempDir::new();
+    let mut spec = test_spec(&base.0, "readonly", false);
+    fs::create_dir_all(&spec.workdir).unwrap();
+    spec.protected_paths = vec![base.0.clone()];
+    build_bwrap_args(Path::new("/bin/true"), &[], &spec, &base.0.join("home")).unwrap();
+}
+
+#[test]
+fn bwrap_binds_protected_child_of_writable_workdir_readonly() {
+    let base = TempDir::new();
+    let mut spec = test_spec(&base.0, "write", false);
+    let secret = spec.workdir.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+    spec.protected_paths = vec![secret.clone()];
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &base.0.join("home")).unwrap();
+    let canon = canonicalize_existing_ancestor(&secret);
+    let dest = canon.to_str().unwrap();
+    assert!(args.windows(3).any(|w| w == ["--ro-bind", dest, dest]));
+}
+
+#[test]
 fn bwrap_skips_ro_bind_inside_hidden_home_including_gemini() {
     let base = NonTmpDir::new();
     let home = base.0.join("home");
