@@ -239,7 +239,9 @@ pub(super) fn extract_claude_stream_json(stdout: &str) -> ClaudeStreamOutput {
                 }
             }
             Some("result") => {
-                result = frame["result"].as_str().map(str::to_owned);
+                if let Some(text) = frame["result"].as_str().filter(|s| !s.trim().is_empty()) {
+                    result = Some(text.to_owned());
+                }
                 if let Some(tokens) = extract_usage_tokens(&frame) {
                     total_tokens = Some(total_tokens.unwrap_or(0u64).saturating_add(tokens));
                 }
@@ -312,5 +314,41 @@ pub(super) fn extract_cli_telemetry(
         } else {
             ClaudeStreamOutput::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_claude_stream_json;
+
+    #[test]
+    fn empty_result_frame_falls_back_to_assistant_text_blocks() {
+        let frames = concat!(
+            r#"{"type":"assistant","message":{"model":"claude-opus-5-6","content":[{"type":"text","text":"first paragraph"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"model":"claude-opus-5-6","content":[{"type":"text","text":"second paragraph"}]}}"#,
+            "\n",
+            r#"{"type":"result","result":"","usage":{"input_tokens":10,"output_tokens":5}}"#,
+            "\n"
+        );
+        let stream = extract_claude_stream_json(frames);
+        assert_eq!(
+            stream.response.as_deref(),
+            Some("first paragraph\nsecond paragraph")
+        );
+        assert_eq!(stream.total_tokens, Some(15));
+
+        let whitespace_frames = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"kept"}]}}"#,
+            "\n",
+            r#"{"type":"result","result":"   \n\t  "}"#,
+            "\n"
+        );
+        assert_eq!(
+            extract_claude_stream_json(whitespace_frames)
+                .response
+                .as_deref(),
+            Some("kept")
+        );
     }
 }

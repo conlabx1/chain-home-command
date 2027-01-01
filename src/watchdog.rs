@@ -317,80 +317,119 @@ fn escalate(workdir: &Path, s: &OrcaSession, idle: u64, wakes: u32) {
     }
 }
 
-struct Pass<'a> {
-    workdir: &'a Path,
-    dir: &'a Path,
-    cfg: &'a WatchdogConfig,
-    time: i64,
-    execute: bool,
+struct PlannedSession<'a> {
+    session: &'a OrcaSession,
+    idle: u64,
+    stage: WakeStage,
+    wake_count_snapshot: u32,
 }
 
-impl Pass<'_> {
-    fn check(&self, s: &OrcaSession, store: &mut WatchdogStore) -> io::Result<SessionCheck> {
-        let address = &s.address;
-        let mut state = store.sessions.get(address).cloned().unwrap_or_default();
-        let idle = elapsed(self.time, s.progress());
-        let (stage, recovered) = state.observe(s, self.cfg, self.time);
-        let mut executed = false;
-        if self.execute {
-            if recovered {
-                state.event(self.dir, "session_stall_recovered", self.time, idle)?;
-            }
-            match stage {
-                WakeStage::Interrupt | WakeStage::Nudge => {
-                    match send(self.workdir, address, stage) {
-                        Ok(receipt) => {
-                            state.mark(stage, now());
-                            executed = true;
-                            eprintln!(
-                                "[ORCH-SESSION-WAKE] stage={} address={address} idle_sec={idle}",
-                                label(stage)
+fn execute_pass(
+    workdir: &Path,
+    state_dir: &Path,
+    cfg: &WatchdogConfig,
+    check_time: i64,
+    latest: &BTreeMap<String, OrcaSession>,
+) -> io::Result<Vec<SessionCheck>> {
+    // Phase 1: snapshot WatchdogStore under a brief lock to decide actions without holding the lock across IPC/network.
+    let snapshot = locked(state_dir, || WatchdogStore::load(state_dir))?;
+    let mut plans = Vec::with_capacity(latest.len());
+    for s in latest.values() {
+        let mut state = snapshot
+            .sessions
+            .get(&s.address)
+            .cloned()
+            .unwrap_or_default();
+        let idle = elapsed(check_time, s.progress());
+        let (stage, _) = state.observe(s, cfg, check_time);
+        plans.push(PlannedSession {
+            session: s,
+            idle,
+            stage,
+            wake_count_snapshot: state.wake_count,
+        });
+    }
+
+    // Phase 2: perform all network/IPC send() and escalate() calls outside watchdog.lock.
+    let mut outcomes = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let address = &plan.session.address;
+        let mut sent_at = None;
+        match plan.stage {
+            WakeStage::Interrupt | WakeStage::Nudge => match send(workdir, address, plan.stage) {
+                Ok(receipt) => {
+                    sent_at = Some(now());
+                    eprintln!(
+                        "[ORCH-SESSION-WAKE] stage={} address={address} idle_sec={}",
+                        label(plan.stage),
+                        plan.idle
+                    );
+                    if receipt.interrupted == Some(false) || receipt.delivery == "queued" {
+                        eprintln!(
+                                "[ORCH-SESSION-WAKE-NOTE] address={address} interrupted={:?} delivery={} note={}",
+                                receipt.interrupted, receipt.delivery, receipt.note
                             );
-                            if receipt.interrupted == Some(false) || receipt.delivery == "queued" {
-                                eprintln!(
-                                    "[ORCH-SESSION-WAKE-NOTE] address={address} interrupted={:?} delivery={} note={}",
-                                    receipt.interrupted, receipt.delivery, receipt.note
-                                );
-                            }
-                        }
-                        Err(e) => eprintln!("chain-home: wake failed for {address}: {e}"),
                     }
                 }
-                WakeStage::Escalate => {
-                    state.mark(stage, self.time);
-                    executed = true;
-                }
-                WakeStage::Cooldown | WakeStage::None => (),
+                Err(e) => eprintln!("chain-home: wake failed for {address}: {e}"),
+            },
+            WakeStage::Escalate => {
+                escalate(workdir, plan.session, plan.idle, plan.wake_count_snapshot);
+            }
+            WakeStage::Cooldown | WakeStage::None => (),
+        }
+        outcomes.push(sent_at);
+    }
+
+    // Phase 3: re-acquire watchdog.lock briefly to persist WatchdogStore and append ledger events.
+    locked(state_dir, || {
+        let mut store = WatchdogStore::load(state_dir)?;
+        let mut checks = Vec::with_capacity(plans.len());
+        for (plan, sent_at) in plans.iter().zip(outcomes) {
+            let s = plan.session;
+            let address = &s.address;
+            let mut state = store.sessions.get(address).cloned().unwrap_or_default();
+            let (fresh_stage, recovered) = state.observe(s, cfg, check_time);
+            if recovered {
+                state.event(state_dir, "session_stall_recovered", check_time, plan.idle)?;
+            }
+            let mut executed = false;
+            if let Some(at) = sent_at {
+                state.mark(plan.stage, at);
+                executed = true;
+            } else if plan.stage == WakeStage::Escalate && fresh_stage == WakeStage::Escalate {
+                state.mark(WakeStage::Escalate, check_time);
+                executed = true;
             }
             if store.sessions.get(address) != Some(&state) {
                 store.sessions.insert(address.clone(), state.clone());
-                store.save(self.dir)?;
+                store.save(state_dir)?;
             }
             if executed {
-                let event = if stage == WakeStage::Escalate {
-                    escalate(self.workdir, s, idle, state.wake_count);
+                let event = if plan.stage == WakeStage::Escalate {
                     "session_stall_escalated"
                 } else {
                     "session_stall_wake"
                 };
-                state.event(self.dir, event, now(), idle)?;
+                state.event(state_dir, event, now(), plan.idle)?;
             }
+            checks.push(SessionCheck {
+                address: address.clone(),
+                idle_sec: plan.idle,
+                stalled: s.state == "working"
+                    && cfg.enabled
+                    && cfg.stall_timeout_sec > 0
+                    && plan.idle >= cfg.stall_timeout_sec,
+                stage: label(plan.stage),
+                wake_count: state.wake_count,
+                escalated: state.escalated,
+                executed,
+                recovered,
+                workflow: s.workflow.clone(),
+            });
         }
-        Ok(SessionCheck {
-            address: address.clone(),
-            idle_sec: idle,
-            stalled: s.state == "working"
-                && self.cfg.enabled
-                && self.cfg.stall_timeout_sec > 0
-                && idle >= self.cfg.stall_timeout_sec,
-            stage: label(stage),
-            wake_count: state.wake_count,
-            escalated: state.escalated,
-            executed,
-            recovered,
-            workflow: s.workflow.clone(),
-        })
-    }
+        Ok(checks)
+    })
 }
 
 fn locked<T>(dir: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -436,25 +475,31 @@ pub fn run_pass(
         }
     }
     let execute = opts.wake && !opts.dry_run && cfg.enabled;
-    let inspect = || {
-        let mut store = WatchdogStore::load(state_dir)?;
-        let pass = Pass {
-            workdir,
-            dir: state_dir,
-            cfg,
-            time: check_time,
-            execute,
-        };
-        for s in latest.values() {
-            report.sessions.push(pass.check(s, &mut store)?);
-        }
-        Ok(report)
-    };
     if execute {
-        locked(state_dir, inspect)
+        report.sessions = execute_pass(workdir, state_dir, cfg, check_time, &latest)?;
     } else {
-        inspect()
+        let store = WatchdogStore::load(state_dir)?;
+        for s in latest.values() {
+            let mut state = store.sessions.get(&s.address).cloned().unwrap_or_default();
+            let idle = elapsed(check_time, s.progress());
+            let (stage, recovered) = state.observe(s, cfg, check_time);
+            report.sessions.push(SessionCheck {
+                address: s.address.clone(),
+                idle_sec: idle,
+                stalled: s.state == "working"
+                    && cfg.enabled
+                    && cfg.stall_timeout_sec > 0
+                    && idle >= cfg.stall_timeout_sec,
+                stage: label(stage),
+                wake_count: state.wake_count,
+                escalated: state.escalated,
+                executed: false,
+                recovered,
+                workflow: s.workflow.clone(),
+            });
+        }
     }
+    Ok(report)
 }
 
 fn validate_target(address: &str) -> io::Result<()> {

@@ -15,7 +15,7 @@ fn post_actions_enforce_same_port_origin_referer_and_sec_fetch_site() {
         assert_eq!(route(&base), Ok((expected, false)));
         assert_eq!(
             route(&format!(
-                "{base}\r\nOrigin: http://localhost:47821\r\nReferer: http://127.0.0.1:47821/\r\nSec-Fetch-Site: same-origin"
+                "{base}\r\nOrigin: http://127.0.0.1:47821\r\nReferer: http://127.0.0.1:47821/\r\nSec-Fetch-Site: same-origin"
             )),
             Ok((match action {
                 "unlock" => Route::Unlock,
@@ -26,6 +26,10 @@ fn post_actions_enforce_same_port_origin_referer_and_sec_fetch_site() {
             }, false))
         );
         for bad in [
+            "Origin: http://localhost:47821",
+            "Origin: http://[::1]:47821",
+            "Referer: http://localhost:47821/",
+            "Referer: http://[::1]:47821/",
             "Origin: http://127.0.0.1:3000",
             "Origin: http://127.0.0.1",
             "Origin: http://127.0.0.1:0",
@@ -56,11 +60,14 @@ fn snapshot_and_refresh_enforce_fetch_metadata_and_same_port() {
         assert_eq!(route(&base_refresh), Ok((Route::Snapshot(expected), false)));
         assert_eq!(
             route(&format!(
-                "{base_refresh}\r\nOrigin: http://127.0.0.1:7420\r\nReferer: http://localhost:7420/\r\nSec-Fetch-Site: same-origin"
+                "{base_refresh}\r\nOrigin: http://localhost:7420\r\nReferer: http://localhost:7420/\r\nSec-Fetch-Site: same-origin"
             )),
             Ok((Route::Snapshot(expected), false))
         );
         for bad in [
+            "Origin: http://127.0.0.1:7420",
+            "Origin: http://[::1]:7420",
+            "Referer: http://127.0.0.1:7420/",
             "Sec-Fetch-Site: cross-site",
             "Sec-Fetch-Site: same-site",
             "Sec-Fetch-Site: none",
@@ -117,8 +124,12 @@ fn snapshot_and_refresh_enforce_fetch_metadata_and_same_port() {
         Err("403 Forbidden")
     );
     assert_eq!(
-        route("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:80"),
+        route("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:80"),
         Ok((Route::Snapshot(SnapshotRefresh::Cached), false))
+    );
+    assert_eq!(
+        route("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:80"),
+        Err("403 Forbidden")
     );
     for bad_host in ["localhost:0", "[::1]:0", "localhost:007420"] {
         assert_eq!(
@@ -132,8 +143,15 @@ fn snapshot_and_refresh_enforce_fetch_metadata_and_same_port() {
 #[test]
 fn cookie_and_bootstrap_parsers_reject_duplicates_and_bad_paths() {
     let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let ok = format!("GET / HTTP/1.1\r\nCookie: other=1; chain_home_session={secret}");
+    let ok = format!("GET / HTTP/1.1\r\nCookie: other=1;\tchain_home_session = {secret} ");
     assert!(auth::valid_session_cookie(&ok, secret));
+    let bare_only = "GET / HTTP/1.1\r\nCookie: chain_home_session";
+    assert!(!auth::valid_session_cookie(bare_only, secret));
+    let bare_and_valid =
+        format!("GET / HTTP/1.1\r\nCookie: chain_home_session; chain_home_session={secret}");
+    assert!(!auth::valid_session_cookie(&bare_and_valid, secret));
+    let non_ows = format!("GET / HTTP/1.1\r\nCookie: chain_home_session={secret}\x0b; other=1");
+    assert!(!auth::valid_session_cookie(&non_ows, secret));
     let dup_entry = format!(
         "GET / HTTP/1.1\r\nCookie: chain_home_session={secret}; chain_home_session={secret}"
     );
@@ -143,22 +161,12 @@ fn cookie_and_bootstrap_parsers_reject_duplicates_and_bad_paths() {
     assert!(!auth::valid_session_cookie(&dup_header, secret));
     assert!(!auth::valid_session_cookie("GET / HTTP/1.1", secret));
 
-    assert_eq!(
-        auth::extract_bootstrap_query("/?bootstrap=abcd"),
-        Some("abcd")
-    );
-    assert_eq!(
-        auth::extract_bootstrap_query("/?p=1&bootstrap=abcd"),
-        Some("abcd")
-    );
-    assert_eq!(auth::extract_bootstrap_query("/other?bootstrap=abcd"), None);
-    assert_eq!(
-        auth::extract_bootstrap_query("/?bootstrap=ab&bootstrap=cd"),
-        None
-    );
-    assert_eq!(auth::extract_bootstrap_query("/?bootstrap=xyz"), None);
-    assert_eq!(auth::extract_bootstrap_query("/?bootstrap="), None);
-    assert_eq!(auth::extract_bootstrap_query("/?p=1"), None);
+    let nonce_store = auth::OpenNonce::default();
+    let nonce = nonce_store.issue().unwrap();
+    assert!(!nonce_store.consume_nonce("short"));
+    assert!(!nonce_store.consume_nonce(&"g".repeat(64)));
+    assert!(nonce_store.consume_nonce(&nonce));
+    assert!(!nonce_store.consume_nonce(&nonce));
 }
 
 #[cfg(unix)]

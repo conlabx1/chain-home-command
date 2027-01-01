@@ -56,11 +56,11 @@ fn server_binds_only_to_numeric_loopback_and_checks_every_host() {
     );
     assert_eq!(
         request("GET /?bootstrap=deadbeef"),
-        Ok((Route::Bootstrap, false))
+        Ok((Route::Home, false))
     );
     assert_eq!(
         request("HEAD /?bootstrap=deadbeef"),
-        Err("405 Method Not Allowed")
+        Ok((Route::Home, true))
     );
     assert_eq!(request("GET /api/unlock"), Err("405 Method Not Allowed"));
     assert_eq!(request("POST /"), Err("405 Method Not Allowed"));
@@ -110,14 +110,14 @@ fn send_http(server: &server::Server, wire: &str) -> String {
 
 fn bootstrap_session(server: &server::Server) -> (String, String) {
     let nonce = server.issue_open_nonce().unwrap();
-    let wire = format!("GET /?bootstrap={nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    let redirect = send_http(server, &wire);
-    assert!(
-        redirect.starts_with("HTTP/1.1 303 See Other\r\n"),
-        "{redirect}"
+    let body = json!({"method":"bootstrap","nonce":nonce}).to_string();
+    let wire = format!(
+        "POST /api/unlock HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
     );
-    assert!(redirect.contains("Location: /\r\n"), "{redirect}");
-    let cookie = redirect
+    let resp = send_http(server, &wire);
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+    let cookie = resp
         .split_once("Set-Cookie: chain_home_session=")
         .unwrap()
         .1
@@ -127,19 +127,12 @@ fn bootstrap_session(server: &server::Server) -> (String, String) {
         .to_owned();
     assert_eq!(cookie.len(), 64);
     assert!(cookie.bytes().all(|b| b.is_ascii_hexdigit()));
-    let home_req =
-        format!("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: chain_home_session={cookie}\r\n\r\n");
-    let html = send_http(server, &home_req);
-    let token = html
-        .split_once(r#"<meta name="chain-home-token" content=""#)
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0;
+    let parsed: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(parsed["ok"], true);
+    let token = parsed["token"].as_str().unwrap().to_owned();
     assert_eq!(token.len(), 64);
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-    (cookie, token.into())
+    (cookie, token)
 }
 
 fn auth_headers(cookie: &str, token: &str) -> String {
@@ -205,77 +198,35 @@ fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::
     let tmp = TempDir::new();
     let server = server_without_orca(&tmp);
 
-    // 1. Unauthenticated GET / emits empty meta token and zero secrets.
-    let home = send_http(&server, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert!(home.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(home.contains(r#"<meta name="chain-home-token" content="">"#));
-    assert!(!home.contains(server.ui_token()));
-    assert!(!home.contains(server.session_secret()));
-    assert!(!home.contains(server.bootstrap_token()));
-    assert!(home.contains(r#"id="unlockBtn""#));
-
-    // 2. Bad, duplicate, or reusable ui.token bootstrap queries return 403 without Set-Cookie.
-    let open_nonce = server.issue_open_nonce()?;
-    for bad in [
-        "/?bootstrap=deadbeef",
-        "/?bootstrap=not-hex",
-        "/?bootstrap=",
-        "/?bootstrap",
-        &format!("/?bootstrap={}", server.bootstrap_token()),
-        &format!("/?bootstrap={open_nonce}&bootstrap={open_nonce}"),
+    // 1. GET / ALWAYS emits empty meta token and zero secrets, even with a valid session cookie.
+    for extra in [
+        String::new(),
+        format!("Cookie: chain_home_session={}\r\n", server.session_secret()),
     ] {
-        let resp = send_http(
+        let home = send_http(
             &server,
-            &format!("GET {bad} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n"),
         );
-        assert!(
-            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
-            "expected 403 for {bad}, got {resp}"
-        );
-        assert!(!resp.contains("Set-Cookie:"));
-        assert!(!resp.contains(server.ui_token()));
+        assert!(home.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(home.contains(r#"<meta name="chain-home-token" content="">"#));
+        assert!(!home.contains(server.ui_token()));
+        assert!(!home.contains(server.session_secret()));
+        assert!(!home.contains(server.bootstrap_token()));
+        assert!(home.contains(r#"id="unlockBtn""#));
     }
 
-    // 3. Valid GET /?bootstrap=<open_nonce> sets strict HttpOnly cookie and redirects once;
-    //    replaying the consumed nonce returns 403 without Set-Cookie.
-    let valid_redirect = send_http(
+    // 2. Query-string GET /?bootstrap=... sets no cookie and does not consume open_nonce.
+    let open_nonce = server.issue_open_nonce()?;
+    let query_home = send_http(
         &server,
         &format!("GET /?bootstrap={open_nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
     );
-    assert!(valid_redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
-    assert!(valid_redirect.contains("Location: /\r\n"));
-    assert!(valid_redirect.contains(&format!(
-        "Set-Cookie: chain_home_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
-        server.session_secret()
-    )));
-    assert!(valid_redirect.contains("Content-Security-Policy:"));
-    assert!(valid_redirect.contains("X-Content-Type-Options: nosniff\r\n"));
-    assert!(valid_redirect.contains("Cache-Control: no-store\r\n"));
+    assert!(query_home.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!query_home.contains("Set-Cookie:"));
+    assert!(query_home.contains(r#"<meta name="chain-home-token" content="">"#));
+    assert!(!query_home.contains(server.ui_token()));
 
-    let replayed = send_http(
-        &server,
-        &format!("GET /?bootstrap={open_nonce} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-    );
-    assert!(
-        replayed.starts_with("HTTP/1.1 403 Forbidden\r\n"),
-        "expected 403 on open_nonce replay, got {replayed}"
-    );
-    assert!(!replayed.contains("Set-Cookie:"));
-
-    // 4. Authenticated GET / returns the UI CSRF token.
-    let authed_home = send_http(
-        &server,
-        &format!(
-            "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: chain_home_session={}\r\n\r\n",
-            server.session_secret()
-        ),
-    );
-    assert!(authed_home.contains(&format!(
-        r#"<meta name="chain-home-token" content="{}">"#,
-        server.ui_token()
-    )));
-
-    // 5. POST /api/unlock with valid token sets cookie and returns ui_token.
+    // 3. POST /api/unlock with bootstrap method validates single-use nonce and rejects replay.
     let post_unlock = |extra_headers: &str, body: &str| {
         let wire = format!(
             "POST /api/unlock HTTP/1.1\r\nHost: localhost\r\nX-Chain-Home-Action: unlock\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
@@ -283,6 +234,60 @@ fn unauthenticated_home_leaks_no_secrets_and_bootstrap_and_unlock_work() -> io::
         );
         send_http(&server, &wire)
     };
+    for bad_nonce in ["deadbeef", "", "not-hex", server.bootstrap_token()] {
+        let bad_boot = json!({"method":"bootstrap","nonce":bad_nonce}).to_string();
+        let resp = post_unlock("Content-Type: application/json\r\n", &bad_boot);
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for bootstrap nonce {bad_nonce:?}, got {resp}"
+        );
+        assert!(!resp.contains("Set-Cookie:"));
+        assert!(!resp.contains(server.ui_token()));
+    }
+    let valid_boot = json!({"method":"bootstrap","nonce":open_nonce}).to_string();
+    let booted = post_unlock("Content-Type: application/json\r\n", &valid_boot);
+    assert!(booted.starts_with("HTTP/1.1 200 OK\r\n"), "{booted}");
+    assert!(booted.contains(&format!(
+        "Set-Cookie: chain_home_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+        server.session_secret()
+    )));
+    assert!(booted.contains("Content-Security-Policy:"));
+    assert!(booted.contains("X-Content-Type-Options: nosniff\r\n"));
+    assert!(booted.contains("Cache-Control: no-store\r\n"));
+    let booted_json: Value = serde_json::from_str(booted.split_once("\r\n\r\n").unwrap().1)?;
+    assert_eq!(booted_json["ok"], true);
+    assert_eq!(booted_json["token"], server.ui_token());
+
+    let replayed = post_unlock("Content-Type: application/json\r\n", &valid_boot);
+    assert!(
+        replayed.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 on open_nonce replay, got {replayed}"
+    );
+    assert!(!replayed.contains("Set-Cookie:"));
+
+    // 4. POST /api/unlock with macos_approval requires 6..=12 ASCII alphanumeric challenge.
+    for bad_macos in [
+        r#"{"method":"macos_approval"}"#,
+        r#"{"method":"macos_approval","challenge":""}"#,
+        r#"{"method":"macos_approval","challenge":"12345"}"#,
+        r#"{"method":"macos_approval","challenge":"1234567890123"}"#,
+        r#"{"method":"macos_approval","challenge":"ABC-123"}"#,
+    ] {
+        let resp = post_unlock("Content-Type: application/json\r\n", bad_macos);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "expected 400 for {bad_macos}, got {resp}"
+        );
+        assert!(!resp.contains("Set-Cookie:"));
+    }
+    let summary = auth::unlock_dialog_summary("A1B2C3");
+    assert!(summary.contains("확인 코드: A1B2C3"), "{summary}");
+    assert!(
+        summary.contains("브라우저 화면에 표시된 코드와 일치할 때만 [승인]을 누르세요."),
+        "{summary}"
+    );
+
+    // 5. POST /api/unlock with valid token sets cookie and returns ui_token.
     let ok_body = json!({"method":"token","token":server.bootstrap_token()}).to_string();
     assert!(post_unlock("", &ok_body).starts_with("HTTP/1.1 415"));
     assert!(post_unlock(
@@ -370,7 +375,16 @@ fn server_invalidate_orca_cache_preserves_items_for_fast_refresh() {
             .into_iter(),
     );
     *server.cache.lock().unwrap() = Some((Instant::now(), cached));
+    let before_gen = server
+        .orca_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     server.invalidate_orca_cache();
+    assert_eq!(
+        server
+            .orca_generation
+            .load(std::sync::atomic::Ordering::Acquire),
+        before_gen + 1
+    );
     assert!(server.cache.lock().unwrap().is_none());
     let resp = send_http(
         &server,
@@ -378,7 +392,9 @@ fn server_invalidate_orca_cache_preserves_items_for_fast_refresh() {
     );
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
     let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["orca"]["available"], true);
     assert_eq!(body["orca"]["items"][0]["number"], 7);
+    assert!(server.cache.lock().unwrap().is_none());
 }
 
 #[test]
@@ -465,6 +481,8 @@ fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
         "http://localhost",
         "http://[::1]:1",
         "http://localhost:3000",
+        "http://127.0.0.1:7420",
+        "http://[::1]:7420",
         "http://localhost:7420\r\nOrigin: http://localhost:7420",
     ] {
         assert_eq!(
@@ -472,11 +490,7 @@ fn wake_rejects_missing_action_foreign_origins_and_bad_bodies() {
             Err("403 Forbidden")
         );
     }
-    for origin in [
-        "http://localhost:7420",
-        "http://127.0.0.1:7420",
-        "http://[::1]:7420",
-    ] {
+    for origin in ["http://localhost:7420", "http://LOCALHOST:7420"] {
         assert_eq!(
             route(&format!("{request}\r\nOrigin: {origin}")),
             Ok((Route::Wake, false))
@@ -547,7 +561,11 @@ fn boost_http_requires_single_action_local_origin_and_bounded_json() {
     ] {
         assert_eq!(route(&format!("{base}\r\n{headers}")), Err("403 Forbidden"));
     }
-    let header = format!("{base}\r\n{action}\r\nOrigin: http://[::1]:9000");
+    assert_eq!(
+        route(&format!("{base}\r\n{action}\r\nOrigin: http://[::1]:9000")),
+        Err("403 Forbidden")
+    );
+    let header = format!("{base}\r\n{action}\r\nOrigin: http://localhost:9000");
     assert_eq!(route(&header), Ok((Route::Boost, false)));
     let body = r#"{"action":"clearAll"}"#;
     let len = format!("Content-Length: {}", body.len());
@@ -666,7 +684,13 @@ fn modes_http_requires_single_action_local_origin_and_bounded_json() {
     ] {
         assert_eq!(route(&format!("{base}\r\n{headers}")), Err("403 Forbidden"));
     }
-    let header = format!("{base}\r\n{action}\r\nOrigin: http://127.0.0.1:7420");
+    assert_eq!(
+        route(&format!(
+            "{base}\r\n{action}\r\nOrigin: http://127.0.0.1:7420"
+        )),
+        Err("403 Forbidden")
+    );
+    let header = format!("{base}\r\n{action}\r\nOrigin: http://localhost:7420");
     assert_eq!(route(&header), Ok((Route::Modes, false)));
     let body = r#"{"claudeUltracode":true}"#;
     let len = format!("Content-Length: {}", body.len());
@@ -1028,7 +1052,13 @@ fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io
     ] {
         assert_eq!(route(&format!("{base}\r\n{headers}")), Err("403 Forbidden"));
     }
-    let header = format!("{base}\r\n{action}\r\nOrigin: http://127.0.0.1:7420");
+    assert_eq!(
+        route(&format!(
+            "{base}\r\n{action}\r\nOrigin: http://127.0.0.1:7420"
+        )),
+        Err("403 Forbidden")
+    );
+    let header = format!("{base}\r\n{action}\r\nOrigin: http://localhost:7420");
     assert_eq!(route(&header), Ok((Route::Controls, false)));
     assert_eq!(
         route("GET /api/controls HTTP/1.1\r\nHost: localhost:7420"),

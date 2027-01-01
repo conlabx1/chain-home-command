@@ -26,12 +26,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 releases=https://github.com/conlabx1/chain-home-command/releases
+tag=
 if [[ $version == latest ]]; then
     download=$releases/latest/download
 else
     version=${version#v}
     [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "expected version X.Y.Z"
-    download=$releases/download/v$version
+    tag=v$version
+    download=$releases/download/$tag
 fi
 
 case "$(uname -m)" in
@@ -60,22 +62,23 @@ for name in "$asset" SHA256SUMS.txt; do
 done
 
 if command -v gh >/dev/null 2>&1 && gh attestation verify --help >/dev/null 2>&1; then
-    for name in "$asset" SHA256SUMS.txt; do
-        att_err=
-        if ! att_err=$(gh attestation verify "$tmp/$name" \
-            --repo conlabx1/chain-home-command \
-            --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml \
-            --deny-self-hosted-runners 2>&1); then
-            if [[ $require_attestation -eq 0 ]] && printf '%s' "$att_err" | grep -Eiq 'gh auth login|not logged in|authentication|unauthenticated|401|no such host|connection refused|timed out|i/o timeout|network is unreachable|offline|could not resolve|temporary failure in name resolution|service unavailable|dial tcp'; then
-                printf 'chain-home: warning: gh attestation verify skipped (unauthenticated or offline); proceeding with SHA-256 verification only\n' >&2
-                break
-            fi
-            if [[ -n $att_err ]]; then
-                printf '%s\n' "$att_err" >&2
-            fi
-            fail "attestation verification failed for $name"
+    if [[ $require_attestation -eq 0 ]] && ! gh auth status >/dev/null 2>&1; then
+        printf 'chain-home: warning: gh CLI is not authenticated; skipping attestation verify and proceeding with SHA-256 verification only\n' >&2
+    else
+        verify_args=(
+            --repo conlabx1/chain-home-command
+            --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml
+            --deny-self-hosted-runners
+        )
+        if [[ -n $tag ]]; then
+            verify_args+=(--source-ref "refs/tags/$tag")
         fi
-    done
+        for name in "$asset" SHA256SUMS.txt; do
+            if ! gh attestation verify "$tmp/$name" "${verify_args[@]}"; then
+                fail "attestation verification failed for $name"
+            fi
+        done
+    fi
 elif [[ $require_attestation -eq 1 ]]; then
     fail "gh CLI with attestation support is required for --require-attestation"
 else

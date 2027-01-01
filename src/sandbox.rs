@@ -186,13 +186,19 @@ pub fn default_home_read_allows(
         ".pnpm-store",
         ".bun",
         ".deno",
-        ".gitconfig",
-        ".config/git",
     ];
     for rel in DEV_TOOLCHAIN_PATHS {
         let candidate = home.join(rel);
         if candidate.exists() {
             push_unique(candidate);
+        }
+    }
+    if engine_name.is_some() || pool.is_some() {
+        for rel in [".gitconfig", ".config/git"] {
+            let candidate = home.join(rel);
+            if candidate.exists() {
+                push_unique(candidate);
+            }
         }
     }
     allows
@@ -296,6 +302,13 @@ pub struct SandboxSpec {
     pub capabilities: EffectiveCapabilities,
     pub temp_dir: Option<PathBuf>,
     pub ephemeral_codex_home: bool,
+    pub codex_staging_root: Option<PathBuf>,
+}
+
+pub(super) fn effective_codex_staging_root(spec: &SandboxSpec) -> PathBuf {
+    spec.codex_staging_root
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("chain-home-codex-staging"))
 }
 
 fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
@@ -434,12 +447,20 @@ fn emit_home_read_allowlist(
 }
 
 pub fn render_seatbelt_profile(spec: &SandboxSpec) -> io::Result<String> {
-    render_seatbelt_profile_with_home(spec, &home_dir())
+    render_seatbelt_profile_with_home_and_codex(spec, &home_dir(), None)
 }
 
 pub(crate) fn render_seatbelt_profile_with_home(
     spec: &SandboxSpec,
     home: &Path,
+) -> io::Result<String> {
+    render_seatbelt_profile_with_home_and_codex(spec, home, None)
+}
+
+pub(crate) fn render_seatbelt_profile_with_home_and_codex(
+    spec: &SandboxSpec,
+    home: &Path,
+    own_codex_dir: Option<&Path>,
 ) -> io::Result<String> {
     let mut profile = String::from(
         "(version 1)\n(allow default)\n(deny file-write*)\n\
@@ -511,6 +532,19 @@ pub(crate) fn render_seatbelt_profile_with_home(
     for denied_read in &spec.deny_read_paths {
         push_rule(&mut profile, "deny file-read*", "subpath", denied_read)?;
     }
+    let staging_root = canonicalize_existing_ancestor(&effective_codex_staging_root(spec));
+    push_rule(&mut profile, "deny file-read*", "subpath", &staging_root)?;
+    push_rule(&mut profile, "deny file-write*", "subpath", &staging_root)?;
+    if let Some(own_codex) = own_codex_dir {
+        let canon_own = canonicalize_existing_ancestor(own_codex);
+        let mut own_ancestors = BTreeSet::new();
+        collect_home_ancestors(&canon_own, &canon_home, &mut own_ancestors);
+        for anc in own_ancestors {
+            push_rule(&mut profile, "allow file-read-metadata", "literal", &anc)?;
+        }
+        push_rule(&mut profile, "allow file-read*", "subpath", &canon_own)?;
+        push_rule(&mut profile, "allow file-write*", "subpath", &canon_own)?;
+    }
     let mut allow_file_ancestors = BTreeSet::new();
     for allowed_read in &spec.allow_read_files {
         collect_home_ancestors(
@@ -552,6 +586,7 @@ pub(crate) fn render_seatbelt_profile_with_home(
 pub struct SandboxGuard {
     profile_path: Option<PathBuf>,
     temp_dir: Option<PathBuf>,
+    codex_dir: Option<PathBuf>,
 }
 
 impl Drop for SandboxGuard {
@@ -563,10 +598,12 @@ impl Drop for SandboxGuard {
                 }
             }
         }
-        if let Some(dir) = &self.temp_dir {
-            if let Err(e) = fs::remove_dir_all(dir) {
-                if e.kind() != io::ErrorKind::NotFound {
-                    eprintln!("chain-home: sandbox temp cleanup failed: {e}");
+        for (label, slot) in [("temp", &self.temp_dir), ("codex", &self.codex_dir)] {
+            if let Some(dir) = slot {
+                if let Err(e) = fs::remove_dir_all(dir) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        eprintln!("chain-home: sandbox {label} cleanup failed: {e}");
+                    }
                 }
             }
         }
@@ -582,72 +619,10 @@ pub struct WrappedCommand {
     pub _guard: Option<SandboxGuard>,
 }
 
-fn create_private_temp_dir() -> io::Result<PathBuf> {
-    let dir =
-        std::env::temp_dir().join(format!("chain-home-sb-tmp-{:016x}", rand::random::<u64>()));
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut b = fs::DirBuilder::new();
-        b.mode(0o700);
-        b
-    };
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    builder.create(&dir)?;
-    Ok(dir)
-}
-
-pub(crate) fn prepare_ephemeral_codex_home_from(
-    temp_dir: &Path,
-    source_dir: &Path,
-) -> io::Result<PathBuf> {
-    let codex_dir = temp_dir.join("codex");
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut b = fs::DirBuilder::new();
-        b.mode(0o700);
-        b
-    };
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    builder.create(&codex_dir)?;
-    for name in ["auth.json", "config.toml"] {
-        let src = source_dir.join(name);
-        let Ok(meta) = fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let bytes = fs::read(&src)?;
-        let dst = codex_dir.join(name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&dst)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    Ok(codex_dir)
-}
-
-pub(crate) fn prepare_ephemeral_codex_home(temp_dir: &Path, home: &Path) -> io::Result<PathBuf> {
-    let source_dir = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    prepare_ephemeral_codex_home_from(temp_dir, &source_dir)
-}
-
 fn write_temp_profile(
     content: &str,
     temp_dir: Option<PathBuf>,
+    codex_dir: Option<PathBuf>,
 ) -> io::Result<(SandboxGuard, PathBuf)> {
     let path =
         std::env::temp_dir().join(format!("chain-home-sb-{:016x}.sb", rand::random::<u64>()));
@@ -667,12 +642,16 @@ fn write_temp_profile(
         if let Some(dir) = &temp_dir {
             drop(fs::remove_dir_all(dir));
         }
+        if let Some(dir) = &codex_dir {
+            drop(fs::remove_dir_all(dir));
+        }
         return Err(e);
     }
     Ok((
         SandboxGuard {
             profile_path: Some(path.clone()),
             temp_dir,
+            codex_dir,
         },
         path,
     ))
@@ -707,32 +686,44 @@ fn wrap_command_with_support(
             } else {
                 None
             };
-            if owned_spec.ephemeral_codex_home {
-                if let Some(ref t) = owned_spec.temp_dir {
-                    match prepare_ephemeral_codex_home(t, &home_dir()) {
-                        Ok(codex_dir) => env_overrides.push((
-                            "CODEX_HOME".into(),
-                            codex_dir.to_string_lossy().into_owned(),
-                        )),
-                        Err(e) => {
-                            if let Some(dir) = &owned_temp {
-                                drop(fs::remove_dir_all(dir));
-                            }
-                            return Err(e);
+            let home = home_dir();
+            let own_codex = if owned_spec.ephemeral_codex_home {
+                let staging_root = effective_codex_staging_root(&owned_spec);
+                match prepare_staged_codex_home(&staging_root, &home) {
+                    Ok(codex_dir) => {
+                        let codex_s = canonicalize_existing_ancestor(&codex_dir)
+                            .to_string_lossy()
+                            .into_owned();
+                        env_overrides.push(("CODEX_HOME".into(), codex_s));
+                        Some(codex_dir)
+                    }
+                    Err(e) => {
+                        if let Some(dir) = &owned_temp {
+                            drop(fs::remove_dir_all(dir));
                         }
+                        return Err(e);
                     }
                 }
-            }
-            let profile = match render_seatbelt_profile(&owned_spec) {
+            } else {
+                None
+            };
+            let profile = match render_seatbelt_profile_with_home_and_codex(
+                &owned_spec,
+                &home,
+                own_codex.as_deref(),
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     if let Some(dir) = &owned_temp {
                         drop(fs::remove_dir_all(dir));
                     }
+                    if let Some(dir) = &own_codex {
+                        drop(fs::remove_dir_all(dir));
+                    }
                     return Err(e);
                 }
             };
-            let (guard, profile_path) = write_temp_profile(&profile, owned_temp)?;
+            let (guard, profile_path) = write_temp_profile(&profile, owned_temp, own_codex)?;
             let mut args = vec![
                 "-f".into(),
                 profile_path.to_string_lossy().into_owned(),
@@ -854,6 +845,7 @@ pub fn run(args: SandboxArgs) -> io::Result<()> {
         capabilities,
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     };
     let profile = if print_profile {
         Some(render_seatbelt_profile(&spec)?)

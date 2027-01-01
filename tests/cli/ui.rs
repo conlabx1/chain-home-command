@@ -676,10 +676,35 @@ fn live_server_routes_security_headers_and_shutdown() {
     assert_eq!(bootstrap.len(), 64);
 
     for bad_bootstrap in ["deadbeef", bootstrap] {
-        let (bad_headers, _) = request(addr, "GET", &format!("/?bootstrap={bad_bootstrap}"), addr);
-        assert!(bad_headers.starts_with("HTTP/1.1 403"), "{bad_headers}");
-        assert!(!bad_headers.to_ascii_lowercase().contains("set-cookie:"));
+        let (query_headers, query_html) =
+            request(addr, "GET", &format!("/?bootstrap={bad_bootstrap}"), addr);
+        assert!(
+            query_headers.starts_with("HTTP/1.1 200 OK"),
+            "{query_headers}"
+        );
+        assert!(!query_headers.to_ascii_lowercase().contains("set-cookie:"));
+        assert!(query_html.contains(r#"<meta name="chain-home-token" content="">"#));
+
+        let boot_body = json!({"method":"bootstrap","nonce":bad_bootstrap}).to_string();
+        let boot_wire = format!(
+            "POST /api/unlock HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{boot_body}",
+            boot_body.len()
+        );
+        let (boot_headers, _) = exchange(addr, &boot_wire);
+        assert!(boot_headers.starts_with("HTTP/1.1 403"), "{boot_headers}");
+        assert!(!boot_headers.to_ascii_lowercase().contains("set-cookie:"));
     }
+
+    let missing_challenge = r#"{"method":"macos_approval"}"#;
+    let missing_wire = format!(
+        "POST /api/unlock HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{missing_challenge}",
+        missing_challenge.len()
+    );
+    let (missing_headers, _) = exchange(addr, &missing_wire);
+    assert!(
+        missing_headers.starts_with("HTTP/1.1 400"),
+        "{missing_headers}"
+    );
 
     let unlock_body = json!({"method":"token","token":bootstrap}).to_string();
     let unlock_wire = format!(
@@ -693,9 +718,9 @@ fn live_server_routes_security_headers_and_shutdown() {
     );
     let unlock_json: Value = serde_json::from_str(&unlock_resp).unwrap();
     assert_eq!(unlock_json["ok"], true);
-    let unlock_token = unlock_json["token"].as_str().unwrap().to_owned();
-    assert_eq!(unlock_token.len(), 64);
-    assert!(unlock_token.bytes().all(|b| b.is_ascii_hexdigit()));
+    let token = unlock_json["token"].as_str().unwrap().to_owned();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
     let cookie = unlock_headers
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
@@ -715,14 +740,15 @@ fn live_server_routes_security_headers_and_shutdown() {
         &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"),
     );
     assert!(auth_headers.starts_with("HTTP/1.1 200 OK"));
-    let token = auth_html
+    let home_meta_token = auth_html
         .split_once(r#"<meta name="chain-home-token" content=""#)
         .unwrap()
         .1
         .split_once('"')
         .unwrap()
         .0;
-    assert_eq!(token, unlock_token);
+    assert_eq!(home_meta_token, "");
+    assert!(!auth_html.contains(&token));
     assert!(!auth_html.contains("__CHAIN_HOME_UI_TOKEN__"));
     let payload = r#"{"action":"clearAll"}"#;
     for (auth, expected) in [
@@ -749,7 +775,7 @@ fn live_server_routes_security_headers_and_shutdown() {
     }
     let (headers, body) = request(addr, "GET", "/api/snapshot", addr);
     assert!(headers.contains("application/json"));
-    assert!(!body.contains(token));
+    assert!(!body.contains(&token));
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["mode"],
         "live"

@@ -3,12 +3,17 @@ use super::auth::unix_origin_allowed;
 use super::{
     auth::{
         self, action_allowed, browser_origin_allowed, ensure_json_content_type, field,
-        read_json_body, valid_authority, TIMEOUT,
+        forbidden_post, read_json_body, reject, respond_with_headers, valid_authority, JSON,
+        TIMEOUT,
     },
     dashboard_html, orca, UiArgs,
 };
 
-pub(super) use super::auth::{control_error_response, read_header, validate_loopback_host};
+#[cfg(test)]
+pub(super) use super::auth::respond;
+pub(super) use super::auth::{
+    control_error_response, read_header, validate_loopback_host, ApiError,
+};
 use crate::{
     boost,
     config::{load_global_config, state_dir_path},
@@ -21,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -31,8 +36,6 @@ use std::{
 const MAX_CLIENTS: usize = 16;
 const FAILURE_CACHE_TTL: Duration = Duration::from_secs(45);
 const CACHE_TTL: Duration = Duration::from_secs(15);
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
-const JSON: &str = "application/json; charset=utf-8";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Transport {
@@ -51,7 +54,6 @@ pub(super) enum SnapshotRefresh {
 #[derive(Debug, PartialEq)]
 pub(super) enum Route {
     Home,
-    Bootstrap,
     Snapshot(SnapshotRefresh),
     Policy,
     Health,
@@ -253,21 +255,7 @@ pub(super) fn route_with_transport(
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let route = match path {
-        "/" => {
-            if auth::has_bootstrap_query(target) {
-                if method != "GET" {
-                    return Err("405 Method Not Allowed");
-                }
-                if let Some(host) = host_value {
-                    if !browser_origin_allowed(header, host, true, true) {
-                        return Err("403 Forbidden");
-                    }
-                }
-                Route::Bootstrap
-            } else {
-                Route::Home
-            }
-        }
+        "/" => Route::Home,
         "/health" => Route::Health,
         "/api/policy" => {
             if let Some(host) = host_value {
@@ -299,55 +287,6 @@ pub(super) fn route_with_transport(
     Ok((route, method == "HEAD"))
 }
 
-pub(super) fn respond_with_headers(
-    stream: &mut impl Write,
-    status: &str,
-    mime: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-    head: bool,
-) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
-         Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n",
-        body.len()
-    )?;
-    for (name, value) in extra_headers {
-        write!(stream, "{name}: {value}\r\n")?;
-    }
-    stream.write_all(b"\r\n")?;
-    if !head {
-        stream.write_all(body)?;
-    }
-    Ok(())
-}
-
-pub(super) fn respond(
-    stream: &mut impl Write,
-    status: &str,
-    mime: &str,
-    body: &[u8],
-    head: bool,
-) -> io::Result<()> {
-    respond_with_headers(stream, status, mime, &[], body, head)
-}
-
-fn forbidden_post(stream: &mut impl Write) -> io::Result<()> {
-    respond(
-        stream,
-        "403 Forbidden",
-        JSON,
-        br#"{"ok":false,"error":"forbidden"}"#,
-        false,
-    )
-}
-
-fn reject(stream: &mut impl Write, status: &str) -> io::Result<()> {
-    respond(stream, status, "text/plain; charset=utf-8", &[], false)
-}
-
 struct OrcaRefreshGuard<'a>(&'a AtomicUsize);
 
 impl Drop for OrcaRefreshGuard<'_> {
@@ -369,16 +308,12 @@ pub(super) struct Server {
     pub(super) cache: Mutex<Option<(Instant, orca::OrcaSnapshot)>>,
     orca_refresh_marks: Mutex<(Option<Instant>, Option<Instant>)>,
     preserved_orca: Mutex<Option<orca::OrcaSnapshot>>,
+    pub(super) orca_generation: AtomicU64,
     pub(super) orca_refreshing: AtomicUsize,
     refresh: AtomicBool,
     tcp_clients: AtomicUsize,
     #[cfg(unix)]
     ipc_clients: AtomicUsize,
-}
-
-pub(super) enum ApiError {
-    Reject(&'static str),
-    Json(&'static str, Cow<'static, [u8]>),
 }
 
 fn sanitize_log(raw: &str) -> String {
@@ -404,6 +339,7 @@ impl Server {
             cache: Mutex::new(None),
             orca_refresh_marks: Mutex::new((None, None)),
             preserved_orca: Mutex::new(None),
+            orca_generation: AtomicU64::new(0),
             orca_refreshing: AtomicUsize::new(0),
             tcp_clients: AtomicUsize::new(0),
             #[cfg(unix)]
@@ -431,6 +367,7 @@ impl Server {
 
     pub(super) fn invalidate_orca_cache(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.orca_generation.fetch_add(1, Ordering::AcqRel);
         self.orca_refresh_marks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -468,9 +405,13 @@ impl Server {
         if prev > 0 && !refresh {
             return fallback_cached.unwrap_or_default();
         }
+        let generation = self.orca_generation.load(Ordering::Acquire);
         let started = Instant::now();
         let data = orca::inspect(&self.dir, self.args.no_orca);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != self.orca_generation.load(Ordering::Acquire) {
+            return data;
+        }
         let mut marks = self
             .orca_refresh_marks
             .lock()
@@ -512,25 +453,31 @@ impl Server {
         if prev > 0 {
             return self.cached_orca_fallback();
         }
+        let generation = self.orca_generation.load(Ordering::Acquire);
         let started = Instant::now();
         let mut snap = orca::inspect_worktrees_only(&self.dir, self.args.no_orca);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, prev_snap)) = cache.as_ref() {
-            snap.merge_items_from(prev_snap);
-        } else if let Some(prev_snap) = self
+        let preserved = self
             .preserved_orca
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev_snap)) = cache.as_ref() {
+            snap.merge_items_from(prev_snap);
+        } else if let Some(prev_snap) = preserved.as_ref() {
             snap.merge_items_from(prev_snap);
         }
         if !snap.available {
             if let Some((_, prev_snap)) = cache.as_ref().filter(|(_, p)| p.available) {
                 return prev_snap.clone();
             }
+            if let Some(prev_snap) = preserved.as_ref().filter(|p| p.available) {
+                return prev_snap.clone();
+            }
         }
-        if cache.as_ref().is_none_or(|(at, _)| started >= *at) {
+        drop(preserved);
+        if generation == self.orca_generation.load(Ordering::Acquire)
+            && cache.as_ref().is_none_or(|(at, _)| started >= *at)
+        {
             *cache = Some((started, snap.clone()));
             self.orca_refresh_marks
                 .lock()
@@ -652,20 +599,6 @@ impl Server {
             return forbidden_post(&mut stream);
         }
         let result: Result<(&str, Cow<'static, [u8]>), ApiError> = match route {
-            Route::Bootstrap => {
-                if self.open_nonce.consume_header(&header) {
-                    let cookie = auth::session_cookie_header(&self.session_secret);
-                    return respond_with_headers(
-                        &mut stream,
-                        "303 See Other",
-                        "text/plain; charset=utf-8",
-                        &[("Location", "/"), ("Set-Cookie", &cookie)],
-                        b"",
-                        false,
-                    );
-                }
-                return reject(&mut stream, "403 Forbidden");
-            }
             Route::Unlock => {
                 let req = match auth::read_unlock(&header, &mut reader) {
                     Ok(req) => req,
@@ -674,6 +607,7 @@ impl Server {
                 return match auth::handle_unlock_request(
                     &req,
                     &self.bootstrap_token,
+                    &self.open_nonce,
                     &self.ui_token,
                     &self.unlock_cooldown,
                 ) {
@@ -690,7 +624,7 @@ impl Server {
                     }
                     Err(ApiError::Reject(status)) => reject(&mut stream, status),
                     Err(ApiError::Json(status, body)) => {
-                        respond(&mut stream, status, JSON, &body, false)
+                        auth::respond(&mut stream, status, JSON, &body, false)
                     }
                 };
             }
@@ -706,19 +640,10 @@ impl Server {
             Route::Wake => self
                 .handle_wake(&header, &mut reader)
                 .map(|b| (JSON, Cow::Owned(b))),
-            Route::Home => {
-                let token = if transport == Transport::Tcp
-                    && !auth::valid_session_cookie(&header, &self.session_secret)
-                {
-                    ""
-                } else {
-                    self.ui_token.as_str()
-                };
-                Ok((
-                    "text/html; charset=utf-8",
-                    Cow::Owned(dashboard_html(token).into_bytes()),
-                ))
-            }
+            Route::Home => Ok((
+                "text/html; charset=utf-8",
+                Cow::Owned(dashboard_html("").into_bytes()),
+            )),
             Route::Health => Ok((JSON, Cow::Borrowed(br#"{"ok":true}"#))),
             Route::Policy => load_global_config()
                 .and_then(|cfg| {
@@ -739,9 +664,11 @@ impl Server {
                 }),
         };
         match result {
-            Ok((mime, body)) => respond(&mut stream, "200 OK", mime, &body, head),
+            Ok((mime, body)) => auth::respond(&mut stream, "200 OK", mime, &body, head),
             Err(ApiError::Reject(status)) => reject(&mut stream, status),
-            Err(ApiError::Json(status, body)) => respond(&mut stream, status, JSON, &body, false),
+            Err(ApiError::Json(status, body)) => {
+                auth::respond(&mut stream, status, JSON, &body, false)
+            }
         }
     }
 }
@@ -915,7 +842,7 @@ pub(super) fn serve(args: UiArgs, dir: PathBuf) -> io::Result<()> {
         if server.args.open {
             match server.issue_open_nonce() {
                 Ok(nonce) => {
-                    let open_url = format!("{url}/?bootstrap={nonce}");
+                    let open_url = format!("{url}/#bootstrap={nonce}");
                     if let Err(e) = open_browser(&open_url) {
                         eprintln!("chain-home: {e}");
                     }

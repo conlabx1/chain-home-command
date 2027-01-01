@@ -20,6 +20,7 @@ fn test_spec(root: &Path, mode: &str, untrusted: bool) -> SandboxSpec {
         capabilities,
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: None,
     }
 }
 
@@ -130,7 +131,17 @@ fn allow_read_files_appears_after_deny_read_in_seatbelt_and_bwrap() {
     assert!(allow_pos > deny_pos, "{profile}");
 
     let mut args = Vec::new();
-    bwrap_mount_restrictions(&mut args, &spec, &[], vec![]).unwrap();
+    bwrap_mount_restrictions(
+        &mut args,
+        &spec,
+        &temp.0,
+        &spec.workdir,
+        &[],
+        vec![],
+        None,
+        &[],
+    )
+    .unwrap();
     let tmpfs_pos = args.iter().position(|a| a == "--tmpfs").unwrap();
     let own_s = canonicalize_existing_ancestor(&own_token)
         .to_string_lossy()
@@ -176,7 +187,18 @@ fn bwrap_rejects_nonexistent_masked_path_inside_writable_root() {
     fs::create_dir_all(&workdir).unwrap();
     let roots = [canonicalize_existing_ancestor(&workdir)];
     let missing_inside = workdir.join("missing-secret");
-    let check = |s: &SandboxSpec| bwrap_mount_restrictions(&mut Vec::new(), s, &roots, vec![]);
+    let check = |s: &SandboxSpec| {
+        bwrap_mount_restrictions(
+            &mut Vec::new(),
+            s,
+            &temp.0,
+            &roots[0],
+            &roots,
+            vec![],
+            None,
+            &[],
+        )
+    };
     let mut base = test_spec(&temp.0, "write", false);
     base.deny_read_paths = vec![temp.0.join("outside-missing")];
     check(&base).unwrap();
@@ -330,6 +352,7 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
         capabilities: caps,
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: Some(state.join("ephemeral-codex")),
     };
 
     let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
@@ -353,7 +376,7 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
     let cargo_s = canon_s(&cargo_dir);
     let work_s = canon_s(&workdir);
     let prot_s = canon_s(&protected);
-    let run_s = canon_s(&run_dir);
+    let state_s = canon_s(&state);
     let docker_s = canon_s(&docker_sock);
     let ssh_s = canon_s(&ssh_sock);
     let own_s = canon_s(&own_token);
@@ -364,7 +387,7 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
     let p_allow = find_triple("--ro-bind", &cargo_s, &cargo_s);
     let p_work = find_triple("--bind", &work_s, &work_s);
     let p_prot = find_triple("--ro-bind", &prot_s, &prot_s);
-    let p_ipc_run = find_pair("--tmpfs", &run_s);
+    let p_ipc_state = find_pair("--tmpfs", &state_s);
     let p_ipc_docker = find_triple("--ro-bind", "/dev/null", &docker_s);
     let p_ipc_ssh = find_triple("--ro-bind", "/dev/null", &ssh_s);
     let p_own = find_triple("--ro-bind", &own_s, &own_s);
@@ -375,8 +398,8 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
     assert!(p_home < p_allow, "{args:?}");
     assert!(p_allow < p_work, "{args:?}");
     assert!(p_work < p_prot, "{args:?}");
-    assert!(p_prot < p_ipc_run, "{args:?}");
-    assert!(p_ipc_run < p_ipc_docker, "{args:?}");
+    assert!(p_prot < p_ipc_state, "{args:?}");
+    assert!(p_ipc_state < p_ipc_docker, "{args:?}");
     assert!(p_ipc_docker < p_ipc_ssh, "{args:?}");
     assert!(p_ipc_ssh < p_own, "{args:?}");
     assert!(p_own < p_unshare, "{args:?}");
@@ -899,4 +922,195 @@ fn bwrap_loopback_enforce_untrusted_fails_closed_and_codex_home_binds() {
     assert!(args
         .windows(3)
         .any(|w| w == ["--setenv", "CODEX_HOME", codex_s.as_str()]));
+}
+
+#[test]
+fn bwrap_skips_ro_bind_inside_hidden_home_including_gemini() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let workdir = base.0.join("repo");
+    let hidden_secret = home.join("private-vault");
+    let gemini = home.join(".gemini");
+    let allowed_dir = home.join(".cargo");
+    for d in [&workdir, &hidden_secret, &gemini, &allowed_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let mut spec = test_spec(&base.0, "write", false);
+    spec.workdir = workdir;
+    spec.protected_paths = vec![hidden_secret.clone(), allowed_dir.join("config.toml")];
+    fs::write(allowed_dir.join("config.toml"), "").unwrap();
+    spec.home_read_allows = vec![allowed_dir.clone()];
+
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+    let hidden_s = canonicalize_existing_ancestor(&hidden_secret)
+        .to_string_lossy()
+        .into_owned();
+    let gemini_s = canonicalize_existing_ancestor(&gemini)
+        .to_string_lossy()
+        .into_owned();
+    let allowed_cfg_s = canonicalize_existing_ancestor(&allowed_dir.join("config.toml"))
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !args.iter().any(|a| a == &hidden_s),
+        "must not re-expose hidden home path via --ro-bind: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|a| a == &gemini_s),
+        "must not re-expose ~/.gemini when not in home_read_allows: {args:?}"
+    );
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", allowed_cfg_s.as_str(), allowed_cfg_s.as_str()]),
+        "allowed home path remains read-only protected: {args:?}"
+    );
+}
+
+#[test]
+fn bwrap_masks_missing_ipc_run_dir_via_parent_tmpfs_before_allow_read_files() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let workdir = base.0.join("repo");
+    let state = base.0.join("state");
+    let missing_run = state.join("run");
+    let tokens_dir = state.join("leaf-tokens");
+    let own_token = tokens_dir.join("own.json");
+    for d in [&home, &workdir, &tokens_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(&own_token, "{\"active\":true}").unwrap();
+    assert!(!missing_run.exists());
+
+    let mut spec = test_spec(&base.0, "readonly", false);
+    spec.workdir = workdir;
+    spec.deny_ipc_dirs = vec![missing_run.clone(), missing_run];
+    spec.allow_read_files = vec![own_token.clone()];
+
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+    let state_s = canonicalize_existing_ancestor(&state)
+        .to_string_lossy()
+        .into_owned();
+    let own_s = canonicalize_existing_ancestor(&own_token)
+        .to_string_lossy()
+        .into_owned();
+    let tmpfs_matches: Vec<usize> = args
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, w)| (w == ["--tmpfs", state_s.as_str()]).then_some(i))
+        .collect();
+    assert_eq!(
+        tmpfs_matches.len(),
+        1,
+        "expected single parent --tmpfs for state_dir: {args:?}"
+    );
+    let own_pos = args
+        .windows(3)
+        .position(|w| w == ["--ro-bind", own_s.as_str(), own_s.as_str()])
+        .unwrap();
+    assert!(own_pos > tmpfs_matches[0], "{args:?}");
+}
+
+#[test]
+fn codex_staging_root_isolated_in_seatbelt_and_bwrap_and_rejects_symlink() {
+    let base = NonTmpDir::new();
+    let home = base.0.join("home");
+    let workdir = base.0.join("repo");
+    let staging = base.0.join("staging-codex");
+    let src_codex = base.0.join("src-codex");
+    for d in [&home, &workdir, &src_codex] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(src_codex.join("auth.json"), r#"{"k":"v"}"#).unwrap();
+
+    let own_dir = prepare_staged_codex_home_from(&staging, &src_codex).unwrap();
+    assert!(own_dir.starts_with(&staging));
+    assert!(own_dir.join("auth.json").is_file());
+
+    let mut spec = test_spec(&base.0, "readonly", false);
+    spec.workdir = workdir;
+    spec.codex_staging_root = Some(staging.clone());
+
+    let staging_q = seatbelt_quote(&staging).unwrap();
+    let own_q = seatbelt_quote(&own_dir).unwrap();
+
+    // Non-owning concurrent sandbox denies staging root with zero allow rules.
+    let other_profile = render_seatbelt_profile_with_home(&spec, &home).unwrap();
+    assert!(other_profile.contains(&format!("(deny file-read* (subpath {staging_q}))")));
+    assert!(other_profile.contains(&format!("(deny file-write* (subpath {staging_q}))")));
+    assert!(!other_profile.contains(&own_q));
+
+    // Owning sandbox denies staging root first, then allows ONLY own_dir read+write.
+    let owner_profile =
+        render_seatbelt_profile_with_home_and_codex(&spec, &home, Some(&own_dir)).unwrap();
+    let deny_r = owner_profile
+        .find(&format!("(deny file-read* (subpath {staging_q}))"))
+        .unwrap();
+    let deny_w = owner_profile
+        .find(&format!("(deny file-write* (subpath {staging_q}))"))
+        .unwrap();
+    let allow_r = owner_profile
+        .find(&format!("(allow file-read* (subpath {own_q}))"))
+        .unwrap();
+    let allow_w = owner_profile
+        .find(&format!("(allow file-write* (subpath {own_q}))"))
+        .unwrap();
+    assert!(allow_r > deny_r && allow_w > deny_w, "{owner_profile}");
+
+    // bwrap emits --tmpfs <staging> BEFORE --bind <own_dir> <own_dir>.
+    let args =
+        build_bwrap_args_with_codex_home(Path::new("/bin/true"), &[], &spec, &home, Some(&own_dir))
+            .unwrap();
+    let staging_s = canonicalize_existing_ancestor(&staging)
+        .to_string_lossy()
+        .into_owned();
+    let own_s = canonicalize_existing_ancestor(&own_dir)
+        .to_string_lossy()
+        .into_owned();
+    let p_stage = args
+        .windows(2)
+        .position(|w| w == ["--tmpfs", staging_s.as_str()])
+        .unwrap();
+    let p_own = args
+        .windows(3)
+        .position(|w| w == ["--bind", own_s.as_str(), own_s.as_str()])
+        .unwrap();
+    assert!(p_own > p_stage, "{args:?}");
+
+    // SandboxGuard::drop wipes own_codex_dir.
+    let guard = SandboxGuard {
+        profile_path: None,
+        temp_dir: None,
+        codex_dir: Some(own_dir.clone()),
+    };
+    drop(guard);
+    assert!(!own_dir.exists());
+
+    #[cfg(unix)]
+    {
+        let symlink_staging = base.0.join("link-staging");
+        let outside = base.0.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &symlink_staging).unwrap();
+        let err = prepare_staged_codex_home_from(&symlink_staging, &src_codex).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn gate_home_read_allows_omits_git_config() {
+    let tmp = TempDir::new();
+    let (home, work) = (tmp.0.join("home"), tmp.0.join("work"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::write(home.join(".gitconfig"), "[user]\nname = test\n").unwrap();
+
+    let gitconfig = resolve_path(".gitconfig", Some(&home));
+    let git_dir = resolve_path(".config/git", Some(&home));
+    let gate_allows = default_home_read_allows(&home, &work, None, None, None);
+    assert!(!gate_allows.contains(&gitconfig));
+    assert!(!gate_allows.contains(&git_dir));
+
+    let worker_allows = default_home_read_allows(&home, &work, None, Some("codex"), Some("openai"));
+    assert!(worker_allows.contains(&gitconfig));
+    assert!(worker_allows.contains(&git_dir));
 }

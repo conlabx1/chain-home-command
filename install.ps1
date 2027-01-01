@@ -6,10 +6,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $releases = 'https://github.com/conlabx1/chain-home-command/releases'
+$tag = $null
 if ($Version -ceq 'latest') {
     $download = "$releases/latest/download"
 } elseif ($Version -cmatch '^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z') {
-    $download = "$releases/download/v$($Matches[1])"
+    $tag = "v$($Matches[1])"
+    $download = "$releases/download/$tag"
 } else {
     throw 'Expected version X.Y.Z or latest.'
 }
@@ -44,36 +46,49 @@ try {
 
     $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
     $ghSupportsAttestation = $false
+    $ghAuthenticated = $false
     if ($ghCmd) {
         $prevErrorAction = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
             & $ghCmd.Source attestation verify --help *>$null
             $ghSupportsAttestation = ($LASTEXITCODE -eq 0)
+            if ($ghSupportsAttestation) {
+                & $ghCmd.Source auth status *>$null
+                $ghAuthenticated = ($LASTEXITCODE -eq 0)
+            }
         } finally {
             $ErrorActionPreference = $prevErrorAction
         }
     }
     if ($ghSupportsAttestation) {
-        foreach ($targetFile in @($zip, $manifest)) {
-            $targetName = Split-Path -Leaf $targetFile
-            $prevErrorAction = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $attOutput = (& $ghCmd.Source attestation verify $targetFile --repo conlabx1/chain-home-command --signer-workflow conlabx1/chain-home-command/.github/workflows/release.yml --deny-self-hosted-runners 2>&1 | Out-String)
-                $attExit = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $prevErrorAction
+        if (-not $RequireAttestation -and -not $ghAuthenticated) {
+            [Console]::Error.WriteLine('chain-home: warning: gh CLI is not authenticated; skipping attestation verify and proceeding with SHA-256 verification only')
+        } else {
+            $verifyArgs = @(
+                '--repo', 'conlabx1/chain-home-command',
+                '--signer-workflow', 'conlabx1/chain-home-command/.github/workflows/release.yml',
+                '--deny-self-hosted-runners'
+            )
+            if ($tag) {
+                $verifyArgs += @('--source-ref', "refs/tags/$tag")
             }
-            if ($attExit -ne 0) {
-                if (-not $RequireAttestation -and $attOutput -imatch 'gh auth login|not logged in|authentication|unauthenticated|401|no such host|connection refused|timed out|i/o timeout|network is unreachable|offline|could not resolve|temporary failure in name resolution|service unavailable|dial tcp') {
-                    [Console]::Error.WriteLine('chain-home: warning: gh attestation verify skipped (unauthenticated or offline); proceeding with SHA-256 verification only')
-                    break
+            foreach ($targetFile in @($zip, $manifest)) {
+                $targetName = Split-Path -Leaf $targetFile
+                $prevErrorAction = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $attOutput = (& $ghCmd.Source attestation verify $targetFile @verifyArgs 2>&1 | Out-String)
+                    $attExit = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevErrorAction
                 }
-                if ($attOutput) {
-                    [Console]::Error.WriteLine($attOutput.TrimEnd())
+                if ($attExit -ne 0) {
+                    if ($attOutput) {
+                        [Console]::Error.WriteLine($attOutput.TrimEnd())
+                    }
+                    throw "Attestation verification failed for $targetName."
                 }
-                throw "Attestation verification failed for $targetName."
             }
         }
     } elseif ($RequireAttestation) {

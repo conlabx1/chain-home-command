@@ -670,7 +670,7 @@ fn verify(dir: &Path, id: &str, token: &str, target: Option<&Path>) -> bool {
         || r.mode != "write"
         || r.run_id != id
         || r.expires_at <= 0
-        || now() > r.expires_at
+        || now() >= r.expires_at
     {
         return false;
     }
@@ -960,7 +960,7 @@ mod tests {
         let mut rec: LeafTokenRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(rec.expires_at, rec.issued_at + DEFAULT_LEAF_TOKEN_TTL_SEC);
         assert!(verify(&tmp.0, "ttl", &token, None));
-        for bad_exp in [0, now() - 1] {
+        for bad_exp in [0, now() - 1, now()] {
             rec.expires_at = bad_exp;
             atomic_json(&path, &rec).unwrap();
             assert!(!verify(&tmp.0, "ttl", &token, None), "exp={bad_exp}");

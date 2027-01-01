@@ -387,6 +387,7 @@ fn untrusted_preflight_gate_fails_closed_when_sandbox_unavailable() {
         capabilities: caps,
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: None,
     };
     for mode in [
         crate::policy::SandboxMode::Off,
@@ -444,6 +445,7 @@ fn untrusted_preflight_probe_runs_inside_sandbox_and_blocks_writes() {
         capabilities: caps,
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: None,
     };
     let engine = EngineConfig {
         kind: "cli".into(),

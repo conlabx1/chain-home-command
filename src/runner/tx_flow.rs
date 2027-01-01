@@ -189,6 +189,7 @@ fn build_sandbox_spec(
         capabilities,
         temp_dir: None,
         ephemeral_codex_home,
+        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     }
 }
 
@@ -242,6 +243,7 @@ pub(super) fn sandbox_spec_for_attempt(
         Some(pool),
         capabilities.untrusted,
     );
+    spec.codex_staging_root = Some(state_dir.join("ephemeral-codex"));
     spec
 }
 
@@ -280,12 +282,22 @@ pub(super) fn build_gate_sandbox_spec(
     let allow_loopback = !ctx.untrusted && ctx.cfg.workflow.gate_allow_loopback;
     let mut caps = policy::resolve_capabilities(&ctx.cfg.policy, None, "write", ctx.untrusted);
     caps.sandbox_mode = sandbox_mode;
-    caps.capabilities.fs_write = true;
+    if !ctx.untrusted {
+        caps.capabilities.fs_write = true;
+    }
     caps.capabilities.network = !ctx.untrusted && ctx.cfg.workflow.gate_network;
     caps.capabilities.allow_loopback = allow_loopback;
+    let allowed_paths = if caps.capabilities.fs_write {
+        ctx.allowed_paths
+            .iter()
+            .map(|p| base.join(&p.display))
+            .collect()
+    } else {
+        Vec::new()
+    };
     crate::sandbox::SandboxSpec {
         workdir: run_dir.to_owned(),
-        allowed_paths: Vec::new(),
+        allowed_paths,
         protected_paths,
         deny_write_paths,
         deny_read_paths: crate::sandbox::default_deny_read_paths(
@@ -301,6 +313,7 @@ pub(super) fn build_gate_sandbox_spec(
         capabilities: caps,
         temp_dir,
         ephemeral_codex_home: false,
+        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     }
 }
 
@@ -356,6 +369,7 @@ pub(super) fn preflight_spec(
         capabilities: caps,
         temp_dir: None,
         ephemeral_codex_home,
+        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     })
 }
 
@@ -620,10 +634,15 @@ mod tests {
             policy::SandboxMode::Auto,
         );
         let home = home_dir();
-        assert!(gate_spec.capabilities.capabilities.fs_write);
+        assert!(!gate_spec.capabilities.capabilities.fs_write);
+        assert!(gate_spec.allowed_paths.is_empty());
         assert!(!gate_spec.capabilities.capabilities.network);
         assert!(!gate_spec.capabilities.capabilities.allow_loopback);
         assert!(gate_spec.deny_loopback);
+        assert_eq!(
+            gate_spec.codex_staging_root,
+            Some(state.join("ephemeral-codex"))
+        );
         for cred in [".claude", ".claude.json", ".codex", ".gemini"] {
             assert!(
                 !gate_spec
@@ -643,10 +662,14 @@ mod tests {
             .contains(&resolve_path(".gemini", Some(&home))));
         assert!(!gate_spec.ephemeral_codex_home);
 
-        // Trusted gate_allow_loopback enables loopback only when !untrusted.
+        // Trusted gate_allow_loopback enables loopback only when !untrusted, and preserves allowed_paths.
         let mut trusted_ctx = ctx;
         trusted_ctx.untrusted = false;
         trusted_ctx.cfg.workflow.gate_allow_loopback = true;
+        trusted_ctx.allowed_paths = vec![crate::runner::scope::NormalizedRepoPath {
+            display: "src".into(),
+            key_components: vec!["src".into()],
+        }];
         let trusted_gate = build_gate_sandbox_spec(
             &trusted_ctx,
             &state,
@@ -655,6 +678,8 @@ mod tests {
             None,
             policy::SandboxMode::Auto,
         );
+        assert!(trusted_gate.capabilities.capabilities.fs_write);
+        assert_eq!(trusted_gate.allowed_paths, vec![work.join("src")]);
         assert!(trusted_gate.capabilities.capabilities.allow_loopback);
         assert!(!trusted_gate.deny_loopback);
     }

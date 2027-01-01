@@ -1,7 +1,28 @@
 'use strict';
 const byId = id => document.getElementById(id);
 const embedded = byId('chain-home-snapshot');
-let uiToken = document.querySelector('meta[name="chain-home-token"]')?.content ?? '';
+const uiTokenStorageKey = 'chain_home_ui_token';
+function readUiTokenStore() {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return '';
+    return window.sessionStorage.getItem(uiTokenStorageKey) || '';
+  } catch (err) {
+    // Restricted browser contexts may disallow sessionStorage access.
+    console.debug('sessionStorage unavailable:', err);
+    return '';
+  }
+}
+function writeUiTokenStore(token) {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    if (token) window.sessionStorage.setItem(uiTokenStorageKey, token);
+    else window.sessionStorage.removeItem(uiTokenStorageKey);
+  } catch (err) {
+    // Restricted browser contexts may disallow sessionStorage writes.
+    console.debug('sessionStorage unavailable:', err);
+  }
+}
+let uiToken = document.querySelector('meta[name="chain-home-token"]')?.content || readUiTokenStore();
 const postHeaders = action => ({
   'Content-Type': 'application/json',
   'X-Chain-Home-Action': action,
@@ -72,6 +93,44 @@ const unlockTokenInput = byId('unlockTokenInput');
 const unlockSubmit = byId('unlockSubmit');
 const unlockCancel = byId('unlockCancel');
 let unlocking = false;
+function generateUnlockChallenge() {
+  const bytes = new Uint8Array(3);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+function extractBootstrapNonce() {
+  if (typeof location === 'undefined' || !location.hash) return '';
+  const match = /^#bootstrap=([0-9a-f]{64})$/.exec(location.hash);
+  if (!match) return '';
+  try {
+    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+      history.replaceState(null, '', (location.pathname || '/') + (location.search || ''));
+    }
+  } catch (err) {
+    // Restricted contexts may disallow history.replaceState.
+    console.debug('history.replaceState unavailable:', err);
+  }
+  return match[1];
+}
+function clearUiAuth() {
+  uiToken = '';
+  writeUiTokenStore('');
+  const meta = document.querySelector('meta[name="chain-home-token"]');
+  if (meta) meta.content = '';
+  renderedControls = null;
+  renderUnlockControl();
+  if (data) {
+    quotas();
+    renderSessionModes();
+    renderOpsControls();
+    workers();
+    tick();
+  }
+}
 function renderUnlockControl() {
   const locked = isLive() && !uiToken;
   if (unlockBtn) {
@@ -81,11 +140,16 @@ function renderUnlockControl() {
   if (unlockSubmit) unlockSubmit.disabled = unlocking;
   if (!locked && unlockPanel) unlockPanel.hidden = true;
 }
-async function submitUnlock(payload, fallbackOn501) {
-  if (!isLive() || unlocking) return;
+async function submitUnlock(payload, opts = {}) {
+  if (embedded || (data && data.mode !== 'live') || unlocking) return;
+  const fallbackOn501 = Boolean(opts.fallbackOn501);
   unlocking = true;
   renderUnlockControl();
-  if (fallbackOn501) showNotice('macOS 승인 창에서 잠금 해제를 확인해 주세요...', 'pending');
+  if (fallbackOn501 && opts.challenge) {
+    showNotice('승인 확인 코드: ' + opts.challenge + ' · macOS 승인 창의 코드와 일치할 때만 승인하세요.', 'ok', 50);
+  } else if (fallbackOn501) {
+    showNotice('macOS 승인 창에서 잠금 해제를 확인해 주세요...', 'pending');
+  }
   try {
     const response = await fetch('/api/unlock', {
       method: 'POST',
@@ -107,9 +171,11 @@ async function submitUnlock(payload, fallbackOn501) {
     }
     if (!response.ok) {
       showNotice(
-        fallbackOn501
-          ? '승인이 취소되었거나 잠금 해제에 실패했습니다.'
-          : '토큰이 올바르지 않습니다.',
+        payload.method === 'bootstrap'
+          ? '부트스트랩 링크가 만료되었거나 이미 사용되었습니다. 제어 잠금 해제 버튼으로 다시 인증하세요.'
+          : fallbackOn501
+            ? '승인이 취소되었거나 잠금 해제에 실패했습니다.'
+            : '토큰이 올바르지 않습니다.',
         '',
         5
       );
@@ -120,6 +186,7 @@ async function submitUnlock(payload, fallbackOn501) {
       throw Error('unlock');
     }
     uiToken = result.token;
+    writeUiTokenStore(uiToken);
     const meta = document.querySelector('meta[name="chain-home-token"]');
     if (meta) meta.content = uiToken;
     if (unlockTokenInput) unlockTokenInput.value = '';
@@ -127,11 +194,13 @@ async function submitUnlock(payload, fallbackOn501) {
     renderedControls = null;
     renderUnlockControl();
     showNotice('제어 잠금 해제 완료', 'ok');
-    quotas();
-    renderSessionModes();
-    renderOpsControls();
-    workers();
-    tick();
+    if (data) {
+      quotas();
+      renderSessionModes();
+      renderOpsControls();
+      workers();
+      tick();
+    }
   } catch {
     showNotice('잠금 해제 요청에 실패했습니다. 로컬 서버 연결을 확인하세요.', '', 5);
   } finally {
@@ -140,7 +209,10 @@ async function submitUnlock(payload, fallbackOn501) {
   }
 }
 if (unlockBtn) {
-  unlockBtn.addEventListener('click', () => submitUnlock({method: 'macos_approval'}, true));
+  unlockBtn.addEventListener('click', () => {
+    const challenge = generateUnlockChallenge();
+    submitUnlock({method: 'macos_approval', challenge}, {fallbackOn501: true, challenge});
+  });
 }
 if (unlockForm) {
   unlockForm.addEventListener('submit', event => {
@@ -150,7 +222,7 @@ if (unlockForm) {
       showNotice('토큰을 입력하세요.', '', 4);
       return;
     }
-    submitUnlock({method: 'token', token}, false);
+    submitUnlock({method: 'token', token}, {fallbackOn501: false});
   });
 }
 if (unlockCancel) {
@@ -192,6 +264,10 @@ async function toggleMode(key) {
       headers: postHeaders('modes'),
       body:JSON.stringify({[key]: next})
     });
+    if (response.status === 403) {
+      clearUiAuth();
+      throw Error('403');
+    }
     if (!response.ok) throw Error(String(response.status));
     const payload = await response.json();
     data.sessionModes = payload.sessionModes || {...modes, [key]: next};
@@ -294,12 +370,15 @@ async function postControls(request) {
     });
     if (response.status !== 200) {
       let partial = false;
+      let errCode = '';
       try {
         const err = await response.json();
-        partial = typeof err?.error === 'string' && err.error.includes('partial write');
+        errCode = typeof err?.error === 'string' ? err.error : '';
+        partial = errCode.includes('partial write');
       } catch (parseErr) {
         console.warn('control error body was not json', parseErr);
       }
+      if (response.status === 403 && errCode === 'forbidden') clearUiAuth();
       const errors = {
         403:'승인이 취소되었거나 보안 정책에 의해 차단되었습니다.',
         409:'승인 중 설정 파일이 변경되었습니다. 새로고침 후 다시 확인하세요.',
@@ -346,6 +425,10 @@ async function postBoost(request) {
       method:'POST', headers: postHeaders('boost'),
       body:JSON.stringify(request)
     });
+    if (response.status === 403) {
+      clearUiAuth();
+      throw Error('403');
+    }
     if (!response.ok) throw Error(String(response.status));
     data.boosts = (await response.json()).boosts;
     pendingRefresh = true;
@@ -708,16 +791,22 @@ async function wakeAgent(agent, button) {
       headers: postHeaders('wake'),
       body: JSON.stringify({address, interrupt: true})
     });
+    if (response.status === 403) {
+      clearUiAuth();
+      throw Error('403');
+    }
     const result = response.ok ? await response.json() : null;
     if (!response.ok || !result || !result.ok) throw Error('wake');
     waking.delete(address);
     agent.wakeCount = result.wakeCount ?? ((agent.wakeCount || 0) + 1);
     agent.wakeStage = result.stage || 'interrupt';
     workers();
-    if (result.interrupted === false || result.delivery === 'queued') {
+    if (result.interrupted === true) {
+      showNotice('강제기상(즉시 중단) 확인 완료', 'ok', 4);
+    } else if (result.interrupted === false || result.delivery === 'queued') {
       showNotice('강제기상 전송 완료 · 즉시 중단 미지원 세션으로 일반 메일 대기열에 등록됨', 'ok', 6);
     } else {
-      showNotice('강제기상(즉시 중단) 전송 완료', 'ok', 4);
+      showNotice('강제기상 요청 전송 완료 (중단 확인 응답 없음)', 'ok', 5);
     }
     loadOrca();
   } catch {
@@ -942,9 +1031,17 @@ function display(snapshot) {
   workspace();
   statusLabel();
 }
+let snapshotGen = 0;
+let latestAppliedGen = 0;
+let pendingOrcaRefresh = false;
 let orcaLoading = null;
 function loadOrca() {
-  if (embedded || orcaLoading) return orcaLoading;
+  if (embedded) return null;
+  if (orcaLoading) {
+    pendingOrcaRefresh = true;
+    return orcaLoading;
+  }
+  const gen = ++snapshotGen;
   orcaLoading = (async () => {
     try {
       const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
@@ -953,12 +1050,23 @@ function loadOrca() {
         signal ? {cache:'no-store', signal} : {cache:'no-store'});
       if (!response.ok) return;
       const next = await response.json();
-      if (!pendingRefresh) { controlsRefreshLocked = false; display(next); }
+      if (gen < latestAppliedGen) return;
+      if (!pendingRefresh) {
+        latestAppliedGen = gen;
+        controlsRefreshLocked = false;
+        display(next);
+      }
     } catch (err) {
       // Keep optimistic state on transient fast refresh failure.
       console.debug('fast orca refresh failed:', err);
     }
-  })().finally(() => { orcaLoading = null; });
+  })().finally(() => {
+    orcaLoading = null;
+    if (pendingOrcaRefresh) {
+      pendingOrcaRefresh = false;
+      loadOrca();
+    }
+  });
   return orcaLoading;
 }
 function load(force = false) {
@@ -989,6 +1097,7 @@ function load(force = false) {
   return loading;
 }
 async function fetchSnapshot(force) {
+  const gen = ++snapshotGen;
   try {
     const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout
       ? AbortSignal.timeout(25000) : undefined;
@@ -996,7 +1105,12 @@ async function fetchSnapshot(force) {
       signal ? {cache:'no-store', signal} : {cache:'no-store'});
     if (!response.ok) throw Error(String(response.status));
     const next = await response.json();
-    if (!pendingRefresh) { controlsRefreshLocked = false; display(next); }
+    if (gen < latestAppliedGen) return;
+    if (!pendingRefresh) {
+      latestAppliedGen = gen;
+      controlsRefreshLocked = false;
+      display(next);
+    }
     if (!noticeUntil && !controlsBusy) { clear('notice'); byId('notice').className = 'wrap'; }
   } catch {
     if (!controlsBusy) showNotice('갱신 실패. 로컬 서버 연결을 확인하세요.');
@@ -1010,6 +1124,7 @@ if (embedded) {
   byId('pause').disabled = byId('refresh').disabled = true;
   display(JSON.parse(embedded.textContent));
 } else {
+  const bootstrapNonce = extractBootstrapNonce();
   byId('refresh').onclick = () => load(true);
   byId('pause').onclick = () => {
     paused = !paused;
@@ -1020,5 +1135,8 @@ if (embedded) {
   document.addEventListener('visibilitychange', () => load());
   setInterval(load, 3000);
   setInterval(tick, 1000);
+  if (bootstrapNonce) {
+    submitUnlock({method: 'bootstrap', nonce: bootstrapNonce}, {fallbackOn501: false});
+  }
   load();
 }

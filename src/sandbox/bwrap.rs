@@ -1,21 +1,179 @@
 use super::{
-    canonicalize_existing_ancestor, create_private_temp_dir, prepare_ephemeral_codex_home,
-    SandboxGuard, SandboxSpec, WrappedCommand,
+    canonicalize_existing_ancestor, effective_codex_staging_root, SandboxGuard, SandboxSpec,
+    WrappedCommand,
 };
 use crate::{paths::home_dir, policy::SandboxMode};
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    builder.create(path)
+}
+
+pub(super) fn create_private_temp_dir() -> io::Result<PathBuf> {
+    let dir =
+        std::env::temp_dir().join(format!("chain-home-sb-tmp-{:016x}", rand::random::<u64>()));
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn ensure_codex_staging_root(staging_root: &Path) -> io::Result<()> {
+    let check_dir = |p: &Path| -> io::Result<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "codex staging root must be a non-symlink directory",
+                    ));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    if !check_dir(staging_root)? {
+        if let Some(parent) = staging_root.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        match create_private_dir(staging_root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if !check_dir(staging_root)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "failed to verify codex staging root",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staging_root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn copy_codex_config_files(source_dir: &Path, codex_dir: &Path) -> io::Result<()> {
+    for name in ["auth.json", "config.toml"] {
+        let src = source_dir.join(name);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let bytes = fs::read(&src)?;
+        let dst = codex_dir.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&dst)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_ephemeral_codex_home_from(
+    temp_dir: &Path,
+    source_dir: &Path,
+) -> io::Result<PathBuf> {
+    let codex_dir = temp_dir.join("codex");
+    create_private_dir(&codex_dir)?;
+    copy_codex_config_files(source_dir, &codex_dir)?;
+    Ok(codex_dir)
+}
+
+pub(crate) fn prepare_staged_codex_home_from(
+    staging_root: &Path,
+    source_dir: &Path,
+) -> io::Result<PathBuf> {
+    ensure_codex_staging_root(staging_root)?;
+    let codex_dir = staging_root.join(format!("codex-{:016x}", rand::random::<u64>()));
+    create_private_dir(&codex_dir)?;
+    if let Err(e) = copy_codex_config_files(source_dir, &codex_dir) {
+        drop(fs::remove_dir_all(&codex_dir));
+        return Err(e);
+    }
+    Ok(codex_dir)
+}
+
+pub(super) fn prepare_staged_codex_home(staging_root: &Path, home: &Path) -> io::Result<PathBuf> {
+    let source_dir = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    prepare_staged_codex_home_from(staging_root, &source_dir)
+}
+
+fn is_hidden_in_home(
+    canon: &Path,
+    hidden_home: Option<&Path>,
+    mounted_home_allows: &[PathBuf],
+) -> bool {
+    hidden_home.is_some_and(|h| {
+        canon != h
+            && canon.starts_with(h)
+            && !mounted_home_allows
+                .iter()
+                .any(|allow| canon == allow || canon.starts_with(allow))
+    })
+}
+
+fn is_system_or_shared_parent(parent: &Path) -> bool {
+    matches!(
+        parent.to_str(),
+        Some(
+            "/" | "/var"
+                | "/run"
+                | "/var/run"
+                | "/private/var"
+                | "/private/var/run"
+                | "/tmp"
+                | "/private/tmp"
+                | "/var/tmp"
+                | "/private/var/tmp"
+                | "/run/user"
+        )
+    )
+}
 
 pub(super) fn bwrap_protect_path(
     args: &mut Vec<String>,
     path: &Path,
     writable_roots: &[PathBuf],
+    hidden_home: Option<&Path>,
+    mounted_home_allows: &[PathBuf],
 ) -> io::Result<()> {
     let canon = canonicalize_existing_ancestor(path);
     let inside_writable = writable_roots.iter().any(|root| canon.starts_with(root));
+    if !inside_writable && is_hidden_in_home(&canon, hidden_home, mounted_home_allows) {
+        return Ok(());
+    }
     if canon.exists() {
         let s = canon.to_string_lossy().into_owned();
         args.extend(["--ro-bind".into(), s.clone(), s]);
@@ -30,14 +188,19 @@ pub(super) fn bwrap_protect_path(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bwrap_mount_restrictions(
     args: &mut Vec<String>,
     spec: &SandboxSpec,
+    home: &Path,
+    canon_wd: &Path,
     writable_roots: &[PathBuf],
     post_denies: Vec<&PathBuf>,
+    hidden_home: Option<&Path>,
+    mounted_home_allows: &[PathBuf],
 ) -> io::Result<()> {
     for path in &spec.protected_paths {
-        bwrap_protect_path(args, path, writable_roots)?;
+        bwrap_protect_path(args, path, writable_roots, hidden_home, mounted_home_allows)?;
     }
     for path in post_denies {
         let canon = canonicalize_existing_ancestor(path);
@@ -45,12 +208,15 @@ pub(super) fn bwrap_mount_restrictions(
         if !canon.exists() && canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
             continue;
         }
-        bwrap_protect_path(args, path, writable_roots)?;
+        bwrap_protect_path(args, path, writable_roots, hidden_home, mounted_home_allows)?;
     }
-    let gemini = home_dir().join(".gemini");
+    let gemini = canonicalize_existing_ancestor(&home.join(".gemini"));
     if gemini.exists() {
-        let s = gemini.to_string_lossy().into_owned();
-        args.extend(["--ro-bind".into(), s.clone(), s]);
+        let inside_writable = writable_roots.iter().any(|root| gemini.starts_with(root));
+        if inside_writable || !is_hidden_in_home(&gemini, hidden_home, mounted_home_allows) {
+            let s = gemini.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
     }
     let key_canon = canonicalize_existing_ancestor(&spec.receipt_key_path);
     if key_canon.exists() {
@@ -69,7 +235,7 @@ pub(super) fn bwrap_mount_restrictions(
         ));
     }
     let mut seen_masks = BTreeSet::new();
-    for denied_read in spec.deny_read_paths.iter().chain(&spec.deny_ipc_dirs) {
+    for denied_read in &spec.deny_read_paths {
         let canon = canonicalize_existing_ancestor(denied_read);
         if !seen_masks.insert(canon.clone()) {
             continue;
@@ -88,6 +254,73 @@ pub(super) fn bwrap_mount_restrictions(
                 "bwrap cannot mask a non-existent path inside a writable mount",
             ));
         }
+    }
+    for denied_ipc in &spec.deny_ipc_dirs {
+        let canon = canonicalize_existing_ancestor(denied_ipc);
+        let needs_parent_mask =
+            !canon.exists() || canon.file_name() == Some(std::ffi::OsStr::new("run"));
+        if needs_parent_mask {
+            if let Some(parent) = canon.parent() {
+                let parent_canon = canonicalize_existing_ancestor(parent);
+                let overlaps_writable = writable_roots
+                    .iter()
+                    .any(|root| parent_canon.starts_with(root) || root.starts_with(&parent_canon));
+                let hidden_by_home = hidden_home.is_some_and(|h| parent_canon == h)
+                    || is_hidden_in_home(&parent_canon, hidden_home, mounted_home_allows);
+                if parent_canon.is_dir()
+                    && !is_system_or_shared_parent(&parent_canon)
+                    && !overlaps_writable
+                    && !canon_wd.starts_with(&parent_canon)
+                    && !hidden_by_home
+                {
+                    if seen_masks.insert(parent_canon.clone()) {
+                        args.extend([
+                            "--tmpfs".into(),
+                            parent_canon.to_string_lossy().into_owned(),
+                        ]);
+                    }
+                    continue;
+                }
+            }
+        }
+        if !seen_masks.insert(canon.clone()) {
+            continue;
+        }
+        if canon.is_dir() {
+            args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
+        } else if canon.exists() {
+            args.extend([
+                "--ro-bind".into(),
+                "/dev/null".into(),
+                canon.to_string_lossy().into_owned(),
+            ]);
+        } else if writable_roots.iter().any(|root| canon.starts_with(root)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bwrap cannot mask a non-existent path inside a writable mount",
+            ));
+        }
+    }
+    let staging_root = canonicalize_existing_ancestor(&effective_codex_staging_root(spec));
+    let staging_overlaps_writable = writable_roots
+        .iter()
+        .any(|root| staging_root.starts_with(root) || root.starts_with(&staging_root));
+    let staging_hidden_by_home = hidden_home.is_some_and(|h| staging_root == h)
+        || is_hidden_in_home(&staging_root, hidden_home, mounted_home_allows);
+    let staging_already_masked = seen_masks
+        .iter()
+        .any(|m| staging_root == *m || staging_root.starts_with(m));
+    if staging_root.is_dir()
+        && !staging_overlaps_writable
+        && !canon_wd.starts_with(&staging_root)
+        && !staging_hidden_by_home
+        && !staging_already_masked
+        && seen_masks.insert(staging_root.clone())
+    {
+        args.extend([
+            "--tmpfs".into(),
+            staging_root.to_string_lossy().into_owned(),
+        ]);
     }
     for allowed_read in &spec.allow_read_files {
         let canon = canonicalize_existing_ancestor(allowed_read);
@@ -178,6 +411,8 @@ pub(super) fn build_bwrap_args_with_codex_home(
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
+    let mut hidden_home: Option<PathBuf> = None;
+    let mut mounted_home_allows: Vec<PathBuf> = Vec::new();
     if canon_home != Path::new("/")
         && canon_home != canon_wd
         && canon_home.exists()
@@ -195,20 +430,37 @@ pub(super) fn build_bwrap_args_with_codex_home(
             {
                 let s = canon_allow.to_string_lossy().into_owned();
                 args.extend(["--ro-bind".into(), s.clone(), s]);
+                mounted_home_allows.push(canon_allow);
             }
         }
+        hidden_home = Some(canon_home);
     }
     let mut post_denies = Vec::new();
     for path in &spec.deny_write_paths {
         let canon_d = canonicalize_existing_ancestor(path);
         if canon_wd != canon_d && canon_wd.starts_with(&canon_d) {
-            bwrap_protect_path(&mut args, path, &[])?;
+            bwrap_protect_path(
+                &mut args,
+                path,
+                &[],
+                hidden_home.as_deref(),
+                &mounted_home_allows,
+            )?;
         } else {
             post_denies.push(path);
         }
     }
     let writable_roots = bwrap_workdir_binds(&mut args, spec, &canon_wd)?;
-    bwrap_mount_restrictions(&mut args, spec, &writable_roots, post_denies)?;
+    bwrap_mount_restrictions(
+        &mut args,
+        spec,
+        home,
+        &canon_wd,
+        &writable_roots,
+        post_denies,
+        hidden_home.as_deref(),
+        &mounted_home_allows,
+    )?;
     if let Some(codex_dir) = ephemeral_codex_dir {
         let canon = canonicalize_existing_ancestor(codex_dir);
         let s = canon.to_string_lossy().into_owned();
@@ -262,21 +514,16 @@ pub(super) fn wrap_linux_bwrap(
     };
     let home = home_dir();
     let (guard, ephemeral_codex_dir, env_overrides) = if spec.ephemeral_codex_home {
-        let temp_dir = create_private_temp_dir()?;
-        let codex_dir = match prepare_ephemeral_codex_home(&temp_dir, &home) {
-            Ok(dir) => dir,
-            Err(e) => {
-                drop(fs::remove_dir_all(&temp_dir));
-                return Err(e);
-            }
-        };
+        let staging_root = effective_codex_staging_root(spec);
+        let codex_dir = prepare_staged_codex_home(&staging_root, &home)?;
         let codex_s = canonicalize_existing_ancestor(&codex_dir)
             .to_string_lossy()
             .into_owned();
         (
             Some(SandboxGuard {
                 profile_path: None,
-                temp_dir: Some(temp_dir),
+                temp_dir: None,
+                codex_dir: Some(codex_dir.clone()),
             }),
             Some(codex_dir),
             vec![("CODEX_HOME".into(), codex_s)],

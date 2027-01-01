@@ -36,6 +36,7 @@ fn fallback_attempt_recomputes_sandbox_deny_read_paths_per_engine() {
         capabilities: caps.clone(),
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: None,
     };
     let codex_auth = resolve_path(".codex/auth.json", Some(&home));
     let claude_cred = resolve_path(".claude/.credentials.json", Some(&home));
@@ -97,6 +98,7 @@ fn escalation_fast_to_deep_drops_network_and_never_widens_capabilities() {
         capabilities: caps.clone(),
         temp_dir: None,
         ephemeral_codex_home: false,
+        codex_staging_root: None,
     };
 
     escalate_capabilities(
