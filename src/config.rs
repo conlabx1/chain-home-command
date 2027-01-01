@@ -828,6 +828,7 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
     watch::validate_watch(&cfg.deletion_watch)?;
     watch::validate_bug_fix_gate(&cfg.bug_fix_gate)?;
     watch::validate_prompt_guard(&cfg.prompt_guard)?;
+    crate::policy::validate_repo_model_rules(&cfg.policy.repo_model_rules)?;
     if cfg.allocation.reservation_ttl_sec == 0 {
         return Err(invalid("reservation_ttl_sec must be greater than 0"));
     }
@@ -891,5 +892,7 @@ pub fn load_config_with_repo_toml(
     Ok(cfg)
 }
 
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;

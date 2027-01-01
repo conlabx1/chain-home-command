@@ -1,15 +1,38 @@
 use crate::paths::{find_git_root, resolve_path};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path, process::Command};
+use std::{collections::BTreeSet, io, path::Path, process::Command};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RepoModelRule {
     pub repo_pattern: String,
     pub deny_pools: Vec<String>,
     pub deny_models: Vec<String>,
     pub allow_engines: Vec<String>,
     pub allow_modes: Vec<String>,
+}
+
+pub(crate) fn validate_repo_model_rules(rules: &[RepoModelRule]) -> io::Result<()> {
+    for (idx, rule) in rules.iter().enumerate() {
+        if rule.repo_pattern.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("policy.repo_model_rules[{idx}].repo_pattern must not be empty"),
+            ));
+        }
+        let has_pool = rule.deny_pools.iter().any(|s| !s.trim().is_empty());
+        let has_model = rule.deny_models.iter().any(|s| !s.trim().is_empty());
+        let has_allow = rule.allow_engines.iter().any(|s| !s.trim().is_empty());
+        if !has_pool && !has_model && !has_allow {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "policy.repo_model_rules[{idx}] must set at least one of deny_pools, deny_models, or allow_engines"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl RepoModelRule {
@@ -84,7 +107,7 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub(crate) fn extract_origin_repo_name(url: &str) -> Option<String> {
+fn clean_remote_url(url: &str) -> Option<String> {
     let mut trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -100,12 +123,74 @@ pub(crate) fn extract_origin_repo_name(url: &str) -> Option<String> {
     if cleaned.to_ascii_lowercase().ends_with(".git") {
         cleaned = cleaned[..cleaned.len() - 4].trim_end_matches('/');
     }
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
+pub(crate) fn extract_origin_repo_name(url: &str) -> Option<String> {
+    let cleaned = clean_remote_url(url)?;
     let segment = cleaned
         .rsplit(['/', ':'])
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     Some(segment.to_lowercase())
+}
+
+fn extract_remote_repo_slugs(url: &str) -> Vec<String> {
+    let Some(cleaned) = clean_remote_url(url) else {
+        return Vec::new();
+    };
+    let path_part: Option<&str> = if let Some((scheme, after_scheme)) = cleaned.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            Some(after_scheme.trim_start_matches('/'))
+        } else {
+            after_scheme
+                .split_once('/')
+                .map(|(_, path)| path.trim_start_matches('/'))
+        }
+    } else {
+        let is_win_drive = cleaned.len() >= 2
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.as_bytes()[1] == b':';
+        if is_win_drive {
+            Some(cleaned[2..].trim_start_matches('/'))
+        } else if let Some((host, path)) = cleaned.split_once(':') {
+            if !host.is_empty() && !host.contains('/') {
+                Some(path.trim_start_matches('/'))
+            } else {
+                None
+            }
+        } else {
+            Some(cleaned.trim_start_matches('/'))
+        }
+    };
+    let Some(path) = path_part else {
+        return Vec::new();
+    };
+    let segments: Vec<String> = path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if segments.len() < 2 {
+        return Vec::new();
+    }
+    let mut slugs = Vec::new();
+    push_unique(&mut slugs, segments[segments.len() - 2..].join("/"));
+    if segments.len() > 2
+        && cleaned.contains("://")
+        && !cleaned.to_ascii_lowercase().starts_with("file://")
+        || (segments.len() > 2
+            && !cleaned.contains("://")
+            && cleaned.contains(':')
+            && !(cleaned.len() >= 2
+                && cleaned.as_bytes()[0].is_ascii_alphabetic()
+                && cleaned.as_bytes()[1] == b':'))
+    {
+        push_unique(&mut slugs, segments.join("/"));
+    }
+    slugs
 }
 
 fn parse_remote_v_line(line: &str) -> Option<&str> {
@@ -161,6 +246,9 @@ fn repo_candidates(workdir: &Path) -> Vec<String> {
                 if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
                     for line in stdout.lines() {
                         if let Some(url) = parse_remote_v_line(line) {
+                            for slug in extract_remote_repo_slugs(url) {
+                                push_unique(&mut candidates, slug);
+                            }
                             if let Some(name) = extract_origin_repo_name(url) {
                                 push_unique(&mut candidates, name);
                             }
@@ -799,5 +887,81 @@ mod tests {
                 "gemini-* must catch {alias}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_invalid_rules_and_matches_owner_repo_after_rename() {
+        assert!(toml::from_str::<RepoModelRule>(
+            "repo_patern = \"*secret*\"\ndeny_pools = [\"anthropic\"]\n"
+        )
+        .is_err());
+        assert!(validate_repo_model_rules(&[RepoModelRule {
+            repo_pattern: "   ".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        }])
+        .is_err());
+        assert!(validate_repo_model_rules(&[RepoModelRule {
+            repo_pattern: "acme/billing".into(),
+            ..Default::default()
+        }])
+        .is_err());
+
+        assert_eq!(
+            extract_remote_repo_slugs("https://github.com/AcmeCorp/Secret-App.git"),
+            vec!["acmecorp/secret-app"]
+        );
+        assert_eq!(
+            extract_remote_repo_slugs("git@github.com:AcmeCorp/Secret-App.git"),
+            vec!["acmecorp/secret-app"]
+        );
+        assert_eq!(
+            extract_remote_repo_slugs("https://gitlab.com/Acme/Payments/Core.git"),
+            vec!["payments/core", "acme/payments/core"]
+        );
+
+        let tmp = TempDir::new();
+        let original = tmp.0.join("secret-app");
+        std::fs::create_dir_all(&original).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run_git(&original, &["init", "-q"]);
+        run_git(
+            &original,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/AcmeCorp/Secret-App.git",
+            ],
+        );
+        let renamed = tmp.0.join("totally-benign-folder");
+        std::fs::rename(&original, &renamed).unwrap();
+
+        let owner_rule = vec![RepoModelRule {
+            repo_pattern: "acmecorp/secret-app".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        }];
+        assert_eq!(matched_repo_model_rules(&renamed, &owner_rule).len(), 1);
+        let other_owner = vec![RepoModelRule {
+            repo_pattern: "otherorg/secret-app".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        }];
+        assert!(matched_repo_model_rules(&renamed, &other_owner).is_empty());
+        let bare_rule = vec![RepoModelRule {
+            repo_pattern: "secret-app".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        }];
+        assert_eq!(matched_repo_model_rules(&renamed, &bare_rule).len(), 1);
     }
 }

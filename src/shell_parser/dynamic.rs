@@ -156,6 +156,341 @@ fn is_readonly_git_xargs(args: &[String]) -> bool {
     subcmd.is_some()
 }
 
+fn is_wrapper_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "env"
+            | "nohup"
+            | "exec"
+            | "command"
+            | "time"
+            | "sudo"
+            | "caffeinate"
+            | "nice"
+            | "timeout"
+            | "gtimeout"
+            | "xargs"
+            | "busybox"
+            | "stdbuf"
+            | "setsid"
+            | "chrt"
+            | "ionice"
+            | "taskset"
+            | "doas"
+            | "su"
+            | "flock"
+            | "strace"
+            | "ltrace"
+            | "unbuffer"
+            | "rlwrap"
+            | "watch"
+            | "sshpass"
+            | "arch"
+            | "script"
+            | "builtin"
+    )
+}
+
+enum SuUnwrap<'a> {
+    Done,
+    Rest(&'a [String]),
+}
+
+fn unwrap_su_args<'a>(args: &'a [String], info: &mut UnwrapInfo) -> SuUnwrap<'a> {
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if matches!(s, "-c" | "--command") {
+            if let Some(script) = args.get(i + 1) {
+                info.nested_scripts.push(script.clone());
+            }
+            return SuUnwrap::Done;
+        }
+        if let Some(script) = s.strip_prefix("--command=") {
+            info.nested_scripts.push(script.to_owned());
+            return SuUnwrap::Done;
+        }
+        if s == "--" {
+            return SuUnwrap::Rest(&args[i + 1..]);
+        }
+        if matches!(
+            s,
+            "--shell" | "--group" | "--supp-group" | "--whitelist-environment"
+        ) {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
+            let mut consumed_next = false;
+            for (ci, ch) in s[1..].char_indices() {
+                let rest = &s[1 + ci + ch.len_utf8()..];
+                if ch == 'c' {
+                    if !rest.is_empty() {
+                        info.nested_scripts.push(rest.to_owned());
+                    } else if let Some(script) = args.get(i + 1) {
+                        info.nested_scripts.push(script.clone());
+                    }
+                    return SuUnwrap::Done;
+                }
+                if matches!(ch, 's' | 'g' | 'G' | 'w') {
+                    consumed_next = rest.is_empty();
+                    break;
+                }
+            }
+            i = (i + 1 + usize::from(consumed_next)).min(args.len());
+            continue;
+        }
+        i += 1;
+    }
+    SuUnwrap::Done
+}
+
+const XARGS_VALUED_FLAGS: &[&str] = &[
+    "-n",
+    "-I",
+    "-J",
+    "-P",
+    "-L",
+    "-R",
+    "-S",
+    "-a",
+    "-d",
+    "-s",
+    "-E",
+    "--max-args",
+    "--max-procs",
+    "--max-lines",
+    "--arg-file",
+    "--delimiter",
+    "--max-chars",
+    "--process-slot-var",
+];
+const TRACE_VALUED_FLAGS: &[&str] = &[
+    "--trace",
+    "--output",
+    "--attach",
+    "--user",
+    "--string-limit",
+    "--status",
+    "--decode-fds",
+    "--signal",
+    "--syscall-limit",
+    "--env",
+];
+const RLWRAP_VALUED_FLAGS: &[&str] = &[
+    "--command-name",
+    "--file",
+    "--history-filename",
+    "--logfile",
+    "--prompt-colour",
+    "--substitute-prompt",
+    "--wait-before-prompt",
+    "--filter",
+];
+const SCRIPT_VALUED_FLAGS: &[&str] = &[
+    "-O",
+    "-I",
+    "-B",
+    "-T",
+    "-o",
+    "--log-in",
+    "--log-out",
+    "--log-io",
+    "--log-timing",
+    "--output-limit",
+];
+
+fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
+    match cmd {
+        "env" => matches!(flag, "-u" | "--unset" | "-C" | "--chdir"),
+        "sudo" => matches!(flag, "-u" | "-g" | "-h" | "-p" | "-C"),
+        "doas" => matches!(flag, "-C" | "-u"),
+        "nice" => matches!(flag, "-n" | "--adjustment"),
+        "timeout" | "gtimeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+        "xargs" => XARGS_VALUED_FLAGS.contains(&flag),
+        "caffeinate" => matches!(flag, "-t" | "-w"),
+        "time" => matches!(flag, "-f" | "-o"),
+        "exec" => flag == "-a",
+        "stdbuf" => {
+            matches!(flag, "--input" | "--output" | "--error") || short_flag_takes_next(flag, "ioe")
+        }
+        "ionice" => {
+            matches!(
+                flag,
+                "--class" | "--classdata" | "--pid" | "--pgid" | "--uid"
+            ) || short_flag_takes_next(flag, "cnpPu")
+        }
+        "taskset" => matches!(flag, "--cpu-list" | "--pid") || short_flag_takes_next(flag, "cp"),
+        "flock" => matches!(
+            flag,
+            "-w" | "--wait" | "--timeout" | "-E" | "--conflict-exit-code"
+        ),
+        "strace" | "ltrace" => {
+            TRACE_VALUED_FLAGS.contains(&flag) || short_flag_takes_next(flag, "eopusSPEIOabAF")
+        }
+        "rlwrap" => {
+            RLWRAP_VALUED_FLAGS.contains(&flag)
+                || short_flag_takes_next(flag, "abcCDfgHilmMnoOpPqSstvwz")
+        }
+        "watch" => matches!(flag, "-n" | "--interval" | "-q" | "--equexit"),
+        "sshpass" => matches!(flag, "-p" | "-f" | "-d" | "-P"),
+        "arch" => matches!(flag, "-arch" | "-d" | "-e"),
+        "script" => SCRIPT_VALUED_FLAGS.contains(&flag),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct WrapperFlags {
+    next_index: usize,
+    saw_chrt_pid: bool,
+    saw_taskset_list_or_pid: bool,
+    watch_exec_mode: bool,
+    flock_cmd_script: Option<String>,
+    script_cmd: Option<String>,
+}
+
+enum WrapperFlagParse {
+    Continue(WrapperFlags),
+    Done,
+}
+
+fn parse_wrapper_flags(
+    cmd: &str,
+    args: &[String],
+    ctx: &mut Context,
+    info: &mut UnwrapInfo,
+) -> WrapperFlagParse {
+    let mut flags = WrapperFlags::default();
+    let mut i = 0;
+    while let Some(s) = args.get(i).filter(|s| s.starts_with('-')) {
+        i += 1;
+        if s == "--" {
+            break;
+        }
+        if cmd == "script" {
+            if let Some(attached) = extract_flock_c_flag(s) {
+                if let Some(script) = attached {
+                    flags.script_cmd = Some(script.to_owned());
+                } else if let Some(script) = args.get(i) {
+                    flags.script_cmd = Some(script.clone());
+                    i = (i + 1).min(args.len());
+                }
+                continue;
+            }
+            if s == "-t"
+                && args
+                    .get(i)
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            {
+                i = (i + 1).min(args.len());
+                continue;
+            }
+        }
+        if cmd == "env" {
+            if matches!(s.as_str(), "-S" | "--split-string") {
+                if let Some(raw) = args.get(i) {
+                    let rest = args.get(i + 1..).unwrap_or(&[]);
+                    info.nested_scripts.push(join_script_with_rest(raw, rest));
+                }
+                return WrapperFlagParse::Done;
+            }
+            if let Some(raw) = s
+                .strip_prefix("--split-string=")
+                .or_else(|| s.strip_prefix("-S").filter(|v| !v.is_empty()))
+            {
+                info.nested_scripts
+                    .push(join_script_with_rest(raw, &args[i..]));
+                return WrapperFlagParse::Done;
+            }
+            if let Some(p) = s.strip_prefix("--chdir=") {
+                ctx.cwd = resolve_path(p, Some(&ctx.cwd));
+                continue;
+            }
+        }
+        if cmd == "flock" {
+            if let Some(attached) = extract_flock_c_flag(s) {
+                if let Some(script) = attached {
+                    flags.flock_cmd_script = Some(script.to_owned());
+                } else if let Some(script) = args.get(i) {
+                    flags.flock_cmd_script = Some(script.clone());
+                    i = (i + 1).min(args.len());
+                }
+                continue;
+            }
+        }
+        if cmd == "chrt" && matches!(s.as_str(), "-p" | "--pid" | "-m" | "--max") {
+            flags.saw_chrt_pid = true;
+        }
+        if cmd == "taskset"
+            && (matches!(s.as_str(), "-p" | "--pid" | "-c" | "--cpu-list")
+                || s.starts_with("-c")
+                || s.starts_with("--cpu-list="))
+        {
+            flags.saw_taskset_list_or_pid = true;
+        }
+        if cmd == "watch" && matches!(s.as_str(), "-x" | "--exec") {
+            flags.watch_exec_mode = true;
+        }
+        if wrapper_flag_takes_next(cmd, s) {
+            if cmd == "env" && matches!(s.as_str(), "-C" | "--chdir") {
+                if let Some(p) = args.get(i) {
+                    ctx.cwd = resolve_path(p, Some(&ctx.cwd));
+                }
+            }
+            i = (i + 1).min(args.len());
+        }
+    }
+    flags.next_index = i;
+    WrapperFlagParse::Continue(flags)
+}
+
+fn finalize_wrapper_operands<'a>(
+    cmd: &str,
+    args: &'a [String],
+    flags: WrapperFlags,
+    info: &mut UnwrapInfo,
+) -> Option<&'a [String]> {
+    let mut i = flags.next_index;
+    if matches!(cmd, "timeout" | "gtimeout")
+        || (cmd == "chrt" && !flags.saw_chrt_pid)
+        || (cmd == "taskset" && !flags.saw_taskset_list_or_pid)
+    {
+        i = (i + 1).min(args.len());
+    } else if cmd == "flock" {
+        if let Some(script) = flags.flock_cmd_script {
+            info.nested_scripts.push(script);
+            return None;
+        }
+        // Skip lockfile operand; check if `-c <script>` / `-c<script>` follows lockfile.
+        i = (i + 1).min(args.len());
+        if let Some(attached) = args.get(i).and_then(|a| extract_flock_c_flag(a)) {
+            if let Some(script) = attached {
+                info.nested_scripts.push(script.to_owned());
+            } else if let Some(script) = args.get(i + 1) {
+                info.nested_scripts.push(script.clone());
+            }
+            return None;
+        }
+    } else if cmd == "watch" && !flags.watch_exec_mode {
+        let rest = &args[i..];
+        if !rest.is_empty() {
+            info.nested_scripts.push(rest.join(" "));
+            return None;
+        }
+    } else if cmd == "script" {
+        if let Some(logfile) = args.get(i).filter(|f| f.as_str() != "/dev/null") {
+            info.wrapper_write_targets.push(logfile.clone());
+        }
+        if let Some(script) = flags.script_cmd {
+            info.nested_scripts.push(script);
+            return None;
+        }
+        i = (i + 1).min(args.len());
+    }
+    Some(&args[i..])
+}
+
 pub(super) fn unwrap_command<'a>(
     mut words: &'a [String],
     ctx: &mut Context,
@@ -173,38 +508,7 @@ pub(super) fn unwrap_command<'a>(
             continue;
         }
         let cmd = command_name(first);
-        if !matches!(
-            cmd,
-            "env"
-                | "nohup"
-                | "exec"
-                | "command"
-                | "time"
-                | "sudo"
-                | "caffeinate"
-                | "nice"
-                | "timeout"
-                | "gtimeout"
-                | "xargs"
-                | "busybox"
-                | "stdbuf"
-                | "setsid"
-                | "chrt"
-                | "ionice"
-                | "taskset"
-                | "doas"
-                | "su"
-                | "flock"
-                | "strace"
-                | "ltrace"
-                | "unbuffer"
-                | "rlwrap"
-                | "watch"
-                | "sshpass"
-                | "arch"
-                | "script"
-                | "builtin"
-        ) {
+        if !is_wrapper_command(cmd) {
             break;
         }
         if cmd == "command"
@@ -221,270 +525,22 @@ pub(super) fn unwrap_command<'a>(
             info.from_xargs = true;
         }
         if cmd == "su" {
-            let mut i = 0;
-            while i < args.len() {
-                let s = args[i].as_str();
-                if matches!(s, "-c" | "--command") {
-                    if let Some(script) = args.get(i + 1) {
-                        info.nested_scripts.push(script.clone());
-                    }
-                    return (&[], bypassed_functions, info);
-                }
-                if let Some(script) = s.strip_prefix("--command=") {
-                    info.nested_scripts.push(script.to_owned());
-                    return (&[], bypassed_functions, info);
-                }
-                if s == "--" {
-                    words = &args[i + 1..];
-                    break;
-                }
-                if matches!(
-                    s,
-                    "--shell" | "--group" | "--supp-group" | "--whitelist-environment"
-                ) {
-                    i = (i + 2).min(args.len());
+            match unwrap_su_args(args, &mut info) {
+                SuUnwrap::Done => return (&[], bypassed_functions, info),
+                SuUnwrap::Rest(rest) => {
+                    words = rest;
                     continue;
                 }
-                if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
-                    let mut consumed_next = false;
-                    for (ci, ch) in s[1..].char_indices() {
-                        let rest = &s[1 + ci + ch.len_utf8()..];
-                        if ch == 'c' {
-                            if !rest.is_empty() {
-                                info.nested_scripts.push(rest.to_owned());
-                            } else if let Some(script) = args.get(i + 1) {
-                                info.nested_scripts.push(script.clone());
-                            }
-                            return (&[], bypassed_functions, info);
-                        }
-                        if matches!(ch, 's' | 'g' | 'G' | 'w') {
-                            if rest.is_empty() {
-                                consumed_next = true;
-                            }
-                            break;
-                        }
-                    }
-                    i = (i + 1 + usize::from(consumed_next)).min(args.len());
-                    continue;
-                }
-                i += 1;
-            }
-            if i >= args.len() {
-                return (&[], bypassed_functions, info);
-            }
-            continue;
-        }
-        let mut i = 0;
-        let mut saw_chrt_pid = false;
-        let mut saw_taskset_list_or_pid = false;
-        let mut watch_exec_mode = false;
-        let mut flock_cmd_script: Option<String> = None;
-        let mut script_cmd: Option<String> = None;
-        while let Some(s) = args.get(i).filter(|s| s.starts_with('-')) {
-            i += 1;
-            if s == "--" {
-                break;
-            }
-            if cmd == "script" {
-                if let Some(attached) = extract_flock_c_flag(s) {
-                    if let Some(script) = attached {
-                        script_cmd = Some(script.to_owned());
-                    } else if let Some(script) = args.get(i) {
-                        script_cmd = Some(script.clone());
-                        i = (i + 1).min(args.len());
-                    }
-                    continue;
-                }
-                if s == "-t"
-                    && args
-                        .get(i)
-                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    i = (i + 1).min(args.len());
-                    continue;
-                }
-            }
-            if cmd == "env" {
-                if matches!(s.as_str(), "-S" | "--split-string") {
-                    if let Some(raw) = args.get(i) {
-                        let rest = args.get(i + 1..).unwrap_or(&[]);
-                        info.nested_scripts.push(join_script_with_rest(raw, rest));
-                    }
-                    return (&[], bypassed_functions, info);
-                }
-                if let Some(raw) = s
-                    .strip_prefix("--split-string=")
-                    .or_else(|| s.strip_prefix("-S").filter(|v| !v.is_empty()))
-                {
-                    let rest = &args[i..];
-                    info.nested_scripts.push(join_script_with_rest(raw, rest));
-                    return (&[], bypassed_functions, info);
-                }
-                if let Some(p) = s.strip_prefix("--chdir=") {
-                    ctx.cwd = resolve_path(p, Some(&ctx.cwd));
-                    continue;
-                }
-            }
-            if cmd == "flock" {
-                if let Some(attached) = extract_flock_c_flag(s) {
-                    if let Some(script) = attached {
-                        flock_cmd_script = Some(script.to_owned());
-                    } else if let Some(script) = args.get(i) {
-                        flock_cmd_script = Some(script.clone());
-                        i = (i + 1).min(args.len());
-                    }
-                    continue;
-                }
-            }
-            if cmd == "chrt" && matches!(s.as_str(), "-p" | "--pid" | "-m" | "--max") {
-                saw_chrt_pid = true;
-            }
-            if cmd == "taskset"
-                && (matches!(s.as_str(), "-p" | "--pid" | "-c" | "--cpu-list")
-                    || s.starts_with("-c")
-                    || s.starts_with("--cpu-list="))
-            {
-                saw_taskset_list_or_pid = true;
-            }
-            if cmd == "watch" && matches!(s.as_str(), "-x" | "--exec") {
-                watch_exec_mode = true;
-            }
-            let takes_next = matches!(
-                (cmd, s.as_str()),
-                ("env", "-u" | "--unset" | "-C" | "--chdir")
-                    | ("sudo", "-u" | "-g" | "-h" | "-p" | "-C")
-                    | ("doas", "-C" | "-u")
-                    | ("nice", "-n" | "--adjustment")
-                    | (
-                        "timeout" | "gtimeout",
-                        "-k" | "--kill-after" | "-s" | "--signal"
-                    )
-                    | (
-                        "xargs",
-                        "-n" | "-I"
-                            | "-J"
-                            | "-P"
-                            | "-L"
-                            | "-R"
-                            | "-S"
-                            | "-a"
-                            | "-d"
-                            | "-s"
-                            | "-E"
-                            | "--max-args"
-                            | "--max-procs"
-                            | "--max-lines"
-                            | "--arg-file"
-                            | "--delimiter"
-                            | "--max-chars"
-                            | "--process-slot-var"
-                    )
-                    | ("caffeinate", "-t" | "-w")
-                    | ("time", "-f" | "-o")
-                    | ("exec", "-a")
-                    | ("stdbuf", "--input" | "--output" | "--error")
-                    | (
-                        "ionice",
-                        "--class" | "--classdata" | "--pid" | "--pgid" | "--uid"
-                    )
-                    | ("taskset", "--cpu-list" | "--pid")
-                    | (
-                        "flock",
-                        "-w" | "--wait" | "--timeout" | "-E" | "--conflict-exit-code"
-                    )
-                    | (
-                        "strace" | "ltrace",
-                        "--trace"
-                            | "--output"
-                            | "--attach"
-                            | "--user"
-                            | "--string-limit"
-                            | "--status"
-                            | "--decode-fds"
-                            | "--signal"
-                            | "--syscall-limit"
-                            | "--env"
-                    )
-                    | (
-                        "rlwrap",
-                        "--command-name"
-                            | "--file"
-                            | "--history-filename"
-                            | "--logfile"
-                            | "--prompt-colour"
-                            | "--substitute-prompt"
-                            | "--wait-before-prompt"
-                            | "--filter"
-                    )
-                    | ("watch", "-n" | "--interval" | "-q" | "--equexit")
-                    | ("sshpass", "-p" | "-f" | "-d" | "-P")
-                    | ("arch", "-arch" | "-d" | "-e")
-                    | (
-                        "script",
-                        "-O" | "-I"
-                            | "-B"
-                            | "-T"
-                            | "-o"
-                            | "--log-in"
-                            | "--log-out"
-                            | "--log-io"
-                            | "--log-timing"
-                            | "--output-limit"
-                    )
-            ) || match cmd {
-                "stdbuf" => short_flag_takes_next(s, "ioe"),
-                "ionice" => short_flag_takes_next(s, "cnpPu"),
-                "taskset" => short_flag_takes_next(s, "cp"),
-                "strace" | "ltrace" => short_flag_takes_next(s, "eopusSPEIOabAF"),
-                "rlwrap" => short_flag_takes_next(s, "abcCDfgHilmMnoOpPqSstvwz"),
-                _ => false,
-            };
-            if takes_next {
-                if cmd == "env" && matches!(s.as_str(), "-C" | "--chdir") {
-                    if let Some(p) = args.get(i) {
-                        ctx.cwd = resolve_path(p, Some(&ctx.cwd));
-                    }
-                }
-                i = (i + 1).min(args.len());
             }
         }
-        if matches!(cmd, "timeout" | "gtimeout")
-            || (cmd == "chrt" && !saw_chrt_pid)
-            || (cmd == "taskset" && !saw_taskset_list_or_pid)
-        {
-            i = (i + 1).min(args.len());
-        } else if cmd == "flock" {
-            if let Some(script) = flock_cmd_script {
-                info.nested_scripts.push(script);
-                return (&[], bypassed_functions, info);
-            }
-            // Skip lockfile operand; check if `-c <script>` / `-c<script>` follows lockfile.
-            i = (i + 1).min(args.len());
-            if let Some(attached) = args.get(i).and_then(|a| extract_flock_c_flag(a)) {
-                if let Some(script) = attached {
-                    info.nested_scripts.push(script.to_owned());
-                } else if let Some(script) = args.get(i + 1) {
-                    info.nested_scripts.push(script.clone());
-                }
-                return (&[], bypassed_functions, info);
-            }
-        } else if cmd == "watch" && !watch_exec_mode {
-            let rest = &args[i..];
-            if !rest.is_empty() {
-                info.nested_scripts.push(rest.join(" "));
-                return (&[], bypassed_functions, info);
-            }
-        } else if cmd == "script" {
-            if let Some(logfile) = args.get(i).filter(|f| f.as_str() != "/dev/null") {
-                info.wrapper_write_targets.push(logfile.clone());
-            }
-            if let Some(script) = script_cmd {
-                info.nested_scripts.push(script);
-                return (&[], bypassed_functions, info);
-            }
-            i = (i + 1).min(args.len());
-        }
-        words = &args[i..];
+        let flags = match parse_wrapper_flags(cmd, args, ctx, &mut info) {
+            WrapperFlagParse::Continue(flags) => flags,
+            WrapperFlagParse::Done => return (&[], bypassed_functions, info),
+        };
+        let Some(rest) = finalize_wrapper_operands(cmd, args, flags, &mut info) else {
+            return (&[], bypassed_functions, info);
+        };
+        words = rest;
     }
     (words, bypassed_functions, info)
 }

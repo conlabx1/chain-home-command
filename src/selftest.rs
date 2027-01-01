@@ -515,6 +515,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     check_v34(tmp)?;
     check_v35(tmp)?;
     check_v36(tmp)?;
+    check_v40(tmp)?;
     Ok(())
 }
 
@@ -813,6 +814,43 @@ fn check_v36(tmp: &Path) -> io::Result<()> {
         && html.contains(".tier-row")
         && !html.contains("/* CHAIN_HOME_");
     verify("v37 ui controls and engine filter", v37)
+}
+
+fn check_v40(tmp: &Path) -> io::Result<()> {
+    let default_sandbox_auto =
+        crate::policy::PolicyConfig::default().sandbox_mode == crate::policy::SandboxMode::Auto;
+    let typo_rejected =
+        toml::from_str::<crate::policy::RepoModelRule>("repo_patern = \"*secret*\"\n").is_err();
+
+    let (dir, state) = (tmp.join("v40-pg"), tmp.join("v40-state"));
+    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&state)?;
+    let mut cfg = ChainHomeConfig::default();
+    cfg.prompt_guard.enabled = true;
+    let zw_gh = format!(
+        "{}_{}\u{200B}{}\u{FEFF}{}",
+        "ghp",
+        "A".repeat(12),
+        "B".repeat(12),
+        "C".repeat(12)
+    );
+    let payload = json!({
+        "cwd": dir,
+        "session_id": "v40",
+        "tool_input": {"arguments": {"note": format!("tok {zw_gh}")}}
+    });
+    let res = handle_hook(
+        HookEvent::PreInvocation,
+        Host::Claude,
+        &payload,
+        &cfg,
+        &state,
+    )?;
+    let pg_v40_ok = res["decision"] == "block" && !res.to_string().contains("AAAAAAAAAAAA");
+    verify(
+        "v40 sandbox default, repo rule strictness, and prompt guard",
+        default_sandbox_auto && typo_rejected && pg_v40_ok,
+    )
 }
 
 pub fn run() -> io::Result<()> {

@@ -1,18 +1,7 @@
 use crate::config::PromptGuardConfig;
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::LazyLock};
-
-const PROMPT_KEYS: [&str; 8] = [
-    "prompt",
-    "user_prompt",
-    "message",
-    "messages",
-    "input",
-    "text",
-    "content",
-    "parts",
-];
+use std::{borrow::Cow, collections::BTreeSet, sync::LazyLock};
 
 const SKIP_METADATA_KEYS: [&str; 10] = [
     "cwd",
@@ -244,7 +233,28 @@ fn contains_luhn_credit_card(text: &str) -> bool {
     false
 }
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+    )
+}
+
+fn strip_invisible_chars(text: &str) -> Cow<'_, str> {
+    if text.chars().any(is_invisible_format_char) {
+        Cow::Owned(
+            text.chars()
+                .filter(|&c| !is_invisible_format_char(c))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn scan_text_compiled(text: &str, extras: &CompiledExtras, out: &mut BTreeSet<String>) {
+    let cleaned = strip_invisible_chars(text);
+    let text = cleaned.as_ref();
     if text.is_empty() {
         return;
     }
@@ -326,15 +336,66 @@ pub(super) fn scan_prompt(payload: &Value, cfg: &PromptGuardConfig) -> Vec<Strin
         categories.insert(INVALID_PATTERN_CATEGORY.to_owned());
     }
     let mut scanned = 0usize;
-    if let Some(obj) = payload.as_object() {
-        for key in PROMPT_KEYS {
-            if let Some(val) = obj.get(key) {
-                walk_prompt_value(val, 1, &mut scanned, &extras, &mut categories);
-                if categories.contains(SCAN_LIMIT_CATEGORY) {
-                    break;
-                }
-            }
-        }
-    }
+    walk_prompt_value(payload, 0, &mut scanned, &extras, &mut categories);
     categories.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scans_non_standard_payload_keys_while_skipping_top_level_metadata() {
+        let cfg = PromptGuardConfig::default();
+        let gh = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let sk = format!("{}-{}", "sk", "proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+
+        let via_tool_input = json!({
+            "cwd": format!("/tmp/{gh}"),
+            "tool_input": {
+                "command": format!("echo {sk}")
+            }
+        });
+        let cats = scan_prompt(&via_tool_input, &cfg);
+        assert_eq!(cats, vec!["API secret key"]);
+
+        let via_arguments = json!({
+            "session_id": sk,
+            "arguments": {
+                "nested": [format!("token={gh}")]
+            }
+        });
+        let cats = scan_prompt(&via_arguments, &cfg);
+        assert_eq!(cats, vec!["GitHub token"]);
+    }
+
+    #[test]
+    fn strips_zero_width_and_invisible_format_chars_before_matching() {
+        let cfg = PromptGuardConfig::default();
+        let zw_sk = format!(
+            "{}\u{200B}-\u{FEFF}{}\u{00AD}{}\u{2060}{}",
+            "sk", "proj-", "AbCdEfGhIjKlMnOp", "QrStUvWxYz0123456789"
+        );
+        let zw_gh = format!(
+            "{}\u{200C}_{}\u{180E}{}\u{200F}{}",
+            "ghp", "A1b2C3d4E5f6", "G7h8I9j0K1l2", "M3n4O5p6Q7r8"
+        );
+        let zw_card = "4111\u{200B}1111\u{FEFF}1111\u{2063}1111";
+
+        let sk_cats = scan_prompt(&json!({"tool_input": {"body": zw_sk}}), &cfg);
+        assert!(
+            sk_cats.contains(&"API secret key".to_owned()),
+            "{sk_cats:?}"
+        );
+
+        let gh_cats = scan_prompt(&json!({"arguments": {"token": zw_gh}}), &cfg);
+        assert!(gh_cats.contains(&"GitHub token".to_owned()), "{gh_cats:?}");
+
+        let card_cats = scan_prompt_text(&format!("pay {zw_card}"), &cfg);
+        assert!(
+            card_cats.contains(&"Credit card number".to_owned()),
+            "{card_cats:?}"
+        );
+    }
 }

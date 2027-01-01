@@ -3,7 +3,7 @@ use crate::{
     child_env::clean_with_credentials,
     classifier::combined_protected_paths,
     config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
-    ledger::{atomic_json, now, with_lock},
+    ledger::{atomic_json, now, read_events, with_lock, LedgerEvent},
     paths::{find_git_root, resolve_path},
     quota,
     status::print_json,
@@ -27,6 +27,102 @@ const LAUNCH_FAILURE_MAX_SEC: u64 = 15;
 const MAX_REASON_CHARS: usize = 120;
 const MAX_STATUS_ENTRIES: usize = 8;
 const MAX_TREE_ENTRIES: usize = 30;
+const MIN_NO_CHANGE_HINT_RUNS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NoChangeHint {
+    pub scope: &'static str,
+    pub target: String,
+    pub no_change_runs: usize,
+    pub total_write_runs: usize,
+}
+
+impl NoChangeHint {
+    pub(crate) fn format_line(&self) -> String {
+        let pct = (self.no_change_runs * 100) / self.total_write_runs.max(1);
+        format!(
+            "[ORCH-NO-CHANGE-HINT] scope={} target={} no_change={}/{} ({pct}%) — high historical write no-change rate; check prompt clarity, target paths, or engine fit",
+            self.scope, self.target, self.no_change_runs, self.total_write_runs
+        )
+    }
+}
+
+pub(crate) fn format_write_no_change_hint(engine: &str, exit_code: i32) -> String {
+    format!(
+        "[ORCH-NO-CHANGE-HINT] scope=run engine={engine} exit_code={exit_code} verdict=NO_CHANGES_DETECTED — write worker made no file changes; check prompt specificity, target files, or try another engine"
+    )
+}
+
+pub(crate) fn compute_no_change_hints(
+    events: &[LedgerEvent],
+    workdir: &Path,
+    engines: &[String],
+) -> Vec<NoChangeHint> {
+    let resolved_dir = resolve_path(&workdir.to_string_lossy(), None);
+    let mut engine_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for engine in engines {
+        engine_counts.entry(engine.as_str()).or_insert((0, 0));
+    }
+    let mut dir_no_change = 0usize;
+    let mut dir_total = 0usize;
+    for ev in events {
+        if !ev.is_completion() || ev.worker.mode != "write" {
+            continue;
+        }
+        let no_change = usize::from(ev.worker.change_verdict == "NO_CHANGES_DETECTED");
+        if let Some((nc, total)) = engine_counts.get_mut(ev.worker.engine.as_str()) {
+            *nc += no_change;
+            *total += 1;
+        }
+        if !ev.worker.workdir.is_empty() && resolve_path(&ev.worker.workdir, None) == resolved_dir {
+            dir_no_change += no_change;
+            dir_total += 1;
+        }
+    }
+    let mut hints = Vec::new();
+    let mut emitted_engines = std::collections::BTreeSet::new();
+    for engine in engines {
+        if !emitted_engines.insert(engine.as_str()) {
+            continue;
+        }
+        if let Some(&(nc, total)) = engine_counts.get(engine.as_str()) {
+            if total >= MIN_NO_CHANGE_HINT_RUNS && nc * 2 >= total {
+                hints.push(NoChangeHint {
+                    scope: "engine",
+                    target: engine.clone(),
+                    no_change_runs: nc,
+                    total_write_runs: total,
+                });
+            }
+        }
+    }
+    if dir_total >= MIN_NO_CHANGE_HINT_RUNS && dir_no_change * 2 >= dir_total {
+        let label = resolved_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(sanitize_snapshot_text)
+            .unwrap_or_else(|| "workdir".to_owned());
+        hints.push(NoChangeHint {
+            scope: "workdir",
+            target: label,
+            no_change_runs: dir_no_change,
+            total_write_runs: dir_total,
+        });
+    }
+    hints
+}
+
+pub(crate) fn collect_no_change_hints(
+    state_dir: &Path,
+    workdir: &Path,
+    engines: &[String],
+) -> Vec<NoChangeHint> {
+    match read_events(state_dir) {
+        Ok(events) => compute_no_change_hints(&events, workdir, engines),
+        Err(_) => Vec::new(),
+    }
+}
 
 const STRONG_LAUNCH_PATTERNS: [&str; 6] = [
     "Missing optional dependency",
@@ -856,6 +952,10 @@ pub fn run_preflight(args: PreflightArgs) -> io::Result<i32> {
         &protected,
         cfg.workflow.turn0_max_lines,
     );
+    let checked_engines: Vec<String> = results.iter().map(|r| r.engine.clone()).collect();
+    for hint in collect_no_change_hints(&state_dir, &dir, &checked_engines) {
+        eprintln!("{}", hint.format_line());
+    }
     let report = PreflightReport {
         passed,
         reason,

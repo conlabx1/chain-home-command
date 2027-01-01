@@ -206,3 +206,79 @@ fn turn0_snapshot_sanitizes_control_chars_and_blocks_secret_symlinks() {
     assert!(!snap.contains("\x1b["), "{snap}");
     assert!(!snap.lines().any(|l| l.trim() == "INJECTED"), "{snap}");
 }
+
+#[test]
+fn no_change_hint_triggers_on_write_verdict_and_high_historical_rate() {
+    use crate::ledger::{append_event, LedgerEvent, WorkerRunSummary};
+
+    let run_hint = format_write_no_change_hint("codex", 0);
+    assert!(run_hint.starts_with("[ORCH-NO-CHANGE-HINT]"));
+    assert!(run_hint.contains("engine=codex"));
+    assert!(run_hint.contains("NO_CHANGES_DETECTED"));
+
+    let tmp = TempDir::new();
+    let state = tmp.0.join("state");
+    let repo = tmp.0.join("target-repo");
+    let other_repo = tmp.0.join("other-repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&other_repo).unwrap();
+
+    let push = |engine: &str, mode: &str, dir: &Path, verdict: &str| {
+        append_event(
+            &state,
+            &LedgerEvent {
+                event: "worker_run".into(),
+                worker: WorkerRunSummary {
+                    engine: engine.into(),
+                    mode: mode.into(),
+                    workdir: dir.to_string_lossy().into_owned(),
+                    change_verdict: verdict.into(),
+                    timestamp: 1_700_000_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+
+    // 3 write runs (100% no-change) for "few" -> below 4-run threshold.
+    for _ in 0..3 {
+        push("few", "write", &other_repo, "NO_CHANGES_DETECTED");
+    }
+    // Readonly no-change runs must not count toward write runs.
+    for _ in 0..5 {
+        push("few", "readonly", &repo, "NO_CHANGES_DETECTED");
+    }
+    // 5 write runs with 2 no-change (40%) for "healthy" -> below 50% threshold.
+    for v in [
+        "NO_CHANGES_DETECTED",
+        "NO_CHANGES_DETECTED",
+        "CHANGES_DETECTED",
+        "CHANGES_DETECTED",
+        "CHANGES_DETECTED",
+    ] {
+        push("healthy", "write", &other_repo, v);
+    }
+    // 4 write runs with 2 no-change (50%) for "flaky" in target repo -> triggers engine & workdir.
+    for v in [
+        "NO_CHANGES_DETECTED",
+        "NO_CHANGES_DETECTED",
+        "CHANGES_DETECTED",
+        "CHANGES_DETECTED",
+    ] {
+        push("flaky", "write", &repo, v);
+    }
+
+    let engines = vec!["few".into(), "healthy".into(), "flaky".into()];
+    let hints = collect_no_change_hints(&state, &repo, &engines);
+    assert_eq!(hints.len(), 2, "{hints:?}");
+    assert_eq!(hints[0].scope, "engine");
+    assert_eq!(hints[0].target, "flaky");
+    assert_eq!((hints[0].no_change_runs, hints[0].total_write_runs), (2, 4));
+    assert!(hints[0].format_line().starts_with("[ORCH-NO-CHANGE-HINT]"));
+    assert_eq!(hints[1].scope, "workdir");
+    assert_eq!(hints[1].target, "target-repo");
+    assert_eq!((hints[1].no_change_runs, hints[1].total_write_runs), (2, 4));
+    assert!(hints[1].format_line().starts_with("[ORCH-NO-CHANGE-HINT]"));
+}

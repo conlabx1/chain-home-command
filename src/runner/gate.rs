@@ -9,12 +9,52 @@ use super::{
 use crate::{child_env::clean_with_credentials, ledger::now};
 use regex::Regex;
 use std::{
-    io,
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::LazyLock,
     time::{Duration, Instant},
 };
+
+struct GateTempDir(PathBuf);
+
+impl GateTempDir {
+    fn create() -> io::Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let dir = base.join(format!("chain-home-gate-{:016x}", rand::random::<u64>()));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create isolated gate temp directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for GateTempDir {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("chain-home: gate temp cleanup failed: {e}");
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct GateResult {
@@ -272,6 +312,7 @@ pub(crate) fn run_gate(
     max_chars: usize,
 ) -> io::Result<GateResult> {
     let started = Instant::now();
+    let gate_tmp = GateTempDir::create()?;
     let mut command = build_gate_command(cmd);
     command
         .current_dir(dir)
@@ -279,6 +320,12 @@ pub(crate) fn run_gate(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     clean_with_credentials(&mut command, &[], &[]);
+    command.env("TMPDIR", gate_tmp.path());
+    #[cfg(windows)]
+    {
+        command.env("TEMP", gate_tmp.path());
+        command.env("TMP", gate_tmp.path());
+    }
     process::process_group(&mut command);
     let mut child = command.spawn()?;
     let collected = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)?;
@@ -544,6 +591,40 @@ mod tests {
         assert_eq!(
             redact("leaked sk-super-secret-token-999 here".into()),
             "leaked [REDACTED] here"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_gate_isolates_private_tmpdir_scrubs_credentials_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = GateTempDir::create().unwrap();
+        let tmp_path = tmp.path().to_path_buf();
+        let mode = fs::metadata(&tmp_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(tmp);
+        assert!(!tmp_path.exists());
+
+        let dir = TempDir::new();
+        let parent_tmpdir = std::env::var("TMPDIR").unwrap_or_default();
+        let res = run_gate(
+            &dir.0,
+            "printf '%s\\n' \"$TMPDIR\"; touch \"$TMPDIR/probe.tmp\" && test -n \"$PATH\" && test -z \"${OPENAI_API_KEY:-}\" && test -z \"${ANTHROPIC_API_KEY:-}\"",
+            Duration::from_secs(5),
+            500,
+        )
+        .unwrap();
+        assert!(res.passed, "gate failed: {}", res.output_summary);
+        let gate_tmpdir = res.output_summary.lines().next().unwrap_or("").trim();
+        assert!(
+            gate_tmpdir.contains("chain-home-gate-"),
+            "expected isolated TMPDIR, got: {gate_tmpdir}"
+        );
+        assert_ne!(gate_tmpdir, parent_tmpdir);
+        assert!(
+            !Path::new(gate_tmpdir).exists(),
+            "isolated gate TMPDIR was not cleaned up: {gate_tmpdir}"
         );
     }
 

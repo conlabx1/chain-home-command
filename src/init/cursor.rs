@@ -358,10 +358,12 @@ mod tests {
             config: config.clone(),
             executable: exe.clone(),
         };
-        // Mode::Lite installs Cursor skills only and skips hooks and stable binary.
+        // Mode::Lite installs Cursor skills only and skips hooks and stable binary,
+        // while still acquiring init-cursor.lock.
         layout
             .init(Mode::Lite, TargetHost::Cursor, &target, false, false)
             .unwrap();
+        assert!(config.join("init-cursor.lock").is_file());
         assert!(join_rel(&home, ".cursor/skills/orchestrate/SKILL.md").is_file());
         assert!(join_rel(&home, ".cursor/skills/launch-checklist/SKILL.md").is_file());
         assert!(!target.join(".cursor").exists());
@@ -588,5 +590,33 @@ mod tests {
             fresh["chain-home-guard"]["PreInvocation"][0]["command"],
             format!("{prefix}PreInvocation --host antigravity")
         );
+    }
+
+    #[test]
+    fn cursor_init_requires_lock_in_both_lite_and_full_modes() {
+        for mode in [Mode::Lite, Mode::Full] {
+            let tmp = TempDir::new();
+            let home = tmp.0.join("home");
+            let config = tmp.0.join("config");
+            let target = tmp.0.join("repo");
+            let exe = tmp.0.join("chain-home");
+            fs::write(&exe, "bin").unwrap();
+            fs::create_dir_all(config.join("init-cursor.lock")).unwrap();
+
+            let layout = Layout {
+                home: home.clone(),
+                config: config.clone(),
+                executable: exe,
+            };
+            layout
+                .init(mode, TargetHost::Cursor, &target, false, true)
+                .unwrap();
+            assert!(layout
+                .init(mode, TargetHost::Cursor, &target, false, false)
+                .is_err());
+            assert!(!home.exists());
+            assert!(!target.exists());
+            assert!(!config.join("config.toml").exists());
+        }
     }
 }

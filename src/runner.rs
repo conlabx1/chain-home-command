@@ -974,6 +974,10 @@ fn finalize_run(
         println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
     }
     let code = result.as_ref().copied().unwrap_or(2);
+    if ctx.mode == "write" && verdict == "NO_CHANGES_DETECTED" {
+        let engine = run.lock().worker.engine.clone();
+        eprintln!("{}", preflight::format_write_no_change_hint(&engine, code));
+    }
     run.lock().finish(verdict, code)?;
     println!("[ORCH-RUN-ID] {}", run.id());
     result

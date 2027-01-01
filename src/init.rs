@@ -519,7 +519,7 @@ impl Layout {
         options: InitOptions,
     ) -> io::Result<()> {
         let apply = || self.install_hosts(mode, host, target, options);
-        let lock_cursor = mode == Mode::Full && host == TargetHost::Cursor;
+        let lock_cursor = host == TargetHost::Cursor;
         let lock_claude =
             mode == Mode::Full && matches!(host, TargetHost::All | TargetHost::Claude);
         let lock_agents =

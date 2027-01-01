@@ -157,7 +157,7 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
-            sandbox_mode: SandboxMode::Off,
+            sandbox_mode: SandboxMode::Auto,
             tx_mode: TxMode::Off,
             require_signed_receipts: false,
             max_empty_rounds: default_max_empty_rounds(),
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn defaults_and_readonly_untrusted_ceilings_fail_closed() {
         let policy = PolicyConfig::default();
-        assert_eq!(policy.sandbox_mode, SandboxMode::Off);
+        assert_eq!(policy.sandbox_mode, SandboxMode::Auto);
         assert_eq!(policy.tx_mode, TxMode::Off);
         assert_eq!(policy.clamped_max_empty_rounds(), 2);
         let write_fast = resolve_capabilities(&policy, Some("fast"), "write", false);
@@ -514,7 +514,15 @@ mod tests {
         let untrusted_deep = resolve_capabilities(&policy, Some("deep"), "write", true);
         assert!(!untrusted_deep.capabilities.fs_write && !untrusted_deep.capabilities.network);
         assert!(
-            !untrusted_deep.capabilities.shell && untrusted_deep.sandbox_mode == SandboxMode::Off
+            !untrusted_deep.capabilities.shell && untrusted_deep.sandbox_mode == SandboxMode::Auto
+        );
+        let explicit_off = PolicyConfig {
+            sandbox_mode: SandboxMode::Off,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_capabilities(&explicit_off, Some("deep"), "write", false).sandbox_mode,
+            SandboxMode::Off
         );
         let enforced = PolicyConfig {
             sandbox_mode: SandboxMode::Enforce,
