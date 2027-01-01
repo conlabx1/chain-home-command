@@ -252,6 +252,11 @@ fn agy_timeout_and_failure_leave_unknown_quota() {
 #[test]
 fn tier_rejects_explicit_engine_but_accepts_auto() {
     let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "[policy]\nsandbox_mode = \"off\"\n",
+    )
+    .unwrap();
     mock(&f, "codex", "echo fast-worker", "echo fast-worker");
     let run = |engine| run_worker(&f, &["--engine", engine, "--tier", "fast"]);
     let conflict = run("codex");
@@ -332,6 +337,11 @@ sandbox_mode = "off"
 #[test]
 fn empty_tier_uses_auto_and_security_never_falls_back_to_regular_engines() {
     let f = Sandbox::new();
+    fs::write(
+        f.0.join("settings/config.toml"),
+        "[policy]\nsandbox_mode = \"off\"\n",
+    )
+    .unwrap();
     mock(&f, "codex", "echo auto-worker", "echo auto-worker");
     let missing = run_tier(&f, "security");
     stdout(&missing, 2);
