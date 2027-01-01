@@ -1,4 +1,4 @@
-use super::{guard::is_protected_path, process, Engines};
+use super::{guard::is_protected_path, process, tx_flow::preflight_spec, Engines};
 use crate::{
     child_env::clean_with_credentials,
     classifier::combined_protected_paths,
@@ -927,6 +927,7 @@ pub fn run_preflight(args: PreflightArgs) -> io::Result<i32> {
     let registry = Engines::new(&configured)?;
     let protected = combined_protected_paths(&cfg)?;
     let state_dir = state_dir_path();
+    let base = root.as_deref().unwrap_or(&dir);
     let targets = select_preflight_targets(&args, &registry, &configured, &dir)?;
     let timeout = Duration::from_secs(cfg.workflow.preflight_timeout_sec);
     let cooldown = cfg.workflow.broken_engine_cooldown_sec;
@@ -940,9 +941,10 @@ pub fn run_preflight(args: PreflightArgs) -> io::Result<i32> {
             continue;
         };
         let pool = engine.effective_pool(&canonical);
-        let probe = probe_engine_binary(
-            &state_dir, &canonical, engine, &dir, timeout, cooldown, None,
-        );
+        let spec = preflight_spec(&cfg, &protected, &dir, base, &canonical);
+        let sb = spec.as_ref().map(|s| (s, cfg.policy.sandbox_mode));
+        let probe =
+            probe_engine_binary(&state_dir, &canonical, engine, &dir, timeout, cooldown, sb);
         let (ok, cached, unhealthy, reason) = match probe {
             Ok(cached) => (true, cached, false, None),
             Err(err_reason) => {

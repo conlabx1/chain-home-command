@@ -166,6 +166,50 @@ fn build_sandbox_spec(
     }
 }
 
+pub(super) fn preflight_spec(
+    cfg: &crate::config::ChainHomeConfig,
+    protected_paths: &[crate::config::ProtectedPathConfig],
+    dir: &Path,
+    base: &Path,
+    engine_name: &str,
+) -> Option<crate::sandbox::SandboxSpec> {
+    if cfg.policy.sandbox_mode == policy::SandboxMode::Off {
+        return None;
+    }
+    let state_dir = state_dir_path();
+    let mut protected = Vec::new();
+    for entry in protected_paths.iter().filter(|p| !p.path.is_empty()) {
+        let p = resolve_path(&entry.path, Some(base));
+        if !protected.contains(&p) {
+            protected.push(p);
+        }
+    }
+    let (pool, tier) = cfg
+        .engines
+        .get(engine_name)
+        .map(|e| (e.effective_pool(engine_name), e.tier.as_str()))
+        .unwrap_or_else(|| (engine_name.to_owned(), "readonly"));
+    let caps = policy::resolve_capabilities(&cfg.policy, Some(tier), "readonly", false);
+    Some(crate::sandbox::SandboxSpec {
+        workdir: dir.to_owned(),
+        allowed_paths: Vec::new(),
+        protected_paths: protected,
+        deny_write_paths: vec![state_dir.clone(), base.join(".git")],
+        deny_read_paths: default_deny_read_paths(
+            &home_dir(),
+            &state_dir,
+            dir,
+            engine_name,
+            Some(&pool),
+        ),
+        allow_read_files: Vec::new(),
+        deny_ipc_dirs: vec![state_dir.join("run")],
+        receipt_key_path: crate::receipt::default_key_path(),
+        capabilities: caps,
+        temp_dir: None,
+    })
+}
+
 fn start_workspace_tx(
     ctx: &RunContext,
     tx_mode: policy::TxMode,
