@@ -198,9 +198,10 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
          (deny appleevent-send)\n\
          (deny user-preference-write)\n\
          (deny signal (target others))\n\
-         (deny process-info* (target others))\n\
+         (deny process-info*)\n\
          (allow process-info* (target self))\n\
-         (deny sysctl-read (sysctl-name \"kern.procargs2\"))\n\
+         (deny sysctl-read)\n\
+         (allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name-prefix \"kern.os\") (sysctl-name-prefix \"kern.boot\") (sysctl-name \"kern.hostname\") (sysctl-name \"kern.argmax\") (sysctl-name \"kern.maxproc\") (sysctl-name \"kern.maxfiles\") (sysctl-name \"kern.maxfilesperproc\") (sysctl-name \"kern.ngroups\") (sysctl-name \"kern.clockrate\") (sysctl-name \"kern.secure_kernel\") (sysctl-name \"kern.usrstack\") (sysctl-name \"kern.usrstack64\") (sysctl-name-prefix \"machdep.cpu.\") (sysctl-name-prefix \"security.mac.sandbox.\") (sysctl-name-prefix \"vm.pagesize\"))\n\
          (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.authd\") (global-name \"com.apple.security.agent\") (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.coreservices.appleevents\"))\n",
     );
     for dev in ["/dev/null", "/dev/dtracehelper"] {

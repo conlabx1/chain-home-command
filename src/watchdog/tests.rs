@@ -218,6 +218,10 @@ fn manual_wake_claim_clears_and_save_survives_ledger_failure() {
         let state = &store.sessions[address];
         assert_ne!(state.in_flight_id, 0);
         assert!(state.in_flight_until > now());
+        let concurrent = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
+            panic!("concurrent manual wake reached delivery")
+        });
+        assert_eq!(concurrent.err().unwrap().kind(), io::ErrorKind::WouldBlock);
         Ok(orca::WakeReceipt {
             interrupted: Some(false),
             delivery: "queued".into(),
@@ -252,7 +256,7 @@ fn failed_manual_wake_without_matching_claim_does_not_recreate_session() {
 }
 
 #[test]
-fn failed_manual_wake_preserves_active_auto_claim() {
+fn manual_wake_rejects_active_claim_before_delivery() {
     let tmp = TempDir::new();
     let address = "dispatch:auto";
     let expires = now() + 60;
@@ -268,16 +272,38 @@ fn failed_manual_wake_preserves_active_auto_claim() {
     );
     store.save(&tmp.0).unwrap();
     let result = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
-        assert_eq!(
-            WatchdogStore::load(&tmp.0)?.sessions[address].in_flight_id,
-            42
-        );
-        Err(io::Error::other("delivery failed"))
+        panic!("duplicate wake reached delivery")
     });
-    assert!(result.is_err());
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
     let saved = WatchdogStore::load(&tmp.0).unwrap();
     assert_eq!(saved.sessions[address].in_flight_id, 42);
     assert_eq!(saved.sessions[address].in_flight_until, expires);
+}
+
+#[test]
+fn manual_wake_success_does_not_commit_over_a_new_claim() {
+    let tmp = TempDir::new();
+    let address = "dispatch:reclaimed";
+    let result = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
+        locked(&tmp.0, || {
+            let mut store = WatchdogStore::load(&tmp.0)?;
+            let state = store.sessions.get_mut(address).unwrap();
+            state.in_flight_id = if state.in_flight_id == 42 { 43 } else { 42 };
+            state.in_flight_until = now() + 60;
+            store.save(&tmp.0)
+        })?;
+        Ok(orca::WakeReceipt {
+            interrupted: Some(false),
+            delivery: "queued".into(),
+            note: "sent".into(),
+        })
+    })
+    .unwrap();
+    assert!(!result.persisted);
+    let store = WatchdogStore::load(&tmp.0).unwrap();
+    let state = &store.sessions[address];
+    assert_ne!(state.in_flight_id, 0);
+    assert_eq!(state.wake_count, 0);
 }
 
 #[test]

@@ -69,11 +69,21 @@ fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
         "\x1b]0;title\x1b\\/Users/alice/secret",
         "\u{9b}31m/Users/alice/secret",
         "\x1b[31m/Users/alice/secret",
+        "\u{9d}0;title\x07/Users/alice/secret",
+        "\x1b]0;title\u{9c}/Users/alice/secret",
+        "\x1b[>4;2m/Users/alice/secret",
+        "\u{9b}38:2:1:2:3m/Users/alice/secret",
+        "\x1bPfoo\x1b\\/Users/alice/secret",
+        "\u{9f}foo\u{9c}/Users/alice/secret",
     ] {
         assert_eq!(sanitize_reason(raw), "<path>");
     }
     for prefix in ["err={", "err,", "err;", "err<"] {
         let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret}}"));
+        assert_eq!(reason, format!("{prefix}<path>"));
+    }
+    for prefix in ["err]", "err}", "err>", "err|"] {
+        let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret"));
         assert_eq!(reason, format!("{prefix}<path>"));
     }
 }

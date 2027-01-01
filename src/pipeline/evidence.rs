@@ -876,7 +876,10 @@ pub(super) fn run_check(opts: CheckOptions) -> io::Result<i32> {
     if !base_missing {
         if let Some(base_toml) = crate::static_audit::repo_toml_at(&root, &diff_opts)? {
             let mut base_cfg = load_config_with_repo_toml(Some(&root), Some(&base_toml))?;
-            if let Ok(work_toml) = fs::read_to_string(root.join(".chain-home.toml")) {
+            if let Some(work_toml) = crate::paths::read_regular_string_nofollow(
+                &root.join(".chain-home.toml"),
+                1024 * 1024,
+            )? {
                 crate::config::merge_repo_toml(&mut base_cfg, &root, &work_toml)?;
             }
             cfg = base_cfg;

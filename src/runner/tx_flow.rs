@@ -278,20 +278,12 @@ pub(super) fn sandbox_spec_for_attempt(
         Some(canonical),
         Some(pool),
     );
-    let claude_defaults =
-        crate::sandbox::default_allow_read_files(home, Some("claude"), Some("anthropic"), false);
-    spec.allow_read_files
-        .retain(|p| !claude_defaults.contains(p));
-    for path in crate::sandbox::default_allow_read_files(
+    spec.allow_read_files = crate::sandbox::default_allow_read_files(
         home,
         Some(canonical),
         Some(pool),
         capabilities.untrusted,
-    ) {
-        if !spec.allow_read_files.contains(&path) {
-            spec.allow_read_files.push(path);
-        }
-    }
+    );
     spec.ephemeral_codex_home = crate::sandbox::should_use_ephemeral_codex_home(
         Some(canonical),
         Some(pool),

@@ -567,13 +567,19 @@ fn wake_target_with(
         let time = now();
         let state = store.sessions.entry(address.into()).or_default();
         if state.in_flight_until > time {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "wake already in progress for this session",
+            ));
         }
         state.address = address.into();
         state.in_flight_until = time.saturating_add(60);
         state.in_flight_id = claim_id;
         store.save(state_dir)
     }) {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Err(e);
+        }
         eprintln!("chain-home: warning: unable to reserve manual wake: {e}");
     }
 
@@ -582,15 +588,10 @@ fn wake_target_with(
     let mut wake_count = 0;
     if let Err(e) = locked(state_dir, || {
         let mut store = WatchdogStore::load(state_dir)?;
-        if receipt.is_err()
-            && !store
-                .sessions
-                .get(address)
-                .is_some_and(|st| st.in_flight_id == claim_id)
-        {
+        let mut state = store.sessions.get(address).cloned().unwrap_or_default();
+        if state.in_flight_id != claim_id && (state.in_flight_id != 0 || receipt.is_err()) {
             return Ok(());
         }
-        let mut state = store.sessions.get(address).cloned().unwrap_or_default();
         state.address = address.into();
         if state.in_flight_id == claim_id {
             state.in_flight_until = 0;

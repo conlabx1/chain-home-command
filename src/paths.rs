@@ -12,6 +12,15 @@ pub fn nfc(s: &str) -> String {
     s.nfc().collect()
 }
 
+pub(crate) fn is_safe_repo_relative_path(raw: &str) -> bool {
+    !raw.trim().is_empty()
+        && !raw.starts_with(['~', '/', '\\'])
+        && raw.as_bytes().get(1) != Some(&b':')
+        // components() normalizes away interior and trailing dots.
+        && !raw.split(std::path::is_separator).any(|part| part == ".")
+        && Path::new(raw).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 pub fn home_dir() -> PathBuf {
     ["HOME", "USERPROFILE"]
         .iter()
@@ -427,6 +436,12 @@ impl Drop for TempWorkDir {
 
 pub fn git_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
     crate::child_env::sanitize_path_env(&mut cmd);
     crate::child_env::scrub_git_env(&mut cmd);
     cmd
@@ -434,16 +449,52 @@ pub fn git_command() -> std::process::Command {
 
 pub fn git_command_preserving_index() -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
     crate::child_env::sanitize_path_env(&mut cmd);
     crate::child_env::scrub_git_env_preserving_index(&mut cmd);
     cmd
+}
+
+#[cfg(unix)]
+fn apply_no_follow_nonblock(options: &mut fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    const BSD: bool = cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ));
+    const O_NOFOLLOW: i32 = if BSD {
+        0x0100
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    )) {
+        0o100_000
+    } else {
+        0x20000
+    };
+    const O_NONBLOCK: i32 = if BSD { 0x0004 } else { 0x0800 };
+    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
 }
 
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    crate::ledger::apply_no_follow(&mut opts);
+    apply_no_follow_nonblock(&mut opts);
     opts.open(path).map_err(|e| {
         if matches!(e.raw_os_error(), Some(62 | 40)) {
             io::Error::new(

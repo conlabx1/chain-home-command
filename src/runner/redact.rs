@@ -77,7 +77,8 @@ fn strip_absolute_paths(text: &str) -> String {
     static WIN_PATH: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
     static UNIX_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?P<prefix>^|[\s:'\x22(=`\[,;{<])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*").ok()
+        Regex::new(r"(?P<prefix>^|[\s:'\x22(=`\[,;{<\]}>|])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*")
+            .ok()
     });
     let (Some(win), Some(unix)) = (&*WIN_PATH, &*UNIX_PATH) else {
         return "<path>".into();
@@ -88,7 +89,12 @@ fn strip_absolute_paths(text: &str) -> String {
 
 pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     static ANSI: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").ok()
+        Regex::new(concat!(
+            r"(?:\x1b\[|\x9b)[0-9:;<=>?]*[ -/]*[@-~]",
+            r"|(?:\x1b\]|\x9d|\x1b[PX^_]|[\x90\x98\x9e\x9f])",
+            r"[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)",
+        ))
+        .ok()
     });
     let Some(ansi) = ANSI.as_ref() else {
         return "<redacted>".into();

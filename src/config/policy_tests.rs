@@ -14,6 +14,53 @@ fn repo_config_rejects_symlink() {
 }
 
 #[test]
+fn repo_config_rejects_unsafe_protected_paths() {
+    let dir = TempDir::new();
+    for rule in [
+        "path = '/run'",
+        "path = '~'",
+        "path = '../etc'",
+        "path = 'private'\nallow_exceptions = ['.']",
+        "path = 'C:/private'",
+        "path = '\\private'",
+        "path = '   '",
+        "path = 'private/./key'",
+    ] {
+        fs::write(
+            dir.0.join(".chain-home.toml"),
+            format!("[[protected_paths]]\n{rule}\n"),
+        )
+        .unwrap();
+        let err = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{rule}");
+        assert_eq!(
+            err.to_string(),
+            "repo protected_paths must be safe relative paths"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_config_rejects_fifo_without_waiting_for_a_writer() {
+    let dir = TempDir::new();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(dir.0.join(".chain-home.toml"))
+        .status()
+        .unwrap()
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = load_from(&dir.0, &dir.0, Some(&dir.0));
+        tx.send(result.err().map(|err| err.kind())).unwrap();
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        Some(io::ErrorKind::InvalidData)
+    );
+}
+
+#[test]
 fn repo_config_rejects_more_than_one_mib() {
     let dir = TempDir::new();
     fs::write(dir.0.join(".chain-home.toml"), vec![b' '; 1024 * 1024 + 1]).unwrap();

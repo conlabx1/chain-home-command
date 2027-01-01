@@ -266,7 +266,7 @@ OS별 샌드박스 지원 현황:
 
 macOS Seatbelt는 `job-creation`, `appleevent-send`, `user-preference-write`, `signal (target others)`와 클립보드(pasteboard) 서비스 조회를 차단합니다. OAuth 인증에 필요한 `login.keychain-db`와 `com.apple.security.plist` 읽기는 신뢰된 Claude 워커에만 허용하며 비신뢰 실행, 검증 게이트, 다른 공급자의 워커에는 허용하지 않습니다.
 
-모든 샌드박스 Codex 워커는 격리된 `CODEX_HOME`을 사용합니다. 비신뢰 실행에서 `network = false`이면 `config.toml`이 있을 때만 복사하고 `auth.json`은 제외합니다.
+모든 샌드박스 Codex 워커는 격리된 `CODEX_HOME`을 사용합니다. 비신뢰 실행에서 `network = false`이면 `auth.json`과 `config.toml`을 모두 복사하지 않고 빈 `CODEX_HOME`으로 시작합니다.
 
 실행 전에 실제 유효 권한과 격리 지원 상태를 확인하세요.
 

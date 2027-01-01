@@ -670,6 +670,13 @@ fn merge_repo(cfg: &mut ChainHomeConfig, path: &Path, data: &str) -> io::Result<
                     .retain(|e| entry.allow_exceptions.contains(e));
             }
         } else {
+            let safe = crate::paths::is_safe_repo_relative_path;
+            if !safe(&entry.path) || !entry.allow_exceptions.iter().all(|e| safe(e)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "repo protected_paths must be safe relative paths",
+                ));
+            }
             cfg.protected_paths.push(entry);
         }
     }

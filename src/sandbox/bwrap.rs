@@ -198,25 +198,21 @@ pub(super) fn bwrap_protect_path(
     args: &mut Vec<String>,
     path: &Path,
     writable_roots: &[PathBuf],
-    hidden_home: Option<&Path>,
-    mounted_home_allows: &[PathBuf],
 ) -> io::Result<()> {
     let canon = canonicalize_existing_ancestor(path);
     let inside_writable = writable_roots.iter().any(|root| canon.starts_with(root));
-    if !inside_writable && is_hidden_in_home(&canon, hidden_home, mounted_home_allows) {
+    if !inside_writable {
+        // Rebinding a host path here could undo a tmpfs mask.
         return Ok(());
     }
-    if canon.exists() {
-        let s = canon.to_string_lossy().into_owned();
-        args.extend(["--ro-bind".into(), s.clone(), s]);
-        return Ok(());
-    }
-    if inside_writable {
+    if !canon.exists() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "bwrap cannot protect a non-existent path inside a writable mount",
         ));
     }
+    let s = canon.to_string_lossy().into_owned();
+    args.extend(["--ro-bind".into(), s.clone(), s]);
     Ok(())
 }
 
@@ -232,7 +228,7 @@ pub(super) fn bwrap_mount_restrictions(
     mounted_home_allows: &[PathBuf],
 ) -> io::Result<()> {
     for path in &spec.protected_paths {
-        bwrap_protect_path(args, path, writable_roots, hidden_home, mounted_home_allows)?;
+        bwrap_protect_path(args, path, writable_roots)?;
     }
     for path in post_denies {
         let canon = canonicalize_existing_ancestor(path);
@@ -240,7 +236,7 @@ pub(super) fn bwrap_mount_restrictions(
         if !canon.exists() && canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
             continue;
         }
-        bwrap_protect_path(args, path, writable_roots, hidden_home, mounted_home_allows)?;
+        bwrap_protect_path(args, path, writable_roots)?;
     }
     let gemini = canonicalize_existing_ancestor(&home.join(".gemini"));
     if gemini.exists() {
@@ -393,16 +389,19 @@ pub(super) fn bwrap_mount_restrictions(
 }
 
 pub(super) fn forbidden_writable_root(path: &Path, canon: &Path) -> bool {
-    [path, canon].iter().any(|p| {
-        *p == Path::new("/")
-            || *p == Path::new("/tmp")
-            || *p == Path::new("/private/tmp")
-            || *p == Path::new("/var/tmp")
-            || *p == Path::new("/private/var/tmp")
-            || *p == Path::new("/run")
-            || *p == Path::new("/var/run")
-            || *p == Path::new("/run/user")
-    })
+    is_forbidden_bwrap_root(path) || is_forbidden_bwrap_root(canon)
+}
+
+fn is_forbidden_bwrap_root(path: &Path) -> bool {
+    path == Path::new("/")
+        || path == Path::new("/tmp")
+        || path == Path::new("/private/tmp")
+        || path == Path::new("/var/tmp")
+        || path == Path::new("/private/var/tmp")
+        || path == Path::new("/run")
+        || path == Path::new("/var/run")
+        || path == Path::new("/private/var/run")
+        || path == Path::new("/run/user")
 }
 
 pub(super) fn needs_bwrap_tmp_ro_bind(canon_wd: &Path, spec: &SandboxSpec) -> bool {
@@ -444,6 +443,13 @@ pub(super) fn build_bwrap_args_with_codex_home(
     home: &Path,
     ephemeral_codex_dir: Option<&Path>,
 ) -> io::Result<Vec<String>> {
+    let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
+    if is_forbidden_bwrap_root(&canon_wd) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "bwrap cannot use a shared root as its workdir",
+        ));
+    }
     let mut args = vec![
         "--die-with-parent".into(),
         "--new-session".into(),
@@ -468,7 +474,6 @@ pub(super) fn build_bwrap_args_with_codex_home(
             "/run/systemd/resolve".into(),
         ]);
     }
-    let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
     super::validate_home_workdir(&canon_home, &canon_wd)?;
     let mut hidden_home: Option<PathBuf> = None;
@@ -498,15 +503,7 @@ pub(super) fn build_bwrap_args_with_codex_home(
     let mut post_denies = Vec::new();
     for path in &spec.deny_write_paths {
         let canon_d = canonicalize_existing_ancestor(path);
-        if canon_wd != canon_d && canon_wd.starts_with(&canon_d) {
-            bwrap_protect_path(
-                &mut args,
-                path,
-                &[],
-                hidden_home.as_deref(),
-                &mounted_home_allows,
-            )?;
-        } else {
+        if canon_wd == canon_d || !canon_wd.starts_with(&canon_d) {
             post_denies.push(path);
         }
     }

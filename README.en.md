@@ -266,7 +266,7 @@ OS sandbox support matrix:
 
 macOS Seatbelt denies `job-creation`, `appleevent-send`, `user-preference-write`, `signal (target others)`, and pasteboard service lookups. Only trusted Claude workers may read `login.keychain-db` and `com.apple.security.plist` for OAuth. Untrusted runs, gates, and other providers receive no such access.
 
-Each sandboxed Codex worker gets an isolated `CODEX_HOME`. For untrusted runs with `network = false`, staging copies `config.toml` if present and omits `auth.json`.
+Each sandboxed Codex worker gets an isolated `CODEX_HOME`. Untrusted runs with `network = false` start with an empty `CODEX_HOME`. Staging copies neither `auth.json` nor `config.toml`.
 
 Check effective permissions and sandbox support before launching a worker.
 

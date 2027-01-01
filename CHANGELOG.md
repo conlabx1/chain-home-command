@@ -13,6 +13,7 @@
 7. 4차 보강으로 터미널·IPC·Codex 세션 격리를 강화하고 비신뢰 워커 오류와 설정값 노출을 차단했습니다. 웹 UI의 일회용 인증 링크와 새로고침 처리를 개선하고, 워치독이 세션별로 기상을 예약하도록 변경했으며, 설치기의 릴리스 태그 검증과 요청 시간 제한을 강화했습니다.
 8. macOS Seatbelt는 `job-creation`, `appleevent-send`, `user-preference-write`, `signal (target others)`와 클립보드(pasteboard) 서비스 조회를 차단합니다. OAuth 인증에 필요한 `login.keychain-db`와 `com.apple.security.plist` 읽기는 신뢰된 Claude 워커에만 허용하며 비신뢰 실행, 검증 게이트, 다른 공급자의 워커에는 허용하지 않습니다. 모든 샌드박스 Codex 워커는 격리된 `CODEX_HOME`을 사용합니다.
 9. 6차 보강으로 Seatbelt에서 다른 프로세스의 `process-info*` 조회와 `kern.procargs2` 읽기를 차단했습니다. Linux `bwrap`은 네트워크가 허용될 때만 `/run/systemd/resolve`를 바인드하고 `/run` 작업 공간의 IPC 차단을 유지하며 LXD·Incus가 없어도 `/var/lib`를 가리지 않습니다. 엔진 계열별로 자격증명을 격리하고 비신뢰 오프라인 Codex는 빈 `CODEX_HOME`으로 시작합니다. 저장소 `.chain-home.toml`은 심볼릭 링크를 거부하고 1 MiB로 제한합니다. 사전 점검 오류에서 OSC·C1 CSI 시퀀스를 제거한 뒤 경로를 가립니다.
+10. 7차 보강으로 Seatbelt에서 다른 프로세스의 인수 조회를 차단하고 `bwrap`에서 가려진 경로가 다시 노출되지 않도록 했습니다. 저장소 보호 규칙의 상대 경로를 검증하고 설정 파일로 지정된 FIFO를 즉시 거부합니다. 실행 시도마다 읽기 권한을 다시 설정하고 Git 훅과 파일 시스템 모니터를 비활성화했으며 오류 메시지의 경로 가림 처리를 확대했습니다. 같은 세션에서 기상이 진행 중이면 웹 UI는 HTTP 409를 반환합니다.
 
 ### English
 
@@ -25,6 +26,7 @@
 7. Round 4 hardens terminal, socket and Codex session isolation, suppresses untrusted worker errors and redacts configuration values. The UI protects bootstrap links and coalesces concurrent refreshes. The watchdog claims one session at a time, and installers tighten release tag checks and request timeouts.
 8. macOS Seatbelt denies `job-creation`, `appleevent-send`, `user-preference-write`, `signal (target others)`, and pasteboard service lookups. Only trusted Claude workers may read `login.keychain-db` and `com.apple.security.plist` for OAuth. Untrusted runs, gates, and other providers receive no such access. Each sandboxed Codex worker gets an isolated `CODEX_HOME`.
 9. Round 6 blocks Seatbelt `process-info*` queries about other processes and reads of `kern.procargs2`. Linux `bwrap` binds `/run/systemd/resolve` only with network access, enforces IPC restrictions in `/run` workspaces and leaves `/var/lib` visible when LXD or Incus is absent. Provider credentials follow the engine family. Offline untrusted Codex starts with an empty `CODEX_HOME`. Repo `.chain-home.toml` reads reject symlinks and enforce a 1 MiB limit. Preflight strips OSC and C1 CSI sequences before redacting paths.
+10. Round 7 blocks numeric process argument queries in Seatbelt and prevents `bwrap` from exposing masked directories. Repo protection rules require safe relative paths, and config reads reject FIFOs without waiting. Workers refresh file permissions on each attempt. Git helpers disable hooks and filesystem monitors. Preflight redacts paths after additional terminal sequences. The UI returns HTTP 409 for overlapping wakes on the same session.
 
 ## [4.0.0] - 2027-01-01
 

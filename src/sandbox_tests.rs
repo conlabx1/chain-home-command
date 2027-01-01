@@ -102,9 +102,10 @@ fn seatbelt_blocks_non_file_escapes_and_accepts_profile() {
         "(deny appleevent-send)",
         "(deny user-preference-write)",
         "(deny signal (target others))",
-        "(deny process-info* (target others))",
+        "(deny process-info*)",
         "(allow process-info* (target self))",
-        "(deny sysctl-read (sysctl-name \"kern.procargs2\"))",
+        "(deny sysctl-read)",
+        r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os") (sysctl-name-prefix "kern.boot") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.clockrate") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.usrstack") (sysctl-name "kern.usrstack64") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "security.mac.sandbox.") (sysctl-name-prefix "vm.pagesize"))"#,
     ] {
         assert!(profile.lines().any(|line| line == rule), "missing {rule}");
     }
@@ -136,6 +137,55 @@ fn seatbelt_blocks_non_file_escapes_and_accepts_profile() {
         }
         assert_eq!(output.status.code(), Some(0), "{stderr}");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_live_blocks_numeric_procargs_and_sibling_lookup() {
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new();
+    let path = tmp.0.join("profile.sb");
+    let spec = test_spec(&tmp.0, "readonly", false);
+    fs::write(&path, render_seatbelt_profile(&spec).unwrap()).unwrap();
+    // Keep a sibling alive on an open pipe until the probe exits.
+    let mut sibling = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let probe = r#"
+import ctypes as c, os, sys
+lib = c.CDLL(None, use_errno=True)
+sibling = int(sys.argv[1])
+buf = c.create_string_buffer(1024 * 1024)
+for key in (49, 38):  # KERN_PROCARGS2, KERN_PROCARGS
+    mib = (c.c_int * 3)(1, key, sibling)
+    size = c.c_size_t(len(buf))
+    rc = lib.sysctl(mib, 3, buf, c.byref(size), None, 0)
+    assert rc == -1, (key, rc)
+pids = (c.c_int * 100000)()
+n = lib.proc_listpids(1, 0, pids, c.sizeof(pids))
+assert n <= 0 or set(pids[:n // c.sizeof(c.c_int)]) <= {0, os.getpid()}, n
+assert lib.proc_pidpath(sibling, buf, 4096) <= 0
+assert lib.proc_pidpath(os.getpid(), buf, 4096) > 0, c.get_errno()
+"#;
+    let output = Command::new("/usr/bin/sandbox-exec")
+        .arg("-f")
+        .arg(path)
+        .args(["/usr/bin/python3", "-I", "-B", "-c", probe])
+        .arg(sibling.id().to_string())
+        .output()
+        .unwrap();
+    assert!(sibling.try_wait().unwrap().is_none());
+    assert!(sibling.wait().unwrap().success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(71)
+        && stderr.trim() == "sandbox-exec: sandbox_apply: Operation not permitted"
+    {
+        eprintln!("Nested Seatbelt blocked. Verify the profile outside the worker.");
+        return;
+    }
+    assert!(output.status.success(), "{stderr}");
 }
 
 #[test]
@@ -518,7 +568,7 @@ fn bwrap_denies_ipc_under_rebound_run_workdir_and_refuses_denied_ancestors() {
 }
 
 #[test]
-fn bwrap_rejects_shared_writable_roots() {
+fn bwrap_rejects_shared_roots_even_for_readonly_workdirs() {
     let temp = TempDir::new();
     let home = temp.0.join("home");
     for forbidden in [
@@ -527,14 +577,21 @@ fn bwrap_rejects_shared_writable_roots() {
         "/private/tmp",
         "/run",
         "/var/run",
+        "/private/var/run",
         "/run/user",
         "/var/tmp",
         "/private/var/tmp",
     ] {
-        let mut spec = test_spec(&temp.0, "write", false);
-        spec.workdir = PathBuf::from(forbidden);
-        let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{forbidden}");
+        for mode in ["write", "readonly"] {
+            let mut spec = test_spec(&temp.0, mode, false);
+            spec.workdir = PathBuf::from(forbidden);
+            let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{mode} {forbidden}"
+            );
+        }
     }
     let mut scoped = test_spec(&temp.0, "write", false);
     scoped.allowed_paths = vec![PathBuf::from("/tmp")];
@@ -1091,7 +1148,12 @@ fn bwrap_skips_ro_bind_inside_hidden_home_including_gemini() {
     let mut spec = test_spec(&base.0, "write", false);
     spec.workdir = workdir;
     spec.deny_read_paths = vec![hidden_secret.clone()];
-    spec.protected_paths = vec![hidden_secret.clone(), allowed_dir.join("config.toml")];
+    spec.protected_paths = vec![
+        hidden_secret.clone(),
+        allowed_dir.join("config.toml"),
+        home.clone(),
+        PathBuf::from("/run"),
+    ];
     fs::write(allowed_dir.join("config.toml"), "").unwrap();
     spec.home_read_allows = vec![allowed_dir.clone()];
 
@@ -1113,11 +1175,13 @@ fn bwrap_skips_ro_bind_inside_hidden_home_including_gemini() {
         !args.iter().any(|a| a == &gemini_s),
         "must not re-expose ~/.gemini when not in home_read_allows: {args:?}"
     );
-    assert!(
-        args.windows(3)
-            .any(|w| w == ["--ro-bind", allowed_cfg_s.as_str(), allowed_cfg_s.as_str()]),
-        "allowed home path remains read-only protected: {args:?}"
-    );
+    let home = canonicalize_existing_ancestor(&home);
+    for path in ["/run", home.to_str().unwrap(), &allowed_cfg_s] {
+        assert!(
+            !args.windows(2).any(|w| w == ["--ro-bind", path]),
+            "protected path outside writable roots was rebound: {args:?}"
+        );
+    }
 }
 
 #[test]

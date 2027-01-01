@@ -556,6 +556,11 @@ impl Server {
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::InvalidInput {
                     ApiError::Reject("400 Bad Request")
+                } else if e.kind() == io::ErrorKind::WouldBlock {
+                    ApiError::Json(
+                        "409 Conflict",
+                        Cow::Borrowed(br#"{"ok":false,"error":"wake already in progress"}"#),
+                    )
                 } else {
                     eprintln!(
                         "chain-home: manual wake failed: {}",
