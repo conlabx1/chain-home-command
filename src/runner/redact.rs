@@ -4,6 +4,7 @@ use std::{env, sync::LazyLock};
 
 const MAX_ENV_SECRETS: usize = 256;
 const MIN_SECRET_LEN: usize = 8;
+pub(super) const MAX_REASON_CHARS: usize = 120;
 
 const SECRET_SUFFIXES: [&str; 7] = [
     "_API_KEY",
@@ -70,6 +71,35 @@ pub(super) fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
 
 pub(crate) fn redact_text(text: &str) -> String {
     redactor(env_secrets())(text.to_owned())
+}
+
+fn strip_absolute_paths(text: &str) -> String {
+    static WIN_PATH: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
+    static UNIX_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?P<prefix>^|[\s:'\x22(=`\[,;{<])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*").ok()
+    });
+    let (Some(win), Some(unix)) = (&*WIN_PATH, &*UNIX_PATH) else {
+        return "<path>".into();
+    };
+    let text = win.replace_all(text, "<path>");
+    unix.replace_all(&text, "$prefix<path>").into_owned()
+}
+
+pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
+    static ANSI: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").ok()
+    });
+    let Some(ansi) = ANSI.as_ref() else {
+        return "<redacted>".into();
+    };
+    let stripped = ansi.replace_all(raw, "");
+    let mut collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.retain(|c| {
+        !(c.is_control() || crate::hooks::prompt_guard::is_invisible_or_format_char(c))
+    });
+    let redacted = strip_absolute_paths(&redactor(env_secrets())(collapsed));
+    redacted.chars().take(MAX_REASON_CHARS).collect()
 }
 
 #[cfg(test)]

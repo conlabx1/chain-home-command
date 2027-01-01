@@ -102,6 +102,9 @@ fn seatbelt_blocks_non_file_escapes_and_accepts_profile() {
         "(deny appleevent-send)",
         "(deny user-preference-write)",
         "(deny signal (target others))",
+        "(deny process-info* (target others))",
+        "(allow process-info* (target self))",
+        "(deny sysctl-read (sysctl-name \"kern.procargs2\"))",
     ] {
         assert!(profile.lines().any(|line| line == rule), "missing {rule}");
     }
@@ -442,8 +445,12 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
     assert!(p_root < p_tmp, "{args:?}");
     assert!(p_tmp < p_run && p_run < p_home, "{args:?}");
     let dns = "/run/systemd/resolve";
+    assert!(!args.windows(2).any(|w| w == ["--ro-bind", dns]));
     if Path::new(dns).exists() {
-        assert!(p_run < find_triple("--ro-bind", dns, dns));
+        let mut online = spec.clone();
+        online.capabilities.capabilities.network = true;
+        let online_args = build_bwrap_args(Path::new("/bin/true"), &[], &online, &home).unwrap();
+        assert!(online_args.windows(3).any(|w| w == ["--ro-bind", dns, dns]));
     }
     assert!(p_home < p_allow, "{args:?}");
     assert!(p_allow < p_work, "{args:?}");
@@ -456,6 +463,61 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
 }
 
 #[test]
+fn bwrap_missing_ipc_dirs_do_not_mask_shared_or_unrelated_parents() {
+    let tmp = TempDir::new();
+    let mut spec = test_spec(&tmp.0, "readonly", false);
+    let parent = tmp.0.join("lib");
+    fs::create_dir(&parent).unwrap();
+    spec.deny_ipc_dirs = vec![
+        "/var/lib/lxd".into(),
+        "/var/lib/incus".into(),
+        "/var/snap/lxd/common/lxd".into(),
+        parent.join("missing"),
+    ];
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &tmp.0.join("home")).unwrap();
+    for path in [
+        Path::new("/var/lib"),
+        Path::new("/var/snap"),
+        Path::new("/var/snap/lxd/common"),
+        &parent,
+    ] {
+        let canon = canonicalize_existing_ancestor(path);
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", canon.to_str().unwrap()]),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn bwrap_denies_ipc_under_rebound_run_workdir_and_refuses_denied_ancestors() {
+    let tmp = TempDir::new();
+    let mut spec = test_spec(&tmp.0, "write", false);
+    spec.workdir = "/run/user/1000/work".into();
+    let home = tmp.0.join("home");
+    let socket = spec.workdir.join("chain-home-missing-test.sock");
+    spec.deny_ipc_dirs = vec![socket.clone()];
+    match build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home) {
+        Err(err) => {
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("cannot mask a non-existent path"));
+        }
+        Ok(args) => {
+            let dest = canonicalize_existing_ancestor(&socket);
+            assert!(args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", dest.to_str().unwrap()]));
+        }
+    }
+    spec.deny_ipc_dirs = vec!["/run/user/1000".into()];
+    let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("inside denied IPC directory"));
+}
+
+#[test]
 fn bwrap_rejects_shared_writable_roots() {
     let temp = TempDir::new();
     let home = temp.0.join("home");
@@ -464,6 +526,7 @@ fn bwrap_rejects_shared_writable_roots() {
         "/tmp",
         "/private/tmp",
         "/run",
+        "/var/run",
         "/run/user",
         "/var/tmp",
         "/private/var/tmp",
@@ -479,8 +542,17 @@ fn bwrap_rejects_shared_writable_roots() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
     let mut ro = test_spec(&temp.0, "readonly", false);
-    ro.workdir = PathBuf::from("/");
+    assert_eq!(ro.capabilities.sandbox_mode, SandboxMode::Auto);
+    fs::create_dir(&ro.workdir).unwrap();
+    fs::create_dir(&home).unwrap();
     assert!(build_bwrap_args(Path::new("/bin/true"), &[], &ro, &home).is_ok());
+    for dir in [home.clone(), PathBuf::from("/")] {
+        ro.workdir = dir;
+        let err = build_bwrap_args(Path::new("/bin/true"), &[], &ro, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = render_seatbelt_profile_with_home(&ro, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
 }
 
 #[test]
@@ -885,6 +957,22 @@ fn claude_macos_allow_read_files_and_sensitive_cargo_git_credentials() {
             .is_empty()
     );
     assert!(default_allow_read_files_for_macos(&home, None, None, false).is_empty());
+    for engine in ["codex", "custom", "gemini", "agy-3p"] {
+        assert!(!classify_provider(Some(engine), Some("anthropic")).0);
+        assert!(
+            default_allow_read_files_for_macos(&home, Some(engine), Some("anthropic"), false)
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        classify_provider(Some("codex"), Some("agy")),
+        (false, true, false)
+    );
+    assert_eq!(
+        classify_provider(None, Some("anthropic")),
+        (true, false, false)
+    );
+    assert!(default_allow_read_files_for_macos(&home, None, Some("anthropic"), false).is_empty());
 
     let deny_paths =
         default_deny_read_paths(&home, &state, &work, Some("claude"), Some("anthropic"));
@@ -1510,7 +1598,7 @@ fn nested_provider_and_toolchain_symlinks_do_not_expose_private_home() {
 }
 
 #[test]
-fn untrusted_offline_codex_stages_only_config() {
+fn untrusted_offline_codex_stages_empty_home() {
     let tmp = TempDir::new();
     let source = tmp.0.join("source");
     fs::create_dir(&source).unwrap();
@@ -1520,11 +1608,41 @@ fn untrusted_offline_codex_stages_only_config() {
     let include_auth = !spec.capabilities.untrusted || spec.capabilities.capabilities.network;
     let staged =
         prepare_staged_codex_home_from(&tmp.0.join("staging"), &source, include_auth).unwrap();
-    assert_eq!(
-        fs::read_to_string(staged.join("config.toml")).unwrap(),
-        "model = 'test'"
-    );
+    assert!(!staged.join("config.toml").exists());
     assert!(!staged.join("auth.json").exists());
+    assert!(fs::read_dir(staged).unwrap().next().is_none());
+}
+
+#[test]
+fn offline_untrusted_workers_deny_relocated_provider_credentials() {
+    let tmp = TempDir::new();
+    let spec = test_spec(&tmp.0, "readonly", true);
+    let home = tmp.0.join("home");
+    let state = tmp.0.join("state");
+    for (engine, pool) in [("claude", "anthropic"), ("gemini", "google")] {
+        let (engine, pool) = credential_provider(&spec.capabilities, engine, Some(pool));
+        let denied =
+            default_deny_read_paths_with_env(&home, &state, &spec.workdir, engine, pool, |key| {
+                match key {
+                    "CLAUDE_CONFIG_DIR"
+                    | "CHAIN_HOME_CLAUDE_HOME"
+                    | "CODEX_HOME"
+                    | "CHAIN_HOME_CODEX_HOME"
+                    | "XDG_CONFIG_HOME" => Some(tmp.0.join(key).into_os_string()),
+                    _ => None,
+                }
+            });
+        for rel in [
+            "CLAUDE_CONFIG_DIR",
+            "CHAIN_HOME_CLAUDE_HOME",
+            "CODEX_HOME",
+            "CHAIN_HOME_CODEX_HOME",
+            "XDG_CONFIG_HOME/antigravity",
+            "XDG_CONFIG_HOME/agy",
+        ] {
+            assert!(denied.contains(&resolve_path(rel, Some(&tmp.0))), "{rel}");
+        }
+    }
 }
 
 #[test]

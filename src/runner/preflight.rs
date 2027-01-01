@@ -1,9 +1,9 @@
+pub(in crate::runner) use super::redact::sanitize_reason;
 use super::{guard::is_protected_path, process, tx_flow::preflight_spec, Engines};
 use crate::{
     child_env::clean_with_credentials,
     classifier::combined_protected_paths,
     config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
-    hooks::prompt_guard::is_invisible_or_format_char,
     ledger::{atomic_json, now, read_events, with_lock, LedgerEvent},
     paths::{find_git_root, resolve_path},
     quota,
@@ -25,7 +25,6 @@ use std::{
 
 const VERIFIED_BINARY_TTL_SEC: i64 = 600;
 const LAUNCH_FAILURE_MAX_SEC: u64 = 15;
-const MAX_REASON_CHARS: usize = 120;
 const MAX_STATUS_ENTRIES: usize = 8;
 const MAX_TREE_ENTRIES: usize = 30;
 const MIN_NO_CHANGE_HINT_RUNS: usize = 4;
@@ -179,37 +178,11 @@ pub(crate) struct EngineHealthStore {
     pub verified_binaries: BTreeMap<String, BinaryStamp>,
 }
 
-fn strip_absolute_paths(text: &str) -> String {
-    static WIN_PATH: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
-    static UNIX_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(^|[\s:'\x22(=`\[])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*").ok()
-    });
-    let (Some(win), Some(unix)) = (&*WIN_PATH, &*UNIX_PATH) else {
-        return "<path>".into();
-    };
-    let text = win.replace_all(text, "<path>");
-    unix.replace_all(&text, "$1<path>").into_owned()
-}
-
 fn display_command_name(command: &str) -> &str {
     command
         .rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
         .unwrap_or(command)
-}
-
-pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
-    static CSI: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").ok());
-    let raw = CSI
-        .as_ref()
-        .map_or(Cow::Borrowed(raw), |re| re.replace_all(raw, ""));
-    let redact = process::redactor(process::env_secrets());
-    let mut collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.retain(|c| !(c.is_control() || is_invisible_or_format_char(c)));
-    let redacted = strip_absolute_paths(&redact(collapsed));
-    redacted.chars().take(MAX_REASON_CHARS).collect()
 }
 
 fn health_paths(state_dir: &Path) -> (PathBuf, PathBuf) {
@@ -494,18 +467,33 @@ pub(crate) fn probe_engine_binary(
     cooldown_sec: i64,
     sandbox: Option<super::SandboxRef<'_>>,
 ) -> Result<bool, String> {
+    let untrusted = sandbox.is_some_and(|(spec, _)| spec.capabilities.untrusted);
+    let failure = |reason: String| {
+        if untrusted {
+            "untrusted_preflight_failure".to_owned()
+        } else {
+            reason
+        }
+    };
     preflight_sandbox_gate(
         sandbox,
         crate::sandbox::detect_sandbox_support().is_supported(),
-    )?;
+    )
+    .map_err(failure)?;
     let now_ts = now();
+    let unhealthy = |reason: String| {
+        if !untrusted {
+            record_unhealthy_logged(state_dir, canonical, cooldown_sec, &reason, now_ts);
+        }
+        failure(reason)
+    };
     let Some(exe) = process::executable(&engine.command, dir) else {
         let label = display_command_name(&engine.command);
-        let reason = sanitize_reason(&format!("executable not found for {label}"));
-        record_unhealthy_logged(state_dir, canonical, cooldown_sec, &reason, now_ts);
-        return Err(reason);
+        return Err(unhealthy(sanitize_reason(&format!(
+            "executable not found for {label}"
+        ))));
     };
-    let stamp = binary_stamp(&exe, now_ts).map_err(|e| sanitize_reason(&e.to_string()))?;
+    let stamp = binary_stamp(&exe, now_ts).map_err(|e| failure(sanitize_reason(&e.to_string())))?;
     if let Ok(store) = EngineHealthStore::load(state_dir, now_ts) {
         if let Some(prev) = store.verified_binaries.get(canonical) {
             let age = now_ts.saturating_sub(prev.checked_at);
@@ -519,24 +507,12 @@ pub(crate) fn probe_engine_binary(
         }
     }
     let (mut cmd, wrapped) =
-        prepare_probe_command(&exe, state_dir, canonical, engine, dir, sandbox)?;
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            let reason = sanitize_reason(&format!("failed to launch binary: {e}"));
-            record_unhealthy_logged(state_dir, canonical, cooldown_sec, &reason, now_ts);
-            return Err(reason);
-        }
-    };
-    let collected =
-        match process::collect_output_with_idle(&mut child, None, Some(timeout), None, None) {
-            Ok(res) => res,
-            Err(e) => {
-                let reason = sanitize_reason(&format!("preflight probe error: {e}"));
-                record_unhealthy_logged(state_dir, canonical, cooldown_sec, &reason, now_ts);
-                return Err(reason);
-            }
-        };
+        prepare_probe_command(&exe, state_dir, canonical, engine, dir, sandbox).map_err(failure)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| unhealthy(sanitize_reason(&format!("failed to launch binary: {e}"))))?;
+    let collected = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)
+        .map_err(|e| unhealthy(sanitize_reason(&format!("preflight probe error: {e}"))))?;
     drop(wrapped);
     if !collected.timed_out && collected.code == 0 {
         if let Err(e) = EngineHealthStore::record_verified(state_dir, canonical, stamp, now_ts) {
@@ -544,9 +520,7 @@ pub(crate) fn probe_engine_binary(
         }
         return Ok(false);
     }
-    let reason = probe_failure_reason(&collected, timeout);
-    record_unhealthy_logged(state_dir, canonical, cooldown_sec, &reason, now_ts);
-    Err(reason)
+    Err(unhealthy(probe_failure_reason(&collected, timeout)))
 }
 
 fn is_secret_path(rel: &Path) -> bool {

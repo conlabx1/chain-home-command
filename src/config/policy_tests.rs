@@ -2,6 +2,26 @@ use super::*;
 use crate::{policy::SandboxMode, test_support::TempDir};
 use std::{fs, io};
 
+#[cfg(unix)]
+#[test]
+fn repo_config_rejects_symlink() {
+    let dir = TempDir::new();
+    let target = dir.0.join("other.toml");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(target, dir.0.join(".chain-home.toml")).unwrap();
+    let err = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn repo_config_rejects_more_than_one_mib() {
+    let dir = TempDir::new();
+    fs::write(dir.0.join(".chain-home.toml"), vec![b' '; 1024 * 1024 + 1]).unwrap();
+    let err = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "configuration file exceeds size limit");
+}
+
 #[test]
 fn policy_sandbox_mode_defaults_to_auto_and_respects_explicit_off() {
     let dir = TempDir::new();

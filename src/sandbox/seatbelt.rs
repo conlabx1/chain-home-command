@@ -12,7 +12,11 @@ pub(crate) fn default_allow_read_files_for_macos(
     // Intentional macOS OAuth exception: only trusted Claude workers (allow_claude && !untrusted)
     // may read the literal login.keychain-db and com.apple.security.plist files.
     // Untrusted runs, gates, and all other providers receive neither grant.
-    if !allow_claude || untrusted {
+    let claude_engine = engine_name.is_some_and(|e| {
+        let l = e.trim().to_ascii_lowercase();
+        l == "claude" || l.starts_with("claude-")
+    });
+    if !allow_claude || untrusted || !claude_engine {
         return Vec::new();
     }
     let mut files = Vec::new();
@@ -194,6 +198,9 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
          (deny appleevent-send)\n\
          (deny user-preference-write)\n\
          (deny signal (target others))\n\
+         (deny process-info* (target others))\n\
+         (allow process-info* (target self))\n\
+         (deny sysctl-read (sysctl-name \"kern.procargs2\"))\n\
          (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.authd\") (global-name \"com.apple.security.agent\") (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.coreservices.appleevents\"))\n",
     );
     for dev in ["/dev/null", "/dev/dtracehelper"] {
@@ -201,7 +208,7 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
-    validate_home_workdir(spec, &canon_home, &canon_wd)?;
+    validate_home_workdir(&canon_home, &canon_wd)?;
     // Deny ancestors of workdir (e.g. state_dir holding an active tx clone) first,
     // so only the active workdir (minus .git and protected paths below) is writable.
     let mut post_denies = Vec::new();

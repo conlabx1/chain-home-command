@@ -195,8 +195,15 @@ fn build_sandbox_spec(
         .engines
         .get(engine_name)
         .map(|cfg| cfg.effective_pool(engine_name));
-    let deny_read_paths =
-        default_deny_read_paths(&home, &state_dir, exec_dir, engine_name, pool.as_deref());
+    let (cred_engine, cred_pool) =
+        crate::sandbox::credential_provider(&capabilities, engine_name, pool.as_deref());
+    let deny_read_paths = crate::sandbox::default_deny_read_paths(
+        &home,
+        &state_dir,
+        exec_dir,
+        cred_engine,
+        cred_pool,
+    );
     let home_read_allows = crate::sandbox::default_home_read_allows(
         &home,
         exec_dir,
@@ -255,13 +262,10 @@ pub(super) fn sandbox_spec_for_attempt(
     let mut spec = base_spec.clone();
     spec.capabilities = capabilities.clone();
     spec.deny_loopback = !capabilities.capabilities.allow_loopback;
-    spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
-        home,
-        state_dir,
-        exec_dir,
-        Some(canonical),
-        Some(pool),
-    );
+    let (cred_engine, cred_pool) =
+        crate::sandbox::credential_provider(capabilities, canonical, Some(pool));
+    spec.deny_read_paths =
+        crate::sandbox::default_deny_read_paths(home, state_dir, exec_dir, cred_engine, cred_pool);
     let exec_root = base_spec
         .home_read_allows
         .iter()
@@ -326,7 +330,7 @@ pub(super) fn build_gate_sandbox_spec(
         .flatten()
     {
         let git = dir.join(".git");
-        if ctx.untrusted && !deny_read_paths.contains(&git) {
+        if ctx.untrusted && git.exists() && !deny_read_paths.contains(&git) {
             deny_read_paths.push(git.clone());
         }
         if !deny_write_paths.contains(&git) {
@@ -502,10 +506,24 @@ pub(super) fn finish_workspace_tx(
                 max_deletions_cap,
             )?;
             if !verif.passed {
-                eprintln!(
-                    "[ORCH-TX] status=ROLLED_BACK reasons={}",
-                    verif.reasons.join("; ")
-                );
+                if ctx.untrusted {
+                    eprintln!(
+                        "[ORCH-TX] status=ROLLED_BACK reasons_count={}",
+                        verif.reasons.len()
+                    );
+                } else {
+                    let reasons = verif
+                        .reasons
+                        .iter()
+                        .map(|reason| {
+                            crate::runner::handoff::sanitize_untrusted_field(reason, false)
+                        })
+                        .collect::<Vec<_>>();
+                    eprintln!(
+                        "[ORCH-TX] status=ROLLED_BACK reasons={}",
+                        reasons.join("; ")
+                    );
+                }
                 tx.rollback();
                 return Ok(AttemptOutcome::TxRolledBack);
             }
@@ -571,7 +589,7 @@ mod tests {
 
         let anthropic_alias =
             default_deny_read_paths(&home, &state, &work, "custom-writer", Some("anthropic"));
-        assert!(!anthropic_alias.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+        assert!(anthropic_alias.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
         assert!(anthropic_alias.contains(&resolve_path(".codex/auth.json", Some(&home))));
         assert!(anthropic_alias.contains(&resolve_path(".gemini", Some(&home))));
 
@@ -718,6 +736,9 @@ mod tests {
 
         let home = home_dir();
         let claude = build_sandbox_spec(&ctx, "claude", None, &work, spec.capabilities.clone());
+        assert!(claude
+            .deny_read_paths
+            .contains(&resolve_path(".claude/.credentials.json", Some(&home))));
         for rel in [".claude", ".claude.json"] {
             assert!(!claude
                 .home_read_allows
@@ -736,6 +757,9 @@ mod tests {
             "google",
         );
         for rel in [".gemini", ".config/antigravity", ".config/agy"] {
+            assert!(gemini
+                .deny_read_paths
+                .contains(&resolve_path(rel, Some(&home))));
             assert!(!gemini
                 .home_read_allows
                 .contains(&resolve_path(rel, Some(&home))));
@@ -743,6 +767,9 @@ mod tests {
 
         let clone_root = tmp.0.join("clone");
         let run_dir = clone_root.join("subdir");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir(work.join(".git")).unwrap();
+        fs::write(clone_root.join(".git"), "gitdir: ../work/.git").unwrap();
         let gate_spec = build_gate_sandbox_spec(
             &ctx,
             &state,
@@ -751,8 +778,11 @@ mod tests {
             None,
             policy::SandboxMode::Auto,
         );
-        for dir in [&run_dir, &clone_root, &work] {
+        assert!(!gate_spec.deny_read_paths.contains(&run_dir.join(".git")));
+        assert!(gate_spec.deny_write_paths.contains(&run_dir.join(".git")));
+        for dir in [&clone_root, &work] {
             assert!(gate_spec.deny_read_paths.contains(&dir.join(".git")));
+            assert!(gate_spec.deny_write_paths.contains(&dir.join(".git")));
         }
         assert!(!gate_spec.capabilities.capabilities.fs_write);
         assert!(gate_spec.allowed_paths.is_empty());

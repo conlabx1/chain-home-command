@@ -750,7 +750,7 @@ pub(crate) fn load_from(
     ])?;
     if let Some(repo) = repo {
         let path = repo.join(".chain-home.toml");
-        if let Some(data) = read_layer(&path)? {
+        if let Some(data) = crate::paths::read_regular_string_nofollow(&path, 1024 * 1024)? {
             merge_repo(&mut cfg, &path, &data)?;
         }
     }

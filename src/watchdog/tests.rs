@@ -236,6 +236,51 @@ fn manual_wake_claim_clears_and_save_survives_ledger_failure() {
 }
 
 #[test]
+fn failed_manual_wake_without_matching_claim_does_not_recreate_session() {
+    let tmp = TempDir::new();
+    let address = "dispatch:removed";
+    let result = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
+        locked(&tmp.0, || {
+            let mut store = WatchdogStore::load(&tmp.0)?;
+            assert_eq!(store.sessions.remove(address).unwrap().address, address);
+            store.save(&tmp.0)
+        })?;
+        Err(io::Error::other("delivery failed"))
+    });
+    assert!(result.is_err());
+    assert!(WatchdogStore::load(&tmp.0).unwrap().sessions.is_empty());
+}
+
+#[test]
+fn failed_manual_wake_preserves_active_auto_claim() {
+    let tmp = TempDir::new();
+    let address = "dispatch:auto";
+    let expires = now() + 60;
+    let mut store = WatchdogStore::default();
+    store.sessions.insert(
+        address.into(),
+        SessionWatchState {
+            address: address.into(),
+            in_flight_id: 42,
+            in_flight_until: expires,
+            ..Default::default()
+        },
+    );
+    store.save(&tmp.0).unwrap();
+    let result = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
+        assert_eq!(
+            WatchdogStore::load(&tmp.0)?.sessions[address].in_flight_id,
+            42
+        );
+        Err(io::Error::other("delivery failed"))
+    });
+    assert!(result.is_err());
+    let saved = WatchdogStore::load(&tmp.0).unwrap();
+    assert_eq!(saved.sessions[address].in_flight_id, 42);
+    assert_eq!(saved.sessions[address].in_flight_until, expires);
+}
+
+#[test]
 fn active_claim_suppresses_duplicate_automatic_wakes() {
     let tmp = TempDir::new();
     let expires = now() + 60;

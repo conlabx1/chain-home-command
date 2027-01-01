@@ -456,6 +456,35 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
     })
 }
 
+pub(crate) fn read_regular_string_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Option<String>> {
+    let file = match open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration must be a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration file exceeds size limit",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

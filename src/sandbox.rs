@@ -66,22 +66,22 @@ fn classify_provider(engine_name: Option<&str>, pool: Option<&str>) -> (bool, bo
     let engine_lower = engine_name
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let pool_lower = pool
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if engine_lower.is_empty() && pool_lower.is_empty() {
-        return (false, false, false);
-    }
     let engine_fam = crate::pipeline::provider_family(&engine_lower);
-    let pool_fam = crate::pipeline::provider_family(&pool_lower);
-    let is_agy = engine_lower == "agy"
-        || engine_lower.starts_with("agy-")
-        || pool_lower == "agy"
-        || pool_lower.starts_with("agy-");
-    let allow_claude = !is_agy && (engine_fam == "anthropic" || pool_fam == "anthropic");
-    let allow_codex = !is_agy && (engine_fam == "openai" || pool_fam == "openai");
-    let allow_gemini = is_agy || engine_fam == "google" || pool_fam == "google";
-    (allow_claude, allow_codex, allow_gemini)
+    let (name, family) = if engine_fam.is_empty() {
+        let name = pool.unwrap_or_default().trim().to_ascii_lowercase();
+        let family = crate::pipeline::provider_family(&name);
+        (name, family)
+    } else {
+        (engine_lower, engine_fam)
+    };
+    if name == "agy" || name.starts_with("agy-") {
+        return (false, false, true);
+    }
+    (
+        family == "anthropic",
+        family == "openai",
+        family == "google",
+    )
 }
 
 pub fn should_use_ephemeral_codex_home(
@@ -258,6 +258,18 @@ pub(crate) fn default_deny_ipc_paths_with_env(
         }
     }
     paths
+}
+
+pub(crate) fn credential_provider<'a>(
+    capabilities: &EffectiveCapabilities,
+    engine_name: &'a str,
+    pool: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if capabilities.untrusted && !capabilities.capabilities.network {
+        (None, None)
+    } else {
+        (Some(engine_name), pool)
+    }
 }
 
 pub(crate) fn default_deny_read_paths(
@@ -461,12 +473,8 @@ pub(super) fn validate_writable_allowed_path(
     Ok(canon_allowed)
 }
 
-fn validate_home_workdir(spec: &SandboxSpec, home: &Path, wd: &Path) -> io::Result<()> {
-    if home.starts_with(wd)
-        && (spec.capabilities.capabilities.fs_write
-            || spec.capabilities.sandbox_mode == SandboxMode::Enforce
-            || spec.capabilities.untrusted)
-    {
+fn validate_home_workdir(home: &Path, wd: &Path) -> io::Result<()> {
+    if home.starts_with(wd) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "refusing to sandbox workdir equal to or containing HOME",

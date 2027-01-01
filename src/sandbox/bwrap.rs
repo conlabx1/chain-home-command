@@ -77,10 +77,10 @@ fn copy_codex_config_files(
     codex_dir: &Path,
     include_auth: bool,
 ) -> io::Result<()> {
+    if !include_auth {
+        return Ok(());
+    }
     for name in ["auth.json", "config.toml"] {
-        if name == "auth.json" && !include_auth {
-            continue;
-        }
         let src = source_dir.join(name);
         const MAX_CODEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
         match fs::symlink_metadata(&src) {
@@ -152,8 +152,9 @@ pub(super) fn prepare_staged_codex_home(
     home: &Path,
     include_auth: bool,
 ) -> io::Result<PathBuf> {
-    let source_dir = std::env::var_os("CODEX_HOME")
+    let source_dir = std::env::var_os("CHAIN_HOME_CODEX_HOME")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
     prepare_staged_codex_home_from(staging_root, &source_dir, include_auth)
@@ -178,6 +179,8 @@ fn is_system_or_shared_parent(parent: &Path) -> bool {
         parent.to_str(),
         Some(
             "/" | "/var"
+                | "/var/lib"
+                | "/var/snap"
                 | "/run"
                 | "/var/run"
                 | "/private/var"
@@ -291,21 +294,24 @@ pub(super) fn bwrap_mount_restrictions(
     }
     for denied_ipc in &spec.deny_ipc_dirs {
         let canon = canonicalize_existing_ancestor(denied_ipc);
-        // The /run tmpfs also hides sockets created after sandbox setup.
-        if canon != Path::new("/run")
-            && canon.starts_with("/run")
-            && !canon.starts_with("/run/systemd/resolve")
-        {
-            continue;
-        }
         if canon_wd.starts_with(&canon) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "sandbox workdir must not reside inside denied IPC directory",
             ));
         }
-        let needs_parent_mask =
-            !canon.exists() || canon.file_name() == Some(std::ffi::OsStr::new("run"));
+        // Workspace binds can expose sockets otherwise hidden by the /run tmpfs.
+        if canon != Path::new("/run")
+            && canon.starts_with("/run")
+            && !canon.starts_with("/run/systemd/resolve")
+            && !canon.starts_with(canon_wd)
+            && !writable_roots
+                .iter()
+                .any(|r| canon.starts_with(r) || r.starts_with(&canon))
+        {
+            continue;
+        }
+        let needs_parent_mask = canon.file_name() == Some(std::ffi::OsStr::new("run"));
         if needs_parent_mask {
             if let Some(parent) = canon.parent() {
                 let parent_canon = canonicalize_existing_ancestor(parent);
@@ -394,6 +400,7 @@ pub(super) fn forbidden_writable_root(path: &Path, canon: &Path) -> bool {
             || *p == Path::new("/var/tmp")
             || *p == Path::new("/private/var/tmp")
             || *p == Path::new("/run")
+            || *p == Path::new("/var/run")
             || *p == Path::new("/run/user")
     })
 }
@@ -454,7 +461,7 @@ pub(super) fn build_bwrap_args_with_codex_home(
         "/tmp".into(),
     ];
     args.extend(["--tmpfs".into(), "/run".into()]);
-    if Path::new("/run/systemd/resolve").exists() {
+    if spec.capabilities.capabilities.network && Path::new("/run/systemd/resolve").exists() {
         args.extend([
             "--ro-bind".into(),
             "/run/systemd/resolve".into(),
@@ -463,7 +470,7 @@ pub(super) fn build_bwrap_args_with_codex_home(
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
-    super::validate_home_workdir(spec, &canon_home, &canon_wd)?;
+    super::validate_home_workdir(&canon_home, &canon_wd)?;
     let mut hidden_home: Option<PathBuf> = None;
     let mut mounted_home_allows: Vec<PathBuf> = Vec::new();
     if canon_home != Path::new("/")

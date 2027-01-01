@@ -564,9 +564,13 @@ fn wake_target_with(
     let claim_id = rand::random::<u64>().max(1);
     if let Err(e) = locked(state_dir, || {
         let mut store = WatchdogStore::load(state_dir)?;
+        let time = now();
         let state = store.sessions.entry(address.into()).or_default();
+        if state.in_flight_until > time {
+            return Ok(());
+        }
         state.address = address.into();
-        state.in_flight_until = now().saturating_add(60);
+        state.in_flight_until = time.saturating_add(60);
         state.in_flight_id = claim_id;
         store.save(state_dir)
     }) {
@@ -578,7 +582,16 @@ fn wake_target_with(
     let mut wake_count = 0;
     if let Err(e) = locked(state_dir, || {
         let mut store = WatchdogStore::load(state_dir)?;
+        if receipt.is_err()
+            && !store
+                .sessions
+                .get(address)
+                .is_some_and(|st| st.in_flight_id == claim_id)
+        {
+            return Ok(());
+        }
         let mut state = store.sessions.get(address).cloned().unwrap_or_default();
+        state.address = address.into();
         if state.in_flight_id == claim_id {
             state.in_flight_until = 0;
             state.in_flight_id = 0;
@@ -588,7 +601,6 @@ fn wake_target_with(
             return store.save(state_dir);
         }
         let time = now();
-        state.address = address.into();
         let idle = elapsed(time, state.last_observed_progress_at);
         // A manual wake has no fresh session snapshot. Ignore older observations until new progress.
         state.last_observed_progress_at = time;

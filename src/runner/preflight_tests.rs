@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::redact::MAX_REASON_CHARS;
 use crate::test_support::TempDir;
 
 #[test]
@@ -59,6 +60,22 @@ fn detect_launch_failure_matches_stderr_only_and_respects_guards() {
         ..Default::default()
     };
     assert!(detect_launch_failure(&ok, Duration::from_secs(1), true).is_none());
+}
+
+#[test]
+fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
+    for raw in [
+        "\x1b]0;title\x07/Users/alice/secret",
+        "\x1b]0;title\x1b\\/Users/alice/secret",
+        "\u{9b}31m/Users/alice/secret",
+        "\x1b[31m/Users/alice/secret",
+    ] {
+        assert_eq!(sanitize_reason(raw), "<path>");
+    }
+    for prefix in ["err={", "err,", "err;", "err<"] {
+        let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret}}"));
+        assert_eq!(reason, format!("{prefix}<path>"));
+    }
 }
 
 #[test]
@@ -401,6 +418,26 @@ fn untrusted_preflight_gate_fails_closed_when_sandbox_unavailable() {
         );
         assert!(preflight_sandbox_gate(Some((&spec, mode)), true).is_ok());
     }
+    let missing = EngineConfig {
+        command: tmp
+            .0
+            .join("missing-private-engine")
+            .to_string_lossy()
+            .into_owned(),
+        ..Default::default()
+    };
+    let reason = probe_engine_binary(
+        &tmp.0,
+        "missing",
+        &missing,
+        &tmp.0,
+        Duration::from_secs(1),
+        60,
+        Some((&spec, crate::policy::SandboxMode::Auto)),
+    )
+    .unwrap_err();
+    assert_eq!(reason, "untrusted_preflight_failure");
+    assert!(!tmp.0.join("engine-health.json").exists());
 }
 
 #[cfg(unix)]
