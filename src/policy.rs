@@ -102,6 +102,17 @@ impl CapabilitySet {
         }
     }
 
+    pub fn readonly_default() -> Self {
+        Self {
+            fs_write: false,
+            network: true,
+            shell: false,
+            dataset_mutate: false,
+            max_deletions: 0,
+            require_human_gate: default_human_gates(),
+        }
+    }
+
     pub fn worker_default() -> Self {
         Self {
             fs_write: true,
@@ -134,9 +145,9 @@ impl CapabilitySet {
 
 pub fn default_capabilities() -> BTreeMap<String, CapabilitySet> {
     let mut map = BTreeMap::new();
-    map.insert("readonly".into(), CapabilitySet::strict());
+    map.insert("readonly".into(), CapabilitySet::readonly_default());
     map.insert("untrusted".into(), CapabilitySet::strict());
-    map.insert("security".into(), CapabilitySet::strict());
+    map.insert("security".into(), CapabilitySet::readonly_default());
     map.insert("lite".into(), CapabilitySet::worker_default());
     map.insert("fast".into(), CapabilitySet::worker_default());
     map.insert("deep".into(), CapabilitySet::worker_default());
@@ -510,7 +521,18 @@ mod tests {
             !write_fast.capabilities.dataset_mutate && write_fast.capabilities.max_deletions == 3
         );
         let ro_fast = resolve_capabilities(&policy, Some("fast"), "readonly", false);
-        assert!(!ro_fast.capabilities.fs_write && ro_fast.capabilities.max_deletions == 0);
+        assert!(
+            !ro_fast.capabilities.fs_write
+                && ro_fast.capabilities.network
+                && !ro_fast.capabilities.shell
+                && ro_fast.capabilities.max_deletions == 0
+        );
+        let ro_untrusted = resolve_capabilities(&policy, Some("fast"), "readonly", true);
+        assert!(
+            !ro_untrusted.capabilities.fs_write
+                && !ro_untrusted.capabilities.network
+                && !ro_untrusted.capabilities.shell
+        );
         let untrusted_deep = resolve_capabilities(&policy, Some("deep"), "write", true);
         assert!(!untrusted_deep.capabilities.fs_write && !untrusted_deep.capabilities.network);
         assert!(
@@ -540,7 +562,14 @@ mod tests {
     fn security_tier_defaults_readonly_and_human_gates_match() {
         let policy = PolicyConfig::default();
         let sec = resolve_capabilities(&policy, Some("security"), "write", false);
-        assert!(!sec.capabilities.fs_write && !sec.capabilities.network);
+        assert!(
+            !sec.capabilities.fs_write
+                && sec.capabilities.network
+                && !sec.capabilities.shell
+                && sec.capabilities.max_deletions == 0
+        );
+        let untrusted_sec = resolve_capabilities(&policy, Some("security"), "readonly", true);
+        assert!(!untrusted_sec.capabilities.fs_write && !untrusted_sec.capabilities.network);
         let paths = vec![
             "src/auth/oauth.rs".into(),
             "migrations/001_init.sql".into(),

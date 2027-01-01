@@ -47,6 +47,15 @@ impl NoChangeHint {
     }
 }
 
+pub(crate) fn should_emit_write_no_change_hint(
+    mode: &str,
+    verdict: &str,
+    exit_code: Option<i32>,
+    stalled: bool,
+) -> bool {
+    mode == "write" && verdict == "NO_CHANGES_DETECTED" && exit_code == Some(0) && !stalled
+}
+
 pub(crate) fn format_write_no_change_hint(engine: &str, exit_code: i32) -> String {
     format!(
         "[ORCH-NO-CHANGE-HINT] scope=run engine={engine} exit_code={exit_code} verdict=NO_CHANGES_DETECTED — write worker made no file changes; check prompt specificity, target files, or try another engine"
@@ -66,7 +75,11 @@ pub(crate) fn compute_no_change_hints(
     let mut dir_no_change = 0usize;
     let mut dir_total = 0usize;
     for ev in events {
-        if !ev.is_completion() || ev.worker.mode != "write" {
+        if !ev.is_completion()
+            || ev.worker.mode != "write"
+            || ev.worker.exit_code != Some(0)
+            || ev.worker.stalled
+        {
             continue;
         }
         let no_change = usize::from(ev.worker.change_verdict == "NO_CHANGES_DETECTED");

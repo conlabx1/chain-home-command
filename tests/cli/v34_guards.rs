@@ -136,14 +136,20 @@ command = "git"
 #[cfg(unix)]
 #[test]
 fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
+    use std::os::unix::fs::PermissionsExt;
+
     let f = Sandbox::new();
     let escape = f.0.join("v4-sandbox-escape");
-    let worker = mock(
-        &f,
-        "escape-stub",
-        "cat >/dev/null\nprintf 'escaped\\n' > ../v4-sandbox-escape\n",
-        "",
-    );
+    let git_escape = f.repo().join(".git/v4-sandbox-escape");
+    let inside = f.repo().join("inside.txt");
+    // Place stub inside workdir so Linux bwrap (--tmpfs /tmp + --bind <workdir>) can execute it.
+    let worker = f.repo().join("escape-stub.sh");
+    fs::write(
+        &worker,
+        "#!/bin/sh\ncat >/dev/null\nprintf 'inside\\n' > inside.txt\nrc=0\nprintf 'escaped\\n' > ../v4-sandbox-escape 2>/dev/null || rc=1\nprintf 'escaped\\n' > .git/v4-sandbox-escape 2>/dev/null || rc=1\nexit \"$rc\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
     // Intentionally omit `[policy]` to verify v4.0.0 default `sandbox_mode = "auto"`.
     fs::write(
         f.0.join("settings/config.toml"),
@@ -183,7 +189,9 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
         denied_err.contains("policy denies fs_write"),
         "{denied_err}"
     );
+    assert!(!inside.exists());
     assert!(!escape.exists());
+    assert!(!git_escape.exists());
 
     let blocked = f.run(&[
         "run",
@@ -202,5 +210,10 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
         blocked_err.contains("[ORCH-SANDBOX] active backend="),
         "{blocked_err}"
     );
+    assert!(
+        inside.is_file(),
+        "stub must have executed inside workdir; stderr={blocked_err}"
+    );
     assert!(!escape.exists());
+    assert!(!git_escape.exists());
 }

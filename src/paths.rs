@@ -429,18 +429,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flag = match std::env::consts::OS {
-            "macos" | "ios" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => 0x0100,
-            "linux" if matches!(std::env::consts::ARCH, "aarch64" | "arm") => 0x10000,
-            "linux" => 0x20000,
-            _ => 0,
-        };
-        if flag != 0 {
-            opts.custom_flags(flag);
-        }
-    }
+    crate::ledger::apply_no_follow(&mut opts);
     opts.open(path).map_err(|e| {
         if matches!(e.raw_os_error(), Some(62 | 40)) {
             io::Error::new(
@@ -670,6 +659,26 @@ mod tests {
             resolve_path("link/../new/file", Some(&tmp.0)),
             resolve_path("real/new/file", Some(&tmp.0))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_allows_regular_file_and_rejects_symlink() {
+        let tmp = TempDir::new();
+        let real = tmp.0.join("real.txt");
+        let link = tmp.0.join("link.txt");
+        fs::write(&real, "hello").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut text = String::new();
+        open_regular_nofollow(&real)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "hello");
+
+        let err = open_regular_nofollow(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[cfg(any(windows, target_os = "macos"))]

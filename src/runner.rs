@@ -737,7 +737,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     let tier = args.tier.as_deref().unwrap_or(&engine.tier);
     let session_modes =
         crate::modes::SessionModes::load_persistent(&config_dir_path(), &state_dir_path())?;
-    let (tx, sandbox_mode, sandbox_spec, max_deletions_cap, exec_root, exec_dir) =
+    let (tx, sandbox_mode, sandbox_spec, mut max_deletions_cap, exec_root, exec_dir) =
         tx_flow::prepare_tx_and_sandbox(&ctx, name, args.sandbox, args.tx, tier, &id)?;
     let attempt_before = tx.as_ref().map(|t| t.before_tree()).or(before.as_ref());
     let run = Run::start(worker, tier, engine, model)?;
@@ -783,6 +783,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             after: None,
         },
         &wf,
+        &mut max_deletions_cap,
     );
     let pending_att = wf
         .defer_attestation
@@ -974,7 +975,13 @@ fn finalize_run(
         println!("[WORKER-CHANGE-VERDICT] {verdict}\n[POST-DIFF-STAT]");
     }
     let code = result.as_ref().copied().unwrap_or(2);
-    if ctx.mode == "write" && verdict == "NO_CHANGES_DETECTED" {
+    let stalled = run.lock().worker.stalled;
+    if preflight::should_emit_write_no_change_hint(
+        &ctx.mode,
+        verdict,
+        result.as_ref().ok().copied(),
+        stalled,
+    ) {
         let engine = run.lock().worker.engine.clone();
         eprintln!("{}", preflight::format_write_no_change_hint(&engine, code));
     }

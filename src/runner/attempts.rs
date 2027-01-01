@@ -334,6 +334,27 @@ fn evaluate_bug_gate(
     Ok(GateStep::Exhausted)
 }
 
+fn escalate_capabilities(
+    policy_cfg: &crate::policy::PolicyConfig,
+    current_caps: &mut crate::policy::EffectiveCapabilities,
+    max_deletions_cap: &mut Option<usize>,
+    next_tier: &str,
+    mode: &str,
+    untrusted: bool,
+) {
+    *current_caps = super::tx_flow::tighten_capabilities_for_tier(
+        policy_cfg,
+        current_caps,
+        next_tier,
+        mode,
+        untrusted,
+    );
+    if mode == "write" {
+        let cap = current_caps.capabilities.max_deletions;
+        *max_deletions_cap = Some(max_deletions_cap.map_or(cap, |prev| prev.min(cap)));
+    }
+}
+
 fn apply_gate_retry(
     env: &AttemptEnv<'_>,
     st: &mut LoopState,
@@ -358,6 +379,14 @@ fn apply_gate_retry(
             env.request.model,
             &st.seen,
         ) {
+            escalate_capabilities(
+                &env.wf.ctx.cfg.policy,
+                &mut st.current_caps,
+                &mut st.max_deletions_cap,
+                &next_tier,
+                env.request.mode,
+                env.wf.ctx.untrusted,
+            );
             st.current_engine = next_eng;
             st.current_tier = Some(next_tier);
             st.active_queue = upper_queue;
@@ -430,6 +459,8 @@ struct LoopState {
     current_prompt: String,
     current_prompt_file: Option<PathBuf>,
     current_tier: Option<String>,
+    current_caps: crate::policy::EffectiveCapabilities,
+    max_deletions_cap: Option<usize>,
     stall_retries: u32,
     gate_retries_used: u32,
     gate_ever_failed: bool,
@@ -788,6 +819,7 @@ fn handle_guards_and_finish(
 
 fn sandbox_spec_for_attempt(
     base_spec: &crate::sandbox::SandboxSpec,
+    capabilities: &crate::policy::EffectiveCapabilities,
     home: &Path,
     state_dir: &Path,
     exec_dir: &Path,
@@ -795,6 +827,7 @@ fn sandbox_spec_for_attempt(
     pool: &str,
 ) -> crate::sandbox::SandboxSpec {
     let mut spec = base_spec.clone();
+    spec.capabilities = capabilities.clone();
     spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
         home,
         state_dir,
@@ -812,6 +845,7 @@ pub(super) fn attempts(
     run: &Run,
     mut policy: AttemptPolicy<'_>,
     wf: &WorkflowLoopConfig<'_>,
+    max_deletions_cap: &mut Option<usize>,
 ) -> io::Result<AttemptOutcome> {
     let env = AttemptEnv {
         registry,
@@ -820,12 +854,25 @@ pub(super) fn attempts(
         wf,
         state_dir: run.lock().dir.clone(),
     };
+    let initial_caps = request
+        .sandbox
+        .map(|(spec, _)| spec.capabilities.clone())
+        .unwrap_or_else(|| {
+            crate::policy::resolve_capabilities(
+                &wf.ctx.cfg.policy,
+                wf.initial_tier,
+                request.mode,
+                wf.ctx.untrusted,
+            )
+        });
     let mut st = LoopState {
         active_queue: tier_queue.to_vec(),
         current_engine: request.engine.to_owned(),
         current_prompt: request.prompt.to_owned(),
         current_prompt_file: request.prompt_file.map(Path::to_path_buf),
         current_tier: wf.initial_tier.map(str::to_owned),
+        current_caps: initial_caps,
+        max_deletions_cap: *max_deletions_cap,
         stall_retries: 0,
         gate_retries_used: 0,
         gate_ever_failed: false,
@@ -842,19 +889,35 @@ pub(super) fn attempts(
         st.seen.insert(canonical.clone());
         let model = selected_model(engine, request.model);
         let pool = engine.effective_pool(&canonical);
-        let attempt_sandbox = request.sandbox.map(|(base_spec, mode)| {
-            (
-                sandbox_spec_for_attempt(
-                    base_spec,
-                    &crate::paths::home_dir(),
-                    &env.state_dir,
-                    request.dir,
-                    &canonical,
-                    &pool,
-                ),
-                mode,
-            )
-        });
+        let attempt_sandbox = match request.sandbox {
+            Some((base_spec, mode)) => {
+                if mode != crate::policy::SandboxMode::Off
+                    && request.mode == "write"
+                    && !st.current_caps.capabilities.fs_write
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "policy denies fs_write for sandboxed write run (tier={}, untrusted={})",
+                            st.current_caps.tier, st.current_caps.untrusted
+                        ),
+                    ));
+                }
+                Some((
+                    sandbox_spec_for_attempt(
+                        base_spec,
+                        &st.current_caps,
+                        &crate::paths::home_dir(),
+                        &env.state_dir,
+                        request.dir,
+                        &canonical,
+                        &pool,
+                    ),
+                    mode,
+                ))
+            }
+            None => None,
+        };
         let attempt = Invocation {
             engine: &canonical,
             idle_timeout: policy.effective_idle_timeout(engine),
@@ -894,6 +957,7 @@ pub(super) fn attempts(
             )?
         };
         if let StepAction::Done(outcome) = step {
+            *max_deletions_cap = st.max_deletions_cap;
             if st.gate_ever_failed {
                 let mut active = run.lock();
                 if active.worker.gate_passed.is_none() {
@@ -906,56 +970,5 @@ pub(super) fn attempts(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        paths::resolve_path,
-        policy::{resolve_capabilities, PolicyConfig},
-        sandbox::SandboxSpec,
-        test_support::TempDir,
-    };
-    use std::fs;
-
-    #[test]
-    fn fallback_attempt_recomputes_sandbox_deny_read_paths_per_engine() {
-        let tmp = TempDir::new();
-        let (home, state, work) = (tmp.0.join("home"), tmp.0.join("state"), tmp.0.join("work"));
-        for d in [&home, &state, &work] {
-            fs::create_dir_all(d).unwrap();
-        }
-        let deny = crate::sandbox::default_deny_read_paths(
-            &home,
-            &state,
-            &work,
-            Some("codex"),
-            Some("openai"),
-        );
-        let caps = resolve_capabilities(&PolicyConfig::default(), Some("fast"), "write", false);
-        let base = SandboxSpec {
-            workdir: work.clone(),
-            allowed_paths: vec![],
-            protected_paths: vec![],
-            deny_write_paths: vec![state.clone()],
-            deny_read_paths: deny,
-            deny_ipc_dirs: vec![],
-            receipt_key_path: tmp.0.join("receipt.key"),
-            capabilities: caps,
-            temp_dir: None,
-        };
-        let codex_auth = resolve_path(".codex/auth.json", Some(&home));
-        let claude_cred = resolve_path(".claude/.credentials.json", Some(&home));
-        let gemini_dir = resolve_path(".gemini", Some(&home));
-        assert!(!base.deny_read_paths.contains(&codex_auth));
-        assert!(base.deny_read_paths.contains(&claude_cred));
-        let fc = sandbox_spec_for_attempt(&base, &home, &state, &work, "claude", "anthropic");
-        assert!(
-            fc.deny_read_paths.contains(&codex_auth) && !fc.deny_read_paths.contains(&claude_cred)
-        );
-        assert!(fc.deny_read_paths.contains(&gemini_dir));
-        let fg = sandbox_spec_for_attempt(&base, &home, &state, &work, "gemini", "google");
-        assert!(
-            fg.deny_read_paths.contains(&codex_auth) && fg.deny_read_paths.contains(&claude_cred)
-        );
-        assert!(!fg.deny_read_paths.contains(&gemini_dir));
-    }
-}
+#[path = "attempts_tests.rs"]
+mod tests;

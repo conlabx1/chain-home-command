@@ -208,8 +208,45 @@ fn turn0_snapshot_sanitizes_control_chars_and_blocks_secret_symlinks() {
 }
 
 #[test]
-fn no_change_hint_triggers_on_write_verdict_and_high_historical_rate() {
+fn no_change_hint_triggers_only_on_clean_write_runs_and_ignores_failures() {
     use crate::ledger::{append_event, LedgerEvent, WorkerRunSummary};
+
+    assert!(should_emit_write_no_change_hint(
+        "write",
+        "NO_CHANGES_DETECTED",
+        Some(0),
+        false
+    ));
+    assert!(!should_emit_write_no_change_hint(
+        "write",
+        "NO_CHANGES_DETECTED",
+        Some(1),
+        false
+    ));
+    assert!(!should_emit_write_no_change_hint(
+        "write",
+        "NO_CHANGES_DETECTED",
+        Some(124),
+        false
+    ));
+    assert!(!should_emit_write_no_change_hint(
+        "write",
+        "NO_CHANGES_DETECTED",
+        None,
+        false
+    ));
+    assert!(!should_emit_write_no_change_hint(
+        "write",
+        "NO_CHANGES_DETECTED",
+        Some(0),
+        true
+    ));
+    assert!(!should_emit_write_no_change_hint(
+        "readonly",
+        "NO_CHANGES_DETECTED",
+        Some(0),
+        false
+    ));
 
     let run_hint = format_write_no_change_hint("codex", 0);
     assert!(run_hint.starts_with("[ORCH-NO-CHANGE-HINT]"));
@@ -223,7 +260,12 @@ fn no_change_hint_triggers_on_write_verdict_and_high_historical_rate() {
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&other_repo).unwrap();
 
-    let push = |engine: &str, mode: &str, dir: &Path, verdict: &str| {
+    let push = |engine: &str,
+                mode: &str,
+                dir: &Path,
+                verdict: &str,
+                exit_code: Option<i32>,
+                stalled: bool| {
         append_event(
             &state,
             &LedgerEvent {
@@ -233,6 +275,8 @@ fn no_change_hint_triggers_on_write_verdict_and_high_historical_rate() {
                     mode: mode.into(),
                     workdir: dir.to_string_lossy().into_owned(),
                     change_verdict: verdict.into(),
+                    exit_code,
+                    stalled,
                     timestamp: 1_700_000_000,
                     ..Default::default()
                 },
@@ -242,15 +286,47 @@ fn no_change_hint_triggers_on_write_verdict_and_high_historical_rate() {
         .unwrap();
     };
 
-    // 3 write runs (100% no-change) for "few" -> below 4-run threshold.
+    // Crashed / timed-out / launch-failed / stalled write runs must NOT trigger hints.
+    for (code, stalled) in [
+        (Some(1), false),
+        (Some(124), false),
+        (Some(127), false),
+        (None, false),
+        (Some(0), true),
+    ] {
+        push(
+            "broken",
+            "write",
+            &other_repo,
+            "NO_CHANGES_DETECTED",
+            code,
+            stalled,
+        );
+    }
+
+    // 3 clean write runs (100% no-change) for "few" -> below 4-run threshold.
     for _ in 0..3 {
-        push("few", "write", &other_repo, "NO_CHANGES_DETECTED");
+        push(
+            "few",
+            "write",
+            &other_repo,
+            "NO_CHANGES_DETECTED",
+            Some(0),
+            false,
+        );
     }
     // Readonly no-change runs must not count toward write runs.
     for _ in 0..5 {
-        push("few", "readonly", &repo, "NO_CHANGES_DETECTED");
+        push(
+            "few",
+            "readonly",
+            &repo,
+            "NO_CHANGES_DETECTED",
+            Some(0),
+            false,
+        );
     }
-    // 5 write runs with 2 no-change (40%) for "healthy" -> below 50% threshold.
+    // 5 clean write runs with 2 no-change (40%) for "healthy" -> below 50% threshold.
     for v in [
         "NO_CHANGES_DETECTED",
         "NO_CHANGES_DETECTED",
@@ -258,19 +334,24 @@ fn no_change_hint_triggers_on_write_verdict_and_high_historical_rate() {
         "CHANGES_DETECTED",
         "CHANGES_DETECTED",
     ] {
-        push("healthy", "write", &other_repo, v);
+        push("healthy", "write", &other_repo, v, Some(0), false);
     }
-    // 4 write runs with 2 no-change (50%) for "flaky" in target repo -> triggers engine & workdir.
+    // 4 clean write runs with 2 no-change (50%) for "flaky" in target repo -> triggers engine & workdir.
     for v in [
         "NO_CHANGES_DETECTED",
         "NO_CHANGES_DETECTED",
         "CHANGES_DETECTED",
         "CHANGES_DETECTED",
     ] {
-        push("flaky", "write", &repo, v);
+        push("flaky", "write", &repo, v, Some(0), false);
     }
 
-    let engines = vec!["few".into(), "healthy".into(), "flaky".into()];
+    let engines = vec![
+        "broken".into(),
+        "few".into(),
+        "healthy".into(),
+        "flaky".into(),
+    ];
     let hints = collect_no_change_hints(&state, &repo, &engines);
     assert_eq!(hints.len(), 2, "{hints:?}");
     assert_eq!(hints[0].scope, "engine");

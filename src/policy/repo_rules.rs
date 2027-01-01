@@ -22,12 +22,11 @@ pub(crate) fn validate_repo_model_rules(rules: &[RepoModelRule]) -> io::Result<(
         }
         let has_pool = rule.deny_pools.iter().any(|s| !s.trim().is_empty());
         let has_model = rule.deny_models.iter().any(|s| !s.trim().is_empty());
-        let has_allow = rule.allow_engines.iter().any(|s| !s.trim().is_empty());
-        if !has_pool && !has_model && !has_allow {
+        if !has_pool && !has_model {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "policy.repo_model_rules[{idx}] must set at least one of deny_pools, deny_models, or allow_engines"
+                    "policy.repo_model_rules[{idx}] must set at least one non-empty entry in deny_pools or deny_models (allow_engines only carves out exceptions from a deny rule)"
                 ),
             ));
         }
@@ -136,10 +135,19 @@ pub(crate) fn extract_origin_repo_name(url: &str) -> Option<String> {
     Some(segment.to_lowercase())
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
 fn extract_remote_repo_slugs(url: &str) -> Vec<String> {
     let Some(cleaned) = clean_remote_url(url) else {
         return Vec::new();
     };
+    let is_win_drive = is_windows_drive_path(&cleaned);
     let path_part: Option<&str> = if let Some((scheme, after_scheme)) = cleaned.split_once("://") {
         if scheme.eq_ignore_ascii_case("file") {
             Some(after_scheme.trim_start_matches('/'))
@@ -148,21 +156,16 @@ fn extract_remote_repo_slugs(url: &str) -> Vec<String> {
                 .split_once('/')
                 .map(|(_, path)| path.trim_start_matches('/'))
         }
-    } else {
-        let is_win_drive = cleaned.len() >= 2
-            && cleaned.as_bytes()[0].is_ascii_alphabetic()
-            && cleaned.as_bytes()[1] == b':';
-        if is_win_drive {
-            Some(cleaned[2..].trim_start_matches('/'))
-        } else if let Some((host, path)) = cleaned.split_once(':') {
-            if !host.is_empty() && !host.contains('/') {
-                Some(path.trim_start_matches('/'))
-            } else {
-                None
-            }
+    } else if is_win_drive {
+        Some(cleaned[2..].trim_start_matches('/'))
+    } else if let Some((host, path)) = cleaned.split_once(':') {
+        if !host.is_empty() && !host.contains('/') {
+            Some(path.trim_start_matches('/'))
         } else {
-            Some(cleaned.trim_start_matches('/'))
+            None
         }
+    } else {
+        Some(cleaned.trim_start_matches('/'))
     };
     let Some(path) = path_part else {
         return Vec::new();
@@ -179,28 +182,28 @@ fn extract_remote_repo_slugs(url: &str) -> Vec<String> {
     let mut slugs = Vec::new();
     push_unique(&mut slugs, segments[segments.len() - 2..].join("/"));
     if segments.len() > 2
-        && cleaned.contains("://")
-        && !cleaned.to_ascii_lowercase().starts_with("file://")
-        || (segments.len() > 2
-            && !cleaned.contains("://")
-            && cleaned.contains(':')
-            && !(cleaned.len() >= 2
-                && cleaned.as_bytes()[0].is_ascii_alphabetic()
-                && cleaned.as_bytes()[1] == b':'))
+        && ((cleaned.contains("://") && !cleaned.to_ascii_lowercase().starts_with("file://"))
+            || (!cleaned.contains("://") && cleaned.contains(':') && !is_win_drive))
     {
         push_unique(&mut slugs, segments.join("/"));
     }
     slugs
 }
 
-fn parse_remote_v_line(line: &str) -> Option<&str> {
-    let (_, rest) = line.split_once('\t')?;
-    let trimmed = rest.trim();
-    let url = trimmed
-        .strip_suffix(" (fetch)")
-        .or_else(|| trimmed.strip_suffix(" (push)"))
-        .unwrap_or(trimmed)
-        .trim();
+fn parse_git_remote_config_line(line: &str) -> Option<&str> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if !line.starts_with("remote.") {
+        return None;
+    }
+    let rest = line
+        .split_once(' ')
+        .and_then(|(key, url)| (key.ends_with(".url") || key.ends_with(".pushurl")).then_some(url))
+        .or_else(|| {
+            line.split_once(".url ")
+                .or_else(|| line.split_once(".pushurl "))
+                .map(|(_, url)| url)
+        })?;
+    let url = rest.trim();
     (!url.is_empty()).then_some(url)
 }
 
@@ -216,20 +219,27 @@ fn push_basename(candidates: &mut Vec<String>, path: &Path) {
     }
 }
 
-fn repo_candidates(workdir: &Path) -> Vec<String> {
+struct RepoCandidates {
+    names: Vec<String>,
+    remote_lookup_failed: bool,
+}
+
+fn repo_candidates(workdir: &Path) -> RepoCandidates {
     let mut candidates = Vec::new();
     let resolved = resolve_path(&workdir.to_string_lossy(), None);
+    let git_root = find_git_root(&resolved);
     let git_dir = if resolved.is_dir() {
         Some(resolved.as_path())
     } else if workdir.is_dir() {
         Some(workdir)
     } else {
-        None
+        git_root.as_deref()
     };
+    let mut remote_lookup_failed = false;
     if let Some(dir) = git_dir {
         let mut cmd = Command::new("git");
         crate::child_env::scrub_git_env(&mut cmd);
-        if let Ok(output) = cmd
+        match cmd
             .arg("-C")
             .arg(dir)
             .args([
@@ -237,33 +247,42 @@ fn repo_candidates(workdir: &Path) -> Vec<String> {
                 "core.fsmonitor=false",
                 "-c",
                 "core.hooksPath=/dev/null",
-                "remote",
-                "-v",
+                "config",
+                "--get-regexp",
+                r"^remote\..*\.(url|pushurl)$",
             ])
             .output()
         {
-            if output.status.success() {
-                if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
-                    for line in stdout.lines() {
-                        if let Some(url) = parse_remote_v_line(line) {
-                            for slug in extract_remote_repo_slugs(url) {
-                                push_unique(&mut candidates, slug);
-                            }
-                            if let Some(name) = extract_origin_repo_name(url) {
-                                push_unique(&mut candidates, name);
-                            }
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    if let Some(url) = parse_git_remote_config_line(line) {
+                        for slug in extract_remote_repo_slugs(url) {
+                            push_unique(&mut candidates, slug);
+                        }
+                        if let Some(name) = extract_origin_repo_name(url) {
+                            push_unique(&mut candidates, name);
                         }
                     }
+                }
+            }
+            Ok(output) if output.status.code() == Some(1) && output.stdout.is_empty() => {}
+            Ok(_) | Err(_) => {
+                if git_root.is_some() {
+                    remote_lookup_failed = true;
                 }
             }
         }
     }
     push_basename(&mut candidates, workdir);
     push_basename(&mut candidates, &resolved);
-    if let Some(root) = find_git_root(&resolved) {
+    if let Some(root) = git_root {
         push_basename(&mut candidates, &root);
     }
-    candidates
+    RepoCandidates {
+        names: candidates,
+        remote_lookup_failed,
+    }
 }
 
 pub fn matched_repo_model_rules<'a>(
@@ -277,9 +296,11 @@ pub fn matched_repo_model_rules<'a>(
     rules
         .iter()
         .filter(|rule| {
-            candidates
-                .iter()
-                .any(|cand| matches_pattern(&rule.repo_pattern, cand))
+            (candidates.remote_lookup_failed && rule.repo_pattern.contains('/'))
+                || candidates
+                    .names
+                    .iter()
+                    .any(|cand| matches_pattern(&rule.repo_pattern, cand))
         })
         .collect()
 }
@@ -575,393 +596,5 @@ pub fn repo_rule_denies_model(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::TempDir;
-
-    #[test]
-    fn extract_remote_repo_name_handles_queries_fragments_percent_and_windows_paths() {
-        assert_eq!(
-            extract_origin_repo_name("https://github.com/org/Client-App.git/").as_deref(),
-            Some("client-app")
-        );
-        assert_eq!(
-            extract_origin_repo_name("https://github.com/org/Client-App.git?ref=main#readme")
-                .as_deref(),
-            Some("client-app")
-        );
-        assert_eq!(
-            extract_origin_repo_name("https://github.com/org/Secret%20Vault.git").as_deref(),
-            Some("secret vault")
-        );
-        assert_eq!(
-            extract_origin_repo_name("https://github.com/org%2FVault-Core%2Egit").as_deref(),
-            Some("vault-core")
-        );
-        assert_eq!(
-            extract_origin_repo_name("git@github.com:org/Vault-Core.git").as_deref(),
-            Some("vault-core")
-        );
-        assert_eq!(
-            extract_origin_repo_name(r"C:\Users\example\repos\Secret-Win.git\").as_deref(),
-            Some("secret-win")
-        );
-        assert_eq!(extract_origin_repo_name("   "), None);
-    }
-
-    #[test]
-    fn inspects_all_git_remotes_not_only_origin() {
-        let tmp = TempDir::new();
-        let repo = tmp.0.join("neutral-dir");
-        std::fs::create_dir_all(&repo).unwrap();
-        let run_git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
-        };
-        run_git(&["init", "-q"]);
-        run_git(&[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/public-mirror.git",
-        ]);
-        run_git(&[
-            "remote",
-            "add",
-            "upstream",
-            "https://github.com/example/Secret%20Billing.git?token=x#top",
-        ]);
-        let rules = vec![RepoModelRule {
-            repo_pattern: "*secret billing*".into(),
-            deny_pools: vec!["anthropic".into()],
-            ..Default::default()
-        }];
-        assert_eq!(matched_repo_model_rules(&repo, &rules).len(), 1);
-    }
-
-    #[test]
-    fn conditional_rules_are_not_stripped_from_denied_pools_and_family_matching_applies() {
-        let tmp = TempDir::new();
-        let repo = tmp.0.join("client-billing");
-        std::fs::create_dir_all(&repo).unwrap();
-        let conditional = vec![RepoModelRule {
-            repo_pattern: "*billing*".into(),
-            deny_pools: vec!["anthropic".into()],
-            deny_models: vec!["claude-*".into()],
-            allow_engines: vec!["claude-audit".into()],
-            allow_modes: vec!["readonly".into()],
-        }];
-        assert!(repo_rule_denied_pools(&repo, &conditional).is_empty());
-        assert!(repo_rule_denies_engine(
-            &repo,
-            &conditional,
-            "claude-audit",
-            "anthropic",
-            Some("claude-opus-4"),
-            "readonly"
-        )
-        .is_none());
-        let write_deny = repo_rule_denies_engine(
-            &repo,
-            &conditional,
-            "claude-audit",
-            "anthropic",
-            Some("claude-opus-4"),
-            "write",
-        )
-        .unwrap();
-        assert!(write_deny.contains("*billing*") && write_deny.contains("write"));
-
-        let unconditional = vec![RepoModelRule {
-            repo_pattern: "*billing*".into(),
-            deny_pools: vec!["anthropic".into()],
-            deny_models: vec![],
-            allow_engines: vec![],
-            allow_modes: vec![],
-        }];
-        assert_eq!(
-            repo_rule_denied_pools(&repo, &unconditional),
-            vec!["anthropic"]
-        );
-        // agy-3p running Claude belongs to anthropic family and must be denied.
-        let agy_claude = repo_rule_denies_engine(
-            &repo,
-            &unconditional,
-            "agy-claude",
-            "agy-3p",
-            Some("claude-sonnet-4-6"),
-            "readonly",
-        );
-        assert!(agy_claude.is_some());
-        // agy-3p running GPT belongs to openai family and is allowed.
-        assert!(repo_rule_denies_engine(
-            &repo,
-            &unconditional,
-            "agy-gpt",
-            "agy-3p",
-            Some("gpt-5.4"),
-            "readonly",
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn missing_model_fails_closed_when_deny_models_is_set() {
-        let tmp = TempDir::new();
-        let repo = tmp.0.join("secret-app");
-        std::fs::create_dir_all(&repo).unwrap();
-        let rules = vec![RepoModelRule {
-            repo_pattern: "*secret*".into(),
-            deny_pools: vec![],
-            deny_models: vec!["claude-*".into()],
-            allow_engines: vec!["approved-engine".into()],
-            allow_modes: vec!["readonly".into()],
-        }];
-        assert!(repo_rule_denies_engine(
-            &repo,
-            &rules,
-            "claude-opus",
-            "anthropic",
-            None,
-            "readonly"
-        )
-        .is_some());
-        assert!(
-            repo_rule_denies_engine(&repo, &rules, "unknown-cli", "custom", None, "readonly")
-                .is_some()
-        );
-        assert!(repo_rule_denies_engine(
-            &repo,
-            &rules,
-            "approved-engine",
-            "custom",
-            None,
-            "readonly"
-        )
-        .is_none());
-        assert!(
-            repo_rule_denies_engine(&repo, &rules, "approved-engine", "custom", None, "write")
-                .is_some()
-        );
-        assert!(repo_rule_denies_engine(
-            &repo,
-            &rules,
-            "codex",
-            "openai",
-            Some("gpt-5.4"),
-            "write"
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn empty_family_and_unclassified_proxies_fail_closed_for_deny_pools() {
-        let tmp = TempDir::new();
-        let repo = tmp.0.join("secret-core");
-        std::fs::create_dir_all(&repo).unwrap();
-        let rules = vec![RepoModelRule {
-            repo_pattern: "*secret*".into(),
-            deny_pools: vec!["anthropic".into()],
-            deny_models: vec![],
-            allow_engines: vec![],
-            allow_modes: vec![],
-        }];
-        // Empty engine/pool/model -> empty family -> fails closed.
-        assert!(repo_rule_denies_engine(&repo, &rules, "", "", None, "readonly").is_some());
-        // Multi-vendor proxies with unknown model family -> fail closed.
-        for proxy in [
-            "openrouter",
-            "openrouter-main",
-            "litellm",
-            "proxy",
-            "bedrock",
-            "vertex",
-        ] {
-            assert!(
-                repo_rule_denies_engine(&repo, &rules, "custom", proxy, None, "readonly").is_some(),
-                "{proxy} with no model should fail closed"
-            );
-            assert!(
-                repo_rule_denies_engine(
-                    &repo,
-                    &rules,
-                    "custom",
-                    proxy,
-                    Some("unknown-model-v1"),
-                    "readonly"
-                )
-                .is_some(),
-                "{proxy} with unknown model should fail closed"
-            );
-            // Known non-denied OpenAI model over proxy is allowed.
-            assert!(
-                repo_rule_denies_engine(
-                    &repo,
-                    &rules,
-                    "custom",
-                    proxy,
-                    Some("gpt-5.4"),
-                    "readonly"
-                )
-                .is_none(),
-                "{proxy} with gpt-5.4 should be allowed"
-            );
-            // Known denied Anthropic alias over proxy is denied.
-            assert!(
-                repo_rule_denies_engine(&repo, &rules, "custom", proxy, Some("fable"), "readonly")
-                    .is_some(),
-                "{proxy} with fable should be denied"
-            );
-        }
-    }
-
-    #[test]
-    fn deny_models_normalizes_family_aliases() {
-        let tmp = TempDir::new();
-        let repo = tmp.0.join("secret-vault");
-        std::fs::create_dir_all(&repo).unwrap();
-        let claude_rules = vec![RepoModelRule {
-            repo_pattern: "*secret*".into(),
-            deny_pools: vec![],
-            deny_models: vec!["claude-*".into()],
-            allow_engines: vec![],
-            allow_modes: vec![],
-        }];
-        for alias in [
-            "opus",
-            "opus-4-6",
-            "sonnet",
-            "haiku",
-            "fable",
-            "mythos",
-            "anthropic/opus",
-        ] {
-            assert!(
-                repo_rule_denies_engine(
-                    &repo,
-                    &claude_rules,
-                    "claude",
-                    "anthropic",
-                    Some(alias),
-                    "readonly"
-                )
-                .is_some(),
-                "claude-* must catch {alias}"
-            );
-            assert!(
-                repo_rule_denies_model(&repo, &claude_rules, alias).is_some(),
-                "repo_rule_denies_model must catch {alias}"
-            );
-        }
-        assert!(repo_rule_denies_model(&repo, &claude_rules, "gpt-5.4").is_none());
-
-        let openai_rules = vec![RepoModelRule {
-            repo_pattern: "*secret*".into(),
-            deny_pools: vec![],
-            deny_models: vec!["openai-*".into()],
-            allow_engines: vec![],
-            allow_modes: vec![],
-        }];
-        for alias in ["codex", "gpt", "gpt-5.4", "o1", "o3", "o3-mini", "o4-mini"] {
-            assert!(
-                repo_rule_denies_model(&repo, &openai_rules, alias).is_some(),
-                "openai-* must catch {alias}"
-            );
-        }
-
-        let google_rules = vec![RepoModelRule {
-            repo_pattern: "*secret*".into(),
-            deny_pools: vec![],
-            deny_models: vec!["gemini-*".into()],
-            allow_engines: vec![],
-            allow_modes: vec![],
-        }];
-        for alias in ["gemini", "neon", "helium", "google/neon"] {
-            assert!(
-                repo_rule_denies_model(&repo, &google_rules, alias).is_some(),
-                "gemini-* must catch {alias}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_fields_and_invalid_rules_and_matches_owner_repo_after_rename() {
-        assert!(toml::from_str::<RepoModelRule>(
-            "repo_patern = \"*secret*\"\ndeny_pools = [\"anthropic\"]\n"
-        )
-        .is_err());
-        assert!(validate_repo_model_rules(&[RepoModelRule {
-            repo_pattern: "   ".into(),
-            deny_pools: vec!["anthropic".into()],
-            ..Default::default()
-        }])
-        .is_err());
-        assert!(validate_repo_model_rules(&[RepoModelRule {
-            repo_pattern: "acme/billing".into(),
-            ..Default::default()
-        }])
-        .is_err());
-
-        assert_eq!(
-            extract_remote_repo_slugs("https://github.com/AcmeCorp/Secret-App.git"),
-            vec!["acmecorp/secret-app"]
-        );
-        assert_eq!(
-            extract_remote_repo_slugs("git@github.com:AcmeCorp/Secret-App.git"),
-            vec!["acmecorp/secret-app"]
-        );
-        assert_eq!(
-            extract_remote_repo_slugs("https://gitlab.com/Acme/Payments/Core.git"),
-            vec!["payments/core", "acme/payments/core"]
-        );
-
-        let tmp = TempDir::new();
-        let original = tmp.0.join("secret-app");
-        std::fs::create_dir_all(&original).unwrap();
-        let run_git = |dir: &Path, args: &[&str]| {
-            assert!(Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
-        };
-        run_git(&original, &["init", "-q"]);
-        run_git(
-            &original,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/AcmeCorp/Secret-App.git",
-            ],
-        );
-        let renamed = tmp.0.join("totally-benign-folder");
-        std::fs::rename(&original, &renamed).unwrap();
-
-        let owner_rule = vec![RepoModelRule {
-            repo_pattern: "acmecorp/secret-app".into(),
-            deny_pools: vec!["anthropic".into()],
-            ..Default::default()
-        }];
-        assert_eq!(matched_repo_model_rules(&renamed, &owner_rule).len(), 1);
-        let other_owner = vec![RepoModelRule {
-            repo_pattern: "otherorg/secret-app".into(),
-            deny_pools: vec!["anthropic".into()],
-            ..Default::default()
-        }];
-        assert!(matched_repo_model_rules(&renamed, &other_owner).is_empty());
-        let bare_rule = vec![RepoModelRule {
-            repo_pattern: "secret-app".into(),
-            deny_pools: vec!["anthropic".into()],
-            ..Default::default()
-        }];
-        assert_eq!(matched_repo_model_rules(&renamed, &bare_rule).len(), 1);
-    }
-}
+#[path = "repo_rules_tests.rs"]
+mod tests;

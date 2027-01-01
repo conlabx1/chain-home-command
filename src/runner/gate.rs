@@ -23,12 +23,15 @@ impl GateTempDir {
         let base = std::env::temp_dir();
         for _ in 0..8 {
             let dir = base.join(format!("chain-home-gate-{:016x}", rand::random::<u64>()));
+            #[cfg(unix)]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
             match builder.create(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -320,12 +323,10 @@ pub(crate) fn run_gate(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     clean_with_credentials(&mut command, &[], &[]);
-    command.env("TMPDIR", gate_tmp.path());
-    #[cfg(windows)]
-    {
-        command.env("TEMP", gate_tmp.path());
-        command.env("TMP", gate_tmp.path());
-    }
+    command
+        .env("TMPDIR", gate_tmp.path())
+        .env("TEMP", gate_tmp.path())
+        .env("TMP", gate_tmp.path());
     process::process_group(&mut command);
     let mut child = command.spawn()?;
     let collected = process::collect_output_with_idle(&mut child, None, Some(timeout), None, None)?;
@@ -610,7 +611,7 @@ mod tests {
         let parent_tmpdir = std::env::var("TMPDIR").unwrap_or_default();
         let res = run_gate(
             &dir.0,
-            "printf '%s\\n' \"$TMPDIR\"; touch \"$TMPDIR/probe.tmp\" && test -n \"$PATH\" && test -z \"${OPENAI_API_KEY:-}\" && test -z \"${ANTHROPIC_API_KEY:-}\"",
+            "printf '%s\\n' \"$TMPDIR\"; test \"$TEMP\" = \"$TMPDIR\" && test \"$TMP\" = \"$TMPDIR\" && touch \"$TMPDIR/probe.tmp\" && test -n \"$PATH\" && test -z \"${OPENAI_API_KEY:-}\" && test -z \"${ANTHROPIC_API_KEY:-}\"",
             Duration::from_secs(5),
             500,
         )

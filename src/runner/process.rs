@@ -375,6 +375,10 @@ fn prepare_masked_dirs(spec: &crate::sandbox::SandboxSpec) {
     }
 }
 
+fn leaf_token_path(state_dir: &Path, run_id: &str) -> PathBuf {
+    state_dir.join("leaf-tokens").join(format!("{run_id}.json"))
+}
+
 struct LeafTokenGuard {
     dir: PathBuf,
     run_id: String,
@@ -463,10 +467,41 @@ impl Invocation<'_> {
         let id = run.id();
         let mut prepared = prepare_cli(self, engine, &id, prompt_file.as_deref())?;
         record_session_modes(self, run, &prepared.applied_modes);
+        let leaf = self.mode == "write"
+            && (engine.leaf_token.unwrap_or(false)
+                || cmd
+                    .file_stem()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("agy")));
+        let state_dir = run.lock().dir.clone();
+        let (leaf_token, leaf_token_file, mut leaf_guard) = if leaf {
+            let token = issue_leaf_token_for(&state_dir, &id, self.mode, Some(self.dir))?;
+            let guard = LeafTokenGuard {
+                dir: state_dir.clone(),
+                run_id: id.clone(),
+                active: true,
+            };
+            (
+                Some(token),
+                Some(leaf_token_path(&state_dir, &id)),
+                Some(guard),
+            )
+        } else {
+            (None, None, None)
+        };
         let wrapped = match self.sandbox {
             Some((spec, mode)) => {
-                prepare_masked_dirs(spec);
-                let w = crate::sandbox::wrap_command(&cmd, &prepared.argv, mode, spec)?;
+                let mut attempt_spec;
+                let effective_spec = if let Some(token_file) = &leaf_token_file {
+                    attempt_spec = spec.clone();
+                    if !attempt_spec.allow_read_files.contains(token_file) {
+                        attempt_spec.allow_read_files.push(token_file.clone());
+                    }
+                    &attempt_spec
+                } else {
+                    spec
+                };
+                prepare_masked_dirs(effective_spec);
+                let w = crate::sandbox::wrap_command(&cmd, &prepared.argv, mode, effective_spec)?;
                 if w.active {
                     eprintln!("[ORCH-SANDBOX] active backend={}", w.backend);
                 }
@@ -478,26 +513,13 @@ impl Invocation<'_> {
         let (mut command, mut secrets) =
             self.build_worker_command(&cmd, &prepared.argv, engine, wrapped.as_ref(), &keys)?;
         command.env("CHAIN_HOME_RUN_ID", &id);
-        let leaf = self.mode == "write"
-            && (engine.leaf_token.unwrap_or(false)
-                || cmd
-                    .file_stem()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("agy")));
-        let mut state = run.lock();
-        let mut leaf_guard = if leaf {
-            command.env("CHAIN_HOME_STATE_DIR", &state.dir);
-            let token = issue_leaf_token_for(&state.dir, &id, self.mode, Some(self.dir))?;
+        if let Some(token) = leaf_token {
+            command.env("CHAIN_HOME_STATE_DIR", &state_dir);
             command.env("CHAIN_HOME_LEAF_TOKEN", &token);
             secrets.push(token);
-            Some(LeafTokenGuard {
-                dir: state.dir.clone(),
-                run_id: id.clone(),
-                active: true,
-            })
-        } else {
-            None
-        };
+        }
         process_group(&mut command);
+        let mut state = run.lock();
         let mut child = command
             .stdin(if prepared.stdin.is_some() {
                 Stdio::piped()

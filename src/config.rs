@@ -815,6 +815,25 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
                 ),
             ));
         }
+        const LEGACY_HTTP_OPTION_KEYS: [&str; 5] = [
+            "provider",
+            "endpoint",
+            "api_key_env",
+            "api_key_cmd",
+            "max_tokens",
+        ];
+        if let Some(legacy_key) = engine.options.keys().find(|key| {
+            LEGACY_HTTP_OPTION_KEYS
+                .iter()
+                .any(|legacy| key.eq_ignore_ascii_case(legacy))
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "engine '{name}': legacy HTTP option '{legacy_key}' was removed in v4.0.0; migrate credentials to 'secret_env'/'secret_cmd' on a CLI engine or remove '{legacy_key}'"
+                ),
+            ));
+        }
         if !engine.tier.is_empty() && !TIERS.contains(&engine.tier.as_str()) {
             return Err(invalid("tier must be lite, fast, deep or security"));
         }

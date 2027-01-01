@@ -84,6 +84,26 @@ pub(super) fn prepare_tx_and_sandbox(
     ))
 }
 
+pub(super) fn tighten_capabilities_for_tier(
+    policy_cfg: &policy::PolicyConfig,
+    prior: &policy::EffectiveCapabilities,
+    next_tier: &str,
+    mode: &str,
+    untrusted: bool,
+) -> policy::EffectiveCapabilities {
+    let mut escalated = policy::resolve_capabilities(policy_cfg, Some(next_tier), mode, untrusted);
+    escalated.capabilities = escalated.capabilities.intersect(&prior.capabilities);
+    if prior.sandbox_mode.rank() > escalated.sandbox_mode.rank() {
+        escalated.sandbox_mode = prior.sandbox_mode;
+    }
+    if prior.tx_mode.rank() > escalated.tx_mode.rank() {
+        escalated.tx_mode = prior.tx_mode;
+    }
+    escalated.require_signed_receipts |= prior.require_signed_receipts;
+    escalated.untrusted |= prior.untrusted;
+    escalated
+}
+
 fn default_deny_read_paths(
     home: &Path,
     state_dir: &Path,
@@ -138,6 +158,7 @@ fn build_sandbox_spec(
         protected_paths,
         deny_write_paths,
         deny_read_paths,
+        allow_read_files: Vec::new(),
         deny_ipc_dirs: vec![state_dir.join("run")],
         receipt_key_path: crate::receipt::default_key_path(),
         capabilities,

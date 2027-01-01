@@ -471,6 +471,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
         receipt_key_path: key_path,
         deny_write_paths: vec![],
         deny_read_paths: vec![],
+        allow_read_files: vec![],
         deny_ipc_dirs: vec![],
         capabilities: eff,
         temp_dir: None,

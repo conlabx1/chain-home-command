@@ -131,6 +131,7 @@ pub struct SandboxSpec {
     pub protected_paths: Vec<PathBuf>,
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_read_paths: Vec<PathBuf>,
+    pub allow_read_files: Vec<PathBuf>,
     pub deny_ipc_dirs: Vec<PathBuf>,
     pub receipt_key_path: PathBuf,
     pub capabilities: EffectiveCapabilities,
@@ -250,6 +251,9 @@ pub fn render_seatbelt_profile(spec: &SandboxSpec) -> io::Result<String> {
     )?;
     for denied_read in &spec.deny_read_paths {
         push_rule(&mut profile, "deny file-read*", "subpath", denied_read)?;
+    }
+    for allowed_read in &spec.allow_read_files {
+        push_rule(&mut profile, "allow file-read*", "literal", allowed_read)?;
     }
     for ipc_dir in &spec.deny_ipc_dirs {
         let quoted = seatbelt_quote(ipc_dir)?;
@@ -413,6 +417,13 @@ fn bwrap_mount_restrictions(
             ));
         }
     }
+    for allowed_read in &spec.allow_read_files {
+        let canon = canonicalize_existing_ancestor(allowed_read);
+        if canon.is_file() {
+            let s = canon.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
+    }
     if !spec.capabilities.capabilities.network {
         args.push("--unshare-net".into());
     }
@@ -487,11 +498,12 @@ fn wrap_linux_bwrap(
     })
 }
 
-pub fn wrap_command(
+fn wrap_command_with_support(
     cmd_path: &Path,
     argv: &[String],
     mode: SandboxMode,
     spec: &SandboxSpec,
+    support: SandboxSupport,
 ) -> io::Result<WrappedCommand> {
     if mode == SandboxMode::Off {
         return Ok(WrappedCommand {
@@ -503,7 +515,7 @@ pub fn wrap_command(
             _guard: None,
         });
     }
-    match detect_sandbox_support() {
+    match support {
         SandboxSupport::MacOsSeatbelt => {
             let mut owned_spec = spec.clone();
             let mut env_overrides = Vec::new();
@@ -543,9 +555,13 @@ pub fn wrap_command(
         }
         SandboxSupport::LinuxBwrap => wrap_linux_bwrap(cmd_path, argv, spec),
         SandboxSupport::Unavailable(reason) => {
-            if mode == SandboxMode::Enforce {
+            if mode == SandboxMode::Enforce
+                || (spec.capabilities.untrusted && mode == SandboxMode::Auto)
+            {
                 Err(io::Error::other(format!(
-                    "sandbox enforcement requested but OS sandbox unavailable: {reason}"
+                    "sandbox enforcement required (mode={}, untrusted={}) but OS sandbox unavailable: {reason}",
+                    mode.as_str(),
+                    spec.capabilities.untrusted
                 )))
             } else {
                 eprintln!("[ORCH-SANDBOX] fallback=unsupported reason={reason}");
@@ -560,6 +576,15 @@ pub fn wrap_command(
             }
         }
     }
+}
+
+pub fn wrap_command(
+    cmd_path: &Path,
+    argv: &[String],
+    mode: SandboxMode,
+    spec: &SandboxSpec,
+) -> io::Result<WrappedCommand> {
+    wrap_command_with_support(cmd_path, argv, mode, spec, detect_sandbox_support())
 }
 
 #[derive(Args)]
@@ -613,6 +638,7 @@ pub fn run(args: SandboxArgs) -> io::Result<()> {
     let spec = SandboxSpec {
         deny_write_paths: vec![state_dir.clone(), resolved.join(".git")],
         deny_read_paths,
+        allow_read_files: vec![],
         deny_ipc_dirs: vec![state_dir.join("run")],
         workdir: resolved,
         allowed_paths: vec![],
@@ -656,6 +682,26 @@ mod tests {
     use crate::policy::{resolve_capabilities, PolicyConfig};
     use crate::test_support::TempDir;
 
+    fn test_spec(root: &Path, mode: &str, untrusted: bool) -> SandboxSpec {
+        SandboxSpec {
+            workdir: root.join("work"),
+            allowed_paths: vec![],
+            protected_paths: vec![],
+            deny_write_paths: vec![],
+            deny_read_paths: vec![],
+            allow_read_files: vec![],
+            deny_ipc_dirs: vec![],
+            receipt_key_path: root.join("cfg/receipt.key"),
+            capabilities: resolve_capabilities(
+                &PolicyConfig::default(),
+                Some("fast"),
+                mode,
+                untrusted,
+            ),
+            temp_dir: None,
+        }
+    }
+
     #[test]
     fn seatbelt_quote_escapes_special_chars_and_rejects_control_chars() {
         let ok = seatbelt_quote(Path::new(r#"/tmp/a"b\c"#)).unwrap();
@@ -667,70 +713,109 @@ mod tests {
     #[test]
     fn enforce_fails_closed_when_mocked_profile_rendered_for_readonly() {
         let temp = TempDir::new();
-        let spec = SandboxSpec {
-            workdir: temp.0.join("work"),
-            allowed_paths: vec![],
-            protected_paths: vec![temp.0.join("work/secret")],
-            deny_write_paths: vec![temp.0.join("state"), temp.0.join("work/.git")],
-            deny_read_paths: vec![temp.0.join("state/leaf-tokens")],
-            deny_ipc_dirs: vec![temp.0.join("state/run")],
-            receipt_key_path: temp.0.join("cfg/receipt.key"),
-            capabilities: resolve_capabilities(
-                &PolicyConfig::default(),
-                Some("fast"),
-                "readonly",
-                false,
-            ),
-            temp_dir: None,
-        };
+        let mut spec = test_spec(&temp.0, "readonly", false);
+        spec.protected_paths = vec![temp.0.join("work/secret")];
+        spec.deny_write_paths = vec![temp.0.join("state"), temp.0.join("work/.git")];
+        spec.deny_read_paths = vec![temp.0.join("state/leaf-tokens")];
+        spec.deny_ipc_dirs = vec![temp.0.join("state/run")];
         let profile = render_seatbelt_profile(&spec).unwrap();
-        assert!(profile.contains("(deny file-write*)"));
-        assert!(profile.contains("(deny lsopen)"));
-        assert!(profile.contains("com.apple.coreservices.launchservicesd"));
-        assert!(profile.contains("com.apple.lsd.mapdb"));
-        assert!(!profile.contains("/dev/tty"));
-        assert!(profile.contains("(deny file-read*"));
-        assert!(!profile.contains("(deny file-read-data"));
-        assert!(profile.contains("(deny network-outbound)"));
-        assert!(!profile.contains("(allow file-write* (subpath"));
+        for needle in [
+            "(deny file-write*)",
+            "(deny lsopen)",
+            "com.apple.coreservices.launchservicesd",
+            "com.apple.lsd.mapdb",
+            "(deny file-read*",
+        ] {
+            assert!(profile.contains(needle), "missing {needle}");
+        }
+        for absent in [
+            "/dev/tty",
+            "(deny file-read-data",
+            "(deny network-outbound)\n",
+            "(allow file-write* (subpath",
+        ] {
+            assert!(!profile.contains(absent), "unexpected {absent}");
+        }
+        let untrusted = render_seatbelt_profile(&test_spec(&temp.0, "readonly", true)).unwrap();
+        assert!(untrusted.contains("(deny network-outbound)\n(deny network-inbound)\n"));
     }
 
     #[test]
     fn seatbelt_profile_blocks_ssh_aws_and_receipt_key_with_file_read_star() {
         let temp = TempDir::new();
-        let ssh = home_dir().join(".ssh");
-        let aws = home_dir().join(".aws");
-        let key_path = temp.0.join("cfg/receipt.key");
-        let spec = SandboxSpec {
-            workdir: temp.0.join("work"),
-            allowed_paths: vec![],
-            protected_paths: vec![],
-            deny_write_paths: vec![],
-            deny_read_paths: vec![ssh.clone(), aws.clone()],
-            deny_ipc_dirs: vec![],
-            receipt_key_path: key_path.clone(),
-            capabilities: resolve_capabilities(
-                &PolicyConfig::default(),
-                Some("fast"),
-                "write",
-                false,
-            ),
-            temp_dir: None,
-        };
+        let (ssh, aws) = (home_dir().join(".ssh"), home_dir().join(".aws"));
+        let mut spec = test_spec(&temp.0, "write", false);
+        spec.deny_read_paths = vec![ssh.clone(), aws.clone()];
         let profile = render_seatbelt_profile(&spec).unwrap();
         assert!(!profile.contains("file-read-data"));
-        assert!(profile.contains(&format!(
-            "(deny file-read* (literal {}))",
-            seatbelt_quote(&key_path).unwrap()
-        )));
-        assert!(profile.contains(&format!(
-            "(deny file-read* (subpath {}))",
-            seatbelt_quote(&ssh).unwrap()
-        )));
-        assert!(profile.contains(&format!(
-            "(deny file-read* (subpath {}))",
-            seatbelt_quote(&aws).unwrap()
-        )));
+        let key_q = seatbelt_quote(&spec.receipt_key_path).unwrap();
+        assert!(profile.contains(&format!("(deny file-read* (literal {key_q}))")));
+        for dir in [&ssh, &aws] {
+            let q = seatbelt_quote(dir).unwrap();
+            assert!(profile.contains(&format!("(deny file-read* (subpath {q}))")));
+        }
+    }
+
+    #[test]
+    fn allow_read_files_appears_after_deny_read_in_seatbelt_and_bwrap() {
+        let temp = TempDir::new();
+        let tokens_dir = temp.0.join("state/leaf-tokens");
+        fs::create_dir_all(&tokens_dir).unwrap();
+        let own_token = tokens_dir.join("ORCH-self.json");
+        fs::write(&own_token, "{\"active\":true}").unwrap();
+        let mut spec = test_spec(&temp.0, "write", false);
+        spec.deny_read_paths = vec![tokens_dir.clone()];
+        spec.allow_read_files = vec![own_token.clone()];
+
+        let profile = render_seatbelt_profile(&spec).unwrap();
+        let deny_q = seatbelt_quote(&tokens_dir).unwrap();
+        let allow_q = seatbelt_quote(&own_token).unwrap();
+        let deny_pos = profile
+            .find(&format!("(deny file-read* (subpath {deny_q}))"))
+            .unwrap();
+        let allow_pos = profile
+            .find(&format!("(allow file-read* (literal {allow_q}))"))
+            .unwrap();
+        assert!(allow_pos > deny_pos, "{profile}");
+
+        let mut args = Vec::new();
+        bwrap_mount_restrictions(&mut args, &spec, &[], vec![]).unwrap();
+        let tmpfs_pos = args.iter().position(|a| a == "--tmpfs").unwrap();
+        let own_s = canonicalize_existing_ancestor(&own_token)
+            .to_string_lossy()
+            .into_owned();
+        let bind_pos = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", own_s.as_str(), own_s.as_str()])
+            .unwrap();
+        assert!(bind_pos > tmpfs_pos, "{args:?}");
+    }
+
+    #[test]
+    fn untrusted_auto_sandbox_fails_closed_when_os_sandbox_unavailable() {
+        let temp = TempDir::new();
+        let unavail = || SandboxSupport::Unavailable("no kernel sandbox".into());
+        let argv = vec!["hi".into()];
+        let err = wrap_command_with_support(
+            Path::new("/bin/echo"),
+            &argv,
+            SandboxMode::Auto,
+            &test_spec(&temp.0, "readonly", true),
+            unavail(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("untrusted=true"), "{err}");
+
+        let fallback = wrap_command_with_support(
+            Path::new("/bin/echo"),
+            &argv,
+            SandboxMode::Auto,
+            &test_spec(&temp.0, "readonly", false),
+            unavail(),
+        )
+        .unwrap();
+        assert!(!fallback.active && fallback.backend == "unsupported");
     }
 
     #[test]
@@ -738,63 +823,28 @@ mod tests {
         let temp = TempDir::new();
         let workdir = temp.0.join("work");
         fs::create_dir_all(&workdir).unwrap();
-        let canon_wd = canonicalize_existing_ancestor(&workdir);
+        let roots = [canonicalize_existing_ancestor(&workdir)];
         let missing_inside = workdir.join("missing-secret");
-        let missing_outside = temp.0.join("outside-missing");
-        let base_spec = SandboxSpec {
-            workdir: workdir.clone(),
-            allowed_paths: vec![],
-            protected_paths: vec![],
-            deny_write_paths: vec![],
-            deny_read_paths: vec![missing_outside.clone()],
-            deny_ipc_dirs: vec![],
-            receipt_key_path: temp.0.join("cfg/receipt.key"),
-            capabilities: resolve_capabilities(
-                &PolicyConfig::default(),
-                Some("fast"),
-                "write",
-                false,
-            ),
-            temp_dir: None,
-        };
-        let mut ok_args = Vec::new();
-        bwrap_mount_restrictions(
-            &mut ok_args,
-            &base_spec,
-            std::slice::from_ref(&canon_wd),
-            vec![],
-        )
-        .unwrap();
+        let check = |s: &SandboxSpec| bwrap_mount_restrictions(&mut Vec::new(), s, &roots, vec![]);
+        let mut base = test_spec(&temp.0, "write", false);
+        base.deny_read_paths = vec![temp.0.join("outside-missing")];
+        check(&base).unwrap();
 
-        let bad_read_spec = SandboxSpec {
+        let err = check(&SandboxSpec {
             deny_read_paths: vec![missing_inside.clone()],
-            ..base_spec.clone()
-        };
-        let mut args = Vec::new();
-        let err = bwrap_mount_restrictions(
-            &mut args,
-            &bad_read_spec,
-            std::slice::from_ref(&canon_wd),
-            vec![],
-        )
+            ..base.clone()
+        })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err
             .to_string()
             .contains("bwrap cannot mask a non-existent path inside a writable mount"));
 
-        let bad_ipc_spec = SandboxSpec {
+        let ipc_err = check(&SandboxSpec {
             deny_read_paths: vec![],
             deny_ipc_dirs: vec![missing_inside],
-            ..base_spec
-        };
-        let mut ipc_args = Vec::new();
-        let ipc_err = bwrap_mount_restrictions(
-            &mut ipc_args,
-            &bad_ipc_spec,
-            std::slice::from_ref(&canon_wd),
-            vec![],
-        )
+            ..base
+        })
         .unwrap_err();
         assert_eq!(ipc_err.kind(), io::ErrorKind::PermissionDenied);
     }
@@ -824,46 +874,51 @@ mod tests {
             return;
         }
         let temp = TempDir::new();
-        let workdir = temp.0.join("work");
-        let protected = workdir.join("protected");
-        let git_dir = workdir.join(".git");
-        let state_dir = temp.0.join("state");
-        let cfg_dir = temp.0.join("cfg");
-        let outside = temp.0.join("outside");
+        let (workdir, state_dir, cfg_dir, outside) = (
+            temp.0.join("work"),
+            temp.0.join("state"),
+            temp.0.join("cfg"),
+            temp.0.join("outside"),
+        );
+        let (protected, git_dir, tokens_dir, run_dir) = (
+            workdir.join("protected"),
+            workdir.join(".git"),
+            state_dir.join("leaf-tokens"),
+            state_dir.join("run"),
+        );
         let key_path = cfg_dir.join("receipt.key");
-        for d in [&protected, &git_dir, &state_dir, &cfg_dir, &outside] {
+        for d in [
+            &protected,
+            &git_dir,
+            &tokens_dir,
+            &run_dir,
+            &cfg_dir,
+            &outside,
+        ] {
             fs::create_dir_all(d).unwrap();
         }
         fs::write(&key_path, "secret-hex-key\n").unwrap();
+        let (own_tok, other_tok) = (tokens_dir.join("own.json"), tokens_dir.join("other.json"));
+        fs::write(&own_tok, "own-token\n").unwrap();
+        fs::write(&other_tok, "other-token\n").unwrap();
 
-        let run_dir = state_dir.join("run");
-        fs::create_dir_all(&run_dir).unwrap();
         let sock_path = PathBuf::from(format!("/tmp/ch-sbipc-{:08x}.sock", rand::random::<u32>()));
         let ipc_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
-        let ipc_dir = sock_path.parent().unwrap().to_owned();
-        let write_spec = SandboxSpec {
-            workdir: workdir.clone(),
-            allowed_paths: vec![],
-            protected_paths: vec![protected.clone()],
-            deny_write_paths: vec![state_dir.clone(), git_dir.clone()],
-            deny_read_paths: vec![state_dir.join("leaf-tokens")],
-            deny_ipc_dirs: vec![run_dir, ipc_dir],
-            receipt_key_path: key_path.clone(),
-            capabilities: resolve_capabilities(
-                &PolicyConfig::default(),
-                Some("fast"),
-                "write",
-                false,
-            ),
-            temp_dir: None,
-        };
-        assert!(run_sh(
-            &format!("echo hi > '{}'", workdir.join("ok.txt").display()),
+        let mut write_spec = test_spec(&temp.0, "write", false);
+        write_spec.protected_paths = vec![protected.clone()];
+        write_spec.deny_write_paths = vec![state_dir.clone(), git_dir.clone()];
+        write_spec.deny_read_paths = vec![tokens_dir];
+        write_spec.allow_read_files = vec![own_tok.clone()];
+        write_spec.deny_ipc_dirs = vec![run_dir, sock_path.parent().unwrap().to_owned()];
+
+        let ok = |cmd: String, spec: &SandboxSpec| run_sh(&cmd, spec).status.success();
+        assert!(ok(
+            format!("echo hi > '{}'", workdir.join("ok.txt").display()),
             &write_spec
-        )
-        .status
-        .success());
+        ));
+        assert!(ok(format!("cat '{}'", own_tok.display()), &write_spec));
         for blocked_cmd in [
+            format!("cat '{}'", other_tok.display()),
             format!("echo no > '{}'", outside.join("bad.txt").display()),
             format!("echo no > '{}'", protected.join("bad.txt").display()),
             format!("echo no > '{}'", git_dir.join("config").display()),
@@ -880,39 +935,32 @@ mod tests {
                 sock_path.display()
             ),
         ] {
-            let res = run_sh(&blocked_cmd, &write_spec);
-            assert!(!res.status.success(), "expected block for: {blocked_cmd}");
+            assert!(
+                !ok(blocked_cmd.clone(), &write_spec),
+                "expected block: {blocked_cmd}"
+            );
         }
         drop(ipc_listener);
         drop(fs::remove_file(&sock_path));
-        let bad_key_spec = SandboxSpec {
+        assert!(render_seatbelt_profile(&SandboxSpec {
             receipt_key_path: workdir.join("receipt.key"),
             ..write_spec.clone()
-        };
-        assert!(render_seatbelt_profile(&bad_key_spec).is_err());
+        })
+        .is_err());
         let ro_spec = SandboxSpec {
-            capabilities: resolve_capabilities(
-                &PolicyConfig::default(),
-                Some("fast"),
-                "readonly",
-                false,
-            ),
+            capabilities: test_spec(&temp.0, "readonly", false).capabilities,
             ..write_spec
         };
-        assert!(!run_sh(
-            &format!("echo no > '{}'", workdir.join("ro.txt").display()),
+        assert!(!ok(
+            format!("echo no > '{}'", workdir.join("ro.txt").display()),
             &ro_spec
-        )
-        .status
-        .success());
+        ));
     }
 
     #[test]
     fn sandbox_check_default_deny_read_paths_covers_sensitive_home_and_provider_creds() {
         let tmp = TempDir::new();
-        let home = tmp.0.join("home");
-        let state = tmp.0.join("state");
-        let work = tmp.0.join("work");
+        let (home, state, work) = (tmp.0.join("home"), tmp.0.join("state"), tmp.0.join("work"));
         for d in [&home, &state, &work] {
             fs::create_dir_all(d).unwrap();
         }
