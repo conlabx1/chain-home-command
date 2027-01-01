@@ -1,6 +1,6 @@
 use crate::child_env::PROVIDER_KEYS;
 use regex::Regex;
-use std::{env, sync::LazyLock};
+use std::{borrow::Cow, env, sync::LazyLock};
 
 const MAX_ENV_SECRETS: usize = 256;
 const MIN_SECRET_LEN: usize = 8;
@@ -77,8 +77,10 @@ fn strip_absolute_paths(text: &str) -> String {
     static WIN_PATH: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
     static UNIX_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?P<prefix>^|[\s:'\x22(=`\[,;{<\]}>|])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*")
-            .ok()
+        Regex::new(
+            r"(?P<prefix>^|[\s:'\x22(=`\[,;{<\]}>|\\~])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*",
+        )
+        .ok()
     });
     let (Some(win), Some(unix)) = (&*WIN_PATH, &*UNIX_PATH) else {
         return "<path>".into();
@@ -88,18 +90,37 @@ fn strip_absolute_paths(text: &str) -> String {
 }
 
 pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
-    static ANSI: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    static ANSI_SEQ: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:\x1b\[|\x9b)[0-9:;<=>?]*[ -/]*[@-~]",
-            r"|(?:\x1b\]|\x9d|\x1b[PX^_]|[\x90\x98\x9e\x9f])",
+            r"|\x1b[(-/][ -~]",
+            r"|\x1b[0-9A-OQ-WYZa-z=>]",
+        ))
+        .ok()
+    });
+    static ANSI_STR: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:\x1b\]|\x9d|\x1b[PX^_]|[\x90\x98\x9e\x9f])",
             r"[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)",
         ))
         .ok()
     });
-    let Some(ansi) = ANSI.as_ref() else {
+    static ANSI_END: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f]").ok());
+    let (Some(seq), Some(ctrl), Some(end)) = (&*ANSI_SEQ, &*ANSI_STR, &*ANSI_END) else {
         return "<redacted>".into();
     };
-    let stripped = ansi.replace_all(raw, "");
+    let mut stripped = seq.replace_all(raw, "").into_owned();
+    for _ in 0..4 {
+        match ctrl.replace_all(&stripped, "") {
+            Cow::Borrowed(_) => break,
+            Cow::Owned(next) => stripped = next,
+        }
+    }
+    if let Some(m) = end.find(&stripped) {
+        stripped.truncate(m.start());
+    }
+    let stripped = seq.replace_all(&stripped, "");
     let mut collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     collapsed.retain(|c| {
         !(c.is_control() || crate::hooks::prompt_guard::is_invisible_or_format_char(c))

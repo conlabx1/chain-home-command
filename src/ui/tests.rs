@@ -464,11 +464,14 @@ fn orca_fast_failure_does_not_poison_healthy_cache_and_respects_in_flight_guard(
 }
 
 #[test]
-fn shared_os_approval_enforces_cooldown_across_unlock_and_controls() {
+fn unlock_and_controls_use_isolated_cooldowns_with_unlock_backoff() {
     let _lock = controls::CONTROL_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     controls::reset_approval_cooldown_for_test();
+    controls::reset_unlock_cooldown_for_test();
+
+    // /api/controls still enforces its own cooldown without blocking unlock.
     let denied = controls::run_serialized_approval_with(|| {
         Err(controls::ControlError::ApprovalDenied("cancelled".into()))
     });
@@ -480,13 +483,50 @@ fn shared_os_approval_enforces_cooldown_across_unlock_and_controls() {
         controls::run_serialized_approval_with(|| Ok(())),
         Err(controls::ControlError::InFlight("approval cooldown active"))
     ));
+    assert!(controls::run_serialized_unlock_approval_with(|| Ok(())).is_ok());
     controls::reset_approval_cooldown_for_test();
-    assert!(controls::run_serialized_approval_with(|| Ok(())).is_ok());
+    controls::reset_unlock_cooldown_for_test();
+
+    // Repeated unlock rejections escalate 30s -> 60s -> 120s -> 240s -> 300s (capped)
+    // and never block /api/controls.
+    for (idx, expected_secs) in [30u64, 60, 120, 240, 300, 300].into_iter().enumerate() {
+        let streak = (idx + 1) as u32;
+        let res = controls::run_serialized_unlock_approval_with(|| {
+            Err(controls::ControlError::ApprovalDenied("cancelled".into()))
+        });
+        assert!(matches!(
+            res,
+            Err(controls::ControlError::ApprovalDenied(_))
+        ));
+        assert_eq!(controls::unlock_rejection_streak_for_test(), streak);
+        let expected = std::time::Duration::from_secs(expected_secs);
+        let min_expected = std::time::Duration::from_secs(expected_secs - 5);
+        assert_eq!(controls::unlock_rejection_cooldown(streak), expected);
+        let remaining = controls::unlock_cooldown_remaining_for_test().unwrap();
+        assert!(
+            remaining > min_expected && remaining <= expected,
+            "expected ~{expected_secs}s cooldown, got {remaining:?}"
+        );
+        assert!(matches!(
+            controls::run_serialized_unlock_approval_with(|| Ok(())),
+            Err(controls::ControlError::InFlight("approval cooldown active"))
+        ));
+        assert!(controls::run_serialized_approval_with(|| Ok(())).is_ok());
+        controls::reset_approval_cooldown_for_test();
+        controls::clear_unlock_cooldown_deadline_for_test();
+    }
+
+    // Successful unlock resets streak to 0 and only cools down unlock, never /api/controls.
+    assert!(controls::run_serialized_unlock_approval_with(|| Ok(())).is_ok());
+    assert_eq!(controls::unlock_rejection_streak_for_test(), 0);
     assert!(matches!(
-        controls::run_serialized_approval_with(|| Ok(())),
+        controls::run_serialized_unlock_approval_with(|| Ok(())),
         Err(controls::ControlError::InFlight("approval cooldown active"))
     ));
+    assert!(controls::run_serialized_approval_with(|| Ok(())).is_ok());
+
     controls::reset_approval_cooldown_for_test();
+    controls::reset_unlock_cooldown_for_test();
 }
 
 #[test]

@@ -307,6 +307,37 @@ fn manual_wake_success_does_not_commit_over_a_new_claim() {
 }
 
 #[test]
+fn stale_manual_wake_after_claim_cleared_does_not_overwrite_wake_count() {
+    let tmp = TempDir::new();
+    let address = "dispatch:stale-cleared";
+    let result = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
+        locked(&tmp.0, || {
+            let mut store = WatchdogStore::load(&tmp.0)?;
+            let state = store.sessions.get_mut(address).unwrap();
+            assert_ne!(state.in_flight_id, 0);
+            state.in_flight_id = 0;
+            state.in_flight_until = 0;
+            state.mark(WakeStage::Interrupt, now());
+            store.save(&tmp.0)
+        })?;
+        Ok(orca::WakeReceipt {
+            interrupted: Some(false),
+            delivery: "queued".into(),
+            note: "sent".into(),
+        })
+    })
+    .unwrap();
+    assert!(!result.persisted);
+    assert_eq!(result.wake_count, 0);
+    let store = WatchdogStore::load(&tmp.0).unwrap();
+    let state = &store.sessions[address];
+    assert_eq!(state.in_flight_id, 0);
+    assert_eq!(state.in_flight_until, 0);
+    assert_eq!(state.wake_count, 1);
+    assert_eq!(state.last_stage, "interrupt");
+}
+
+#[test]
 fn active_claim_suppresses_duplicate_automatic_wakes() {
     let tmp = TempDir::new();
     let expires = now() + 60;

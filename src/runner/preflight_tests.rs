@@ -75,14 +75,26 @@ fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
         "\u{9b}38:2:1:2:3m/Users/alice/secret",
         "\x1bPfoo\x1b\\/Users/alice/secret",
         "\u{9f}foo\u{9c}/Users/alice/secret",
+        "\x1b(B/Users/alice/secret",
+        "\x1b7/Users/alice/secret",
+        "\x1bM/Users/alice/secret",
+        "\x1b]0;a\x1b]1;b\x07c\x07/Users/alice/secret",
     ] {
         assert_eq!(sanitize_reason(raw), "<path>");
+    }
+    for raw in [
+        "\x1b]0;a\x1b]1;b\x07/Users/alice/secret",
+        "\x1b]0;unterminated/Users/alice/secret",
+    ] {
+        let out = sanitize_reason(raw);
+        assert!(!out.contains("/Users/alice"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
     }
     for prefix in ["err={", "err,", "err;", "err<"] {
         let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret}}"));
         assert_eq!(reason, format!("{prefix}<path>"));
     }
-    for prefix in ["err]", "err}", "err>", "err|"] {
+    for prefix in ["err]", "err}", "err>", "err|", "err\\", "err~"] {
         let reason = sanitize_reason(&format!("{prefix}/Users/alice/secret"));
         assert_eq!(reason, format!("{prefix}<path>"));
     }

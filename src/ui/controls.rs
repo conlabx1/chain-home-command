@@ -31,9 +31,21 @@ const MAX_OSASCRIPT_STDOUT_BYTES: u64 = 4096;
 const SUCCESS_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(any(target_os = "macos", test))]
 const REJECTION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(any(target_os = "macos", test))]
+const UNLOCK_MAX_REJECTION_COOLDOWN_SECS: u64 = 300;
+
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::AtomicU32;
 
 static APPROVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static COOLDOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+#[cfg(any(target_os = "macos", test))]
+static UNLOCK_APPROVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", test))]
+static UNLOCK_COOLDOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+#[cfg(any(target_os = "macos", test))]
+static UNLOCK_REJECTION_STREAK: AtomicU32 = AtomicU32::new(0);
 #[cfg(test)]
 pub(crate) static CONTROL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -272,6 +284,106 @@ pub(super) fn reset_approval_cooldown_for_test() {
     *COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct UnlockApprovalInFlightGuard;
+
+#[cfg(any(target_os = "macos", test))]
+impl UnlockApprovalInFlightGuard {
+    fn acquire() -> Result<Self, ControlError> {
+        if UNLOCK_APPROVAL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ControlError::InFlight(
+                "another unlock approval is already in flight",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for UnlockApprovalInFlightGuard {
+    fn drop(&mut self) {
+        UNLOCK_APPROVAL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn check_unlock_cooldown() -> Result<(), ControlError> {
+    let until = UNLOCK_COOLDOWN_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if until.is_some_and(|deadline| std::time::Instant::now() < deadline) {
+        return Err(ControlError::InFlight("approval cooldown active"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn record_unlock_cooldown(duration: std::time::Duration) {
+    let mut until = UNLOCK_COOLDOWN_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *until = Some(std::time::Instant::now() + duration);
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn unlock_rejection_cooldown(streak: u32) -> std::time::Duration {
+    let shift = streak.saturating_sub(1).min(4);
+    let secs = REJECTION_COOLDOWN
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(UNLOCK_MAX_REJECTION_COOLDOWN_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bump_unlock_rejection_streak() -> u32 {
+    let mut current = UNLOCK_REJECTION_STREAK.load(Ordering::Acquire);
+    loop {
+        let next = current.saturating_add(1);
+        match UNLOCK_REJECTION_STREAK.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reset_unlock_cooldown_for_test() {
+    *UNLOCK_COOLDOWN_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    UNLOCK_REJECTION_STREAK.store(0, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(super) fn clear_unlock_cooldown_deadline_for_test() {
+    *UNLOCK_COOLDOWN_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(test)]
+pub(super) fn unlock_rejection_streak_for_test() -> u32 {
+    UNLOCK_REJECTION_STREAK.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(super) fn unlock_cooldown_remaining_for_test() -> Option<std::time::Duration> {
+    let now = std::time::Instant::now();
+    let until = UNLOCK_COOLDOWN_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    until.map(|deadline| deadline.saturating_duration_since(now))
+}
+
 fn build_quota_probe_state_with(
     quota_cfg: &crate::config::QuotaConfig,
     env_var: impl Fn(&str) -> Option<String>,
@@ -470,20 +582,34 @@ fn request_os_approval(summary: &str) -> Result<(), ControlError> {
     request_os_dialog("Chain Home Control 승인", summary)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn run_serialized_unlock_approval_inner<F>(approver: F) -> Result<(), ControlError>
+where
+    F: FnOnce() -> Result<(), ControlError>,
+{
+    let _guard = UnlockApprovalInFlightGuard::acquire()?;
+    check_unlock_cooldown()?;
+    let decision = approver();
+    match &decision {
+        Ok(()) => {
+            UNLOCK_REJECTION_STREAK.store(0, Ordering::Release);
+            record_unlock_cooldown(SUCCESS_COOLDOWN);
+        }
+        Err(ControlError::ApprovalDenied(_)) => {
+            let streak = bump_unlock_rejection_streak();
+            record_unlock_cooldown(unlock_rejection_cooldown(streak));
+        }
+        _ => {}
+    }
+    decision
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn request_serialized_os_approval(
     title: &str,
     summary: &str,
 ) -> Result<(), ControlError> {
-    let _guard = ApprovalInFlightGuard::acquire()?;
-    check_approval_cooldown()?;
-    let decision = request_os_dialog(title, summary);
-    match &decision {
-        Ok(()) => record_cooldown(SUCCESS_COOLDOWN),
-        Err(ControlError::ApprovalDenied(_)) => record_cooldown(REJECTION_COOLDOWN),
-        _ => {}
-    }
-    decision
+    run_serialized_unlock_approval_inner(|| request_os_dialog(title, summary))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -510,6 +636,14 @@ where
         _ => {}
     }
     decision
+}
+
+#[cfg(test)]
+pub(super) fn run_serialized_unlock_approval_with<F>(approver: F) -> Result<(), ControlError>
+where
+    F: FnOnce() -> Result<(), ControlError>,
+{
+    run_serialized_unlock_approval_inner(approver)
 }
 
 pub(super) enum ClaudeSyncOutcome {

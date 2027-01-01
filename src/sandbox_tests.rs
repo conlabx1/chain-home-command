@@ -105,10 +105,13 @@ fn seatbelt_blocks_non_file_escapes_and_accepts_profile() {
         "(deny process-info*)",
         "(allow process-info* (target self))",
         "(deny sysctl-read)",
-        r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os") (sysctl-name-prefix "kern.boot") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.clockrate") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.usrstack") (sysctl-name "kern.usrstack64") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "security.mac.sandbox.") (sysctl-name-prefix "vm.pagesize"))"#,
+        r#"(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.boottime") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.ngroups") (sysctl-name "kern.clockrate") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.usrstack") (sysctl-name "kern.usrstack64") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "security.mac.sandbox.") (sysctl-name-prefix "vm.pagesize"))"#,
     ] {
         assert!(profile.lines().any(|line| line == rule), "missing {rule}");
     }
+    assert!(profile.contains(r#"(sysctl-name "kern.version")"#));
+    assert!(profile.contains(r#"(sysctl-name "kern.boottime")"#));
+    assert!(!profile.contains(r#"(sysctl-name-prefix "kern.boot")"#));
     for service in [
         "com.apple.pasteboard.1",
         "com.apple.coreservices.appleevents",
@@ -168,6 +171,12 @@ n = lib.proc_listpids(1, 0, pids, c.sizeof(pids))
 assert n <= 0 or set(pids[:n // c.sizeof(c.c_int)]) <= {0, os.getpid()}, n
 assert lib.proc_pidpath(sibling, buf, 4096) <= 0
 assert lib.proc_pidpath(os.getpid(), buf, 4096) > 0, c.get_errno()
+lib.sysctlbyname.argtypes = [c.c_char_p, c.c_void_p, c.POINTER(c.c_size_t), c.c_void_p, c.c_size_t]
+lib.sysctlbyname.restype = c.c_int
+ver = c.create_string_buffer(1024)
+vsize = c.c_size_t(len(ver))
+assert lib.sysctlbyname(b"kern.version", ver, c.byref(vsize), None, 0) == 0, c.get_errno()
+assert vsize.value > 0 and b"Darwin" in ver.value, ver.value
 "#;
     let output = Command::new("/usr/bin/sandbox-exec")
         .arg("-f")
