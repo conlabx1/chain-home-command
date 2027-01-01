@@ -95,6 +95,93 @@ fn wrappers_raw_queries_and_call_hints() {
 }
 
 #[test]
+fn bundled_env_unset_cannot_hide_a_protected_deletion() {
+    let tmp = TempDir::new();
+    let target = tmp.0.join("protected");
+    let cfg = ChainHomeConfig {
+        exempt_paths: vec![],
+        protected_paths: vec![crate::config::ProtectedPathConfig {
+            path: target.to_string_lossy().into_owned(),
+            allow_exceptions: vec![],
+        }],
+        ..Default::default()
+    };
+    let command = "env -iu HOME rm -rf protected";
+    let result = inspect_shell_command(command, &tmp.0, &cfg);
+    assert!(result
+        .shell_recursive_delete_targets
+        .contains(&resolve_path("protected", Some(&tmp.0))));
+    let response = crate::hooks::handle_hook(
+        crate::hooks::HookEvent::PreToolUse,
+        crate::hooks::Host::Claude,
+        &serde_json::json!({
+            "cwd": tmp.0,
+            "session_id": "bundled-env",
+            "tool_name": "Bash",
+            "tool_input": {"command": command}
+        }),
+        &cfg,
+        &tmp.0,
+    )
+    .unwrap();
+    assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn wrapper_flags_preserve_deletion_targets() {
+    let tmp = TempDir::new();
+    let target = resolve_path("x", Some(&tmp.0));
+    for script in [
+        "env -iu HOME rm -rf x",
+        "env -iS 'rm -rf x'",
+        "env -iS'rm -rf' x",
+        "env -iuSHELL --unset=HOME --split-string='rm -rf' x",
+        "timeout -vk 5 10 rm -rf x",
+        "gtimeout -vs TERM 10 rm -rf x",
+        "sudo --user root rm -rf x",
+        "sudo -nu root -ng staff -nh host -np prompt -nC 4 -nR / -nT 2 rm -rf x",
+        "sudo --user=root --group=staff --host=host --prompt=p --chroot=/ --command-timeout=2 rm -rf x",
+        "sudo --group staff --host host --prompt p --chroot / --command-timeout 2 rm -rf x",
+        "doas -nC config -nu root rm -rf x",
+        "nice -n5 rm -rf x",
+        "nice -vn 5 rm -rf x",
+        "caffeinate -it 5 -sw 42 rm -rf x",
+        "time -vf fmt -ao out rm -rf x",
+        "watch -tn 3 -tq 2 'rm -rf x'",
+        "sshpass -vp dummy rm -rf x",
+        "sshpass -vf file rm -rf x",
+        "sshpass -vd 3 -vP prompt rm -rf x",
+        "su -- root -c 'rm -rf x'",
+        "su -- root --command 'rm -rf x'",
+        "su -- root --command='rm -rf x'",
+    ] {
+        let result = inspect(script, &tmp.0);
+        assert!(
+            result.deletion_signals.iter().any(|s| s.targets.contains(&target)),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn wrapper_chdir_resolves_relative_deletion_targets() {
+    let tmp = TempDir::new();
+    for (prefix, dir) in [
+        ("env -iC /tmp", "/tmp"),
+        ("env -iC/tmp", "/tmp"),
+        ("env --chdir=/tmp", "/tmp"),
+        ("sudo -D /dir", "/dir"),
+        ("sudo -nD /dir", "/dir"),
+        ("sudo --chdir /dir", "/dir"),
+        ("sudo --chdir=/dir", "/dir"),
+    ] {
+        let result = inspect(&format!("{prefix} rm -rf x"), &tmp.0);
+        let target = resolve_path(&format!("{dir}/x"), Some(&tmp.0));
+        assert!(result.shell_write_targets.contains(&target), "{prefix}");
+    }
+}
+
+#[test]
 fn write_commands_and_read_only_alternatives() {
     let tmp = TempDir::new();
     let r=inspect("sed -i '' 's/a/b/' a b; perl -pi -e 's/a/b/' c; git -C sub apply change.patch; python -c \"from pathlib import Path; Path('d').write_text('v')\"",&tmp.0);

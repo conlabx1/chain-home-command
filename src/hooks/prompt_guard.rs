@@ -1,7 +1,8 @@
 use crate::config::PromptGuardConfig;
 use regex::Regex;
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeSet, sync::LazyLock};
+use std::{collections::BTreeSet, sync::LazyLock};
+use unicode_normalization::UnicodeNormalization;
 
 const SKIP_METADATA_KEYS: [&str; 10] = [
     "cwd",
@@ -18,6 +19,7 @@ const SKIP_METADATA_KEYS: [&str; 10] = [
 
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_SCAN_STRINGS: usize = 256;
+const MAX_SCAN_BYTES: usize = 1_048_576;
 const INVALID_PATTERN_CATEGORY: &str = "Invalid secret pattern config";
 const SCAN_LIMIT_CATEGORY: &str = "Scan limit exceeded";
 
@@ -233,28 +235,17 @@ fn contains_luhn_credit_card(text: &str) -> bool {
     false
 }
 
-fn is_invisible_format_char(c: char) -> bool {
+fn is_invisible_or_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
     )
 }
 
-fn strip_invisible_chars(text: &str) -> Cow<'_, str> {
-    if text.chars().any(is_invisible_format_char) {
-        Cow::Owned(
-            text.chars()
-                .filter(|&c| !is_invisible_format_char(c))
-                .collect(),
-        )
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
-fn scan_text_compiled(text: &str, extras: &CompiledExtras, out: &mut BTreeSet<String>) {
-    let cleaned = strip_invisible_chars(text);
-    let text = cleaned.as_ref();
+fn detect_categories(text: &str, extras: &CompiledExtras, out: &mut BTreeSet<String>) {
     if text.is_empty() {
         return;
     }
@@ -273,10 +264,41 @@ fn scan_text_compiled(text: &str, extras: &CompiledExtras, out: &mut BTreeSet<St
     }
 }
 
+#[derive(Default)]
+struct ScanBudget {
+    bytes: usize,
+    keys: usize,
+    values: usize,
+}
+
+fn scan_text_compiled(
+    text: &str,
+    budget: &mut ScanBudget,
+    extras: &CompiledExtras,
+    out: &mut BTreeSet<String>,
+) {
+    if text.len() > MAX_SCAN_BYTES - budget.bytes {
+        out.insert(SCAN_LIMIT_CATEGORY.to_owned());
+        return;
+    }
+    budget.bytes += text.len();
+    // Removing a separator can erase a token boundary in the original text.
+    detect_categories(text, extras, out);
+    if !text.is_ascii() {
+        let normalized: String = text
+            .nfkc()
+            .filter(|&c| !is_invisible_or_format_char(c))
+            .collect();
+        if normalized != text {
+            detect_categories(&normalized, extras, out);
+        }
+    }
+}
+
 fn walk_prompt_value(
     val: &Value,
     depth: usize,
-    scanned: &mut usize,
+    budget: &mut ScanBudget,
     extras: &CompiledExtras,
     out: &mut BTreeSet<String>,
 ) {
@@ -286,16 +308,16 @@ fn walk_prompt_value(
     }
     match val {
         Value::String(text) => {
-            if *scanned >= MAX_SCAN_STRINGS {
+            if budget.values >= MAX_SCAN_STRINGS {
                 out.insert(SCAN_LIMIT_CATEGORY.to_owned());
                 return;
             }
-            *scanned += 1;
-            scan_text_compiled(text, extras, out);
+            budget.values += 1;
+            scan_text_compiled(text, budget, extras, out);
         }
         Value::Array(items) => {
             for item in items {
-                walk_prompt_value(item, depth + 1, scanned, extras, out);
+                walk_prompt_value(item, depth + 1, budget, extras, out);
                 if out.contains(SCAN_LIMIT_CATEGORY) {
                     return;
                 }
@@ -306,7 +328,17 @@ fn walk_prompt_value(
                 if depth == 0 && SKIP_METADATA_KEYS.contains(&key.as_str()) {
                     continue;
                 }
-                walk_prompt_value(child, depth + 1, scanned, extras, out);
+                // Keys share the byte budget without reducing the existing value limit.
+                if budget.keys >= MAX_SCAN_STRINGS {
+                    out.insert(SCAN_LIMIT_CATEGORY.to_owned());
+                    return;
+                }
+                budget.keys += 1;
+                scan_text_compiled(key, budget, extras, out);
+                if out.contains(SCAN_LIMIT_CATEGORY) {
+                    return;
+                }
+                walk_prompt_value(child, depth + 1, budget, extras, out);
                 if out.contains(SCAN_LIMIT_CATEGORY) {
                     return;
                 }
@@ -322,7 +354,7 @@ pub(crate) fn scan_prompt_text(text: &str, cfg: &PromptGuardConfig) -> Vec<Strin
     if extras.has_invalid {
         categories.insert(INVALID_PATTERN_CATEGORY.to_owned());
     }
-    scan_text_compiled(text, &extras, &mut categories);
+    scan_text_compiled(text, &mut ScanBudget::default(), &extras, &mut categories);
     categories.into_iter().collect()
 }
 
@@ -335,8 +367,13 @@ pub(super) fn scan_prompt(payload: &Value, cfg: &PromptGuardConfig) -> Vec<Strin
     if extras.has_invalid {
         categories.insert(INVALID_PATTERN_CATEGORY.to_owned());
     }
-    let mut scanned = 0usize;
-    walk_prompt_value(payload, 0, &mut scanned, &extras, &mut categories);
+    walk_prompt_value(
+        payload,
+        0,
+        &mut ScanBudget::default(),
+        &extras,
+        &mut categories,
+    );
     categories.into_iter().collect()
 }
 
@@ -368,6 +405,48 @@ mod tests {
         });
         let cats = scan_prompt(&via_arguments, &cfg);
         assert_eq!(cats, vec!["GitHub token"]);
+    }
+
+    #[test]
+    fn scans_raw_boundaries_and_normalized_tokens_together() {
+        let cfg = PromptGuardConfig::default();
+        let suffix = "A".repeat(36);
+        for text in [
+            format!("foo\u{200B}sk-{suffix}"),
+            format!("sk-\u{202E}proj-{suffix}"),
+            format!("ｓｋ－{}", "Ａ".repeat(36)),
+            format!("s\u{034F}k\u{061C}-\u{FE0F}proj-\u{E0001}{suffix}"),
+        ] {
+            assert_eq!(scan_prompt_text(&text, &cfg), ["API secret key"]);
+        }
+        let both = format!("foo\u{200B}sk-{suffix} gh\u{202E}p_{suffix}");
+        assert_eq!(
+            scan_prompt_text(&both, &cfg),
+            ["API secret key", "GitHub token"]
+        );
+    }
+
+    #[test]
+    fn scans_json_object_keys() {
+        let cfg = PromptGuardConfig::default();
+        let key = format!("sk-{}", "A".repeat(36));
+        assert_eq!(scan_prompt(&json!({(key): "ok"}), &cfg), ["API secret key"]);
+    }
+
+    #[test]
+    fn limits_total_bytes_across_keys_and_values_before_detection() {
+        let cfg = PromptGuardConfig::default();
+        let exact = "a".repeat(MAX_SCAN_BYTES);
+        assert!(scan_prompt_text(&exact, &cfg).is_empty());
+        let oversized = format!("sk-{exact}");
+        assert_eq!(scan_prompt_text(&oversized, &cfg), [SCAN_LIMIT_CATEGORY]);
+        let (left, right) = exact.split_at(MAX_SCAN_BYTES / 2);
+        let payload = json!({"a": [left, right]});
+        assert_eq!(scan_prompt(&payload, &cfg), [SCAN_LIMIT_CATEGORY]);
+        assert_eq!(
+            scan_prompt(&json!({(oversized): null}), &cfg),
+            [SCAN_LIMIT_CATEGORY]
+        );
     }
 
     #[test]

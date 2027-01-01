@@ -54,6 +54,43 @@ fn changes_during_approval_preserve_both_files_and_skip_backups() -> io::Result<
 }
 
 #[test]
+fn deleting_settings_during_approval_conflicts_and_allows_immediate_retry() -> io::Result<()> {
+    let _guard = lock_controls_test();
+    let tmp = TempDir::new();
+    let paths = ModePaths::isolated(&tmp.0);
+    let local = paths.config_dir.join("local.toml");
+    let settings = paths.claude_home.join("settings.json");
+    fs::create_dir_all(&paths.claude_home)?;
+    let original = sample_local_toml("\n");
+    fs::write(&local, &original)?;
+    fs::write(&settings, "{}")?;
+    let req = ControlRequest::SetEngineModel {
+        engine: "claude-opus".into(),
+        model: "claude-opus-5-6".into(),
+        sync_api_fallback: false,
+        sync_claude_settings: true,
+    };
+    let err = apply_control_with_approver(&paths, &req, |_| {
+        fs::remove_file(&settings)?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_conflict(err);
+    assert_eq!(fs::read_to_string(&local)?, original);
+    assert!(!settings.try_exists()?);
+    assert!(!paths.config_dir.join("backups").try_exists()?);
+
+    let (_, state) = apply_control_with_approver(&paths, &req, |_| Ok(())).unwrap();
+    assert_eq!(state.model_controls[0].current_model, "claude-opus-5-6");
+    assert!(!settings.try_exists()?);
+    assert!(matches!(
+        check_approval_cooldown(),
+        Err(ControlError::InFlight(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn creating_empty_local_during_approval_conflicts() -> io::Result<()> {
     let _guard = lock_controls_test();
     let tmp = TempDir::new();

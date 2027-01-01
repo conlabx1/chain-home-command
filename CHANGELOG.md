@@ -4,22 +4,24 @@
 
 ### Breaking Changes
 
-1. 독립 모듈 9개를 제거했습니다. 공개 최상위 명령 8개(`readiness`, `advise`, `arena`, `trail`, `fault-inject`, `bench-gate`, `bisect`, `skill-eval`)와 HTTP API 엔진 모듈(`http_api`)입니다. `ureq` 의존성과 `run --apply-patch`도 제거했습니다. 기존 HTTP 워커 설정은 CLI 엔진으로 전환하세요.
-2. `PolicyConfig::default().sandbox_mode`의 기본값을 `auto`로 변경했습니다. Windows에서는 경고 후 격리 없이 실행하며 `enforce`는 실행을 차단합니다.
+1. 독립 모듈 9개를 제거했습니다. 공개 최상위 명령 8개(`readiness`, `advise`, `arena`, `trail`, `fault-inject`, `bench-gate`, `bisect`, `skill-eval`)와 HTTP API 엔진 모듈(`http_api`)입니다. `ureq` 의존성과 `run --apply-patch`도 제거했습니다. 기존 HTTP 옵션(`provider`, `endpoint`, `api_key_env`, `api_key_cmd`, `max_tokens`)이 있으면 CLI 엔진으로 이전하라는 오류와 함께 설정을 거부합니다.
+2. `PolicyConfig::default().sandbox_mode`의 기본값을 `SandboxMode::Auto`로 변경했습니다. 기본 모드에서 `readonly`와 `security`는 네트워크 접근을 허용합니다. `untrusted`는 `network = false`를 유지하며 OS 샌드박스를 사용할 수 없으면 실행을 차단합니다. Windows에서 신뢰 작업은 경고 후 격리 없이 실행하며 `enforce`는 실행을 차단합니다.
 3. `RepoModelRule`에 `deny_unknown_fields`를 적용했습니다. 알 수 없는 필드와 유효하지 않은 규칙이 있으면 설정을 거부합니다.
 4. 웹 UI의 TCP 변경 POST에는 `X-Chain-Home-Token`이 필요합니다. 누락·불일치·중복은 `403 Forbidden`으로 거부합니다. `ch.sock`은 기존 `0600` 권한을 유지합니다.
 
 ### Security Hardening
 
-1. `prompt_guard`는 폭이 없는 문자를 제거하고 전체 입력을 검사합니다. 저장소 모델 규칙은 원격 주소의 `owner/repo`를 함께 대조합니다.
+1. `prompt_guard`는 원문과 NFKC 정규화 후 보이지 않는 문자와 서식 문자를 제거한 텍스트를 각각 검사하고 탐지 결과를 합칩니다. JSON 키와 값의 검사 대상 합계가 1,048,576바이트를 넘으면 `Scan limit exceeded`로 차단합니다. 저장소 모델 규칙은 원격 주소의 `owner/repo`를 함께 대조합니다.
 2. Cursor 초기화는 lite와 full 모드 모두 잠금을 사용합니다. 검증 게이트는 전용 비공개 `TMPDIR`에서 실행합니다.
-3. UI 서버가 시작할 때 256비트 난수 토큰을 생성합니다. 오프라인 HTML에는 빈 값만 남깁니다. 운영 설정 승인 후 10초, 거부·시간 초과 후 30초 동안 재요청은 `429 Too Many Requests`로 차단합니다.
-4. 승인 전과 `controls.lock`·`modes.lock` 획득 후에 `local.toml`과 동기화 대상 `settings.json`의 SHA-256을 상수 시간에 대조합니다. 파일 생성·삭제 또는 내용 변경을 감지하면 두 파일 모두 쓰지 않고 `409 Conflict`를 반환합니다.
+3. UI 서버가 시작할 때 256비트 난수 토큰을 생성합니다. 오프라인 HTML에는 빈 값만 남깁니다. 운영 설정 변경 성공 후 10초, 거부·시간 초과 후 30초 동안 재요청은 `429 Too Many Requests`로 차단합니다.
+4. `controls`는 승인 전과 `controls.lock`·`modes.lock` 획득 후에 `local.toml`과 동기화 대상 `settings.json`의 SHA-256을 상수 시간에 대조합니다. 파일 생성·삭제 또는 내용 변경을 감지하면 두 파일 모두 쓰지 않고 `409 Conflict`를 반환합니다. 이때는 대기 시간 없이 새로고침 후 바로 재시도할 수 있습니다.
+5. 셸 파서가 `env -iu`, `env -iS`, `env -iC`, `timeout -vk` 등 묶음 단축 옵션의 인수를 구분하고 `su -- ... -c` 뒤의 명령도 검사합니다.
 
 ### Refactoring & Lightweighting
 
 1. `unwrap_command`를 100줄 미만으로 분리하고 무변경 실행에 `[ORCH-NO-CHANGE-HINT]`를 추가했습니다.
 2. 기본 규칙과 스킬을 줄여 `chain-home skill-audit .` 지적 0건(`findings=0`)을 확인했습니다. 직접 의존성은 13개입니다.
+3. `open_regular_nofollow`가 심볼릭 링크 추적을 막는 `ledger::apply_no_follow`를 재사용합니다.
 
 ## [3.7.0] - 2027-01-01
 

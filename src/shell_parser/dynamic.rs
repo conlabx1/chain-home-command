@@ -198,9 +198,10 @@ enum SuUnwrap<'a> {
 
 fn unwrap_su_args<'a>(args: &'a [String], info: &mut UnwrapInfo) -> SuUnwrap<'a> {
     let mut i = 0;
+    let mut fallback = SuUnwrap::Done;
     while i < args.len() {
         let s = args[i].as_str();
-        if matches!(s, "-c" | "--command") {
+        if s == "--command" {
             if let Some(script) = args.get(i + 1) {
                 info.nested_scripts.push(script.clone());
             }
@@ -211,7 +212,12 @@ fn unwrap_su_args<'a>(args: &'a [String], info: &mut UnwrapInfo) -> SuUnwrap<'a>
             return SuUnwrap::Done;
         }
         if s == "--" {
-            return SuUnwrap::Rest(&args[i + 1..]);
+            // The shell can still receive -c after the user name.
+            if matches!(fallback, SuUnwrap::Done) {
+                fallback = SuUnwrap::Rest(&args[i + 1..]);
+            }
+            i += 1;
+            continue;
         }
         if matches!(
             s,
@@ -220,29 +226,20 @@ fn unwrap_su_args<'a>(args: &'a [String], info: &mut UnwrapInfo) -> SuUnwrap<'a>
             i = (i + 2).min(args.len());
             continue;
         }
-        if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
-            let mut consumed_next = false;
-            for (ci, ch) in s[1..].char_indices() {
-                let rest = &s[1 + ci + ch.len_utf8()..];
-                if ch == 'c' {
-                    if !rest.is_empty() {
-                        info.nested_scripts.push(rest.to_owned());
-                    } else if let Some(script) = args.get(i + 1) {
-                        info.nested_scripts.push(script.clone());
-                    }
-                    return SuUnwrap::Done;
+        match short_valued_flag(s, "csgGw") {
+            Some(('c', rest)) => {
+                if !rest.is_empty() {
+                    info.nested_scripts.push(rest.to_owned());
+                } else if let Some(script) = args.get(i + 1) {
+                    info.nested_scripts.push(script.clone());
                 }
-                if matches!(ch, 's' | 'g' | 'G' | 'w') {
-                    consumed_next = rest.is_empty();
-                    break;
-                }
+                return SuUnwrap::Done;
             }
-            i = (i + 1 + usize::from(consumed_next)).min(args.len());
-            continue;
+            Some((_, "")) => i += 2,
+            _ => i += 1,
         }
-        i += 1;
     }
-    SuUnwrap::Done
+    fallback
 }
 
 const XARGS_VALUED_FLAGS: &[&str] = &[
@@ -300,16 +297,35 @@ const SCRIPT_VALUED_FLAGS: &[&str] = &[
     "--output-limit",
 ];
 
+const ENV_VALUED_SHORT: &str = "uCS";
+const SUDO_VALUED_SHORT: &str = "ughpCDRT";
+
 fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
     match cmd {
-        "env" => matches!(flag, "-u" | "--unset" | "-C" | "--chdir"),
-        "sudo" => matches!(flag, "-u" | "-g" | "-h" | "-p" | "-C"),
-        "doas" => matches!(flag, "-C" | "-u"),
-        "nice" => matches!(flag, "-n" | "--adjustment"),
-        "timeout" | "gtimeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+        "env" => {
+            matches!(flag, "--unset" | "--chdir" | "--split-string")
+                || short_flag_takes_next(flag, ENV_VALUED_SHORT)
+        }
+        "sudo" => {
+            matches!(
+                flag,
+                "--user"
+                    | "--group"
+                    | "--host"
+                    | "--prompt"
+                    | "--chdir"
+                    | "--chroot"
+                    | "--command-timeout"
+            ) || short_flag_takes_next(flag, SUDO_VALUED_SHORT)
+        }
+        "doas" => short_flag_takes_next(flag, "Cu"),
+        "nice" => flag == "--adjustment" || short_flag_takes_next(flag, "n"),
+        "timeout" | "gtimeout" => {
+            matches!(flag, "--kill-after" | "--signal") || short_flag_takes_next(flag, "ks")
+        }
         "xargs" => XARGS_VALUED_FLAGS.contains(&flag),
-        "caffeinate" => matches!(flag, "-t" | "-w"),
-        "time" => matches!(flag, "-f" | "-o"),
+        "caffeinate" => short_flag_takes_next(flag, "tw"),
+        "time" => short_flag_takes_next(flag, "fo"),
         "exec" => flag == "-a",
         "stdbuf" => {
             matches!(flag, "--input" | "--output" | "--error") || short_flag_takes_next(flag, "ioe")
@@ -332,11 +348,46 @@ fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
             RLWRAP_VALUED_FLAGS.contains(&flag)
                 || short_flag_takes_next(flag, "abcCDfgHilmMnoOpPqSstvwz")
         }
-        "watch" => matches!(flag, "-n" | "--interval" | "-q" | "--equexit"),
-        "sshpass" => matches!(flag, "-p" | "-f" | "-d" | "-P"),
+        "watch" => matches!(flag, "--interval" | "--equexit") || short_flag_takes_next(flag, "nq"),
+        "sshpass" => short_flag_takes_next(flag, "pfdP"),
         "arch" => matches!(flag, "-arch" | "-d" | "-e"),
         "script" => SCRIPT_VALUED_FLAGS.contains(&flag),
         _ => false,
+    }
+}
+
+enum WrapperArg<'a> {
+    SplitString(&'a str),
+    Chdir(&'a str),
+}
+
+fn wrapper_arg<'a>(cmd: &str, flag: &'a str, next: Option<&'a String>) -> Option<WrapperArg<'a>> {
+    let valued = match cmd {
+        "env" => ENV_VALUED_SHORT,
+        "sudo" => SUDO_VALUED_SHORT,
+        _ => return None,
+    };
+    if flag.starts_with("--") {
+        let (name, attached) = flag
+            .split_once('=')
+            .map_or((flag, None), |(k, v)| (k, Some(v)));
+        let value = attached.or_else(|| next.map(String::as_str))?;
+        return match name {
+            "--split-string" if cmd == "env" => Some(WrapperArg::SplitString(value)),
+            "--chdir" => Some(WrapperArg::Chdir(value)),
+            _ => None,
+        };
+    }
+    let (option, rest) = short_valued_flag(flag, valued)?;
+    let value = if rest.is_empty() {
+        next?.as_str()
+    } else {
+        rest
+    };
+    match (cmd, option) {
+        ("env", 'S') => Some(WrapperArg::SplitString(value)),
+        ("env", 'C') | ("sudo", 'D') => Some(WrapperArg::Chdir(value)),
+        _ => None,
     }
 }
 
@@ -387,27 +438,6 @@ fn parse_wrapper_flags(
                 continue;
             }
         }
-        if cmd == "env" {
-            if matches!(s.as_str(), "-S" | "--split-string") {
-                if let Some(raw) = args.get(i) {
-                    let rest = args.get(i + 1..).unwrap_or(&[]);
-                    info.nested_scripts.push(join_script_with_rest(raw, rest));
-                }
-                return WrapperFlagParse::Done;
-            }
-            if let Some(raw) = s
-                .strip_prefix("--split-string=")
-                .or_else(|| s.strip_prefix("-S").filter(|v| !v.is_empty()))
-            {
-                info.nested_scripts
-                    .push(join_script_with_rest(raw, &args[i..]));
-                return WrapperFlagParse::Done;
-            }
-            if let Some(p) = s.strip_prefix("--chdir=") {
-                ctx.cwd = resolve_path(p, Some(&ctx.cwd));
-                continue;
-            }
-        }
         if cmd == "flock" {
             if let Some(attached) = extract_flock_c_flag(s) {
                 if let Some(script) = attached {
@@ -429,16 +459,23 @@ fn parse_wrapper_flags(
         {
             flags.saw_taskset_list_or_pid = true;
         }
-        if cmd == "watch" && matches!(s.as_str(), "-x" | "--exec") {
+        if cmd == "watch"
+            && (s == "--exec" || matches!(short_valued_flag(s, "xnq"), Some(('x', _))))
+        {
             flags.watch_exec_mode = true;
         }
+        let next = args.get(i);
         if wrapper_flag_takes_next(cmd, s) {
-            if cmd == "env" && matches!(s.as_str(), "-C" | "--chdir") {
-                if let Some(p) = args.get(i) {
-                    ctx.cwd = resolve_path(p, Some(&ctx.cwd));
-                }
-            }
             i = (i + 1).min(args.len());
+        }
+        match wrapper_arg(cmd, s, next) {
+            Some(WrapperArg::SplitString(raw)) => {
+                info.nested_scripts
+                    .push(join_script_with_rest(raw, &args[i..]));
+                return WrapperFlagParse::Done;
+            }
+            Some(WrapperArg::Chdir(path)) => ctx.cwd = resolve_path(path, Some(&ctx.cwd)),
+            None => {}
         }
     }
     flags.next_index = i;
@@ -552,17 +589,16 @@ pub(super) enum BraceExpansion {
     Overflow { static_parent: String },
 }
 
+// The first option taking a value owns the entire remainder of a bundle.
+fn short_valued_flag<'a>(arg: &'a str, valued_chars: &str) -> Option<(char, &'a str)> {
+    let flags = arg.strip_prefix('-').filter(|s| !s.starts_with('-'))?;
+    let mut chars = flags.chars();
+    let option = chars.find(|&c| valued_chars.contains(c))?;
+    Some((option, chars.as_str()))
+}
+
 fn short_flag_takes_next(arg: &str, valued_chars: &str) -> bool {
-    if arg.starts_with("--") || !arg.starts_with('-') || arg.len() < 2 {
-        return false;
-    }
-    let flags = &arg[1..];
-    for (idx, ch) in flags.char_indices() {
-        if valued_chars.contains(ch) {
-            return idx + ch.len_utf8() == flags.len();
-        }
-    }
-    false
+    matches!(short_valued_flag(arg, valued_chars), Some((_, "")))
 }
 
 fn parse_brace_range(inner: &str) -> Option<Result<Vec<String>, ()>> {
