@@ -157,12 +157,7 @@ pub struct RunArgs {
         help = "쓰기 워커가 변경할 수 있는 허용 경로 (위반 시 패치 보존 후 SCOPE_VIOLATION 거부)"
     )]
     allowed_path: Vec<String>,
-    #[arg(
-        num_args = 4,
-        value_names = ["ENGINE", "MODE", "WORKDIR", "PROMPT_FILE"],
-        conflicts_with_all = ["engine", "tier", "mode", "workdir", "prompt", "prompt_file"],
-        help = "엔진, 모드, 작업 디렉터리, 프롬프트 파일을 순서대로 지정"
-    )]
+    #[arg(num_args = 4, value_names = ["ENGINE", "MODE", "WORKDIR", "PROMPT_FILE"], conflicts_with_all = ["engine", "tier", "mode", "workdir", "prompt", "prompt_file"], help = "엔진, 모드, 작업 디렉터리, 프롬프트 파일을 순서대로 지정")]
     positional: Vec<String>,
 }
 
@@ -203,6 +198,8 @@ pub(crate) fn excluded_pools(
     pools
 }
 
+pub(super) type SandboxRef<'a> = (&'a crate::sandbox::SandboxSpec, crate::policy::SandboxMode);
+
 fn check_untrusted_isolation(
     args: &RunArgs,
     mode: &str,
@@ -210,11 +207,10 @@ fn check_untrusted_isolation(
 ) -> io::Result<()> {
     let requires_isolation =
         args.untrusted && (mode == "write" || args.gate.is_some() || verify_cmd.is_some());
-    if !requires_isolation {
-        return Ok(());
-    }
-    let isolated = args.isolated || env::var("CHAIN_HOME_ISOLATED").ok().as_deref() == Some("1");
-    if !isolated {
+    if requires_isolation
+        && !args.isolated
+        && env::var("CHAIN_HOME_ISOLATED").ok().as_deref() != Some("1")
+    {
         return Err(io::Error::other(
             "untrusted write or gate execution requires confirmed isolation (--isolated or CHAIN_HOME_ISOLATED=1)",
         ));
@@ -223,6 +219,7 @@ fn check_untrusted_isolation(
 }
 
 fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg);
     if let Some(parent_id) = env::var("CHAIN_HOME_RUN_ID")
         .ok()
         .filter(|id| !id.is_empty() && crate::ledger::is_active_run_alive(&state_dir_path(), id))
@@ -232,21 +229,13 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
         )));
     }
     if args.tier.is_some() && args.engine.as_deref().is_some_and(|e| e != "auto") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot combine --tier with an explicit --engine",
-        ));
+        return Err(invalid("cannot combine --tier with an explicit --engine"));
     }
     if args.gate_retries.is_some_and(|n| n > 3) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--gate-retries must be at most 3",
-        ));
+        return Err(invalid("--gate-retries must be at most 3"));
     }
     let mut pos = args.positional.iter().cloned();
-    let required = |s: Option<String>, message| {
-        s.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, message))
-    };
+    let required = |s: Option<String>, msg: &str| s.ok_or_else(|| invalid(msg));
     let name = if let Some(tier) = args.tier.as_deref() {
         quota::validate_tier(tier)?;
         "auto".into()
@@ -269,10 +258,7 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
     }
     let root = find_git_root(&dir);
     if !args.allowed_path.is_empty() && root.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "--allowed-path requires a git repository",
-        ));
+        return Err(invalid("--allowed-path requires a git repository"));
     }
     let _repo_lock = root
         .as_deref()
@@ -326,6 +312,8 @@ pub(super) fn filter_queue_preflight(
     ctx: &RunContext,
     registry: &Engines,
     queue: Vec<TierCandidate>,
+    exec_dir: &Path,
+    sandbox: Option<SandboxRef<'_>>,
 ) -> io::Result<Vec<TierCandidate>> {
     let state = state_dir_path();
     let timeout = Duration::from_secs(ctx.cfg.workflow.preflight_timeout_sec);
@@ -338,17 +326,16 @@ pub(super) fn filter_queue_preflight(
             &state,
             &cand.engine,
             engine,
-            &ctx.dir,
+            exec_dir,
             timeout,
             cooldown,
+            sandbox,
         ) {
             Ok(_) => return Ok(queue[idx..].to_vec()),
-            Err(reason) => {
-                eprintln!(
-                    "[ORCH-PREFLIGHT-SKIP] engine={} reason={reason}",
-                    cand.engine
-                );
-            }
+            Err(reason) => eprintln!(
+                "[ORCH-PREFLIGHT-SKIP] engine={} reason={reason}",
+                cand.engine
+            ),
         }
     }
     Err(io::Error::other("all candidate engines failed preflight"))
@@ -517,43 +504,24 @@ fn select_engine<'a>(
             "engine '{name}' uses excluded pool '{pool}'"
         )));
     }
-    if let Some(reason) = repo_denial(
-        ctx,
-        name,
-        &pool,
-        effective_engine_model(args.model.as_deref(), engine),
-    ) {
+    let model = effective_engine_model(args.model.as_deref(), engine);
+    if let Some(reason) = repo_denial(ctx, name, &pool, model) {
         return Err(io::Error::other(reason));
-    }
-    if (args.preflight || ctx.cfg.workflow.preflight_probe) && tier_queue.is_empty() {
-        let timeout = Duration::from_secs(ctx.cfg.workflow.preflight_timeout_sec);
-        let cooldown = ctx.cfg.workflow.broken_engine_cooldown_sec;
-        preflight::probe_engine_binary(
-            &state_dir_path(),
-            name,
-            engine,
-            &ctx.dir,
-            timeout,
-            cooldown,
-        )
-        .map_err(|reason| {
-            io::Error::other(format!("engine '{name}' failed preflight: {reason}"))
-        })?;
     }
     Ok((name, engine))
 }
 
 fn conversation_id(id: Option<String>) -> String {
+    const VARS: [&str; 3] = [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CHAIN_HOME_CONVERSATION_ID",
+    ];
     id.filter(|s| !s.is_empty())
         .or_else(|| {
-            [
-                "ANTIGRAVITY_CONVERSATION_ID",
-                "CLAUDE_SESSION_ID",
-                "CHAIN_HOME_CONVERSATION_ID",
-            ]
-            .iter()
-            .filter_map(|k| env::var(k).ok())
-            .find(|s| !s.is_empty())
+            VARS.iter()
+                .filter_map(|k| env::var(k).ok())
+                .find(|s| !s.is_empty())
         })
         .unwrap_or_default()
 }
@@ -610,14 +578,14 @@ fn resolve_bug_gate_threshold(
     if ctx.mode == "readonly" {
         return None;
     }
-    if let Some(cli_val) = cli {
-        return cli_val.threshold();
-    }
-    if ctx.cfg.bug_fix_gate.enabled && ctx.cfg.bug_fix_gate.enforce_on_write_workers {
-        ctx.cfg.bug_fix_gate.fail_on.threshold()
-    } else {
-        None
-    }
+    cli.map_or_else(
+        || {
+            (ctx.cfg.bug_fix_gate.enabled && ctx.cfg.bug_fix_gate.enforce_on_write_workers)
+                .then(|| ctx.cfg.bug_fix_gate.fail_on.threshold())
+                .flatten()
+        },
+        crate::bug_check::FailOn::threshold,
+    )
 }
 
 fn build_workflow_loop_config<'a>(
@@ -625,28 +593,26 @@ fn build_workflow_loop_config<'a>(
     args: &'a RunArgs,
     prompt: &'a str,
     preflight_enabled: bool,
+    preflight_sandbox: Option<SandboxRef<'a>>,
     has_tx: bool,
 ) -> WorkflowLoopConfig<'a> {
-    let (gate_cmd, gate_source) = match resolve_gate_cmd(ctx, args.gate.as_deref()) {
-        Some((cmd, src)) => (Some(cmd), Some(src)),
-        None => (None, None),
-    };
+    let (gate_cmd, gate_source) = resolve_gate_cmd(ctx, args.gate.as_deref())
+        .map_or((None, None), |(cmd, src)| (Some(cmd), Some(src)));
+    let bfg = &ctx.cfg.bug_fix_gate;
     let bug_gate_threshold = resolve_bug_gate_threshold(ctx, args.bug_gate);
     let bug_gate_check_deferred = ctx.mode == "write"
         && args.bug_gate != Some(crate::bug_check::FailOn::None)
-        && ctx.cfg.bug_fix_gate.enabled
-        && ctx.cfg.bug_fix_gate.enforce_on_write_workers
-        && ctx.cfg.bug_fix_gate.block_deferred_response;
+        && bfg.enabled
+        && bfg.enforce_on_write_workers
+        && bfg.block_deferred_response;
     let bug_gate_active = bug_gate_threshold.is_some() || bug_gate_check_deferred;
+    let base_retries = ctx.cfg.workflow.max_gate_retries;
     let max_gate_retries = match args.gate_retries {
         Some(n) => n.min(3),
-        None if bug_gate_active && ctx.cfg.bug_fix_gate.enabled => ctx
-            .cfg
-            .workflow
-            .max_gate_retries
-            .max(u32::from(ctx.cfg.bug_fix_gate.max_retries))
-            .min(3),
-        None => ctx.cfg.workflow.max_gate_retries.min(3),
+        None if bug_gate_active && bfg.enabled => {
+            base_retries.max(u32::from(bfg.max_retries)).min(3)
+        }
+        None => base_retries.min(3),
     };
     WorkflowLoopConfig {
         ctx,
@@ -659,6 +625,7 @@ fn build_workflow_loop_config<'a>(
         max_gate_retries,
         escalate_enabled: args.escalate || ctx.cfg.workflow.escalate_on_gate_fail,
         preflight_enabled,
+        preflight_sandbox,
         defer_attestation: (has_tx || bug_gate_active).then(|| std::sync::Mutex::new(None)),
         has_tx,
         bug_gate_threshold,
@@ -726,19 +693,54 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
             Err(e) => return Err(e),
         };
     }
-    if !tier_queue.is_empty() && preflight_enabled {
-        tier_queue = filter_queue_preflight(&ctx, &registry, tier_queue)?;
-    }
-    let (name, engine) = select_engine(&ctx, &registry, &tier_queue, &args)?;
     let (prompt, prompt_file) = resolve_prompt(&ctx, &args)?;
     let before = ctx.root.as_deref().map(Tree::read).transpose()?;
-    let (id, worker) = new_worker_summary(&args, &ctx, name, before.as_ref());
+    let (prelim_name, prelim_tier) = match tier_queue.first() {
+        Some(first) => (first.engine.clone(), args.tier.clone().unwrap_or_default()),
+        None => {
+            let (n, e) = select_engine(&ctx, &registry, &tier_queue, &args)?;
+            (n.to_owned(), args.tier.as_deref().unwrap_or(&e.tier).into())
+        }
+    };
+    let (id, mut worker) = new_worker_summary(&args, &ctx, &prelim_name, before.as_ref());
+    let (tx, sandbox_mode, sandbox_spec, mut max_deletions_cap, exec_root, exec_dir) =
+        tx_flow::prepare_tx_and_sandbox(
+            &ctx,
+            &prelim_name,
+            args.sandbox,
+            args.tx,
+            &prelim_tier,
+            &id,
+        )?;
+    let preflight_sandbox = (ctx.untrusted || sandbox_mode != crate::policy::SandboxMode::Off)
+        .then_some((&sandbox_spec, sandbox_mode));
+    if !tier_queue.is_empty() && preflight_enabled {
+        tier_queue =
+            filter_queue_preflight(&ctx, &registry, tier_queue, &exec_dir, preflight_sandbox)?;
+    }
+    let (name, engine) = if tier_queue.is_empty() {
+        registry.resolve(&prelim_name)?
+    } else {
+        select_engine(&ctx, &registry, &tier_queue, &args)?
+    };
+    worker.engine = name.into();
+    if preflight_enabled && tier_queue.is_empty() {
+        let wf_cfg = &ctx.cfg.workflow;
+        preflight::probe_engine_binary(
+            &state_dir_path(),
+            name,
+            engine,
+            &exec_dir,
+            Duration::from_secs(wf_cfg.preflight_timeout_sec),
+            wf_cfg.broken_engine_cooldown_sec,
+            preflight_sandbox,
+        )
+        .map_err(|r| io::Error::other(format!("engine '{name}' failed preflight: {r}")))?;
+    }
     let model = args.model.as_deref().unwrap_or_default();
     let tier = args.tier.as_deref().unwrap_or(&engine.tier);
     let session_modes =
         crate::modes::SessionModes::load_persistent(&config_dir_path(), &state_dir_path())?;
-    let (tx, sandbox_mode, sandbox_spec, mut max_deletions_cap, exec_root, exec_dir) =
-        tx_flow::prepare_tx_and_sandbox(&ctx, name, args.sandbox, args.tx, tier, &id)?;
     let attempt_before = tx.as_ref().map(|t| t.before_tree()).or(before.as_ref());
     let run = Run::start(worker, tier, engine, model)?;
     println!(
@@ -757,7 +759,14 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         sandbox: (sandbox_mode != crate::policy::SandboxMode::Off)
             .then_some((&sandbox_spec, sandbox_mode)),
     };
-    let wf = build_workflow_loop_config(&ctx, &args, &prompt, preflight_enabled, tx.is_some());
+    let wf = build_workflow_loop_config(
+        &ctx,
+        &args,
+        &prompt,
+        preflight_enabled,
+        preflight_sandbox,
+        tx.is_some(),
+    );
     let outcome = attempts(
         &registry,
         &tier_queue,
@@ -805,7 +814,6 @@ struct ReviewedChanges {
     protected: Vec<String>,
     out_of_scope: Vec<String>,
 }
-
 impl ReviewedChanges {
     fn blocked(&self) -> bool {
         !self.protected.is_empty() || !self.out_of_scope.is_empty()
@@ -821,16 +829,18 @@ fn review_changes(
     let files = tree.changed_files(dir, prior)?;
     let protected = files
         .iter()
-        .filter(|path| {
-            guard::is_protected_change(Path::new(path), &ctx.dir, dir, &ctx.protected_paths)
-        })
+        .filter(|p| guard::is_protected_change(Path::new(p), &ctx.dir, dir, &ctx.protected_paths))
         .cloned()
         .collect();
     let out_of_scope = if ctx.allowed_paths.is_empty() {
         Vec::new()
     } else {
-        let renamed = tree.renamed_pairs(dir, prior)?;
-        scope::collect_scope_violations(dir, &files, &renamed, &ctx.allowed_paths)?
+        scope::collect_scope_violations(
+            dir,
+            &files,
+            &tree.renamed_pairs(dir, prior)?,
+            &ctx.allowed_paths,
+        )?
     };
     Ok(ReviewedChanges {
         files,
@@ -884,9 +894,7 @@ fn report_changes(
     } else {
         let stat = Tree::stat(dir, &prior.base)?;
         if stat.is_empty() {
-            for path in files {
-                println!("{path}");
-            }
+            files.iter().for_each(|p| println!("{p}"));
         } else {
             print!("{stat}");
         }
@@ -894,11 +902,11 @@ fn report_changes(
     if tree.hash == prior.hash {
         return Ok(());
     }
-    let options = DiffOptions {
+    let opts = DiffOptions {
         base_ref: Some(prior.base.clone()),
         cached: false,
     };
-    match evaluate_static_audit(dir, &options, &ctx.cfg.static_audit) {
+    match evaluate_static_audit(dir, &opts, &ctx.cfg.static_audit) {
         Ok(audit) => {
             let status = if audit.passed { "PASS" } else { "FAIL" };
             if ctx.untrusted {
@@ -908,8 +916,8 @@ fn report_changes(
                 );
             } else {
                 println!("[STATIC-DIFF-AUDIT] {status}");
-                for finding in audit.findings {
-                    println!("{} [{}] {}", finding.path, finding.rule, finding.message);
+                for f in audit.findings {
+                    println!("{} [{}] {}", f.path, f.rule, f.message);
                 }
             }
         }

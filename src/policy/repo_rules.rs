@@ -224,6 +224,58 @@ struct RepoCandidates {
     remote_lookup_failed: bool,
 }
 
+fn push_url_candidates(candidates: &mut Vec<String>, url: &str) {
+    for slug in extract_remote_repo_slugs(url) {
+        push_unique(candidates, slug);
+    }
+    if let Some(name) = extract_origin_repo_name(url) {
+        push_unique(candidates, name);
+    }
+}
+
+fn git_cmd_output(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    crate::child_env::scrub_git_env(&mut cmd);
+    cmd.arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+}
+
+fn collect_expanded_remote_urls(dir: &Path, candidates: &mut Vec<String>) -> bool {
+    let output = match git_cmd_output(dir, &["remote"]) {
+        Ok(out) if out.status.success() => out,
+        _ => return true,
+    };
+    let mut failed = false;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for remote in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        for args in [
+            ["remote", "get-url", "--all", "--", remote].as_slice(),
+            ["remote", "get-url", "--push", "--all", "--", remote].as_slice(),
+        ] {
+            match git_cmd_output(dir, args) {
+                Ok(out) if out.status.success() => {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let url = line.trim();
+                        if !url.is_empty() {
+                            push_url_candidates(candidates, url);
+                        }
+                    }
+                }
+                _ => failed = true,
+            }
+        }
+    }
+    failed
+}
+
 fn repo_candidates(workdir: &Path) -> RepoCandidates {
     let mut candidates = Vec::new();
     let resolved = resolve_path(&workdir.to_string_lossy(), None);
@@ -237,32 +289,15 @@ fn repo_candidates(workdir: &Path) -> RepoCandidates {
     };
     let mut remote_lookup_failed = false;
     if let Some(dir) = git_dir {
-        let mut cmd = Command::new("git");
-        crate::child_env::scrub_git_env(&mut cmd);
-        match cmd
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "config",
-                "--get-regexp",
-                r"^remote\..*\.(url|pushurl)$",
-            ])
-            .output()
-        {
+        match git_cmd_output(
+            dir,
+            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
+        ) {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 for line in stdout.lines() {
                     if let Some(url) = parse_git_remote_config_line(line) {
-                        for slug in extract_remote_repo_slugs(url) {
-                            push_unique(&mut candidates, slug);
-                        }
-                        if let Some(name) = extract_origin_repo_name(url) {
-                            push_unique(&mut candidates, name);
-                        }
+                        push_url_candidates(&mut candidates, url);
                     }
                 }
             }
@@ -272,6 +307,9 @@ fn repo_candidates(workdir: &Path) -> RepoCandidates {
                     remote_lookup_failed = true;
                 }
             }
+        }
+        if collect_expanded_remote_urls(dir, &mut candidates) && git_root.is_some() {
+            remote_lookup_failed = true;
         }
     }
     push_basename(&mut candidates, workdir);
@@ -296,7 +334,7 @@ pub fn matched_repo_model_rules<'a>(
     rules
         .iter()
         .filter(|rule| {
-            (candidates.remote_lookup_failed && rule.repo_pattern.contains('/'))
+            candidates.remote_lookup_failed
                 || candidates
                     .names
                     .iter()

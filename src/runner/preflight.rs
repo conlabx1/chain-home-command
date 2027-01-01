@@ -68,49 +68,43 @@ pub(crate) fn compute_no_change_hints(
     engines: &[String],
 ) -> Vec<NoChangeHint> {
     let resolved_dir = resolve_path(&workdir.to_string_lossy(), None);
-    let mut engine_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for engine in engines {
-        engine_counts.entry(engine.as_str()).or_insert((0, 0));
-    }
-    let mut dir_no_change = 0usize;
-    let mut dir_total = 0usize;
-    for ev in events {
-        if !ev.is_completion()
-            || ev.worker.mode != "write"
-            || ev.worker.exit_code != Some(0)
-            || ev.worker.stalled
-        {
-            continue;
-        }
-        let no_change = usize::from(ev.worker.change_verdict == "NO_CHANGES_DETECTED");
-        if let Some((nc, total)) = engine_counts.get_mut(ev.worker.engine.as_str()) {
-            *nc += no_change;
-            *total += 1;
+    let mut counts: BTreeMap<&str, (usize, usize)> =
+        engines.iter().map(|e| (e.as_str(), (0, 0))).collect();
+    let (mut dir_nc, mut dir_total) = (0usize, 0usize);
+    for ev in events.iter().filter(|ev| {
+        ev.is_completion()
+            && ev.worker.mode == "write"
+            && ev.worker.exit_code == Some(0)
+            && !ev.worker.stalled
+    }) {
+        let nc = usize::from(ev.worker.change_verdict == "NO_CHANGES_DETECTED");
+        if let Some((c, t)) = counts.get_mut(ev.worker.engine.as_str()) {
+            *c += nc;
+            *t += 1;
         }
         if !ev.worker.workdir.is_empty() && resolve_path(&ev.worker.workdir, None) == resolved_dir {
-            dir_no_change += no_change;
+            dir_nc += nc;
             dir_total += 1;
         }
     }
     let mut hints = Vec::new();
-    let mut emitted_engines = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     for engine in engines {
-        if !emitted_engines.insert(engine.as_str()) {
-            continue;
-        }
-        if let Some(&(nc, total)) = engine_counts.get(engine.as_str()) {
-            if total >= MIN_NO_CHANGE_HINT_RUNS && nc * 2 >= total {
-                hints.push(NoChangeHint {
-                    scope: "engine",
-                    target: engine.clone(),
-                    no_change_runs: nc,
-                    total_write_runs: total,
-                });
+        if seen.insert(engine.as_str()) {
+            if let Some(&(nc, total)) = counts.get(engine.as_str()) {
+                if total >= MIN_NO_CHANGE_HINT_RUNS && nc * 2 >= total {
+                    hints.push(NoChangeHint {
+                        scope: "engine",
+                        target: engine.clone(),
+                        no_change_runs: nc,
+                        total_write_runs: total,
+                    });
+                }
             }
         }
     }
-    if dir_total >= MIN_NO_CHANGE_HINT_RUNS && dir_no_change * 2 >= dir_total {
-        let label = resolved_dir
+    if dir_total >= MIN_NO_CHANGE_HINT_RUNS && dir_nc * 2 >= dir_total {
+        let target = resolved_dir
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
@@ -118,8 +112,8 @@ pub(crate) fn compute_no_change_hints(
             .unwrap_or_else(|| "workdir".to_owned());
         hints.push(NoChangeHint {
             scope: "workdir",
-            target: label,
-            no_change_runs: dir_no_change,
+            target,
+            no_change_runs: dir_nc,
             total_write_runs: dir_total,
         });
     }
@@ -131,10 +125,9 @@ pub(crate) fn collect_no_change_hints(
     workdir: &Path,
     engines: &[String],
 ) -> Vec<NoChangeHint> {
-    match read_events(state_dir) {
-        Ok(events) => compute_no_change_hints(&events, workdir, engines),
-        Err(_) => Vec::new(),
-    }
+    read_events(state_dir)
+        .map(|events| compute_no_change_hints(&events, workdir, engines))
+        .unwrap_or_default()
 }
 
 const STRONG_LAUNCH_PATTERNS: [&str; 6] = [
@@ -145,16 +138,13 @@ const STRONG_LAUNCH_PATTERNS: [&str; 6] = [
     "Exec format error",
     "command not found",
 ];
-
 const CONTEXTUAL_LAUNCH_PATTERNS: [&str; 4] = [
     "ENOENT",
     "EACCES",
     "No such file or directory",
     "SyntaxError:",
 ];
-
 const LOADER_CONTEXT_MARKERS: [&str; 6] = ["spawn", "exec", "node:", "module", "bin/", "not found"];
-
 const IGNORED_DIRS: [&str; 7] = [
     ".git",
     "target",
@@ -423,6 +413,74 @@ fn probe_failure_reason(collected: &process::CollectOutcome, timeout: Duration) 
     sanitize_reason(&detail)
 }
 
+pub(super) fn preflight_sandbox_gate(
+    sandbox: Option<super::SandboxRef<'_>>,
+    supported: bool,
+) -> Result<(), String> {
+    if let Some((spec, mode)) = sandbox {
+        if (mode == crate::policy::SandboxMode::Enforce || spec.capabilities.untrusted)
+            && !supported
+        {
+            return Err(sanitize_reason(
+                "sandbox enforcement required for untrusted or enforced preflight probe",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_probe_command(
+    exe: &Path,
+    state_dir: &Path,
+    canonical: &str,
+    engine: &EngineConfig,
+    dir: &Path,
+    sandbox: Option<super::SandboxRef<'_>>,
+) -> Result<(Command, Option<crate::sandbox::WrappedCommand>), String> {
+    let wrapped = sandbox
+        .map(|(spec, mode)| {
+            let mut probe_spec = spec.clone();
+            probe_spec.workdir = dir.to_path_buf();
+            let pool = engine.effective_pool(canonical);
+            probe_spec.deny_read_paths = crate::sandbox::default_deny_read_paths(
+                &crate::paths::home_dir(),
+                state_dir,
+                dir,
+                Some(canonical),
+                Some(&pool),
+            );
+            let eff_mode =
+                if probe_spec.capabilities.untrusted && mode == crate::policy::SandboxMode::Off {
+                    crate::policy::SandboxMode::Enforce
+                } else {
+                    mode
+                };
+            crate::sandbox::wrap_command(exe, &["--version".to_owned()], eff_mode, &probe_spec)
+                .map_err(|e| sanitize_reason(&e.to_string()))
+        })
+        .transpose()?;
+    let mut cmd = if let Some(w) = wrapped.as_ref() {
+        let mut c = Command::new(&w.program);
+        c.args(&w.args);
+        c
+    } else {
+        let mut c = Command::new(exe);
+        c.arg("--version");
+        c
+    };
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    clean_with_credentials(&mut cmd, &engine.unset_env, &[]);
+    for (k, v) in wrapped.iter().flat_map(|w| w.env_overrides.iter()) {
+        cmd.env(k, v);
+    }
+    crate::child_env::sanitize_path_env(&mut cmd);
+    process::process_group(&mut cmd);
+    Ok((cmd, wrapped))
+}
+
 pub(crate) fn probe_engine_binary(
     state_dir: &Path,
     canonical: &str,
@@ -430,7 +488,12 @@ pub(crate) fn probe_engine_binary(
     dir: &Path,
     timeout: Duration,
     cooldown_sec: i64,
+    sandbox: Option<super::SandboxRef<'_>>,
 ) -> Result<bool, String> {
+    preflight_sandbox_gate(
+        sandbox,
+        crate::sandbox::detect_sandbox_support().is_supported(),
+    )?;
     let now_ts = now();
     let Some(exe) = process::executable(&engine.command, dir) else {
         let label = display_command_name(&engine.command);
@@ -451,14 +514,8 @@ pub(crate) fn probe_engine_binary(
             }
         }
     }
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--version")
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    clean_with_credentials(&mut cmd, &engine.unset_env, &[]);
-    process::process_group(&mut cmd);
+    let (mut cmd, wrapped) =
+        prepare_probe_command(&exe, state_dir, canonical, engine, dir, sandbox)?;
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -476,6 +533,7 @@ pub(crate) fn probe_engine_binary(
                 return Err(reason);
             }
         };
+    drop(wrapped);
     if !collected.timed_out && collected.code == 0 {
         if let Err(e) = EngineHealthStore::record_verified(state_dir, canonical, stamp, now_ts) {
             eprintln!("chain-home: could not record verified binary: {e}");
@@ -488,30 +546,27 @@ pub(crate) fn probe_engine_binary(
 }
 
 fn is_secret_path(rel: &Path) -> bool {
+    const NAMES: [&str; 12] = [
+        "auth.json",
+        "oauth_creds.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        ".npmrc",
+        ".netrc",
+        ".aws",
+        ".ssh",
+        "passwords.txt",
+    ];
+    const EXTS: [&str; 5] = [".pem", ".key", ".p12", ".pfx", ".kdbx"];
     rel.components().any(|comp| {
         let name = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
         name == ".env"
             || name.starts_with(".env.")
-            || matches!(
-                name.as_str(),
-                "auth.json"
-                    | "oauth_creds.json"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | "id_ecdsa"
-                    | "id_dsa"
-                    | "credentials.json"
-                    | ".npmrc"
-                    | ".netrc"
-                    | ".aws"
-                    | ".ssh"
-                    | "passwords.txt"
-            )
-            || name.ends_with(".pem")
-            || name.ends_with(".key")
-            || name.ends_with(".p12")
-            || name.ends_with(".pfx")
-            || name.ends_with(".kdbx")
+            || NAMES.contains(&name.as_str())
+            || EXTS.iter().any(|ext| name.ends_with(ext))
     })
 }
 
@@ -550,20 +605,14 @@ fn git_output(root: &Path, args: &[&str]) -> io::Result<std::process::Output> {
 }
 
 fn git_branch(root: &Path) -> Option<String> {
-    for args in [
+    [
         &["rev-parse", "--abbrev-ref", "HEAD"][..],
         &["symbolic-ref", "--short", "HEAD"][..],
-    ] {
-        if let Ok(out) = git_output(root, args) {
-            if out.status.success() {
-                let text = sanitize_snapshot_text(String::from_utf8_lossy(&out.stdout).trim());
-                if !text.is_empty() {
-                    return Some(text);
-                }
-            }
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .filter_map(|args| git_output(root, args).ok().filter(|o| o.status.success()))
+    .map(|out| sanitize_snapshot_text(String::from_utf8_lossy(&out.stdout).trim()))
+    .find(|text| !text.is_empty())
 }
 
 fn candidate_blocked(
@@ -581,32 +630,17 @@ fn path_is_blocked(
     root: Option<&Path>,
     protected_paths: &[ProtectedPathConfig],
 ) -> bool {
-    if candidate_blocked(path, dir, root, protected_paths) {
+    let blocked = |p: &Path| candidate_blocked(p, dir, root, protected_paths);
+    if blocked(path)
+        || blocked(&resolve_path(&path.to_string_lossy(), None))
+        || fs::canonicalize(path).is_ok_and(|c| blocked(&c))
+    {
         return true;
     }
-    let resolved = resolve_path(&path.to_string_lossy(), None);
-    if candidate_blocked(&resolved, dir, root, protected_paths) {
-        return true;
-    }
-    if let Ok(canonical) = fs::canonicalize(path) {
-        if candidate_blocked(&canonical, dir, root, protected_paths) {
-            return true;
-        }
-    }
-    if let Ok(link_target) = fs::read_link(path) {
-        if candidate_blocked(&link_target, dir, root, protected_paths) {
-            return true;
-        }
-        if link_target.is_relative() {
-            if let Some(parent) = path.parent() {
-                let joined = parent.join(&link_target);
-                if candidate_blocked(&joined, dir, root, protected_paths) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    fs::read_link(path).is_ok_and(|target| {
+        blocked(&target)
+            || (target.is_relative() && path.parent().is_some_and(|p| blocked(&p.join(&target))))
+    })
 }
 
 fn git_short_status(
@@ -671,42 +705,36 @@ fn git_short_status(
 }
 
 fn detect_verify_hints(base: &Path) -> Vec<&'static str> {
-    let mut hints = Vec::new();
-    if base.join("check").is_file() {
-        hints.push("./check");
-    }
-    if base.join("Cargo.toml").is_file() {
-        hints.push("cargo test");
-    }
-    if base.join("pnpm-lock.yaml").is_file() {
-        hints.push("pnpm test");
-    }
-    if base.join("package.json").is_file() {
-        hints.push("npm test");
-    }
-    if base.join("pyproject.toml").is_file() || base.join("pytest.ini").is_file() {
-        hints.push("pytest");
-    }
-    if base.join("go.mod").is_file() {
-        hints.push("go test ./...");
-    }
-    if base.join("Package.swift").is_file() {
-        hints.push("swift test");
-    }
-    hints
+    let checks: [(&[&str], &str); 7] = [
+        (&["check"], "./check"),
+        (&["Cargo.toml"], "cargo test"),
+        (&["pnpm-lock.yaml"], "pnpm test"),
+        (&["package.json"], "npm test"),
+        (&["pyproject.toml", "pytest.ini"], "pytest"),
+        (&["go.mod"], "go test ./..."),
+        (&["Package.swift"], "swift test"),
+    ];
+    checks
+        .into_iter()
+        .filter(|(files, _)| files.iter().any(|f| base.join(f).is_file()))
+        .map(|(_, hint)| hint)
+        .collect()
 }
 
 fn sorted_dir_entries(dir: &Path) -> Vec<(String, PathBuf, bool)> {
     let Ok(read) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut items = Vec::new();
-    for entry in read.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        items.push((name, path, is_dir));
-    }
+    let mut items: Vec<_> = read
+        .flatten()
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.path(),
+                e.file_type().map(|t| t.is_dir()).unwrap_or(false),
+            )
+        })
+        .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
     items
 }
@@ -717,41 +745,39 @@ fn depth2_listing(
     root: Option<&Path>,
     protected_paths: &[ProtectedPathConfig],
 ) -> Vec<String> {
+    let skip = |name: &str, rel: &Path, p: &Path, is_dir: bool| {
+        (is_dir && IGNORED_DIRS.contains(&name))
+            || is_secret_path(rel)
+            || path_is_blocked(p, dir, root, protected_paths)
+    };
     let mut entries = Vec::new();
     for (name, path, is_dir) in sorted_dir_entries(base) {
         if entries.len() >= MAX_TREE_ENTRIES {
             break;
         }
         let rel = PathBuf::from(&name);
-        if (is_dir && IGNORED_DIRS.contains(&name.as_str()))
-            || is_secret_path(&rel)
-            || path_is_blocked(&path, dir, root, protected_paths)
-        {
+        if skip(&name, &rel, &path, is_dir) {
             continue;
         }
         let clean_name = sanitize_snapshot_text(&name);
+        entries.push(if is_dir {
+            format!("{clean_name}/")
+        } else {
+            clean_name.clone()
+        });
         if !is_dir {
-            entries.push(clean_name);
             continue;
         }
-        entries.push(format!("{clean_name}/"));
         for (child, child_path, child_dir) in sorted_dir_entries(&path) {
             if entries.len() >= MAX_TREE_ENTRIES {
                 break;
             }
-            let child_rel = rel.join(&child);
-            if (child_dir && IGNORED_DIRS.contains(&child.as_str()))
-                || is_secret_path(&child_rel)
-                || path_is_blocked(&child_path, dir, root, protected_paths)
-            {
+            if skip(&child, &rel.join(&child), &child_path, child_dir) {
                 continue;
             }
             let clean_child = sanitize_snapshot_text(&child);
-            if child_dir {
-                entries.push(format!("{clean_name}/{clean_child}/"));
-            } else {
-                entries.push(format!("{clean_name}/{clean_child}"));
-            }
+            let slash = if child_dir { "/" } else { "" };
+            entries.push(format!("{clean_name}/{clean_child}{slash}"));
         }
     }
     entries
@@ -766,10 +792,8 @@ pub fn build_turn0_snapshot(
     let cap = max_lines.clamp(5, 60);
     let base = root.unwrap_or(dir);
     let mut lines = vec!["[CHAIN-HOME TURN-0 SNAPSHOT]".to_owned()];
-    if let Some(repo) = root {
-        if let Some(branch) = git_branch(repo) {
-            lines.push(format!("branch: {branch}"));
-        }
+    if let Some(branch) = root.and_then(git_branch) {
+        lines.push(format!("branch: {branch}"));
     }
     let hints = detect_verify_hints(base);
     if !hints.is_empty() {
@@ -781,17 +805,13 @@ pub fn build_turn0_snapshot(
             lines.push("status: clean".to_owned());
         } else {
             lines.push("status:".to_owned());
-            for entry in status {
-                lines.push(format!("  {entry}"));
-            }
+            lines.extend(status.into_iter().map(|entry| format!("  {entry}")));
         }
     }
     let files = depth2_listing(base, dir, root, protected_paths);
     if !files.is_empty() {
         lines.push("files:".to_owned());
-        for entry in files {
-            lines.push(format!("  {entry}"));
-        }
+        lines.extend(files.into_iter().map(|entry| format!("  {entry}")));
     }
     if lines.len() > cap {
         let omitted = lines.len().saturating_sub(cap - 1);
@@ -846,64 +866,52 @@ fn select_preflight_targets(
     dir: &Path,
 ) -> io::Result<Vec<String>> {
     if let Some(name) = args.engine.as_deref() {
-        let (canonical, _) = registry.resolve(name)?;
-        return Ok(vec![canonical.to_owned()]);
+        return Ok(vec![registry.resolve(name)?.0.to_owned()]);
     }
-    if let Some(tier) = args.tier.as_deref() {
-        quota::validate_tier(tier)?;
-        let matching: Vec<String> = registry
+    let collect = |pred: &dyn Fn(&EngineConfig) -> bool| -> Vec<String> {
+        registry
             .entries
             .iter()
-            .filter(|(_, e)| e.tier == tier)
+            .filter(|(_, e)| pred(e))
             .map(|(n, _)| n.clone())
-            .collect();
+            .collect()
+    };
+    if let Some(tier) = args.tier.as_deref() {
+        quota::validate_tier(tier)?;
+        let matching = collect(&|e| e.tier == tier);
         if !matching.is_empty() || tier == "security" {
             return Ok(matching);
         }
-        return Ok(registry
-            .entries
-            .iter()
-            .filter(|(_, e)| e.tier.is_empty() && Engines::ready(e, dir))
-            .map(|(n, _)| n.clone())
-            .collect());
+        return Ok(collect(&|e| e.tier.is_empty() && Engines::ready(e, dir)));
     }
     if !configured.is_empty() {
         return Ok(configured.keys().cloned().collect());
     }
-    Ok(registry
-        .entries
-        .iter()
-        .filter(|(_, e)| Engines::ready(e, dir))
-        .map(|(n, _)| n.clone())
-        .collect())
+    Ok(collect(&|e| Engines::ready(e, dir)))
 }
 
 fn print_preflight_text(report: &PreflightReport) {
+    let status = if report.passed { "PASS" } else { "FAIL" };
+    let branch = if report.branch.is_empty() {
+        "-"
+    } else {
+        &report.branch
+    };
     println!(
-        "[PREFLIGHT] {} (git={} branch={})",
-        if report.passed { "PASS" } else { "FAIL" },
-        report.is_git_repo,
-        if report.branch.is_empty() {
-            "-"
-        } else {
-            &report.branch
-        }
+        "[PREFLIGHT] {status} (git={} branch={branch})",
+        report.is_git_repo
     );
     if let Some(reason) = report.reason.as_deref() {
         println!("  reason: {reason}");
     }
     for row in &report.engines {
-        let status = if row.ok {
-            if row.cached {
-                "OK(cached)"
-            } else {
-                "OK"
-            }
-        } else {
-            "FAIL"
+        let state = match (row.ok, row.cached) {
+            (true, true) => "OK(cached)",
+            (true, false) => "OK",
+            (false, _) => "FAIL",
         };
         let detail = row.reason.as_deref().unwrap_or("");
-        println!("  {} [{}] {} {}", row.engine, row.pool, status, detail);
+        println!("  {} [{}] {state} {detail}", row.engine, row.pool);
     }
     println!("{}", report.turn0_snapshot);
 }
@@ -932,31 +940,26 @@ pub fn run_preflight(args: PreflightArgs) -> io::Result<i32> {
             continue;
         };
         let pool = engine.effective_pool(&canonical);
-        match probe_engine_binary(&state_dir, &canonical, engine, &dir, timeout, cooldown) {
-            Ok(cached) => results.push(PreflightEngineReport {
-                engine: canonical,
-                pool,
-                tier: engine.tier.clone(),
-                kind: engine.kind.clone(),
-                ok: true,
-                cached,
-                unhealthy: false,
-                reason: None,
-            }),
+        let probe = probe_engine_binary(
+            &state_dir, &canonical, engine, &dir, timeout, cooldown, None,
+        );
+        let (ok, cached, unhealthy, reason) = match probe {
+            Ok(cached) => (true, cached, false, None),
             Err(err_reason) => {
                 passed = false;
-                results.push(PreflightEngineReport {
-                    engine: canonical,
-                    pool,
-                    tier: engine.tier.clone(),
-                    kind: engine.kind.clone(),
-                    ok: false,
-                    cached: false,
-                    unhealthy: cooldown > 0,
-                    reason: Some(err_reason),
-                });
+                (false, false, cooldown > 0, Some(err_reason))
             }
-        }
+        };
+        results.push(PreflightEngineReport {
+            engine: canonical,
+            pool,
+            tier: engine.tier.clone(),
+            kind: engine.kind.clone(),
+            ok,
+            cached,
+            unhealthy,
+            reason,
+        });
     }
     let branch = root.as_deref().and_then(git_branch).unwrap_or_default();
     let snapshot = build_turn0_snapshot(

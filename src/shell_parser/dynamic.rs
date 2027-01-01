@@ -201,13 +201,16 @@ fn unwrap_su_args<'a>(args: &'a [String], info: &mut UnwrapInfo) -> SuUnwrap<'a>
     let mut fallback = SuUnwrap::Done;
     while i < args.len() {
         let s = args[i].as_str();
-        if s == "--command" {
+        if matches!(s, "--command" | "--session-command") {
             if let Some(script) = args.get(i + 1) {
                 info.nested_scripts.push(script.clone());
             }
             return SuUnwrap::Done;
         }
-        if let Some(script) = s.strip_prefix("--command=") {
+        if let Some(script) = s
+            .strip_prefix("--command=")
+            .or_else(|| s.strip_prefix("--session-command="))
+        {
             info.nested_scripts.push(script.to_owned());
             return SuUnwrap::Done;
         }
@@ -297,8 +300,8 @@ const SCRIPT_VALUED_FLAGS: &[&str] = &[
     "--output-limit",
 ];
 
-const ENV_VALUED_SHORT: &str = "uCS";
-const SUDO_VALUED_SHORT: &str = "ughpCDRT";
+const ENV_VALUED_SHORT: &str = "uCSPa";
+const SUDO_VALUED_SHORT: &str = "ughpCDRTUrt";
 
 fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
     match cmd {
@@ -316,16 +319,20 @@ fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
                     | "--chdir"
                     | "--chroot"
                     | "--command-timeout"
+                    | "--role"
+                    | "--type"
+                    | "--close-from"
+                    | "--other-user"
             ) || short_flag_takes_next(flag, SUDO_VALUED_SHORT)
         }
-        "doas" => short_flag_takes_next(flag, "Cu"),
+        "doas" => short_flag_takes_next(flag, "Cua"),
         "nice" => flag == "--adjustment" || short_flag_takes_next(flag, "n"),
         "timeout" | "gtimeout" => {
             matches!(flag, "--kill-after" | "--signal") || short_flag_takes_next(flag, "ks")
         }
         "xargs" => XARGS_VALUED_FLAGS.contains(&flag),
         "caffeinate" => short_flag_takes_next(flag, "tw"),
-        "time" => short_flag_takes_next(flag, "fo"),
+        "time" => matches!(flag, "--format" | "--output") || short_flag_takes_next(flag, "fo"),
         "exec" => flag == "-a",
         "stdbuf" => {
             matches!(flag, "--input" | "--output" | "--error") || short_flag_takes_next(flag, "ioe")
@@ -346,7 +353,7 @@ fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
         }
         "rlwrap" => {
             RLWRAP_VALUED_FLAGS.contains(&flag)
-                || short_flag_takes_next(flag, "abcCDfgHilmMnoOpPqSstvwz")
+                || short_flag_takes_next(flag, "abCDfgHlmMOpPqSstwz")
         }
         "watch" => matches!(flag, "--interval" | "--equexit") || short_flag_takes_next(flag, "nq"),
         "sshpass" => short_flag_takes_next(flag, "pfdP"),
@@ -359,12 +366,14 @@ fn wrapper_flag_takes_next(cmd: &str, flag: &str) -> bool {
 enum WrapperArg<'a> {
     SplitString(&'a str),
     Chdir(&'a str),
+    WriteTarget(&'a str),
 }
 
 fn wrapper_arg<'a>(cmd: &str, flag: &'a str, next: Option<&'a String>) -> Option<WrapperArg<'a>> {
     let valued = match cmd {
         "env" => ENV_VALUED_SHORT,
         "sudo" => SUDO_VALUED_SHORT,
+        "time" => "fo",
         _ => return None,
     };
     if flag.starts_with("--") {
@@ -375,6 +384,7 @@ fn wrapper_arg<'a>(cmd: &str, flag: &'a str, next: Option<&'a String>) -> Option
         return match name {
             "--split-string" if cmd == "env" => Some(WrapperArg::SplitString(value)),
             "--chdir" => Some(WrapperArg::Chdir(value)),
+            "--output" if cmd == "time" => Some(WrapperArg::WriteTarget(value)),
             _ => None,
         };
     }
@@ -387,6 +397,7 @@ fn wrapper_arg<'a>(cmd: &str, flag: &'a str, next: Option<&'a String>) -> Option
     match (cmd, option) {
         ("env", 'S') => Some(WrapperArg::SplitString(value)),
         ("env", 'C') | ("sudo", 'D') => Some(WrapperArg::Chdir(value)),
+        ("time", 'o') => Some(WrapperArg::WriteTarget(value)),
         _ => None,
     }
 }
@@ -475,7 +486,10 @@ fn parse_wrapper_flags(
                 return WrapperFlagParse::Done;
             }
             Some(WrapperArg::Chdir(path)) => ctx.cwd = resolve_path(path, Some(&ctx.cwd)),
-            None => {}
+            Some(WrapperArg::WriteTarget(path)) if !path.is_empty() && path != "/dev/null" => {
+                info.wrapper_write_targets.push(path.to_owned());
+            }
+            Some(WrapperArg::WriteTarget(_)) | None => {}
         }
     }
     flags.next_index = i;

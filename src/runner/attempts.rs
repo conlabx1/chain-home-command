@@ -33,6 +33,7 @@ pub(super) struct WorkflowLoopConfig<'a> {
     pub max_gate_retries: u32,
     pub escalate_enabled: bool,
     pub preflight_enabled: bool,
+    pub preflight_sandbox: Option<super::SandboxRef<'a>>,
     pub defer_attestation: Option<std::sync::Mutex<Option<VerificationAttestation>>>,
     pub has_tx: bool,
     pub bug_gate_threshold: Option<crate::bug_check::Severity>,
@@ -371,14 +372,7 @@ fn apply_gate_retry(
     }
     if env.wf.escalate_enabled && !st.escalated {
         let from = st.current_tier.as_deref().unwrap_or(&engine.tier);
-        if let Some((next_eng, next_tier, upper_queue)) = try_escalate(
-            env.registry,
-            env.wf.ctx,
-            from,
-            env.wf.preflight_enabled,
-            env.request.model,
-            &st.seen,
-        ) {
+        if let Some((next_eng, next_tier, upper_queue)) = try_escalate(env, st, from) {
             escalate_capabilities(
                 &env.wf.ctx.cfg.policy,
                 &mut st.current_caps,
@@ -405,18 +399,17 @@ fn apply_gate_retry(
 }
 
 fn try_escalate(
-    registry: &Engines,
-    ctx: &RunContext,
+    env: &AttemptEnv<'_>,
+    st: &LoopState,
     from_tier: &str,
-    preflight_enabled: bool,
-    model_override: &str,
-    seen: &BTreeSet<String>,
 ) -> Option<(String, String, Vec<TierCandidate>)> {
+    let ctx = env.wf.ctx;
     let to_tier = next_escalation_tier(from_tier)?;
-    let model_opt = (!model_override.is_empty()).then_some(model_override);
-    let queue = match registry
+    let model_opt = (!env.request.model.is_empty()).then_some(env.request.model);
+    let queue = match env
+        .registry
         .route(to_tier, ctx)
-        .and_then(|q| super::filter_queue_repo_policy(ctx, registry, q, model_opt))
+        .and_then(|q| super::filter_queue_repo_policy(ctx, env.registry, q, model_opt))
     {
         Ok(q) => q,
         Err(e) => {
@@ -425,10 +418,46 @@ fn try_escalate(
         }
     };
     let mut ordered = Vec::with_capacity(queue.len());
-    ordered.extend(queue.iter().filter(|c| !seen.contains(&c.engine)).cloned());
-    ordered.extend(queue.iter().filter(|c| seen.contains(&c.engine)).cloned());
-    let queue = if preflight_enabled {
-        match super::filter_queue_preflight(ctx, registry, ordered) {
+    ordered.extend(
+        queue
+            .iter()
+            .filter(|c| !st.seen.contains(&c.engine))
+            .cloned(),
+    );
+    ordered.extend(
+        queue
+            .iter()
+            .filter(|c| st.seen.contains(&c.engine))
+            .cloned(),
+    );
+    let escalated_sandbox = env.wf.preflight_sandbox.map(|(spec, mode)| {
+        let mut tightened = spec.clone();
+        tightened.capabilities = super::tx_flow::tighten_capabilities_for_tier(
+            &ctx.cfg.policy,
+            &st.current_caps,
+            to_tier,
+            env.request.mode,
+            ctx.untrusted,
+        );
+        (tightened, mode)
+    });
+    if let Some((spec, mode)) = escalated_sandbox.as_ref() {
+        if *mode != crate::policy::SandboxMode::Off
+            && env.request.mode == "write"
+            && !spec.capabilities.capabilities.fs_write
+        {
+            eprintln!("[ORCH-ESCALATE-SKIP] {from_tier} -> {to_tier} (policy denies fs_write)");
+            return None;
+        }
+    }
+    let queue = if env.wf.preflight_enabled {
+        match super::filter_queue_preflight(
+            ctx,
+            env.registry,
+            ordered,
+            env.request.dir,
+            escalated_sandbox.as_ref().map(|(s, m)| (s, *m)),
+        ) {
             Ok(q) => q,
             Err(e) => {
                 eprintln!("[ORCH-ESCALATE-SKIP] {from_tier} -> {to_tier} ({e})");
@@ -439,17 +468,12 @@ fn try_escalate(
         ordered
     };
     let next = queue.first()?;
-    if seen.contains(&next.engine) {
-        eprintln!(
-            "[ORCH-ESCALATE-REUSE] {from_tier} -> {to_tier} engine={}",
-            next.engine
-        );
+    let tag = if st.seen.contains(&next.engine) {
+        "ORCH-ESCALATE-REUSE"
     } else {
-        eprintln!(
-            "[ORCH-ESCALATE] {from_tier} -> {to_tier} engine={}",
-            next.engine
-        );
-    }
+        "ORCH-ESCALATE"
+    };
+    eprintln!("[{tag}] {from_tier} -> {to_tier} engine={}", next.engine);
     Some((next.engine.clone(), to_tier.to_owned(), queue))
 }
 

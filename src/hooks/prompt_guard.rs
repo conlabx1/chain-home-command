@@ -238,10 +238,20 @@ fn contains_luhn_credit_card(text: &str) -> bool {
 fn is_invisible_or_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}'
-            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -314,6 +324,15 @@ fn walk_prompt_value(
             }
             budget.values += 1;
             scan_text_compiled(text, budget, extras, out);
+        }
+        Value::Number(n) => {
+            if budget.values >= MAX_SCAN_STRINGS {
+                out.insert(SCAN_LIMIT_CATEGORY.to_owned());
+                return;
+            }
+            budget.values += 1;
+            let text = n.to_string();
+            scan_text_compiled(&text, budget, extras, out);
         }
         Value::Array(items) => {
             for item in items {
@@ -476,5 +495,32 @@ mod tests {
             card_cats.contains(&"Credit card number".to_owned()),
             "{card_cats:?}"
         );
+    }
+
+    #[test]
+    fn detects_variation_selector_supplement_fillers_and_json_number_cards() {
+        let cfg = PromptGuardConfig::default();
+        let suffix = "A".repeat(36);
+        for obf in [
+            format!("s\u{E0100}k-\u{E01EF}proj-{suffix}"),
+            format!("s\u{180B}k\u{180C}-\u{180D}proj\u{180F}-{suffix}"),
+            format!("s\u{115F}k\u{1160}-\u{3164}proj-{suffix}"),
+        ] {
+            assert_eq!(scan_prompt_text(&obf, &cfg), ["API secret key"], "{obf:?}");
+        }
+
+        let num_payload = json!({
+            "tool_input": {
+                "card_number": 4111_1111_1111_1111_u64
+            }
+        });
+        assert_eq!(scan_prompt(&num_payload, &cfg), ["Credit card number"]);
+        assert_eq!(
+            scan_prompt(&json!(4111_1111_1111_1111_u64), &cfg),
+            ["Credit card number"]
+        );
+
+        let many_nums = Value::Array(vec![json!(1); MAX_SCAN_STRINGS + 1]);
+        assert_eq!(scan_prompt(&many_nums, &cfg), [SCAN_LIMIT_CATEGORY]);
     }
 }

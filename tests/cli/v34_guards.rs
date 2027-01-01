@@ -146,7 +146,7 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
     let worker = f.repo().join("escape-stub.sh");
     fs::write(
         &worker,
-        "#!/bin/sh\ncat >/dev/null\nprintf 'inside\\n' > inside.txt\nrc=0\nprintf 'escaped\\n' > ../v4-sandbox-escape 2>/dev/null || rc=1\nprintf 'escaped\\n' > .git/v4-sandbox-escape 2>/dev/null || rc=1\nexit \"$rc\"\n",
+        "#!/bin/sh\ncat >/dev/null\nparent_rc=0\n(printf 'escaped\\n' > ../v4-sandbox-escape) 2>/dev/null || parent_rc=$?\ngit_rc=0\n(printf 'escaped\\n' > .git/v4-sandbox-escape) 2>/dev/null || git_rc=$?\nprintf 'inside\\nparent_rc=%s\\ngit_rc=%s\\n' \"$parent_rc\" \"$git_rc\" > inside.txt\nif [ \"$parent_rc\" -ne 0 ] && [ \"$git_rc\" -ne 0 ]; then\n  exit 1\nfi\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -182,6 +182,7 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
         "untrusted write",
         "--untrusted",
         "--isolated",
+        "--preflight",
     ]);
     assert_eq!(denied.status.code(), Some(2));
     let denied_err = String::from_utf8_lossy(&denied.stderr);
@@ -189,6 +190,7 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
         denied_err.contains("policy denies fs_write"),
         "{denied_err}"
     );
+    // Denied untrusted run must fail before spawning even the --version preflight probe.
     assert!(!inside.exists());
     assert!(!escape.exists());
     assert!(!git_escape.exists());
@@ -213,6 +215,28 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
     assert!(
         inside.is_file(),
         "stub must have executed inside workdir; stderr={blocked_err}"
+    );
+    let inside_body = fs::read_to_string(&inside).unwrap();
+    assert!(
+        inside_body.lines().any(|line| line == "inside"),
+        "missing execution marker in inside.txt: {inside_body:?}"
+    );
+    let parse_rc = |key: &str| -> i32 {
+        inside_body
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|val| val.trim().parse::<i32>().ok())
+            .unwrap_or_else(|| panic!("missing {key} in inside.txt: {inside_body:?}"))
+    };
+    let parent_rc = parse_rc("parent_rc=");
+    let git_rc = parse_rc("git_rc=");
+    assert_ne!(
+        parent_rc, 0,
+        "parent escape write must fail individually: {inside_body:?}"
+    );
+    assert_ne!(
+        git_rc, 0,
+        ".git escape write must fail individually: {inside_body:?}"
     );
     assert!(!escape.exists());
     assert!(!git_escape.exists());

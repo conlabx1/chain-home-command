@@ -154,12 +154,41 @@ fn wrapper_flags_preserve_deletion_targets() {
         "su -- root -c 'rm -rf x'",
         "su -- root --command 'rm -rf x'",
         "su -- root --command='rm -rf x'",
+        "su -- root --session-command 'rm -rf x'",
+        "su -- root --session-command='rm -rf x'",
+        "env -P /usr/bin -a argv0 rm -rf x",
+        "env -iP /usr/bin -ia argv0 rm -rf x",
+        "sudo -r sysadm_r -t sysadm_t -U bob rm -rf x",
+        "sudo -nr sysadm_r -nt sysadm_t -nU bob rm -rf x",
+        "sudo --role sysadm_r --type sysadm_t --close-from 4 --other-user bob rm -rf x",
+        "sudo --role=sysadm_r --type=sysadm_t --close-from=4 --other-user=bob rm -rf x",
+        "doas -a bsdauth rm -rf x",
+        "doas -na bsdauth rm -rf x",
+        "rlwrap -c rm -rf x",
+        "rlwrap -i -n -o -v rm -rf x",
+        "rlwrap -cinov rm -rf x",
     ] {
         let result = inspect(script, &tmp.0);
         assert!(
             result.deletion_signals.iter().any(|s| s.targets.contains(&target)),
             "{script}"
         );
+    }
+
+    for (script, expected_out) in [
+        ("time -o timing.log echo hi", Some("timing.log")),
+        ("time -otiming.log echo hi", Some("timing.log")),
+        ("time -ao timing.log echo hi", Some("timing.log")),
+        ("time --output timing.log echo hi", Some("timing.log")),
+        ("time --output=timing.log echo hi", Some("timing.log")),
+        ("time -o /dev/null echo hi", None),
+    ] {
+        let result = inspect(script, &tmp.0);
+        let expected: Vec<_> = expected_out
+            .into_iter()
+            .map(|p| resolve_path(p, Some(&tmp.0)))
+            .collect();
+        assert_eq!(result.shell_write_targets, expected, "{script}");
     }
 }
 

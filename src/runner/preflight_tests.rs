@@ -363,3 +363,101 @@ fn no_change_hint_triggers_only_on_clean_write_runs_and_ignores_failures() {
     assert_eq!((hints[1].no_change_runs, hints[1].total_write_runs), (2, 4));
     assert!(hints[1].format_line().starts_with("[ORCH-NO-CHANGE-HINT]"));
 }
+
+#[test]
+fn untrusted_preflight_gate_fails_closed_when_sandbox_unavailable() {
+    let tmp = TempDir::new();
+    let caps = crate::policy::resolve_capabilities(
+        &crate::policy::PolicyConfig::default(),
+        Some("fast"),
+        "readonly",
+        true,
+    );
+    let spec = crate::sandbox::SandboxSpec {
+        workdir: tmp.0.clone(),
+        allowed_paths: vec![],
+        protected_paths: vec![],
+        deny_write_paths: vec![],
+        deny_read_paths: vec![],
+        allow_read_files: vec![],
+        deny_ipc_dirs: vec![],
+        receipt_key_path: tmp.0.join("receipt.key"),
+        capabilities: caps,
+        temp_dir: None,
+    };
+    for mode in [
+        crate::policy::SandboxMode::Off,
+        crate::policy::SandboxMode::Auto,
+        crate::policy::SandboxMode::Enforce,
+    ] {
+        assert!(
+            preflight_sandbox_gate(Some((&spec, mode)), false).is_err(),
+            "untrusted preflight must fail closed without sandbox in mode {mode:?}"
+        );
+        assert!(preflight_sandbox_gate(Some((&spec, mode)), true).is_ok());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn untrusted_preflight_probe_runs_inside_sandbox_and_blocks_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !crate::sandbox::detect_sandbox_support().is_supported() {
+        return;
+    }
+    let tmp = TempDir::new();
+    let work = tmp.0.join("work");
+    let state = tmp.0.join("state");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let probe_escape = tmp.0.join("preflight-escape.txt");
+    let probe_inside = work.join("preflight-inside.txt");
+    let stub = work.join("stub-probe.sh");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf 'escape' > ../preflight-escape.txt 2>/dev/null\nprintf 'inside' > preflight-inside.txt 2>/dev/null\necho 'stub 1.0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let caps = crate::policy::resolve_capabilities(
+        &crate::policy::PolicyConfig::default(),
+        Some("fast"),
+        "readonly",
+        true,
+    );
+    let spec = crate::sandbox::SandboxSpec {
+        workdir: work.clone(),
+        allowed_paths: vec![],
+        protected_paths: vec![],
+        deny_write_paths: vec![state.clone()],
+        deny_read_paths: vec![],
+        allow_read_files: vec![],
+        deny_ipc_dirs: vec![],
+        receipt_key_path: state.join("receipt.key"),
+        capabilities: caps,
+        temp_dir: None,
+    };
+    let engine = EngineConfig {
+        kind: "cli".into(),
+        command: stub.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    // Even if SandboxMode::Off is passed, untrusted forces sandbox enforcement for preflight.
+    let res = probe_engine_binary(
+        &state,
+        "stub",
+        &engine,
+        &work,
+        Duration::from_secs(5),
+        60,
+        Some((&spec, crate::policy::SandboxMode::Off)),
+    );
+    assert!(res.is_ok(), "sandboxed --version should succeed: {res:?}");
+    assert!(!probe_escape.exists(), "preflight probe escaped workdir");
+    assert!(
+        !probe_inside.exists(),
+        "untrusted preflight probe wrote inside workdir despite fs_write=false"
+    );
+}

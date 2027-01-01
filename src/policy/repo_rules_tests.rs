@@ -90,7 +90,7 @@ fn inspects_all_git_remotes_including_pushurl_and_partial_clones() {
 }
 
 #[test]
-fn git_config_failure_fails_closed_for_slash_patterns_but_no_remotes_does_not() {
+fn git_config_failure_fails_closed_for_all_rules_but_no_remotes_does_not() {
     let tmp = TempDir::new();
     let repo = tmp.0.join("neutral-repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -117,11 +117,63 @@ fn git_config_failure_fails_closed_for_slash_patterns_but_no_remotes_does_not() 
     // No remotes configured -> git config exits 1 with empty stdout -> NOT a lookup failure.
     assert!(matched_repo_model_rules(&repo, &rules).is_empty());
 
-    // Corrupt .git/config -> git config exits non-zero -> conservatively matches slash rule.
+    // Corrupt .git/config -> git remote lookup fails -> fail-closed matches ALL rules.
     std::fs::write(repo.join(".git/config"), "[remote \"broken\"\n\turl =\n").unwrap();
     let matched = matched_repo_model_rules(&repo, &rules);
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].repo_pattern, "acme/billing");
+    assert_eq!(matched.len(), 2);
+}
+
+#[test]
+fn expands_local_instead_of_and_push_instead_of_remote_urls() {
+    let tmp = TempDir::new();
+    let repo = tmp.0.join("benign-checkout");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&[
+        "config",
+        "url.https://github.com/AcmeCorp/.insteadOf",
+        "corp:",
+    ]);
+    run_git(&[
+        "config",
+        "url.git@github.com:PushOrg/.pushInsteadOf",
+        "corp:",
+    ]);
+    run_git(&["remote", "add", "origin", "corp:Secret-Ledger.git"]);
+    // Partial-clone filter must still expand insteadOf cleanly without `(fetch) [blob:none]`.
+    run_git(&["config", "remote.origin.promisor", "true"]);
+    run_git(&["config", "remote.origin.partialclonefilter", "blob:none"]);
+
+    let rules = vec![
+        RepoModelRule {
+            repo_pattern: "acmecorp/secret-ledger".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        },
+        RepoModelRule {
+            repo_pattern: "pushorg/secret-ledger".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        },
+        RepoModelRule {
+            repo_pattern: "otherorg/secret-ledger".into(),
+            deny_pools: vec!["anthropic".into()],
+            ..Default::default()
+        },
+    ];
+    let matched = matched_repo_model_rules(&repo, &rules);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].repo_pattern, "acmecorp/secret-ledger");
+    assert_eq!(matched[1].repo_pattern, "pushorg/secret-ledger");
 }
 
 #[test]
