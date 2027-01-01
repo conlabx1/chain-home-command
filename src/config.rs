@@ -810,7 +810,13 @@ fn sanitize_serde_error(err: &serde_json::Error) -> String {
         remaining = chars.as_str();
     }
     clean.push_str(remaining);
-    clean
+    static NUMBER: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(integer|floating point) (`[^`]*`|[-+]?[0-9][0-9.eE+-]*)").ok()
+    });
+    match NUMBER.as_ref() {
+        Some(re) => re.replace_all(&clean, "$1 <redacted>").into_owned(),
+        None => "invalid configuration value".into(),
+    }
 }
 
 fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {

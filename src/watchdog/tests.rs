@@ -209,6 +209,33 @@ fn wake_receipt_parses_and_sanitizes_delivery_fields() {
 }
 
 #[test]
+fn manual_wake_claim_clears_and_save_survives_ledger_failure() {
+    let tmp = TempDir::new();
+    let address = "dispatch:manual";
+    fs::create_dir(tmp.0.join("ledger.jsonl")).unwrap();
+    let result = wake_target_with(&tmp.0, address, WakeStage::Nudge, || {
+        let store = locked(&tmp.0, || WatchdogStore::load(&tmp.0))?;
+        let state = &store.sessions[address];
+        assert_ne!(state.in_flight_id, 0);
+        assert!(state.in_flight_until > now());
+        Ok(orca::WakeReceipt {
+            interrupted: Some(false),
+            delivery: "queued".into(),
+            note: "sent".into(),
+        })
+    })
+    .unwrap();
+    assert!(result.persisted);
+    assert_eq!(result.wake_count, 1);
+    assert_eq!(result.note, "sent");
+    let store = WatchdogStore::load(&tmp.0).unwrap();
+    let state = &store.sessions[address];
+    assert_eq!(state.in_flight_id, 0);
+    assert_eq!(state.in_flight_until, 0);
+    assert_eq!(state.wake_count, 1);
+}
+
+#[test]
 fn active_claim_suppresses_duplicate_automatic_wakes() {
     let tmp = TempDir::new();
     let expires = now() + 60;

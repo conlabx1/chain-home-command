@@ -94,6 +94,48 @@ fn enforce_fails_closed_when_mocked_profile_rendered_for_readonly() {
 }
 
 #[test]
+fn seatbelt_blocks_non_file_escapes_and_accepts_profile() {
+    let tmp = TempDir::new();
+    let profile = render_seatbelt_profile(&test_spec(&tmp.0, "readonly", false)).unwrap();
+    for rule in [
+        "(deny job-creation)",
+        "(deny appleevent-send)",
+        "(deny user-preference-write)",
+        "(deny signal (target others))",
+    ] {
+        assert!(profile.lines().any(|line| line == rule), "missing {rule}");
+    }
+    for service in [
+        "com.apple.pasteboard.1",
+        "com.apple.coreservices.appleevents",
+    ] {
+        let name = format!("(global-name \"{service}\")");
+        assert!(profile
+            .lines()
+            .any(|line| line.starts_with("(deny mach-lookup ") && line.contains(&name)));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = tmp.0.join("profile.sb");
+        fs::write(&path, profile).unwrap();
+        let output = std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-f")
+            .arg(&path)
+            .arg("/usr/bin/true")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(71)
+            && stderr.trim() == "sandbox-exec: sandbox_apply: Operation not permitted"
+        {
+            eprintln!("Nested Seatbelt blocked. Verify the profile outside the worker.");
+            return;
+        }
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+    }
+}
+
+#[test]
 fn seatbelt_profile_blocks_ssh_aws_and_receipt_key_with_file_read_star() {
     let temp = TempDir::new();
     let (ssh, aws) = (home_dir().join(".ssh"), home_dir().join(".aws"));
@@ -257,12 +299,13 @@ fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
         Path::new("/run/user/1000/work"),
         &readonly_spec
     ));
-    assert!(!needs_bwrap_tmp_ro_bind(
-        Path::new("/run/user"),
+    assert!(!needs_bwrap_tmp_ro_bind(Path::new("/run"), &readonly_spec));
+    assert!(needs_bwrap_tmp_ro_bind(
+        Path::new("/run/project"),
         &readonly_spec
     ));
     assert!(!needs_bwrap_tmp_ro_bind(
-        Path::new("/run/user2/work"),
+        Path::new("/run2/work"),
         &readonly_spec
     ));
     assert!(!needs_bwrap_tmp_ro_bind(
@@ -385,6 +428,7 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
 
     let p_root = find_triple("--ro-bind", "/", "/");
     let p_tmp = find_pair("--tmpfs", "/tmp");
+    let p_run = find_pair("--tmpfs", "/run");
     let p_home = find_pair("--tmpfs", &home_s);
     let p_allow = find_triple("--ro-bind", &cargo_s, &cargo_s);
     let p_work = find_triple("--bind", &work_s, &work_s);
@@ -396,7 +440,11 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
     let p_unshare = args.iter().position(|a| a == "--unshare-net").unwrap();
 
     assert!(p_root < p_tmp, "{args:?}");
-    assert!(p_tmp < p_home, "{args:?}");
+    assert!(p_tmp < p_run && p_run < p_home, "{args:?}");
+    let dns = "/run/systemd/resolve";
+    if Path::new(dns).exists() {
+        assert!(p_run < find_triple("--ro-bind", dns, dns));
+    }
     assert!(p_home < p_allow, "{args:?}");
     assert!(p_allow < p_work, "{args:?}");
     assert!(p_work < p_prot, "{args:?}");
@@ -408,10 +456,18 @@ fn bwrap_mount_order_enforces_home_allowlist_ipc_and_unshare_net() {
 }
 
 #[test]
-fn bwrap_rejects_exact_root_tmp_and_run_user_as_writable_root() {
+fn bwrap_rejects_shared_writable_roots() {
     let temp = TempDir::new();
     let home = temp.0.join("home");
-    for forbidden in ["/", "/tmp", "/run/user"] {
+    for forbidden in [
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/run",
+        "/run/user",
+        "/var/tmp",
+        "/private/var/tmp",
+    ] {
         let mut spec = test_spec(&temp.0, "write", false);
         spec.workdir = PathBuf::from(forbidden);
         let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
@@ -756,7 +812,7 @@ fn seatbelt_readonly_allows_private_temp_dir_only_and_ephemeral_codex_home_polic
         Some("openai"),
         false
     ));
-    assert!(!should_use_ephemeral_codex_home(
+    assert!(should_use_ephemeral_codex_home(
         Some("codex"),
         Some("openai"),
         true
@@ -1032,7 +1088,7 @@ fn codex_staging_root_isolated_in_seatbelt_and_bwrap_and_rejects_symlink() {
     }
     fs::write(src_codex.join("auth.json"), r#"{"k":"v"}"#).unwrap();
 
-    let own_dir = prepare_staged_codex_home_from(&staging, &src_codex).unwrap();
+    let own_dir = prepare_staged_codex_home_from(&staging, &src_codex, true).unwrap();
     assert!(own_dir.starts_with(&staging));
     assert!(own_dir.join("auth.json").is_file());
 
@@ -1101,7 +1157,7 @@ fn codex_staging_root_isolated_in_seatbelt_and_bwrap_and_rejects_symlink() {
         let outside = base.0.join("outside-target");
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, &symlink_staging).unwrap();
-        let err = prepare_staged_codex_home_from(&symlink_staging, &src_codex).unwrap_err();
+        let err = prepare_staged_codex_home_from(&symlink_staging, &src_codex, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
@@ -1341,7 +1397,9 @@ fn custom_ipc_sockets_are_denied_after_private_temp_allow() {
     let state = tmp.0.join("state");
     let paths = |root: &str| {
         default_deny_ipc_paths_with_env(&home, &state, |k| match k {
-            "DOCKER_HOST" => Some(format!("unix://{root}/custom/docker.sock").into()),
+            "DOCKER_HOST" => Some(format!("unix:{root}/custom/docker.sock").into()),
+            "PODMAN_SOCK" => Some(format!("unix://{root}/custom/podman.sock").into()),
+            "EMACS_SOCKET_NAME" => Some(format!("{root}/custom/emacs.sock").into()),
             "TMUX" => Some(format!("{root}/tmp/tmux-501/default,123,0").into()),
             "DOCKER_CONFIG" => Some(format!("{root}/custom/docker").into()),
             "CONTAINER_HOST" => Some("tcp://example.invalid".into()),
@@ -1349,11 +1407,16 @@ fn custom_ipc_sockets_are_denied_after_private_temp_allow() {
         })
     };
     let raw = paths("");
+    for root in ["/var/lib/lxd", "/var/snap/lxd/common/lxd", "/var/lib/incus"] {
+        assert!(raw.contains(&PathBuf::from(root)));
+    }
     let mut spec = test_spec(&tmp.0, "readonly", false);
     spec.temp_dir = Some(tmp.0.clone());
     spec.deny_ipc_dirs = paths(tmp.0.to_str().unwrap());
     let rels = [
         "custom/docker.sock",
+        "custom/podman.sock",
+        "custom/emacs.sock",
         "tmp/tmux-501/default",
         "custom/docker",
         "custom/docker/run/docker.sock",
@@ -1443,6 +1506,41 @@ fn nested_provider_and_toolchain_symlinks_do_not_expose_private_home() {
         assert!(!allows
             .iter()
             .any(|p| p.starts_with(canonicalize_existing_ancestor(&private))));
+    }
+}
+
+#[test]
+fn untrusted_offline_codex_stages_only_config() {
+    let tmp = TempDir::new();
+    let source = tmp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("config.toml"), "model = 'test'").unwrap();
+    fs::write(source.join("auth.json"), "{}").unwrap();
+    let spec = test_spec(&tmp.0, "readonly", true);
+    let include_auth = !spec.capabilities.untrusted || spec.capabilities.capabilities.network;
+    let staged =
+        prepare_staged_codex_home_from(&tmp.0.join("staging"), &source, include_auth).unwrap();
+    assert_eq!(
+        fs::read_to_string(staged.join("config.toml")).unwrap(),
+        "model = 'test'"
+    );
+    assert!(!staged.join("auth.json").exists());
+}
+
+#[test]
+fn non_gemini_denies_default_agy_paths_without_xdg_config_home() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let denied = default_deny_read_paths_with_env(
+        &home,
+        &tmp.0.join("state"),
+        &tmp.0.join("work"),
+        Some("codex"),
+        None,
+        |_| None,
+    );
+    for rel in [".config/antigravity", ".config/agy"] {
+        assert!(denied.contains(&resolve_path(rel, Some(&home))));
     }
 }
 

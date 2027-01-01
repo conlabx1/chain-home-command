@@ -118,17 +118,47 @@ fn default_deny_read_paths(
 }
 
 impl crate::sandbox::SandboxSpec {
+    fn restrict_offline_home_reads(&mut self, home: &Path) {
+        if self.capabilities.untrusted && !self.capabilities.capabilities.network {
+            let private = [
+                ".claude",
+                ".claude.json",
+                ".gemini",
+                ".config/antigravity",
+                ".config/agy",
+            ]
+            .map(|rel| resolve_path(rel, Some(home)));
+            self.home_read_allows.retain(|p| !private.contains(p));
+        }
+    }
+
     pub(crate) fn isolate_staged_codex_home(&mut self, home: &Path, exec_dir: &Path) {
+        self.isolate_staged_codex_home_with_env(home, exec_dir, |key| std::env::var_os(key));
+    }
+
+    fn isolate_staged_codex_home_with_env(
+        &mut self,
+        home: &Path,
+        exec_dir: &Path,
+        get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) {
         if !self.ephemeral_codex_home {
             return;
         }
-        let codex = resolve_path(&home.join(".codex").to_string_lossy(), None);
-        self.home_read_allows.retain(|p| p != &codex);
         let exec_dir = resolve_path(&exec_dir.to_string_lossy(), None);
-        if !crate::paths::is_path_equal_or_inside(&exec_dir, &codex)
-            && !self.deny_read_paths.contains(&codex)
-        {
-            self.deny_read_paths.push(codex);
+        let relocated = ["CODEX_HOME", "CHAIN_HOME_CODEX_HOME"]
+            .into_iter()
+            .filter_map(get_env)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        for candidate in std::iter::once(home.join(".codex")).chain(relocated) {
+            let path = resolve_path(&candidate.to_string_lossy(), None);
+            if !crate::paths::is_path_equal_or_inside(&exec_dir, &path) {
+                self.home_read_allows.retain(|p| p != &path);
+                if !self.deny_read_paths.contains(&path) {
+                    self.deny_read_paths.push(path);
+                }
+            }
         }
     }
 }
@@ -208,6 +238,7 @@ fn build_sandbox_spec(
         workspace_root: exec_root.map(Path::to_owned),
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
     };
+    spec.restrict_offline_home_reads(&home);
     spec.isolate_staged_codex_home(&home, exec_dir);
     spec
 }
@@ -262,6 +293,7 @@ pub(super) fn sandbox_spec_for_attempt(
         Some(pool),
         capabilities.untrusted,
     );
+    spec.restrict_offline_home_reads(home);
     spec.isolate_staged_codex_home(home, exec_dir);
     spec.codex_staging_root = Some(state_dir.join("ephemeral-codex"));
     spec
@@ -286,17 +318,19 @@ pub(super) fn build_gate_sandbox_spec(
             }
         }
     }
-    let mut deny_write_paths = vec![state_dir.to_owned(), run_dir.join(".git")];
-    if let Some(r) = root.filter(|r| *r != run_dir) {
-        let r_git = r.join(".git");
-        if !deny_write_paths.contains(&r_git) {
-            deny_write_paths.push(r_git);
+    let mut deny_write_paths = vec![state_dir.to_owned()];
+    let mut deny_read_paths =
+        crate::sandbox::default_deny_read_paths(&home, state_dir, run_dir, None, None);
+    for dir in [Some(run_dir), root, ctx.root.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let git = dir.join(".git");
+        if ctx.untrusted && !deny_read_paths.contains(&git) {
+            deny_read_paths.push(git.clone());
         }
-    }
-    if let Some(live_root) = ctx.root.as_deref() {
-        let live_git = live_root.join(".git");
-        if !deny_write_paths.contains(&live_git) {
-            deny_write_paths.push(live_git);
+        if !deny_write_paths.contains(&git) {
+            deny_write_paths.push(git);
         }
     }
     let allow_loopback = !ctx.untrusted && ctx.cfg.workflow.gate_allow_loopback;
@@ -320,9 +354,7 @@ pub(super) fn build_gate_sandbox_spec(
         allowed_paths,
         protected_paths,
         deny_write_paths,
-        deny_read_paths: crate::sandbox::default_deny_read_paths(
-            &home, state_dir, run_dir, None, None,
-        ),
+        deny_read_paths,
         home_read_allows: crate::sandbox::default_home_read_allows(
             &home, run_dir, root, None, None,
         ),
@@ -376,7 +408,7 @@ pub(super) fn preflight_spec(
         crate::sandbox::default_allow_read_files(&home, Some(engine_name), Some(&pool), false);
     let ephemeral_codex_home =
         crate::sandbox::should_use_ephemeral_codex_home(Some(engine_name), Some(&pool), false);
-    Some(crate::sandbox::SandboxSpec {
+    let mut spec = crate::sandbox::SandboxSpec {
         workdir: dir.to_owned(),
         allowed_paths: Vec::new(),
         protected_paths: protected,
@@ -392,7 +424,9 @@ pub(super) fn preflight_spec(
         ephemeral_codex_home,
         workspace_root: None,
         codex_staging_root: Some(state_dir.join("ephemeral-codex")),
-    })
+    };
+    spec.isolate_staged_codex_home(&home, dir);
+    Some(spec)
 }
 
 fn start_workspace_tx(
@@ -581,6 +615,40 @@ mod tests {
     }
 
     #[test]
+    fn preflight_isolates_default_and_relocated_codex_homes() {
+        let tmp = TempDir::new();
+        let mut cfg = crate::config::ChainHomeConfig::default();
+        cfg.policy.sandbox_mode = policy::SandboxMode::Auto;
+        let home = home_dir();
+        let work = tmp.0.join("work");
+        let mut spec = preflight_spec(&cfg, &[], &work, &work, "codex").unwrap();
+        let default = resolve_path(".codex", Some(&home));
+        assert!(spec.ephemeral_codex_home);
+        assert!(!spec.home_read_allows.contains(&default));
+        assert!(spec.deny_read_paths.contains(&default));
+
+        let relocated = resolve_path("relocated", Some(&tmp.0));
+        let chain = resolve_path("chain", Some(&tmp.0));
+        spec.home_read_allows
+            .extend([relocated.clone(), chain.clone()]);
+        spec.isolate_staged_codex_home_with_env(&home, &work, |key| match key {
+            "CODEX_HOME" => Some(relocated.clone().into_os_string()),
+            "CHAIN_HOME_CODEX_HOME" => Some(chain.clone().into_os_string()),
+            _ => None,
+        });
+        for path in [relocated, chain] {
+            assert!(!spec.home_read_allows.contains(&path));
+            assert!(spec.deny_read_paths.contains(&path));
+        }
+        spec.isolate_staged_codex_home_with_env(&home, &work, |_| {
+            Some(tmp.0.clone().into_os_string())
+        });
+        assert!(!spec
+            .deny_read_paths
+            .contains(&resolve_path(".", Some(&tmp.0))));
+    }
+
+    #[test]
     fn build_sandbox_spec_always_denies_dot_git_even_when_missing() {
         let tmp = TempDir::new();
         let non_git = tmp.0.join("plain-dir");
@@ -642,20 +710,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sb_mode, policy::SandboxMode::Auto);
+        assert!(spec.ephemeral_codex_home);
         assert!(spec.deny_loopback);
         assert!(spec
             .deny_ipc_dirs
             .contains(&PathBuf::from("/var/run/docker.sock")));
 
+        let home = home_dir();
+        let claude = build_sandbox_spec(&ctx, "claude", None, &work, spec.capabilities.clone());
+        for rel in [".claude", ".claude.json"] {
+            assert!(!claude
+                .home_read_allows
+                .contains(&resolve_path(rel, Some(&home))));
+        }
+        assert!(claude
+            .home_read_allows
+            .contains(&resolve_path(".local/share/claude", Some(&home))));
+        let gemini = sandbox_spec_for_attempt(
+            &claude,
+            &spec.capabilities,
+            &home,
+            &state,
+            &work,
+            "gemini",
+            "google",
+        );
+        for rel in [".gemini", ".config/antigravity", ".config/agy"] {
+            assert!(!gemini
+                .home_read_allows
+                .contains(&resolve_path(rel, Some(&home))));
+        }
+
+        let clone_root = tmp.0.join("clone");
+        let run_dir = clone_root.join("subdir");
         let gate_spec = build_gate_sandbox_spec(
             &ctx,
             &state,
-            &work,
-            Some(&work),
+            &run_dir,
+            Some(&clone_root),
             None,
             policy::SandboxMode::Auto,
         );
-        let home = home_dir();
+        for dir in [&run_dir, &clone_root, &work] {
+            assert!(gate_spec.deny_read_paths.contains(&dir.join(".git")));
+        }
         assert!(!gate_spec.capabilities.capabilities.fs_write);
         assert!(gate_spec.allowed_paths.is_empty());
         assert!(!gate_spec.capabilities.capabilities.network);
@@ -701,6 +799,7 @@ mod tests {
             policy::SandboxMode::Auto,
         );
         assert!(trusted_gate.capabilities.capabilities.fs_write);
+        assert!(!trusted_gate.deny_read_paths.contains(&work.join(".git")));
         assert_eq!(trusted_gate.allowed_paths, vec![work.join("src")]);
         assert!(trusted_gate.capabilities.capabilities.allow_loopback);
         assert!(!trusted_gate.deny_loopback);

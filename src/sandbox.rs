@@ -87,10 +87,10 @@ fn classify_provider(engine_name: Option<&str>, pool: Option<&str>) -> (bool, bo
 pub fn should_use_ephemeral_codex_home(
     engine_name: Option<&str>,
     pool: Option<&str>,
-    untrusted: bool,
+    _untrusted: bool,
 ) -> bool {
     let (_, allow_codex, _) = classify_provider(engine_name, pool);
-    allow_codex && !untrusted
+    allow_codex
 }
 
 fn has_internal_home_symlink(home: &Path, canon_home: &Path, candidate: &Path) -> bool {
@@ -202,6 +202,9 @@ pub(crate) fn default_deny_ipc_paths_with_env(
         "/run/containerd",
         "/var/run/containerd",
         "/run/podman",
+        "/var/lib/lxd",
+        "/var/snap/lxd/common/lxd",
+        "/var/lib/incus",
     ] {
         push_unique(PathBuf::from(sys));
     }
@@ -235,6 +238,7 @@ pub(crate) fn default_deny_ipc_paths_with_env(
         "NVIM",
         "VSCODE_IPC_HOOK_CLI",
         "KITTY_LISTEN_ON",
+        "EMACS_SOCKET_NAME",
     ] {
         let Some(raw) = get_env(key) else { continue };
         let value = raw.to_string_lossy();
@@ -243,7 +247,11 @@ pub(crate) fn default_deny_ipc_paths_with_env(
             "NVIM" | "VSCODE_IPC_HOOK_CLI" | "KITTY_LISTEN_ON" => {
                 value.strip_prefix("unix:").unwrap_or(&value)
             }
-            _ => value.strip_prefix("unix://").unwrap_or(&value),
+            "EMACS_SOCKET_NAME" => value.as_ref(),
+            _ => value
+                .strip_prefix("unix://")
+                .or_else(|| value.strip_prefix("unix:"))
+                .unwrap_or(&value),
         };
         if Path::new(path).is_absolute() {
             push_unique(PathBuf::from(path));
@@ -334,6 +342,8 @@ pub(crate) fn default_deny_read_paths_with_env(
     }
     if !allow_gemini {
         push_if_outside(home.join(".gemini"));
+        push_if_outside(home.join(".config/antigravity"));
+        push_if_outside(home.join(".config/agy"));
     }
     if let Some(dir) = env_path("XDG_CONFIG_HOME") {
         if !allow_gemini {

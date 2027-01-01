@@ -1291,6 +1291,17 @@ mod security;
 mod snapshot;
 
 #[test]
+fn cold_orca_fast_snapshot_does_not_satisfy_full_cache() {
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let snap = orca::parse_worktrees(&json!({"worktrees":[]}));
+    assert!(snap.available && snap.items_at.is_none());
+    *server.cache.lock().unwrap() = Some((std::time::Instant::now(), snap));
+    let full = server.orca(false);
+    assert!(!full.available && full.items_at.is_some());
+}
+
+#[test]
 fn fresh_worktrees_do_not_extend_expired_orca_items() {
     use std::time::{Duration, Instant};
     let tmp = TempDir::new();

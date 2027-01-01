@@ -72,8 +72,15 @@ fn ensure_private_dir(staging_root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_codex_config_files(source_dir: &Path, codex_dir: &Path) -> io::Result<()> {
+fn copy_codex_config_files(
+    source_dir: &Path,
+    codex_dir: &Path,
+    include_auth: bool,
+) -> io::Result<()> {
     for name in ["auth.json", "config.toml"] {
+        if name == "auth.json" && !include_auth {
+            continue;
+        }
         let src = source_dir.join(name);
         const MAX_CODEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
         match fs::symlink_metadata(&src) {
@@ -121,30 +128,35 @@ pub(crate) fn prepare_ephemeral_codex_home_from(
 ) -> io::Result<PathBuf> {
     let codex_dir = temp_dir.join("codex");
     create_private_dir(&codex_dir)?;
-    copy_codex_config_files(source_dir, &codex_dir)?;
+    copy_codex_config_files(source_dir, &codex_dir, true)?;
     Ok(codex_dir)
 }
 
 pub(crate) fn prepare_staged_codex_home_from(
     staging_root: &Path,
     source_dir: &Path,
+    include_auth: bool,
 ) -> io::Result<PathBuf> {
     ensure_private_dir(staging_root)?;
     let codex_dir = staging_root.join(format!("codex-{:016x}", rand::random::<u64>()));
     create_private_dir(&codex_dir)?;
-    if let Err(e) = copy_codex_config_files(source_dir, &codex_dir) {
+    if let Err(e) = copy_codex_config_files(source_dir, &codex_dir, include_auth) {
         drop(fs::remove_dir_all(&codex_dir));
         return Err(e);
     }
     Ok(codex_dir)
 }
 
-pub(super) fn prepare_staged_codex_home(staging_root: &Path, home: &Path) -> io::Result<PathBuf> {
+pub(super) fn prepare_staged_codex_home(
+    staging_root: &Path,
+    home: &Path,
+    include_auth: bool,
+) -> io::Result<PathBuf> {
     let source_dir = std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
-    prepare_staged_codex_home_from(staging_root, &source_dir)
+    prepare_staged_codex_home_from(staging_root, &source_dir, include_auth)
 }
 
 fn is_hidden_in_home(
@@ -279,6 +291,13 @@ pub(super) fn bwrap_mount_restrictions(
     }
     for denied_ipc in &spec.deny_ipc_dirs {
         let canon = canonicalize_existing_ancestor(denied_ipc);
+        // The /run tmpfs also hides sockets created after sandbox setup.
+        if canon != Path::new("/run")
+            && canon.starts_with("/run")
+            && !canon.starts_with("/run/systemd/resolve")
+        {
+            continue;
+        }
         if canon_wd.starts_with(&canon) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -372,13 +391,16 @@ pub(super) fn forbidden_writable_root(path: &Path, canon: &Path) -> bool {
         *p == Path::new("/")
             || *p == Path::new("/tmp")
             || *p == Path::new("/private/tmp")
+            || *p == Path::new("/var/tmp")
+            || *p == Path::new("/private/var/tmp")
+            || *p == Path::new("/run")
             || *p == Path::new("/run/user")
     })
 }
 
 pub(super) fn needs_bwrap_tmp_ro_bind(canon_wd: &Path, spec: &SandboxSpec) -> bool {
     let under = |root: &Path| canon_wd != root && canon_wd.starts_with(root);
-    (under(Path::new("/tmp")) || under(Path::new("/run/user")))
+    (under(Path::new("/tmp")) || under(Path::new("/run")))
         && (!spec.capabilities.capabilities.fs_write || !spec.allowed_paths.is_empty())
 }
 
@@ -431,8 +453,13 @@ pub(super) fn build_bwrap_args_with_codex_home(
         "--tmpfs".into(),
         "/tmp".into(),
     ];
-    if Path::new("/run/user").exists() {
-        args.extend(["--tmpfs".into(), "/run/user".into()]);
+    args.extend(["--tmpfs".into(), "/run".into()]);
+    if Path::new("/run/systemd/resolve").exists() {
+        args.extend([
+            "--ro-bind".into(),
+            "/run/systemd/resolve".into(),
+            "/run/systemd/resolve".into(),
+        ]);
     }
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
@@ -443,7 +470,7 @@ pub(super) fn build_bwrap_args_with_codex_home(
         && canon_home != canon_wd
         && canon_home.exists()
         && !canon_home.starts_with("/tmp")
-        && !canon_home.starts_with("/run/user")
+        && !canon_home.starts_with("/run")
     {
         args.extend(["--tmpfs".into(), canon_home.to_string_lossy().into_owned()]);
         let mut seen_allows = BTreeSet::new();
@@ -543,7 +570,8 @@ pub(super) fn wrap_linux_bwrap(
     ensure_private_dir(&staging_root)?;
     ensure_private_dir(&crate::config::state_dir_path().join("run"))?;
     let (guard, ephemeral_codex_dir, env_overrides) = if spec.ephemeral_codex_home {
-        let codex_dir = prepare_staged_codex_home(&staging_root, &home)?;
+        let include_auth = !spec.capabilities.untrusted || spec.capabilities.capabilities.network;
+        let codex_dir = prepare_staged_codex_home(&staging_root, &home, include_auth)?;
         let codex_s = canonicalize_existing_ancestor(&codex_dir)
             .to_string_lossy()
             .into_owned();

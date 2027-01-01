@@ -30,7 +30,7 @@ if [[ $version == latest ]]; then
     effective=$(curl --fail --silent --show-error --location --head --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
         -o /dev/null -w '%{url_effective}' "$releases/latest")
     [[ $effective == "$releases/tag/"* ]] || fail "invalid latest release URL"
-    resolved_tag=${effective##*/}
+    resolved_tag=${effective#"$releases/tag/"}
     [[ $resolved_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || fail "invalid latest release tag"
     tag=$resolved_tag
 else

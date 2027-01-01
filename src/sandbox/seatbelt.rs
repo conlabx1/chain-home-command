@@ -9,6 +9,9 @@ pub(crate) fn default_allow_read_files_for_macos(
     untrusted: bool,
 ) -> Vec<PathBuf> {
     let (allow_claude, _, _) = classify_provider(engine_name, pool);
+    // Intentional macOS OAuth exception: only trusted Claude workers (allow_claude && !untrusted)
+    // may read the literal login.keychain-db and com.apple.security.plist files.
+    // Untrusted runs, gates, and all other providers receive neither grant.
     if !allow_claude || untrusted {
         return Vec::new();
     }
@@ -187,7 +190,11 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
         "(version 1)\n(allow default)\n(deny file-write*)\n\
          (deny file-read* file-write* file-ioctl (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))\n\
          (deny lsopen)\n\
-         (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.authd\") (global-name \"com.apple.security.agent\"))\n",
+         (deny job-creation)\n\
+         (deny appleevent-send)\n\
+         (deny user-preference-write)\n\
+         (deny signal (target others))\n\
+         (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.authd\") (global-name \"com.apple.security.agent\") (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.coreservices.appleevents\"))\n",
     );
     for dev in ["/dev/null", "/dev/dtracehelper"] {
         push_rule(&mut profile, "allow file-write*", "literal", Path::new(dev))?;
@@ -409,7 +416,8 @@ pub(super) fn wrap_macos_seatbelt(
     let home = home_dir();
     let own_codex = if owned_spec.ephemeral_codex_home {
         let staging_root = effective_codex_staging_root(&owned_spec);
-        match prepare_staged_codex_home(&staging_root, &home) {
+        let include_auth = !spec.capabilities.untrusted || spec.capabilities.capabilities.network;
+        match prepare_staged_codex_home(&staging_root, &home, include_auth) {
             Ok(codex_dir) => {
                 let codex_s = canonicalize_existing_ancestor(&codex_dir)
                     .to_string_lossy()

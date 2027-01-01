@@ -383,14 +383,13 @@ impl Server {
 
     pub(super) fn orca(&self, refresh: bool) -> orca::OrcaSnapshot {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((worktree_at, data)) = cache.as_ref() {
-            let items_at = data.items_at.unwrap_or(*worktree_at);
+        if let Some((_, data)) = cache.as_ref() {
             let ttl = if data.available {
                 CACHE_TTL
             } else {
                 FAILURE_CACHE_TTL
             };
-            if !refresh && items_at.elapsed() < ttl {
+            if !refresh && data.items_at.is_some_and(|at| at.elapsed() < ttl) {
                 return data.clone();
             }
         }
@@ -722,11 +721,13 @@ fn open_browser(path: &Path) -> io::Result<()> {
     let mut cmd = Command::new("xdg-open");
     #[cfg(windows)]
     let mut cmd = {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", ""]);
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.arg("url.dll,FileProtocolHandler").arg(path);
         cmd
     };
-    let mut child = cmd.arg(path).spawn()?;
+    #[cfg(not(windows))]
+    cmd.arg(path);
+    let mut child = cmd.spawn()?;
     thread::spawn(move || {
         if let Err(e) = child.wait() {
             eprintln!("chain-home: browser wait failed: {e}");

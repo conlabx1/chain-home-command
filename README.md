@@ -261,8 +261,12 @@ OS별 샌드박스 지원 현황:
 | OS | 백엔드 | 동작 |
 | --- | --- | --- |
 | macOS | `/usr/bin/sandbox-exec` (Seatbelt) | 전용 `0o700` `TMPDIR` 격리, `$HOME` 읽기 허용 목록, `network = true`에서도 커널 수준 `localhost:*` 루프백 차단 및 IPC 소켓(`ch.sock`, `docker.sock`, `SSH_AUTH_SOCK`) 차단, `/dev/tty` 쓰기 제거 및 `(deny lsopen)`/LaunchServices(`launchservicesd`, `lsd.mapdb`)/Keychain 팝업(`authd`, `security.agent`) 차단, 조상 `deny_write_paths` 선행, `.git`, `protected_paths`, `~/.gemini`, `receipt.key` 및 키 부모 디렉터리, `leaf-tokens` 후행 차단 |
-| GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, 읽기 전용 루트 및 `~/.gemini` 보호, 작업 디렉터리 바인드, `/run/user` 존재 시 `--tmpfs /run/user` 격리, `deny_read_paths`/IPC 소켓 오버레이 격리, `network = false`(`untrusted` 및 게이트 기본값)일 때 `--unshare-net` 전체 네트워크 격리(`network = true`일 때는 UI 세션 쿠키 인증과 IPC 소켓 오버레이에 의존) |
+| GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, 읽기 전용 루트 및 `~/.gemini` 보호, 작업 디렉터리 바인드, `--tmpfs /run`으로 시스템 소켓을 가리고 DNS용 `/run/systemd/resolve`가 있으면 읽기 전용으로 다시 바인드, `deny_read_paths`/IPC 소켓 오버레이 격리, `network = false`(`untrusted` 및 게이트 기본값)일 때 `--unshare-net` 전체 네트워크 격리(`network = true`일 때는 UI 세션 쿠키 인증과 IPC 소켓 오버레이에 의존) |
 | Windows | 미지원 (`unavailable`) | `--sandbox enforce` 실패, `--sandbox auto` 경고 후 비격리 실행 |
+
+macOS Seatbelt는 `job-creation`, `appleevent-send`, `user-preference-write`, `signal (target others)`와 클립보드(pasteboard) 서비스 조회를 차단합니다. OAuth 인증에 필요한 `login.keychain-db`와 `com.apple.security.plist` 읽기는 신뢰된 Claude 워커에만 허용하며 비신뢰 실행, 검증 게이트, 다른 공급자의 워커에는 허용하지 않습니다.
+
+모든 샌드박스 Codex 워커는 격리된 `CODEX_HOME`을 사용합니다. 비신뢰 실행에서 `network = false`이면 `config.toml`이 있을 때만 복사하고 `auth.json`은 제외합니다.
 
 실행 전에 실제 유효 권한과 격리 지원 상태를 확인하세요.
 

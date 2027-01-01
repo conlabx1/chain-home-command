@@ -261,8 +261,12 @@ OS sandbox support matrix:
 | OS | Backend | Behavior |
 | --- | --- | --- |
 | macOS | `/usr/bin/sandbox-exec` (Seatbelt) | Private `0o700` `TMPDIR`, `$HOME` read allowlist, kernel `localhost:*` loopback deny even when `network = true`, IPC socket (`ch.sock`, `docker.sock`, `SSH_AUTH_SOCK`) denies, `/dev/tty` write removed plus `(deny lsopen)`, LaunchServices (`launchservicesd`, `lsd.mapdb`), and Keychain popup (`authd`, `security.agent`) denies, ancestor `deny_write_paths` emitted before workdir allow, last-match denies for `.git`, `protected_paths`, `~/.gemini`, `receipt.key` and its parent dir, and `leaf-tokens` |
-| GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, read-only root and `~/.gemini`, workdir bind, `--tmpfs /run/user` when present, `--tmpfs` and `/dev/null` overlays over `deny_read_paths` and IPC sockets, full network isolation (`--unshare-net`) when `network = false` (default for `untrusted` and gates), relying on UI session cookie auth plus IPC socket overlays when `network = true` |
+| GNU/Linux | `bwrap` (bubblewrap) | `--unshare-pid/ipc/uts`, read-only root and `~/.gemini`, workdir bind, `--tmpfs /run` to mask system sockets with a read-only rebind of `/run/systemd/resolve` for DNS when present, `--tmpfs` and `/dev/null` overlays over `deny_read_paths` and IPC sockets, full network isolation (`--unshare-net`) when `network = false` (default for `untrusted` and gates), relying on UI session cookie auth plus IPC socket overlays when `network = true` |
 | Windows | Unavailable | `--sandbox enforce` fails closed; `--sandbox auto` warns and continues unsandboxed |
+
+macOS Seatbelt denies `job-creation`, `appleevent-send`, `user-preference-write`, `signal (target others)`, and pasteboard service lookups. Only trusted Claude workers may read `login.keychain-db` and `com.apple.security.plist` for OAuth. Untrusted runs, gates, and other providers receive no such access.
+
+Each sandboxed Codex worker gets an isolated `CODEX_HOME`. For untrusted runs with `network = false`, staging copies `config.toml` if present and omits `auth.json`.
 
 Check effective permissions and sandbox support before launching a worker.
 

@@ -552,29 +552,61 @@ pub(crate) fn wake_target(
 ) -> io::Result<WakeActionResult> {
     validate_target(address)?;
     let stage = manual_stage(interrupt);
-    let receipt = send(workdir, address, stage)?;
-    let mut persisted = true;
+    wake_target_with(state_dir, address, stage, || send(workdir, address, stage))
+}
+
+fn wake_target_with(
+    state_dir: &Path,
+    address: &str,
+    stage: WakeStage,
+    deliver: impl FnOnce() -> io::Result<orca::WakeReceipt>,
+) -> io::Result<WakeActionResult> {
+    let claim_id = rand::random::<u64>().max(1);
+    if let Err(e) = locked(state_dir, || {
+        let mut store = WatchdogStore::load(state_dir)?;
+        let state = store.sessions.entry(address.into()).or_default();
+        state.address = address.into();
+        state.in_flight_until = now().saturating_add(60);
+        state.in_flight_id = claim_id;
+        store.save(state_dir)
+    }) {
+        eprintln!("chain-home: warning: unable to reserve manual wake: {e}");
+    }
+
+    let receipt = deliver();
+    let mut persisted = false;
     let mut wake_count = 0;
-    let mut note = receipt.note;
     if let Err(e) = locked(state_dir, || {
         let mut store = WatchdogStore::load(state_dir)?;
         let mut state = store.sessions.get(address).cloned().unwrap_or_default();
+        if state.in_flight_id == claim_id {
+            state.in_flight_until = 0;
+            state.in_flight_id = 0;
+        }
+        if receipt.is_err() {
+            store.sessions.insert(address.into(), state);
+            return store.save(state_dir);
+        }
         let time = now();
         state.address = address.into();
         let idle = elapsed(time, state.last_observed_progress_at);
         // A manual wake has no fresh session snapshot. Ignore older observations until new progress.
         state.last_observed_progress_at = time;
-        state.in_flight_until = 0;
-        state.in_flight_id = 0;
         state.mark(stage, time);
         store.sessions.insert(address.into(), state.clone());
         store.save(state_dir)?;
-        state.event(state_dir, "session_stall_wake", time, idle)?;
+        persisted = true;
         wake_count = state.wake_count;
+        if let Err(e) = state.event(state_dir, "session_stall_wake", time, idle) {
+            eprintln!("chain-home: warning: unable to append manual wake event: {e}");
+        }
         Ok(())
     }) {
-        eprintln!("chain-home: wake delivered but state persistence failed: {e}");
-        persisted = false;
+        eprintln!("chain-home: manual wake state persistence failed: {e}");
+    }
+    let receipt = receipt?;
+    let mut note = receipt.note;
+    if !persisted {
         const SUFFIX: &str = " (state persistence failed)";
         note = orca::sanitize_receipt_text(&note, 200 - SUFFIX.len());
         note.push_str(SUFFIX);

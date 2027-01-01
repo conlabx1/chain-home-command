@@ -3,6 +3,7 @@ use crate::{
     child_env::clean_with_credentials,
     classifier::combined_protected_paths,
     config::{load_config, load_engine_config, state_dir_path, EngineConfig, ProtectedPathConfig},
+    hooks::prompt_guard::is_invisible_or_format_char,
     ledger::{atomic_json, now, read_events, with_lock, LedgerEvent},
     paths::{find_git_root, resolve_path},
     quota,
@@ -182,17 +183,13 @@ fn strip_absolute_paths(text: &str) -> String {
     static WIN_PATH: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
     static UNIX_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?P<prefix>^|[\s:'\x22(=`\[])(?P<path>/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*)")
-            .ok()
+        Regex::new(r"(^|[\s:'\x22(=`\[])/(?:[^/\s:'\x22(),]+/)+[^\s:'\x22(),]*").ok()
     });
-    let s = match WIN_PATH.as_ref() {
-        Some(re) => re.replace_all(text, "<path>").into_owned(),
-        None => text.to_owned(),
+    let (Some(win), Some(unix)) = (&*WIN_PATH, &*UNIX_PATH) else {
+        return "<path>".into();
     };
-    match UNIX_PATH.as_ref() {
-        Some(re) => re.replace_all(&s, "${prefix}<path>").into_owned(),
-        None => s,
-    }
+    let text = win.replace_all(text, "<path>");
+    unix.replace_all(&text, "$1<path>").into_owned()
 }
 
 fn display_command_name(command: &str) -> &str {
@@ -203,9 +200,14 @@ fn display_command_name(command: &str) -> &str {
 }
 
 pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
+    static CSI: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").ok());
+    let raw = CSI
+        .as_ref()
+        .map_or(Cow::Borrowed(raw), |re| re.replace_all(raw, ""));
     let redact = process::redactor(process::env_secrets());
     let mut collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.retain(|c| !c.is_control());
+    collapsed.retain(|c| !(c.is_control() || is_invisible_or_format_char(c)));
     let redacted = strip_absolute_paths(&redact(collapsed));
     redacted.chars().take(MAX_REASON_CHARS).collect()
 }

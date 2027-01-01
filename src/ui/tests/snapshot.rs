@@ -205,6 +205,7 @@ fn server_caches_failures_longer_and_refresh_bypasses_both_ttls() {
             let mut data = OrcaSnapshot::default();
             data.available = available;
             let at = Instant::now() - Duration::from_secs(age);
+            data.items_at = Some(at);
             *server.cache.lock().unwrap() = Some((at, data));
             let result = server.orca(refresh);
             assert_eq!(
