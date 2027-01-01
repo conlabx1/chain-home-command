@@ -7,13 +7,25 @@ fn tool(f: &Sandbox, name: &str, body: &str) -> PathBuf {
     shell_tool(f.0.join(name), body)
 }
 pub(super) fn config(f: &Sandbox, text: String) {
+    let text = if text.contains("[policy]") {
+        text
+    } else {
+        format!("{text}\n[policy]\nsandbox_mode = \"off\"\n")
+    };
     fs::write(f.0.join("settings/config.toml"), text).unwrap();
 }
 pub(super) fn disable_sandbox(f: &Sandbox) {
+    let path = f.0.join("settings/config.toml");
+    if fs::read_to_string(&path)
+        .unwrap_or_default()
+        .contains("[policy]")
+    {
+        return;
+    }
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(f.0.join("settings/config.toml"))
+        .open(path)
         .unwrap();
     writeln!(file, "\n[policy]\nsandbox_mode = \"off\"").unwrap();
 }

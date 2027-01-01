@@ -267,7 +267,7 @@ fn gate_final_failure_exits_one_even_when_worker_exits_zero() {
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.ok-eng]\nkind = 'cli'\ncommand = '{}'\n",
+            "[engines.ok-eng]\nkind = 'cli'\ncommand = '{}'\n[policy]\nsandbox_mode = \"off\"\n",
             ok_bin.display()
         ),
     )
@@ -326,6 +326,8 @@ command = "{}"
 kind = "cli"
 tier = "fast"
 command = "{}"
+[policy]
+sandbox_mode = "off"
 "#,
             ok_bin.display(),
             bad_bin.display()
@@ -416,6 +418,8 @@ tier = "fast"
 provider_pool = "openai"
 command = "{}"
 fallback_on_exit0_pattern = "rate limit reached"
+[policy]
+sandbox_mode = "off"
 "#,
             limited_bin.display()
         ),
@@ -499,6 +503,8 @@ tier = "deep"
 provider_pool = "agy-gemini"
 priority = 2
 command = "{}"
+[policy]
+sandbox_mode = "off"
 "#,
             fast_bin.display(),
             broken_deep.display(),
@@ -544,7 +550,7 @@ fn readonly_mode_warns_when_gate_flag_is_passed() {
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.ok-ro]\nkind = 'cli'\ncommand = '{}'\n",
+            "[engines.ok-ro]\nkind = 'cli'\ncommand = '{}'\n[policy]\nsandbox_mode = \"off\"\n",
             ok_bin.display()
         ),
     )
@@ -599,6 +605,8 @@ kind = "cli"
 tier = "fast"
 provider_pool = "agy-gemini"
 command = "{}"
+[policy]
+sandbox_mode = "off"
 "#,
             err_bin.display(),
             rl_bin.display()

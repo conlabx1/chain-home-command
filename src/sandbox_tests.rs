@@ -183,7 +183,7 @@ fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
         &readonly_spec
     ));
     assert!(!needs_bwrap_tmp_ro_bind(
-        Path::new("/home/user/repo"),
+        Path::new("/home/example/repo"),
         &readonly_spec
     ));
     assert!(!needs_bwrap_tmp_ro_bind(

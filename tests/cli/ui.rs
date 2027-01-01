@@ -28,7 +28,7 @@ fn worker_visible_during_execution_and_removed_on_exit() {
     );
     fs::write(
         f.0.join("settings/config.toml"),
-        format!("[engines.actor]\ncommand={tool:?}\ntier='fast'\nprovider_pool='demo'\n"),
+        format!("[engines.actor]\ncommand={tool:?}\ntier='fast'\nprovider_pool='demo'\n[policy]\nsandbox_mode = \"off\"\n"),
     )
     .unwrap();
     let mut worker = Process(

@@ -22,6 +22,8 @@ command={worker:?}
 tier="deep"
 provider_pool="agy-gemini"
 aliases=["agy-fast"]
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )?;

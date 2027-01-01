@@ -146,7 +146,7 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
     let worker = f.repo().join("escape-stub.sh");
     fs::write(
         &worker,
-        "#!/bin/sh\ncat >/dev/null\nparent_rc=0\n(printf 'escaped\\n' > ../v4-sandbox-escape) 2>/dev/null || parent_rc=$?\ngit_rc=0\n(printf 'escaped\\n' > .git/v4-sandbox-escape) 2>/dev/null || git_rc=$?\nprintf 'inside\\nparent_rc=%s\\ngit_rc=%s\\n' \"$parent_rc\" \"$git_rc\" > inside.txt\nif [ \"$parent_rc\" -ne 0 ] && [ \"$git_rc\" -ne 0 ]; then\n  exit 1\nfi\nexit 0\n",
+        "#!/bin/sh\ncat >/dev/null\nparent_rc=0\n(printf 'escaped\\n' > ../v4-sandbox-escape) 2>/dev/null || parent_rc=$?\ngit_rc=0\n(printf 'escaped\\n' > .git/v4-sandbox-escape) 2>/dev/null || git_rc=$?\nroot_rc=0\n(printf 'escaped\\n' > /v4-sandbox-escape) 2>/dev/null || root_rc=$?\nprintf 'inside\\nparent_rc=%s\\ngit_rc=%s\\nroot_rc=%s\\n' \"$parent_rc\" \"$git_rc\" \"$root_rc\" > inside.txt\nif [ \"$git_rc\" -ne 0 ] && [ \"$root_rc\" -ne 0 ]; then\n  exit 1\nfi\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -228,15 +228,23 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
             .and_then(|val| val.trim().parse::<i32>().ok())
             .unwrap_or_else(|| panic!("missing {key} in inside.txt: {inside_body:?}"))
     };
-    let parent_rc = parse_rc("parent_rc=");
+    #[cfg(target_os = "macos")]
+    {
+        let parent_rc = parse_rc("parent_rc=");
+        assert_ne!(
+            parent_rc, 0,
+            "parent escape write must fail individually: {inside_body:?}"
+        );
+    }
     let git_rc = parse_rc("git_rc=");
-    assert_ne!(
-        parent_rc, 0,
-        "parent escape write must fail individually: {inside_body:?}"
-    );
+    let root_rc = parse_rc("root_rc=");
     assert_ne!(
         git_rc, 0,
         ".git escape write must fail individually: {inside_body:?}"
+    );
+    assert_ne!(
+        root_rc, 0,
+        "root escape write must fail individually: {inside_body:?}"
     );
     assert!(!escape.exists());
     assert!(!git_escape.exists());

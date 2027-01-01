@@ -284,6 +284,8 @@ model="large"
 command={second:?}
 tier="fast"
 provider_pool="anthropic"
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )
@@ -358,6 +360,8 @@ fallback_engine="codex"
 [engines.unavailable]
 command="missing-worker-does-not-exist"
 tier="deep"
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )
@@ -381,7 +385,7 @@ fn claude_limit_hit_prefers_the_latest_rejected_window() {
     );
     fs::write(
         f.0.join("settings/config.toml"),
-        format!("[engines.review]\ncommand={worker:?}\nargs=['--output-format','stream-json']"),
+        format!("[engines.review]\ncommand={worker:?}\nargs=['--output-format','stream-json']\n[policy]\nsandbox_mode = \"off\"\n"),
     )
     .unwrap();
     let time = now();
@@ -446,7 +450,7 @@ fn claude_streams_are_extracted_before_redaction_and_update_cooldown() {
     ] {
         fs::write(
             f.0.join("settings/config.toml"),
-            format!("[engines.review]\ncommand={worker:?}\nargs={args}"),
+            format!("[engines.review]\ncommand={worker:?}\nargs={args}\n[policy]\nsandbox_mode = \"off\"\n"),
         )
         .unwrap();
         fs::write(&frames, format!("{event}\n{result}\n")).unwrap();
@@ -497,6 +501,8 @@ priority=5
 aliases=["alias"]
 limit_pattern="limited"
 fallback_engine="first"
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )
@@ -536,6 +542,8 @@ fn custom_limit_expression_takes_priority_over_default_heuristics() {
 command={worker:?}
 tier="deep"
 limit_pattern="exhausted"
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )
@@ -576,6 +584,8 @@ priority=-90
 command={other:?}
 tier="lite"
 priority=-90
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )
@@ -635,6 +645,8 @@ tier="lite"
 [engines.claude]
 tier="deep"
 fallback_engine="codex"
+[policy]
+sandbox_mode = "off"
 "#,
     )
     .unwrap();

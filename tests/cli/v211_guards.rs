@@ -48,7 +48,7 @@ fn allowed_path_requires_git_before_starting_a_worker() {
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.stub]\nkind = 'cli'\ncommand = '{}'\n",
+            "[engines.stub]\nkind = 'cli'\ncommand = '{}'\n[policy]\nsandbox_mode = \"off\"\n",
             worker.display()
         ),
     )
@@ -172,7 +172,7 @@ fn failed_post_gate_tree_read_never_records_an_attestation() {
     fs::write(
         f.0.join("settings/config.toml"),
         format!(
-            "[engines.stub]\nkind='cli'\ncommand='{}'\n",
+            "[engines.stub]\nkind='cli'\ncommand='{}'\n[policy]\nsandbox_mode = \"off\"\n",
             worker.display()
         ),
     )
@@ -492,6 +492,8 @@ max_total_concurrent = 8
 tier = "deep"
 provider_pool = "openai"
 command = {worker:?}
+[policy]
+sandbox_mode = "off"
 "#
         ),
     )
@@ -779,6 +781,8 @@ command = "{}"
 [engines.edit-test]
 kind = "cli"
 command = "{}"
+[policy]
+sandbox_mode = "off"
 "#,
             edit_code.display(),
             edit_test.display()
