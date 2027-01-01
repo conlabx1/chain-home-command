@@ -263,7 +263,8 @@ async function checkLiveRefresh() {
   assert.equal(requests.length, 0);
   const pool = () => ids.get('pools').children.find(c => c.children[0].children[0].textContent === 'agy-gemini');
   const poolActions = () => pool().children[0].children[1];
-  const engineItems = () => ids.get('engines').children.flatMap(row => row.children)
+  const engineItems = () => ids.get('engines').children
+    .flatMap(row => row.children.flatMap(col => col.children || []))
     .filter(e => e.className === 'engine-btn' || e.className === 'engine-item');
   const footerButton = cls => pool().children.find(el => el.className === 'load')
     .children.flatMap(el => el.children).find(el => el.className === cls);

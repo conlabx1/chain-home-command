@@ -1,3 +1,4 @@
+mod controls;
 mod milestones;
 pub(crate) mod orca;
 mod server;
@@ -26,7 +27,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DASHBOARD: &str = include_str!("../assets/dashboard.html");
+pub(crate) fn dashboard() -> &'static str {
+    static HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        include_str!("../assets/dashboard.html")
+            .replace(
+                "/* CHAIN_HOME_CSS */",
+                include_str!("../assets/dashboard.css"),
+            )
+            .replace(
+                "/* CHAIN_HOME_JS */",
+                include_str!("../assets/dashboard.js"),
+            )
+    });
+    &HTML
+}
 const MARKER: &str = "<!-- CHAIN_HOME_SNAPSHOT_JSON -->";
 
 #[derive(Args)]
@@ -113,6 +127,8 @@ pub(crate) struct DashboardSnapshot {
     persistent_models: Vec<String>,
     #[serde(default)]
     boosts: Vec<crate::boost::RuntimeBoost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controls: Option<controls::UiControlsState>,
     pools: Vec<PoolStatus>,
     engines: Vec<EngineRow>,
     active_runs: Vec<ActiveRunRecord>,
@@ -194,6 +210,7 @@ pub(crate) fn collect_snapshot(
             refresh,
             !options.disable_orca,
         )?;
+        let rows = runner::filter_ui_engines(rows);
         (cfg, pools, rows)
     } else {
         let pools =
@@ -239,6 +256,23 @@ pub(crate) fn collect_snapshot(
         .orca
         .annotate_watchdog(&store, stall_limit, generated_at);
     let watchdog = watchdog_summary(&cfg.watchdog, &options, &active_runs, generated_at);
+    let controls = if options.live && options.refresh.is_some() {
+        let config_dir = options
+            .modes_dir
+            .clone()
+            .unwrap_or_else(crate::config::config_dir_path);
+        let claude_home = options
+            .claude_home
+            .clone()
+            .unwrap_or_else(modes::claude_home_dir);
+        Some(controls::collect_controls_state(
+            &cfg,
+            &config_dir,
+            &claude_home,
+        ))
+    } else {
+        None
+    };
     Ok(DashboardSnapshot {
         watchdog,
         session_modes,
@@ -265,6 +299,7 @@ pub(crate) fn collect_snapshot(
             active_workers: active_runs.len(),
         },
         boosts: boosts.boosts,
+        controls,
         pools: pools.into_values().collect(),
         engines,
         active_runs,
@@ -302,7 +337,7 @@ impl UiArgs {
 }
 
 pub(crate) fn render_snapshot_html(snapshot: &DashboardSnapshot) -> io::Result<String> {
-    let (head, tail) = DASHBOARD
+    let (head, tail) = dashboard()
         .split_once(MARKER)
         .ok_or_else(|| io::Error::other("missing dashboard snapshot marker"))?;
     let json = serde_json::to_string(snapshot)?

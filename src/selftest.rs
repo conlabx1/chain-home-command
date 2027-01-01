@@ -977,7 +977,12 @@ fn check_v36(tmp: &Path, key: &[u8; 32]) -> io::Result<()> {
             && ar.candidates[0].vendor_family != ar.candidates[1].vendor_family
             && fs::read_to_string(&tr)?.contains("'=cmd()")
             && tv.passed,
-    )
+    )?;
+    let html = crate::ui::dashboard();
+    let v37 = html.contains("id=\"opsControls\"")
+        && html.contains(".tier-row")
+        && !html.contains("/* CHAIN_HOME_");
+    verify("v37 ui controls and engine filter", v37)
 }
 
 pub fn run() -> io::Result<()> {

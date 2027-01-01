@@ -6,6 +6,7 @@ fn post_actions_enforce_same_port_origin_referer_and_sec_fetch_site() {
         ("/api/wake", "wake", Route::Wake),
         ("/api/boost", "boost", Route::Boost),
         ("/api/modes", "modes", Route::Modes),
+        ("/api/controls", "controls", Route::Controls),
     ] {
         let base = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:47821\r\nX-Chain-Home-Action: {action}"
@@ -18,7 +19,8 @@ fn post_actions_enforce_same_port_origin_referer_and_sec_fetch_site() {
             Ok((match action {
                 "wake" => Route::Wake,
                 "boost" => Route::Boost,
-                _ => Route::Modes,
+                "modes" => Route::Modes,
+                _ => Route::Controls,
             }, false))
         );
         for bad in [

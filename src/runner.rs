@@ -40,7 +40,7 @@ pub use handoff::{
     HandoffReason,
 };
 pub use listing::engines;
-pub(crate) use listing::{engine_list, inspect_engine_pools, EngineRow};
+pub(crate) use listing::{engine_list, filter_ui_engines, inspect_engine_pools, EngineRow};
 use preflight::EngineHealthStore;
 pub use preflight::{build_turn0_snapshot, run_preflight, PreflightArgs};
 use process::Invocation;

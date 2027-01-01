@@ -641,5 +641,81 @@ fn workflow_discovery_parses_journal_tail_script_caps_agents_and_prevents_false_
     Ok(())
 }
 
+#[test]
+fn controls_http_requires_action_local_origin_post_method_and_valid_json() -> io::Result<()> {
+    let base = "POST /api/controls HTTP/1.1\r\nHost: localhost:7420";
+    let action = "X-Chain-Home-Action: controls";
+    for headers in [
+        String::new(),
+        "X-Chain-Home-Action: modes".into(),
+        format!("{action}\r\n{action}"),
+        format!("{action}\r\nOrigin: http://localhost.example"),
+        format!("{action}\r\nOrigin: http://localhost:3000"),
+        format!("{action}\r\nOrigin: http://localhost:7420\r\nOrigin: http://localhost:7420"),
+    ] {
+        assert_eq!(route(&format!("{base}\r\n{headers}")), Err("403 Forbidden"));
+    }
+    let header = format!("{base}\r\n{action}\r\nOrigin: http://127.0.0.1:7420");
+    assert_eq!(route(&header), Ok((Route::Controls, false)));
+    assert_eq!(
+        route("GET /api/controls HTTP/1.1\r\nHost: localhost:7420"),
+        Err("405 Method Not Allowed")
+    );
+    assert_eq!(
+        route("HEAD /api/controls HTTP/1.1\r\nHost: localhost:7420"),
+        Err("405 Method Not Allowed")
+    );
+
+    let tmp = TempDir::new();
+    let server = server_without_orca(&tmp);
+    let send = |wire: &str| -> io::Result<String> {
+        let mut stream = io::Cursor::new(wire.as_bytes().to_vec());
+        server.handle(&mut stream)?;
+        let bytes = stream.into_inner();
+        String::from_utf8(bytes[wire.len()..].to_vec()).map_err(io::Error::other)
+    };
+    let post = |headers: &str, body: &str| -> io::Result<String> {
+        let wire = format!(
+            "POST /api/controls HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        send(&wire)
+    };
+
+    assert!(
+        send("GET /api/controls HTTP/1.1\r\nHost: localhost\r\n\r\n")?.starts_with("HTTP/1.1 405")
+    );
+    assert!(post(
+        "",
+        r#"{"action":"set_quota_probes","disableClaudeProbe":true}"#
+    )?
+    .starts_with("HTTP/1.1 403"));
+    assert!(post(
+        "X-Chain-Home-Action: controls\r\nOrigin: http://evil.example\r\n",
+        r#"{"action":"set_quota_probes","disableClaudeProbe":true}"#
+    )?
+    .starts_with("HTTP/1.1 403"));
+
+    for bad_body in [
+        "{",
+        "{}",
+        r#"{"action":"set_engine_model","engine":"codex","model":"claude-opus-5-6"}"#,
+        r#"{"action":"set_engine_model","engine":"claude-opus","model":"gpt-9"}"#,
+        r#"{"action":"set_engine_model","engine":"claude-opus","model":"claude-opus-5-6","extra":1}"#,
+        r#"{"action":"set_quota_probes"}"#,
+    ] {
+        let resp = post("X-Chain-Home-Action: controls\r\n", bad_body)?;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "expected 400 for {bad_body}, got {resp}"
+        );
+    }
+
+    // Offline snapshot must never include interactive controls.
+    let offline = collect_snapshot(&tmp.0, &tmp.0, 0, snapshot_options(&tmp.0))?;
+    assert!(serde_json::to_value(&offline)?.get("controls").is_none());
+    Ok(())
+}
+
 mod security;
 mod snapshot;

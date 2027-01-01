@@ -1,6 +1,6 @@
 use super::{
-    engine_entries, env, io, print_json, quota, state_dir_path, BTreeMap, EngineConfig, Engines,
-    Path,
+    env, io, load_engine_config, print_json, quota, state_dir_path, BTreeMap, BTreeSet,
+    EngineConfig, Engines, Path,
 };
 use serde::Serialize;
 
@@ -16,6 +16,10 @@ pub(crate) struct EngineRow {
     provider_pool: String,
     remaining_percent: Option<f64>,
     in_cooldown: bool,
+    #[serde(skip)]
+    configured: bool,
+    #[serde(skip)]
+    command_stem: String,
 }
 
 impl EngineRow {
@@ -25,21 +29,51 @@ impl EngineRow {
 }
 
 pub(crate) fn engine_list(dir: &Path) -> io::Result<Vec<EngineRow>> {
-    Ok(engine_entries()?
+    let cfg_engines = load_engine_config()?;
+    let entries = Engines::new(&cfg_engines)?.entries;
+    Ok(entries
         .into_iter()
-        .map(|(name, e)| EngineRow {
-            available: Engines::ready(&e, dir),
-            provider_pool: e.effective_pool(&name),
-            name,
-            kind: e.kind,
-            aliases: e.aliases,
-            fallback_engine: e.fallback_engine,
-            model: e.model.unwrap_or_default(),
-            tier: e.tier,
-            remaining_percent: None,
-            in_cooldown: false,
+        .map(|(name, e)| {
+            let configured = cfg_engines.contains_key(&name);
+            let command_stem = Path::new(&e.command)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            EngineRow {
+                available: Engines::ready(&e, dir),
+                provider_pool: e.effective_pool(&name),
+                name,
+                kind: e.kind,
+                aliases: e.aliases,
+                fallback_engine: e.fallback_engine,
+                model: e.model.unwrap_or_default(),
+                tier: e.tier,
+                remaining_percent: None,
+                in_cooldown: false,
+                configured,
+                command_stem,
+            }
         })
         .collect())
+}
+
+pub(crate) fn filter_ui_engines(rows: Vec<EngineRow>) -> Vec<EngineRow> {
+    let configured_stems: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| row.configured && !row.command_stem.is_empty())
+        .map(|row| row.command_stem.clone())
+        .collect();
+    rows.into_iter()
+        .filter(|row| {
+            let unconfigured_unavailable = !row.configured && !row.available;
+            let bare_shadowed = !row.configured
+                && row.tier.is_empty()
+                && row.model.is_empty()
+                && configured_stems.contains(&row.command_stem);
+            !unconfigured_unavailable && !bare_shadowed
+        })
+        .collect()
 }
 
 pub(crate) fn inspect_engine_pools(
@@ -94,4 +128,86 @@ pub fn engines(json: bool) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        name: &str,
+        kind: &str,
+        available: bool,
+        model: &str,
+        tier: &str,
+        configured: bool,
+        command_stem: &str,
+    ) -> EngineRow {
+        EngineRow {
+            name: name.into(),
+            kind: kind.into(),
+            available,
+            aliases: Vec::new(),
+            fallback_engine: String::new(),
+            model: model.into(),
+            tier: tier.into(),
+            provider_pool: name.into(),
+            remaining_percent: None,
+            in_cooldown: false,
+            configured,
+            command_stem: command_stem.into(),
+        }
+    }
+
+    #[test]
+    fn filter_ui_engines_removes_unconfigured_unavailable_and_shadowed_bare_clis() {
+        let rows = vec![
+            row("openai-api", "http", false, "gpt-5", "", false, ""),
+            row(
+                "anthropic-api",
+                "http",
+                false,
+                "claude-sonnet-4-5",
+                "",
+                false,
+                "",
+            ),
+            row("gemini-api", "http", false, "gemini-2.5-pro", "", false, ""),
+            row("gemini", "cli", false, "", "", false, "gemini"),
+            row("agy", "cli", true, "", "", false, "agy"),
+            row("agy-neon", "cli", true, "gemini-neon", "deep", true, "agy"),
+            row("claude", "cli", true, "", "", false, "claude"),
+            row(
+                "claude-opus",
+                "cli",
+                true,
+                "claude-opus-5-6",
+                "deep",
+                true,
+                "claude",
+            ),
+            row(
+                "claude-opus-api",
+                "http",
+                false,
+                "claude-opus-5-6",
+                "deep",
+                true,
+                "",
+            ),
+            row("codex", "cli", true, "", "", false, "codex"),
+        ];
+
+        let kept = filter_ui_engines(rows);
+        let names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["agy-neon", "claude-opus", "claude-opus-api", "codex"]
+        );
+
+        let serialized = serde_json::to_value(&kept[0]).expect("serialize engine row");
+        assert!(serialized.get("configured").is_none());
+        assert!(serialized.get("command_stem").is_none());
+        assert!(serialized.get("commandStem").is_none());
+    }
 }

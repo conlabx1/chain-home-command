@@ -1,4 +1,4 @@
-# Chain Home Command 3.6.0
+# Chain Home Command 3.7.0
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 격리를 켜기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -18,6 +18,7 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
 - 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
 - 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하고 `--cached` 실행 시 부분 스테이징 커밋을 위해 `GIT_INDEX_FILE`을 보존하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
+- 웹 UI 원클릭 운영 제어, 구형 미연결 엔진 숨김 및 엔진·티어 레이아웃 수정(`v3.7.0`): `POST /api/controls`로 허용된 운영 항목(`claude-opus` 모델 프리셋 전환 및 `claude-opus-api`·Claude `settings.json` 동시 동기화, `[quota]` 프로브 ON/OFF 토글)만 macOS 네이티브 확인 창(`/usr/bin/osascript`, 기본 버튼 `취소`) 승인 후 저장하며, 구조적 불변성 검사·심볼릭 링크 거부·백업/롤백을 적용합니다(비-macOS는 읽기 전용 `403`, 보안 정책·보호 경로는 웹 UI 변경 불가). 웹 UI 스냅샷에서 미설정·미연결 내장 구형 엔진(`openai-api`, `anthropic-api`, `gemini-api`, 미설치 `gemini`, 티어 엔진에 가려지는 bare `agy`)을 완전히 제외하고, `assets/dashboard.{html,css,js}` 분리 및 2열 그리드(`tier-row`/`tier-chips`)로 엔진·티어 현황 가로 넘침을 수정했으며 빈 티어 라벨을 `폴백`으로 정리했습니다.
 - 프롬프트 가드, 저장소별 모델 규칙, Cursor 호스트 및 v3.6.0 워크플로 명령: 신뢰 설정의 `prompt_guard`가 프롬프트의 비밀값 정규식, IIN/BIN 검증 Luhn 카드 번호, 사용자 `extra_patterns`를 검사해 사전 차단하고(일반 프롬프트 인젝션 방어가 아닌 비밀·카드 유출 차단), `policy.repo_model_rules`가 저장소별 모델 허용·제한 규칙을 강제합니다. `init --host cursor`로 Cursor 호스트 훅과 스킬을 명시적으로 설치하며(`Mode::Lite`/`--mode lite`는 훅을 건너뜁니다), `readiness`, `advise`, `arena`, `trail` 명령, 보정된 `fault-inject`(`compile_error` 제외, `--stratified`, `--seed`, `--fresh-salt-pct`, `--canary-cmd`), `bench-gate` 3종 판정(`VERIFIED`, `NOT VERIFIED`, `INCONCLUSIVE`), 주요 CLI `--help` 사용 예시를 제공합니다.
 
 ### Web UI 버튼과 Unix 소켓 제어 채널
@@ -35,8 +36,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.6.0 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.6.0` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. 버전 지정: `bash install.sh --version 3.7.0 --prefix "$HOME/bin"` |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. 버전 지정: `.\install.ps1 -Version 3.7.0` |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 

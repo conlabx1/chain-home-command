@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.7.0] - 2027-01-01
+
+### 변경 사항
+
+1. 웹 UI 구형 미연결 내장 엔진 완전 제외(`src/runner/listing.rs`, `src/runner.rs`, `src/ui.rs`): `chain-home engines` CLI 출력은 그대로 유지하면서, 웹 UI 스냅샷에서는 미설정·미가용 내장 엔진(`openai-api`, `anthropic-api`, `gemini-api`, 미설치 `gemini`)과 티어 엔진에 의해 가려지는 미설정 bare CLI(`agy` 등)를 완전히 제외했습니다. 명시적으로 설정된 폴백 전용 엔진(`tier == ""`)의 화면 라벨은 `폴백`으로 정리했습니다.
+2. 대시보드 자산 분리 및 엔진·티어 현황 레이아웃 오버플로 수정(`assets/dashboard.{html,css,js}`, `src/ui.rs`, `src/ui/server.rs`): `dashboard.html`을 `dashboard.html`(91줄)·`dashboard.css`(202줄)·`dashboard.js`(853줄)로 분리하고 `LazyLock`으로 조립하며, `.strip` `overflow: hidden`, flex `<summary>`, 2열 그리드(`.tier-row`/`tier-chips`), 모바일 1열 전환으로 375·640·1024·1440px 가로 넘침을 제거했습니다.
+3. macOS 직접 승인 게이트 기반 웹 UI 원클릭 운영 제어(`src/ui/controls.rs`, `src/ui/controls/toml_edit_ops.rs`, `src/ui/server.rs`, `assets/dashboard.js`): `POST /api/controls`를 추가해 `claude-opus` 프리셋 전환(`claude-opus-5-6`, `claude-opus-5-5`, `claude-opus-api` 및 Claude `settings.json` 동기화)과 `[quota]` 프로브 토글만 허용합니다. `/usr/bin/osascript` 네이티브 확인 창(기본/취소 버튼 `취소`, 전역 직렬화 락 `429`, 비-macOS `403`, 환경변수 우회 없음), 심볼릭 링크/TOCTOU 차단, `local.toml` 국소 수정 전 구조적 불변성 검증(보안·정책·보호 경로 변경 시 즉시 중단), 권한 보존 백업·원자적 쓰기 및 `settings.json` 실패 시 롤백을 적용했습니다.
+
+### English
+
+1. Complete removal of unusable legacy built-in engines from the Web UI (`src/runner/listing.rs`, `src/runner.rs`, `src/ui.rs`): kept `chain-home engines` CLI output intact while excluding unconfigured unavailable built-ins (`openai-api`, `anthropic-api`, `gemini-api`, uninstalled `gemini`) and bare unconfigured CLIs shadowed by tiered entries from Web UI snapshots. Renamed empty-tier configured fallback rows to `폴백`.
+2. Dashboard asset split and engine/tier overflow fix (`assets/dashboard.{html,css,js}`, `src/ui.rs`, `src/ui/server.rs`): split `dashboard.html` into `dashboard.html` (91 lines), `dashboard.css` (202 lines), and `dashboard.js` (853 lines) assembled via `LazyLock`; switched `.strip` to `overflow: hidden`, flex `<summary>`, and a 2-column `.tier-row`/`.tier-chips` grid collapsing to 1 column on narrow screens (no horizontal overflow at 375/640/1024/1440px).
+3. macOS-gated Web UI one-click operational controls (`src/ui/controls.rs`, `src/ui/controls/toml_edit_ops.rs`, `src/ui/server.rs`, `assets/dashboard.js`): added `POST /api/controls` allowing only `claude-opus` preset switching (`claude-opus-5-6`, `claude-opus-5-5`, optional `claude-opus-api` and Claude `settings.json` sync) and `[quota]` probe toggles behind a serialized `/usr/bin/osascript` confirmation dialog (default/cancel button Cancel, `429` in-flight guard, `403` on non-macOS, zero env-var bypass), symlink/TOCTOU refusal, structural TOML immutability check before disk write, permission-preserving backups, atomic writes, and rollback on `settings.json` errors.
+
 ## [3.6.0] - 2027-01-01
 
 ### 변경 사항

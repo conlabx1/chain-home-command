@@ -1,4 +1,4 @@
-use super::{orca, UiArgs, DASHBOARD};
+use super::{dashboard, orca, UiArgs};
 use crate::{
     boost,
     config::{load_global_config, state_dir_path},
@@ -151,6 +151,7 @@ pub(super) enum Route {
     Wake,
     Boost,
     Modes,
+    Controls,
 }
 
 fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
@@ -278,6 +279,13 @@ pub(super) fn read_modes(
     read_json_body(header, stream)
 }
 
+pub(super) fn read_controls(
+    header: &str,
+    stream: &mut impl Read,
+) -> Result<super::controls::ControlRequest, &'static str> {
+    read_json_body(header, stream)
+}
+
 pub(super) fn read_boost(
     header: &str,
     stream: &mut impl Read,
@@ -373,6 +381,7 @@ pub(super) fn route_with_transport(
             "/api/wake" => ("wake", Route::Wake),
             "/api/boost" => ("boost", Route::Boost),
             "/api/modes" => ("modes", Route::Modes),
+            "/api/controls" => ("controls", Route::Controls),
             _ => return Err("405 Method Not Allowed"),
         };
         let allowed = match host_value {
@@ -409,6 +418,7 @@ pub(super) fn route_with_transport(
             }
             Route::Snapshot(refresh)
         }
+        "/api/controls" => return Err("405 Method Not Allowed"),
         _ => return Err("404 Not Found"),
     };
     Ok((route, method == "HEAD"))
@@ -575,6 +585,30 @@ impl Server {
         Ok(serde_json::to_vec(&data)?)
     }
 
+    fn handle_controls(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
+        let req = read_controls(header, reader).map_err(ApiError::Reject)?;
+        let (summary, controls) =
+            super::controls::apply_control(&self.mode_paths, &req).map_err(|e| match e {
+                super::controls::ControlError::InvalidInput(_) => {
+                    ApiError::Reject("400 Bad Request")
+                }
+                super::controls::ControlError::ApprovalDenied(_)
+                | super::controls::ControlError::Unsupported(_)
+                | super::controls::ControlError::PermissionDenied(_) => {
+                    ApiError::Reject("403 Forbidden")
+                }
+                super::controls::ControlError::InFlight => {
+                    ApiError::Reject("429 Too Many Requests")
+                }
+                other => {
+                    eprintln!("chain-home: controls update failed: {other}");
+                    ApiError::Reject("500 Internal Server Error")
+                }
+            })?;
+        serde_json::to_vec(&serde_json::json!({"ok":true,"summary":summary,"controls":controls}))
+            .map_err(|_| ApiError::Reject("500 Internal Server Error"))
+    }
+
     fn handle_modes(&self, header: &str, reader: &mut impl Read) -> Result<Vec<u8>, ApiError> {
         let req = read_modes(header, reader).map_err(ApiError::Reject)?;
         let session_modes = modes::set_modes_and_sync(
@@ -646,6 +680,9 @@ impl Server {
             Err(status) => return reject(&mut stream, status),
         };
         let result: Result<(&str, Cow<'static, [u8]>), ApiError> = match route {
+            Route::Controls => self
+                .handle_controls(&header, &mut reader)
+                .map(|b| (JSON, Cow::Owned(b))),
             Route::Modes => self
                 .handle_modes(&header, &mut reader)
                 .map(|b| (JSON, Cow::Owned(b))),
@@ -657,7 +694,7 @@ impl Server {
                 .map(|b| (JSON, Cow::Owned(b))),
             Route::Home => Ok((
                 "text/html; charset=utf-8",
-                Cow::Borrowed(DASHBOARD.as_bytes()),
+                Cow::Borrowed(dashboard().as_bytes()),
             )),
             Route::Health => Ok((JSON, Cow::Borrowed(br#"{"ok":true}"#))),
             Route::Policy => load_global_config()
