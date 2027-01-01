@@ -55,7 +55,10 @@ pub fn default_allow_read_files(
 }
 
 pub fn seatbelt_quote(path: &Path) -> io::Result<String> {
-    let resolved = canonicalize_existing_ancestor(path);
+    seatbelt_quote_resolved(&canonicalize_existing_ancestor(path))
+}
+
+fn seatbelt_quote_resolved(resolved: &Path) -> io::Result<String> {
     let raw = resolved
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sandbox path must be UTF-8"))?;
@@ -78,7 +81,16 @@ pub fn seatbelt_quote(path: &Path) -> io::Result<String> {
 }
 
 fn push_rule(out: &mut String, verb: &str, matcher: &str, path: &Path) -> io::Result<()> {
-    let quoted = seatbelt_quote(path)?;
+    push_exact_rule(out, verb, matcher, &canonicalize_existing_ancestor(path))
+}
+
+pub(super) fn push_exact_rule(
+    out: &mut String,
+    verb: &str,
+    matcher: &str,
+    resolved: &Path,
+) -> io::Result<()> {
+    let quoted = seatbelt_quote_resolved(resolved)?;
     out.push_str(&format!("({verb} ({matcher} {quoted}))\n"));
     Ok(())
 }
@@ -144,8 +156,8 @@ fn emit_home_read_allowlist(
     {
         return Ok(());
     }
-    push_rule(profile, "deny file-read*", "subpath", canon_home)?;
-    push_rule(profile, "allow file-read*", "literal", canon_home)?;
+    push_exact_rule(profile, "deny file-read*", "subpath", canon_home)?;
+    push_exact_rule(profile, "allow file-read*", "literal", canon_home)?;
     let mut targets = Vec::new();
     let mut push_target = |p: PathBuf| {
         if p != canon_home && p.starts_with(canon_home) && !targets.contains(&p) {
@@ -161,7 +173,7 @@ fn emit_home_read_allowlist(
         collect_home_ancestors(target, canon_home, &mut ancestors);
     }
     for anc in ancestors {
-        push_rule(profile, "allow file-read-metadata", "literal", &anc)?;
+        push_exact_rule(profile, "allow file-read-metadata", "literal", &anc)?;
     }
     for target in &targets {
         let matcher = if is_likely_file_allow(target) {
@@ -169,7 +181,7 @@ fn emit_home_read_allowlist(
         } else {
             "subpath"
         };
-        push_rule(profile, "allow file-read*", matcher, target)?;
+        push_exact_rule(profile, "allow file-read*", matcher, target)?;
     }
     Ok(())
 }
@@ -224,11 +236,11 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
     if spec.capabilities.capabilities.fs_write {
         if spec.allowed_paths.is_empty() {
             let allowed = validate_writable_allowed_path(spec, &canon_wd, &spec.workdir)?;
-            push_rule(&mut profile, "allow file-write*", "subpath", &allowed)?;
+            push_exact_rule(&mut profile, "allow file-write*", "subpath", &allowed)?;
         } else {
             for allowed in &spec.allowed_paths {
                 let canon_allowed = validate_writable_allowed_path(spec, &canon_wd, allowed)?;
-                push_rule(&mut profile, "allow file-write*", "subpath", &canon_allowed)?;
+                push_exact_rule(&mut profile, "allow file-write*", "subpath", &canon_allowed)?;
             }
         }
     }

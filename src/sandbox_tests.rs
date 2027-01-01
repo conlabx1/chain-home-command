@@ -55,6 +55,34 @@ fn seatbelt_quote_escapes_special_chars_and_rejects_control_chars() {
 }
 
 #[test]
+#[cfg(unix)]
+fn seatbelt_exact_rule_keeps_the_validated_path_after_a_symlink_swap() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new();
+    let spec = test_spec(&tmp.0, "write", false);
+    let target = spec.workdir.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let work = fs::canonicalize(&spec.workdir).unwrap();
+    let link = work.join("link");
+    let validated = validate_writable_allowed_path(&spec, &work, &link).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let mut rule = String::new();
+    seatbelt::push_exact_rule(&mut rule, "allow file-write*", "subpath", &validated).unwrap();
+    assert_eq!(
+        rule,
+        format!("(allow file-write* (subpath \"{}\"))\n", link.display())
+    );
+    assert_eq!(
+        seatbelt_quote(&link).unwrap(),
+        seatbelt_quote(&target).unwrap()
+    );
+    let err = validate_writable_allowed_path(&spec, &work, &link).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn enforce_fails_closed_when_mocked_profile_rendered_for_readonly() {
     let temp = TempDir::new();
     let mut spec = test_spec(&temp.0, "readonly", false);
@@ -1391,6 +1419,95 @@ fn gate_home_read_allows_omits_git_config() {
     let worker_allows = default_home_read_allows(&home, &work, None, Some("codex"), Some("openai"));
     assert!(worker_allows.contains(&gitconfig));
     assert!(worker_allows.contains(&git_dir));
+}
+
+#[test]
+#[cfg(unix)]
+fn default_provider_symlinks_deny_external_targets_for_gates_and_other_providers() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let claude = tmp.0.join("claude");
+    let codex = tmp.0.join("codex");
+    let config = tmp.0.join("claude.json");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&claude).unwrap();
+    fs::create_dir(&codex).unwrap();
+    fs::write(&config, "{}").unwrap();
+    symlink(&claude, home.join(".claude")).unwrap();
+    symlink(&codex, home.join(".codex")).unwrap();
+    symlink(&config, home.join(".claude.json")).unwrap();
+
+    for engine in [None, Some("gemini")] {
+        let denied = default_deny_read_paths_with_env(
+            &home,
+            &tmp.0.join("state"),
+            &tmp.0.join("work"),
+            engine,
+            None,
+            |_| None,
+        );
+        for target in [&claude, &codex, &config] {
+            assert!(
+                denied.contains(&fs::canonicalize(target).unwrap()),
+                "{engine:?} {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn nested_workdirs_in_symlinked_provider_homes_deny_sensitive_entries_only() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    fs::create_dir(&home).unwrap();
+    for (name, entries) in [
+        (
+            ".claude",
+            &[
+                ".credentials.json",
+                "settings.json",
+                "settings.local.json",
+                "projects",
+                "sessions",
+                "history.jsonl",
+            ][..],
+        ),
+        (
+            ".codex",
+            &[
+                "auth.json",
+                "config.toml",
+                "history.jsonl",
+                "sessions",
+                "archived_sessions",
+                "log",
+                "shell_snapshots",
+            ][..],
+        ),
+    ] {
+        let external = tmp.0.join(name);
+        fs::create_dir_all(external.join("sub")).unwrap();
+        symlink(&external, home.join(name)).unwrap();
+        let denied = default_deny_read_paths_with_env(
+            &home,
+            &tmp.0.join("state"),
+            &home.join(name).join("sub"),
+            None,
+            None,
+            |_| None,
+        );
+        let parent = fs::canonicalize(&external).unwrap();
+        assert!(!denied.contains(&parent));
+        assert!(!denied.contains(&parent.join("sub")));
+        for entry in entries {
+            assert!(denied.contains(&parent.join(entry)), "{name}/{entry}");
+        }
+    }
 }
 
 #[test]

@@ -296,11 +296,11 @@ pub(crate) fn default_deny_read_paths_with_env(
     let mut deny_read_paths = Vec::new();
     let mut push_if_outside = |candidate: PathBuf| {
         let resolved = resolve_path(&candidate.to_string_lossy(), None);
-        if !is_path_equal_or_inside(&canon_exec_dir, &resolved)
-            && !deny_read_paths.contains(&resolved)
-        {
-            deny_read_paths.push(resolved);
+        let outside = !is_path_equal_or_inside(&canon_exec_dir, &resolved);
+        if outside && !deny_read_paths.contains(&resolved) {
+            deny_read_paths.push(resolved.clone());
         }
+        (resolved, outside)
     };
     const SENSITIVE_HOME_PATHS: &[&str] = &[
         ".ssh",
@@ -331,25 +331,55 @@ pub(crate) fn default_deny_read_paths_with_env(
     push_if_outside(state_dir.join("run"));
     let (allow_claude, allow_codex, allow_gemini) = classify_provider(engine_name, pool);
     let env_path = |key: &str| get_env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let mut deny_provider = |keys: [&str; 2], default: &str, file: &str| {
-        push_if_outside(home.join(default).join(file));
+    if !allow_claude {
+        push_if_outside(home.join(".claude.json"));
+    }
+    let mut push_provider_dir = |dir: PathBuf, files: &[&str]| {
+        let (resolved, outside) = push_if_outside(dir);
+        if outside {
+            // The primary credential may itself be a symlink outside the denied directory.
+            if let Some(primary) = files.first() {
+                push_if_outside(resolved.join(primary));
+            }
+            return;
+        }
+        for file in files {
+            push_if_outside(resolved.join(file));
+        }
+    };
+    let mut deny_provider = |keys: [&str; 2], default: &str, files: &[&str]| {
+        push_provider_dir(home.join(default), files);
         for dir in keys.into_iter().filter_map(env_path) {
-            push_if_outside(dir.clone());
-            push_if_outside(dir.join(file));
+            push_provider_dir(dir, files);
         }
     };
     if !allow_claude {
         deny_provider(
             ["CLAUDE_CONFIG_DIR", "CHAIN_HOME_CLAUDE_HOME"],
             ".claude",
-            ".credentials.json",
+            &[
+                ".credentials.json",
+                "settings.json",
+                "settings.local.json",
+                "projects",
+                "sessions",
+                "history.jsonl",
+            ],
         );
     }
     if !allow_codex {
         deny_provider(
             ["CODEX_HOME", "CHAIN_HOME_CODEX_HOME"],
             ".codex",
-            "auth.json",
+            &[
+                "auth.json",
+                "config.toml",
+                "history.jsonl",
+                "sessions",
+                "archived_sessions",
+                "log",
+                "shell_snapshots",
+            ],
         );
     }
     if !allow_gemini {
@@ -470,7 +500,13 @@ pub(super) fn validate_writable_allowed_path(
             _ => {}
         }
     }
-    Ok(canon_allowed)
+    if !cur.starts_with(&root)
+        || forbidden_writable_root(allowed, &cur)
+        || canonicalize_existing_ancestor(&cur) != cur
+    {
+        return Err(denied());
+    }
+    Ok(cur)
 }
 
 fn validate_home_workdir(home: &Path, wd: &Path) -> io::Result<()> {

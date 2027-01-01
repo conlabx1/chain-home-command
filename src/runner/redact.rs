@@ -32,8 +32,7 @@ pub(super) fn collect_env_secrets(vars: impl IntoIterator<Item = (String, String
         .filter(|(key, val)| val.len() >= MIN_SECRET_LEN && is_secret_env_key(key))
         .map(|(_, val)| val)
         .collect();
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    secrets.dedup();
+    sort_secrets(&mut secrets);
     secrets.truncate(MAX_ENV_SECRETS);
     secrets
 }
@@ -55,9 +54,13 @@ static TOKEN_PATTERNS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-pub(super) fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
+fn sort_secrets(secrets: &mut Vec<String>) {
     secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     secrets.dedup();
+}
+
+pub(super) fn redactor(mut secrets: Vec<String>) -> impl Fn(String) -> String {
+    sort_secrets(&mut secrets);
     move |mut s| {
         for key in secrets.iter().filter(|k| !k.is_empty()) {
             s = s.replace(key, "[REDACTED]");
@@ -73,6 +76,65 @@ pub(crate) fn redact_text(text: &str) -> String {
     redactor(env_secrets())(text.to_owned())
 }
 
+fn redact_ignoring_sentinel(text: &str, mut secrets: Vec<String>, sentinel: char) -> String {
+    sort_secrets(&mut secrets);
+    // Match without terminal boundaries, then replace spans in the original UTF-8 text.
+    let mut plain = String::with_capacity(text.len());
+    let mut map = Vec::new();
+    for (orig_start, ch) in text.char_indices() {
+        if ch != sentinel {
+            let plain_start = plain.len();
+            plain.push(ch);
+            map.push((
+                plain_start,
+                plain.len(),
+                orig_start,
+                orig_start + ch.len_utf8(),
+            ));
+        }
+    }
+    let mut spans = Vec::new();
+    let mut record = |start: usize, end: usize| {
+        if start < end {
+            if let (Ok(i), Ok(j)) = (
+                map.binary_search_by_key(&start, |entry| entry.0),
+                map.binary_search_by_key(&end, |entry| entry.1),
+            ) {
+                spans.push((map[i].2, map[j].3));
+            }
+        }
+    };
+    for key in secrets.iter().filter(|key| !key.is_empty()) {
+        for (start, matched) in plain.match_indices(key.as_str()) {
+            record(start, start + matched.len());
+        }
+    }
+    if let Some(re) = TOKEN_PATTERNS.as_ref() {
+        for m in re.find_iter(&plain) {
+            record(m.start(), m.end());
+        }
+    }
+
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0;
+    for (start, end) in spans {
+        if last_end == 0 || start > last_end {
+            let Some(gap) = text.get(last_end..start) else {
+                return "[REDACTED]".into();
+            };
+            out.push_str(gap);
+            out.push_str("[REDACTED]");
+        }
+        last_end = last_end.max(end);
+    }
+    let Some(tail) = text.get(last_end..) else {
+        return "[REDACTED]".into();
+    };
+    out.push_str(tail);
+    out
+}
+
 fn strip_absolute_paths(text: &str) -> String {
     static WIN_PATH: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"[A-Za-z]:\\[^\s:'\x22(),]+").ok());
@@ -86,7 +148,15 @@ fn strip_absolute_paths(text: &str) -> String {
         return "<path>".into();
     };
     let text = win.replace_all(text, "<path>");
-    unix.replace_all(&text, "$prefix<path>").into_owned()
+    unix.replace_all(&text, |caps: &regex::Captures<'_>| {
+        let suffix = if caps[0].ends_with("=[REDACTED]") {
+            "=[REDACTED]"
+        } else {
+            ""
+        };
+        format!("{}<path>{suffix}", &caps["prefix"])
+    })
+    .into_owned()
 }
 
 fn starts_like_abs_path(s: &str) -> bool {
@@ -120,6 +190,10 @@ fn rejoin_ansi_boundaries(token: &str) -> String {
 }
 
 pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
+    sanitize_reason_with_secrets(raw, env_secrets())
+}
+
+pub(in crate::runner) fn sanitize_reason_with_secrets(raw: &str, secrets: Vec<String>) -> String {
     static ANSI_SEQ: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:\x1b\[|\x9b)[0-9:;<=>?]*[ -/]*[@-~]",
@@ -140,7 +214,8 @@ pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     let (Some(seq), Some(ctrl), Some(end)) = (&*ANSI_SEQ, &*ANSI_STR, &*ANSI_END) else {
         return "<redacted>".into();
     };
-    let mut stripped = seq.replace_all(raw, "\x1f").into_owned();
+    let raw_no_us = raw.replace('\x1f', "");
+    let mut stripped = seq.replace_all(&raw_no_us, "\x1f").into_owned();
     for _ in 0..4 {
         match ctrl.replace_all(&stripped, "\x1f") {
             Cow::Borrowed(_) => break,
@@ -150,8 +225,19 @@ pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     if let Some(m) = end.find(&stripped) {
         stripped.truncate(m.start());
     }
-    let stripped = seq.replace_all(&stripped, "\x1f");
-    let mut collapsed = stripped
+    let mut stripped = seq.replace_all(&stripped, "\x1f").into_owned();
+    stripped.retain(|c| {
+        c == '\x1f'
+            || c.is_whitespace()
+            || !(c.is_control() || crate::hooks::prompt_guard::is_invisible_or_format_char(c))
+    });
+    let with_sentinels = stripped
+        .split_whitespace()
+        .filter(|token| !token.chars().all(|c| c == '\x1f'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let redacted = redact_ignoring_sentinel(&with_sentinels, secrets, '\x1f');
+    let mut collapsed = redacted
         .split_whitespace()
         .map(rejoin_ansi_boundaries)
         .filter(|token| !token.is_empty())
@@ -160,8 +246,10 @@ pub(in crate::runner) fn sanitize_reason(raw: &str) -> String {
     collapsed.retain(|c| {
         !(c.is_control() || crate::hooks::prompt_guard::is_invisible_or_format_char(c))
     });
-    let redacted = strip_absolute_paths(&redactor(env_secrets())(collapsed));
-    redacted.chars().take(MAX_REASON_CHARS).collect()
+    strip_absolute_paths(&collapsed)
+        .chars()
+        .take(MAX_REASON_CHARS)
+        .collect()
 }
 
 #[cfg(test)]

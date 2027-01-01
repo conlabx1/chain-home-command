@@ -1,5 +1,5 @@
 use super::*;
-use crate::runner::redact::MAX_REASON_CHARS;
+use crate::runner::redact::{sanitize_reason_with_secrets, MAX_REASON_CHARS};
 use crate::test_support::TempDir;
 
 #[test]
@@ -111,6 +111,9 @@ fn sanitize_reason_preserves_path_boundaries_after_terminal_sequences() {
         "err\x1b!p/Users/alice/secret",
         "err\x1b]0;x\x07/Users/alice/secret",
         "err\x1b[31m/Users/alice/secret",
+        "err\x1b[31m\u{200b}/Users/alice/secret",
+        "err\x1b[31m\x07/Users/alice/secret",
+        "err\x1b[31m\x00/Users/alice/secret",
         "err\x1b[31m/Users/\x1b[0malice/secret",
         "err\x1b[31mC:\\Users\\alice\\secret",
         "err \x1b[31m /Users/alice/secret",
@@ -127,6 +130,59 @@ fn sanitize_reason_rejoins_paths_and_secrets_split_by_terminal_sequences() {
     assert_eq!(
         sanitize_reason("key=sk-\x1b[31mant-api03-abcdefgh123456"),
         "key=[REDACTED]"
+    );
+}
+
+#[test]
+fn sanitize_reason_masks_env_secrets_before_rejoining_path_boundaries() {
+    for (secret, raw) in [
+        (
+            "postgres://user:pass@host/db",
+            "postgres://user:pass@host\x1b[31m/db",
+        ),
+        ("abcd1234/efgh5678", "abcd1234\x1b[31m/efgh5678"),
+        (
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "wJalrXUtnFEMI\x1b[31m/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ),
+        ("abcC:\\def\\ghi", "abc\x1b[31mC:\\def\\ghi"),
+        ("abcd1234/efgh5678", "abcd1234\x1f/efgh5678"),
+    ] {
+        assert_eq!(
+            sanitize_reason_with_secrets(raw, vec![secret.into()]),
+            "[REDACTED]",
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_reason_merges_overlapping_and_adjacent_utf8_matches() {
+    let secrets = ["가나다", "나다라", "마바", "마바", ""].map(String::from);
+    assert_eq!(
+        sanitize_reason_with_secrets("앞\t가\x1b[31m나다라마바\n뒤", secrets.into()),
+        "앞 [REDACTED] 뒤"
+    );
+}
+
+#[test]
+fn sanitize_reason_preserves_utf8_around_separate_matches() {
+    let raw = "앞🔑비\x1b[31m밀🔒중간🙂비밀🔒끝🚀";
+    assert_eq!(
+        sanitize_reason_with_secrets(raw, vec!["비밀🔒".into()]),
+        "앞🔑[REDACTED]중간🙂[REDACTED]끝🚀"
+    );
+}
+
+#[test]
+fn sanitize_reason_masks_both_glued_paths_and_split_tokens() {
+    assert_eq!(
+        sanitize_reason("err\x1b[0m/Users/alice/secret=sk-\x1b[31mant-api03-abcdefgh123456"),
+        "err <path>=[REDACTED]"
+    );
+    assert_eq!(
+        sanitize_reason("sk-\x1b[31mant-api03-abcdefgh123456\x1b[0m/Users/alice/secret"),
+        "[REDACTED] <path>"
     );
 }
 
