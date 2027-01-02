@@ -1,5 +1,21 @@
 # Changelog
 
+## [4.2.0] - 2027-01-02
+
+### 변경 사항
+
+1. 선택형 감사 CLI 통합(`src/audit.rs`, `src/main.rs`): 공개 최상위 명령을 30개에서 24개로 정리해 선택형 리포트 전용·삭제·데이터셋 감사 7종을 `chain-home audit <all|history|slop|tests|skills|deletions|dataset>` 아래로 통합했습니다(`audit garden` 하위 별칭 포함). 기존 최상위 명령명 7개(`garden`, `audit-history`, `slop-audit`, `test-audit`, `skill-audit`, `deletion-audit`, `dataset-diff`)는 기능 손실 없이 숨김 호환 별칭으로 유지하며, `audit dataset`은 종료 코드 0/1/2를 그대로 전달합니다.
+2. `src/audit.rs`의 공통 도우미 `is_safe_rel_path`, `git_ls_files`, `read_safe_rel_text`를 `src/slop.rs`와 `src/test_audit.rs`에서 재사용하고, `TempDir::commit_all` 중복을 정리해 `duplicated_block`을 제거했습니다. `src/audit.rs`와 `src/test_audit.rs`의 Git 호출에 `git_command()`의 PATH 정화를 적용했습니다. `assets/dashboard.js`의 영구 리스너 8개를 모두 `listenOpts`에 연결하고, `pagehide`에서 `event.persisted`를 확인해 bfcache에 보관될 때 리스너와 타이머를 유지합니다. 페이지가 종료될 때는 `AbortController`로 리스너를 해제하고 타이머를 정리해 P2 `leak_timer_or_listener_no_cleanup` 지적을 해소했습니다.
+3. 자체 점검, CLI 통합 테스트 및 문서 갱신(`src/selftest.rs`, `tests/cli.rs`, `tests/cli/v42_audit.rs`, `tests/cli/commands.rs`, `skills/orchestrate/SKILL.md`, `templates/verification-standard/statechart-and-tla.template.md`, `README.md`, `README.en.md`, `plugin.json`, `.claude-plugin/plugin.json`, `.github/workflows/ci.yml`): `--self-test`의 `v42` 점검과 `tests/cli/v42_audit.rs` 통합 테스트(공개 명령 24개 확인, 숨김 호환 별칭 JSON 동등성, `audit dataset` 종료 코드 0/1/2 및 하이픈 시작 파일명 처리)를 추가하고 스킬, 템플릿, 문서, 매니페스트, CI 모의 태그를 `4.2.0`으로 갱신했습니다.
+4. 레거시 projects.json 호환성 복구(src/config.rs, src/config/legacy.rs, src/config/policy_tests.rs): v4.1.0의 deny_unknown_fields 적용 시 기존 projects.json의 autoDetect·protectedPaths 레거시 부가 필드로 자동 업데이터가 v4.0.0으로 롤백되던 문제를 수정했습니다. config.toml과 local.toml의 엄격 검증은 그대로 유지하고 레거시 JSON 정규화(legacy.rs)에서만 알려진 키를 필터링하며 src/config.rs를 920줄 수준으로 경량화했습니다.
+
+### English
+
+1. Optional audit CLI consolidation (`src/audit.rs`, `src/main.rs`): reduced public top-level commands from 30 to 24 by consolidating the 7 optional report-only, deletion, and dataset audits under `chain-home audit <all|history|slop|tests|skills|deletions|dataset>` (including the `audit garden` subcommand alias). All 7 legacy top-level names (`garden`, `audit-history`, `slop-audit`, `test-audit`, `skill-audit`, `deletion-audit`, `dataset-diff`) remain as hidden backward-compatible aliases with zero feature loss, and `audit dataset` preserves exact 0/1/2 exit code propagation.
+2. Shared `is_safe_rel_path`, `git_ls_files`, and `read_safe_rel_text` from `src/audit.rs` with `src/slop.rs` and `src/test_audit.rs`, and deduplicated `TempDir::commit_all` to remove `duplicated_block`. Git calls in `src/audit.rs` and `src/test_audit.rs` now use `git_command()` for PATH sanitization. In `assets/dashboard.js`, all 8 persistent listeners use `listenOpts`, and the `pagehide` handler checks `event.persisted` to keep listeners and timers active for bfcache restores. On page exit, the handler aborts the listeners and clears the timers to resolve P2 `leak_timer_or_listener_no_cleanup`.
+3. Self-test, CLI integration tests, and documentation updates (`src/selftest.rs`, `tests/cli.rs`, `tests/cli/v42_audit.rs`, `tests/cli/commands.rs`, `skills/orchestrate/SKILL.md`, `templates/verification-standard/statechart-and-tla.template.md`, `README.md`, `README.en.md`, `plugin.json`, `.claude-plugin/plugin.json`, `.github/workflows/ci.yml`): added the `v42` self-test and `tests/cli/v42_audit.rs` integration tests (24 public commands, hidden alias JSON parity, and `audit dataset` 0/1/2 exit codes plus hyphen-prefixed paths), and updated the skill, template, READMEs, manifests, and CI mock tag to `4.2.0`.
+4. Legacy projects.json compatibility fix (src/config.rs, src/config/legacy.rs, src/config/policy_tests.rs): fixed a v4.1.0 upgrade rollback where extra legacy fields inside projects.json autoDetect or protectedPaths were rejected by deny_unknown_fields. Strict validation on config.toml and local.toml remains unchanged; only legacy JSON normalization in src/config/legacy.rs filters to known keys while trimming src/config.rs below 930 lines.
+
 ## [4.1.0] - 2027-01-02
 
 ### 변경 사항

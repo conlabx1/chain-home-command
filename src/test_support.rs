@@ -27,6 +27,19 @@ impl TempDir {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    pub fn commit_all(&self, msg: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            msg,
+        ]);
+    }
 }
 
 impl Drop for TempDir {

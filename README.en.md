@@ -1,4 +1,4 @@
-# Chain Home Command 4.1.0
+# Chain Home Command 4.2.0
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity surveillance, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and report-only audit engines. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -39,8 +39,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Automatically runs `gh attestation verify` when `gh` is available (`--require-attestation` to enforce). Pin a version with `bash install.sh --version 4.1.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Automatically runs `gh attestation verify` when `gh` is available (`-RequireAttestation` to enforce). Pin a version with `.\install.ps1 -Version 4.1.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Automatically runs `gh attestation verify` when `gh` is available (`--require-attestation` to enforce). Pin a version with `bash install.sh --version 4.2.0 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Automatically runs `gh attestation verify` when `gh` is available (`-RequireAttestation` to enforce). Pin a version with `.\install.ps1 -Version 4.2.0`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
@@ -86,7 +86,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 ## CLI command map
 
-`chain-home --help` lists 30 public top-level commands, excluding help, aliases and hidden hooks. In v4.0.0, 9 unused leaf modules (8 public commands plus `http_api`/`ureq` and `run --apply-patch`) were removed, leaving 13 direct Rust dependencies and 0 findings from `skill-audit .` on bundled rules and skills. Workers run through CLI engines.
+`chain-home --help` lists 24 public top-level commands, excluding help, aliases and hidden hooks. In v4.2.0, the 7 optional report-only, deletion, and dataset audit commands were consolidated under `chain-home audit <all|history|slop|tests|skills|deletions|dataset>` with zero feature loss while keeping legacy standalone names (`garden`, `audit-history`, `slop-audit`, `test-audit`, `skill-audit`, `deletion-audit`, `dataset-diff`) as hidden backward-compatible aliases. In v4.0.0, 9 unused leaf modules (8 public commands plus `http_api`/`ureq` and `run --apply-patch`) were removed, leaving 13 direct Rust dependencies and 0 findings from `audit skills .` on bundled rules and skills. Workers run through CLI engines.
 
 ### Execution, allocation, and observability
 
@@ -124,14 +124,8 @@ After installation, the updater validates the plugin with `agy` when available. 
 | `chain-home check-automerge [PATH]` (alias `automerge`) | Combine static audit, auto merge-base / clean-tree fail-closed checks, diff size, risky/protected paths, and mass deletions to flag manual review. |
 | `chain-home checklist` | Evaluate 50 launch checklist items with 28 local checks and HMAC-signed out-of-repo state. |
 | `chain-home verify [PATH]` | Discover and run installed TLA+, Kani, and Lean 4 checks in a trusted repository. |
-| `chain-home deletion-audit` | Inspect 3-layer deletion watch entries (`--limit`, `--blocked-only`, `--json`). |
-| `chain-home dataset-diff` | Compare JSON, JSONL, CSV, TSV, SQLite, or XLSX files for row drops, dropped sheets/columns, and field shrinkage. |
-| `chain-home audit-history` | Rank bottlenecks strictly from `ledger.jsonl` and `deletion-audit.jsonl` (excludes Claude history and memory). |
-| `chain-home slop-audit [PATH]` | Run zero-token report-only slop detection (built-in Defender reference checks and 4+ boolean-field `implicit_state_machine` detection). |
-| `chain-home test-audit [PATH]` | Run report-only test auditing with 30-day regression protection and `--cmd`/`--runs` flake detection. |
 | `chain-home bug-check [PATH]` | Run 42 empirical bug patterns across 10 categories plus optional native tools (`--tools`; runs local build/lint tooling so use only on trusted repositories) with non-developer-friendly Korean guidance (report-only). |
-| `chain-home skill-audit [PATH]` | Run zero-token report-only auditing of skill and rule files for bloat, mechanical rules in prose, and cross-file duplicate directives. |
-| `chain-home garden [PATH]` | Combine `audit-history`, `slop-audit`, `test-audit`, `bug-check`, and `skill-audit` into one read-only gardening report. |
+| `chain-home audit <all\|history\|slop\|tests\|skills\|deletions\|dataset>` | Run all 7 optional report-only, deletion, and dataset audits with zero feature loss (`all` alias `garden`, `history`, `slop`, `tests`, `skills`, `deletions`, `dataset`). `all`/`history`/`slop`/`tests`/`skills` are report-only and `dataset` preserves exit codes 0/1/2. Legacy standalone names remain as hidden backward-compatible aliases. |
 
 ### Setup and diagnostics
 
@@ -151,7 +145,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 - `bug_fix_gate` `plan`-mode read-only audit exemption: when `Stop` receives `permission_mode` or `permissionMode` equal to `"plan"` (case-insensitive), `bug_fix_gate` is skipped so read-only audit workers (such as `claude --permission-mode plan` and `claude-mythos --mode readonly`) never have their final audit report overwritten.
 - Static shell guard boundary: the `PreToolUse` shell guard inspects inline `node`/`ruby`/`php`/`lua`/`awk` scripts, dynamic command names, brace and glob ancestor paths, and shells nested beyond depth 8 fail-closed, yet it does not replace an OS sandbox. Pair it with `--sandbox enforce` (hardened Seatbelt/`bwrap`, scrubbed env and PATH) and OS permissions on macOS/Linux when hard isolation is required.
 - `bug-check --tools` execution warning: `--tools` invokes local compilers and linters such as `cargo clippy`, `swift build`, `tsc`, and `eslint` that may execute repository build scripts or plugins. Run `--tools` only on trusted repositories; use default zero-token pattern scanning on untrusted code.
-- Zero-token and report-only audit scope: `static-audit` performs regex and string first-pass checks rather than full AST parsing, skipping binaries, files over 512 KiB, submodules, unmerged entries, and unreadable files (reported via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`) and failing closed whenever files are skipped unless `--allow-skipped` is explicitly supplied. `audit-history`, `slop-audit`, and `test-audit` never edit or delete target files; `audit-history` reads only `ledger.jsonl` and `deletion-audit.jsonl`, excluding Claude session history and project memory.
+- Zero-token and report-only audit scope: `static-audit` performs regex and string first-pass checks rather than full AST parsing, skipping binaries, files over 512 KiB, submodules, unmerged entries, and unreadable files (reported via `scanned_files`, `skipped_files`, `skip_reasons`, and `coverage_complete`) and failing closed whenever files are skipped unless `--allow-skipped` is explicitly supplied. `audit history`, `audit slop`, and `audit tests` never edit or delete target files; `audit history` reads only `ledger.jsonl` and `deletion-audit.jsonl`, excluding Claude session history and project memory (legacy `audit-history`, `slop-audit`, and `test-audit` remain as hidden backward-compatible aliases).
 - Formal verification scope: TLA+ specs (`RunnerGuard`, `TxPipelineGuard`) model protocol state machines and Kani checks pure contract functions in `src/contracts.rs`. Neither automatically proves arbitrary OS runtime or subprocess behavior.
 - Heuristic estimates and non-proof disclaimers: `checklist` token-saving numbers are heuristic estimates against a fixed `22,500`-token baseline rather than measured runtime savings. `check-automerge` returning `ELIGIBLE` confirms only static size and risk rules, not test success or safety proof.
 - Intentionally skipped patterns: `continual-learning` is omitted because it conflicts with Chain Home's Claude memory-off and stateless-worker rule (`autoMemoryEnabled: false`, `--no-session-persistence`), and unbounded `ralph-loop` iteration is omitted in favor of bounded retries (`--gate-retries`, `max_retries`, `max_empty_rounds = 2`).
@@ -309,22 +303,23 @@ chain-home pipeline check --workdir . --tier deep --base origin/main \
 
 `--emit-receipt` must point outside the certified repository. Passing a gate with a signed approval from `pipeline approve` records `humanApprovalMode: "signed_approval"`; runs with no triggered gates record `"none"`. The legacy `--approve-gate` flag alone cannot approve a gate without a signed approval receipt.
 
-All five audit engines are strictly report-only and never edit or delete target files:
+All five audit engines are strictly report-only and never edit or delete target files (legacy standalone names `audit-history`, `slop-audit`, `test-audit`, `skill-audit`, and `garden` remain as hidden backward-compatible aliases):
 
 ```sh
-chain-home audit-history --days 30 --limit 15 --json
-chain-home slop-audit . --max-files 500 --min-dup-lines 8 --json
-chain-home test-audit . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
+chain-home audit history --days 30 --limit 15 --json
+chain-home audit slop . --max-files 500 --min-dup-lines 8 --json
+chain-home audit tests . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
 chain-home bug-check . --full --tools --fail-on p0
-chain-home skill-audit .
+chain-home audit skills .
+chain-home audit all . --days 7 --json
 ```
 
-- `audit-history`: reads strictly `ledger.jsonl` and `deletion-audit.jsonl` (non-symlink, 16 MiB cap, malformed-line count reported) to rank engine and workdir bottlenecks, `write_runs` no-change rate, and p95 latency. Claude session history and project memory are excluded.
-- `slop-audit`: runs zero-token detectors for tautological tests (including nested parens and 3-arg `assert_eq!`), no-op wrappers, non-overlapping 3x duplicate blocks (exposing `truncated`), comment-restating-code, suppressions/markers, and 4+ boolean-field `implicit_state_machine` types, paired with a built-in Defender word-boundary reference check.
-- `test-audit`: protects tests touched by regression-fix commits over the last N days as `Keep`, measures empirical runtime medians and flakiness via `--cmd`/`--runs` (1 to 10 runs in isolated process groups with timeout kill), and requires human approval for every recommendation.
+- `audit history`: reads strictly `ledger.jsonl` and `deletion-audit.jsonl` (non-symlink, 16 MiB cap, malformed-line count reported) to rank engine and workdir bottlenecks, `write_runs` no-change rate, and p95 latency. Claude session history and project memory are excluded.
+- `audit slop`: runs zero-token detectors for tautological tests (including nested parens and 3-arg `assert_eq!`), no-op wrappers, non-overlapping 3x duplicate blocks (exposing `truncated`), comment-restating-code, suppressions/markers, and 4+ boolean-field `implicit_state_machine` types, paired with a built-in Defender word-boundary reference check.
+- `audit tests`: protects tests touched by regression-fix commits over the last N days as `Keep`, measures empirical runtime medians and flakiness via `--cmd`/`--runs` (1 to 10 runs in isolated process groups with timeout kill), and requires human approval for every recommendation.
 - `bug-check`: scans Rust, Swift, Kotlin, JS/TS, HTML, Python, Go, and Shell for 42 empirical bug patterns across 10 categories (`error_handling`, `crash_unwrap`, `encoding_locale`, `concurrency`, `bounds_timeout`, `security_web`, `filesystem_integrity`, `memory_ffi_leak`, `logic_numeric`, `debug_hygiene`) in default `diff` mode or `--full` mode with non-developer-friendly Korean `이유:` and `조치:` explanations. Pass `--tools` to also run auto-detected installed read-only compilers and linters under a process-group timeout (`--timeout-sec`). Defaults to `--fail-on none` (exit 0 report-only); pass `--fail-on p0|p1|p2` to fail on matching severities or tool failures.
-- `skill-audit` checks skill and rule length, mechanical checks embedded in prose, and duplicate instructions. Running `chain-home skill-audit .` on the bundled 4.0.0 rules and skills reports 0 findings (`findings=0`).
-- `garden` summarizes all five audits with external tools disabled for `bug-check`.
+- `audit skills` checks skill and rule length, mechanical checks embedded in prose, and duplicate instructions. Running `chain-home audit skills .` on the bundled 4.2.0 rules and skills reports 0 findings (`findings=0`).
+- `audit all` (subcommand alias `audit garden`) summarizes all five audits with external tools disabled for `bug-check`.
 
 </details>
 
@@ -358,12 +353,12 @@ non_empty_drop_min = 1
 - Layer 3 (`Stop`): blocks exit on unreported deletions or dataset shrinkage (checking disclosure keywords including `omitted`) and writes `deletion-audit` JSONL (`0o600`, SHA-256 hashed session IDs, secret redaction).
 
 ```sh
-chain-home deletion-audit --limit 50 --blocked-only --json
-chain-home dataset-diff before.xlsx after.xlsx --json
-chain-home dataset-diff --git data/items.csv --base HEAD --json
+chain-home audit deletions --limit 50 --blocked-only --json
+chain-home audit dataset before.xlsx after.xlsx --json
+chain-home audit dataset --git data/items.csv --base HEAD --json
 ```
 
-`dataset-diff` exits 0 on pass, 1 on loss/shrinkage, and 2 on error or skipped inputs.
+`audit dataset` exits 0 on pass, 1 on loss/shrinkage, and 2 on error or skipped inputs (legacy `deletion-audit` and `dataset-diff` remain as hidden backward-compatible aliases).
 
 `static-audit` compares HEAD to the working tree (including untracked files) by default; `--cached` preserves `GIT_INDEX_FILE` (for partial-commit hooks) and checks staged contents against the indexed `.chain-home.toml`. `--base origin/main` or `--base A...B` compares against the merge base.
 
@@ -571,7 +566,7 @@ Internal host integration commands:
 | `chain-home record-worker --event worker_start --run-id ID` | Log external worker start and completion (`worker_run --change-verdict`). |
 | `chain-home leaf-token issue --run-id ID --mode write --workdir .` | Issue a scoped write token; revoke with `leaf-token revoke --run-id ID`. |
 | `chain-home resolve-path PATH` | Resolve home directories, relative paths, and existing symlinks. |
-| `chain-home --self-test` | Run isolated end-to-end checks across default, strict, and subsystems through v4.1.0. |
+| `chain-home --self-test` | Run isolated end-to-end checks across default, strict, and subsystems through v4.2.0. |
 
 </details>
 

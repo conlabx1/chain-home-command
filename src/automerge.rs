@@ -405,16 +405,7 @@ mod tests {
         let tmp = TempDir::new();
         tmp.git(&["init", "-q"]);
         fs::write(tmp.0.join("code"), "before\n").unwrap();
-        tmp.git(&["add", "code"]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ]);
+        tmp.commit_all("base");
         fs::write(tmp.0.join("code"), "after\n").unwrap();
         fs::write(tmp.0.join("new"), "one\ntwo").unwrap();
         let mut cfg = ChainHomeConfig::default();
@@ -460,16 +451,7 @@ mod tests {
         tmp.git(&["init", "-q"]);
         fs::create_dir_all(tmp.0.join("src")).unwrap();
         fs::write(tmp.0.join("src/login.rs"), "pub fn login() {}\n").unwrap();
-        tmp.git(&["add", "-A"]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "add login",
-        ]);
+        tmp.commit_all("add login");
         let report =
             evaluate_automerge(&tmp.0, &DiffOptions::default(), &ChainHomeConfig::default())
                 .unwrap();
@@ -501,16 +483,7 @@ mod tests {
         fs::create_dir_all(dir.join("specs")).unwrap();
         fs::create_dir_all(dir.join("statecharts")).unwrap();
         fs::write(dir.join("README.md"), "initial").unwrap();
-        tmp.git(&["add", "."]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ]);
+        tmp.commit_all("base");
         fs::write(dir.join("README.md"), "updated").unwrap();
         let inspect =
             || evaluate_automerge(&tmp.0, &Default::default(), &Default::default()).unwrap();
@@ -590,16 +563,7 @@ mod tests {
             fs::write(tmp.0.join(name), "line\n").unwrap();
         }
         fs::write(tmp.0.join("big.txt"), "row\n".repeat(12)).unwrap();
-        tmp.git(&["add", "."]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ]);
+        tmp.commit_all("base");
 
         // File-count threshold breach (3 deleted files > max_deleted_files=2).
         for name in ["a.txt", "b.txt", "c.txt"] {
@@ -704,28 +668,10 @@ mod tests {
         tmp.git(&["init", "-q"]);
         fs::create_dir_all(tmp.0.join("src")).unwrap();
         fs::write(tmp.0.join("src/a.rs"), "pub fn a() {}\n").unwrap();
-        tmp.git(&["add", "-A"]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "first",
-        ]);
+        tmp.commit_all("first");
         tmp.git(&["branch", "base-branch"]);
         fs::write(tmp.0.join("src/b.rs"), "pub fn b() {}\n").unwrap();
-        tmp.git(&["add", "-A"]);
-        tmp.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "second",
-        ]);
+        tmp.commit_all("second");
         tmp.git(&["branch", "descendant"]);
 
         let head_opts = DiffOptions {

@@ -1020,6 +1020,7 @@ fn help_examples_use_valid_flags_and_pipeline_uses_impl_pool() {
         &["run", "--help"],
         &["allocate", "--help"],
         &["pipeline", "--help"],
+        &["audit", "--help"],
         &["bug-check", "--help"],
         &["verify", "--help"],
         &["static-audit", "--help"],

@@ -67,7 +67,7 @@ jobs:
           Compress-Archive -LiteralPath target/release/chain-home.exe -DestinationPath $zip
           $manifest = Join-Path $fixture 'SHA256SUMS.txt'
           "$( (Get-FileHash $zip).Hash )  $asset" | Set-Content $manifest
-          function Invoke-RestMethod([uri]$Uri, [int]$TimeoutSec = 0) { [pscustomobject]@{ tag_name = 'v4.1.0' } }
+          function Invoke-RestMethod([uri]$Uri, [int]$TimeoutSec = 0) { [pscustomobject]@{ tag_name = 'v4.2.0' } }
           function Invoke-WebRequest([switch]$UseBasicParsing, [uri]$Uri, [string]$OutFile, [int]$TimeoutSec = 0) {
             Copy-Item -LiteralPath (Join-Path $fixture $Uri.Segments[-1]) -Destination $OutFile
           }

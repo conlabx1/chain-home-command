@@ -523,6 +523,7 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
     check_v36(tmp)?;
     check_v40(tmp)?;
     check_v41(tmp)?;
+    check_v42(tmp)?;
     Ok(())
 }
 
@@ -916,6 +917,54 @@ fn check_v41(tmp: &Path) -> io::Result<()> {
     verify(
         "v41 sandbox home/loopback/ipc/keychain, prompt guard, and wake default",
         home_ok && loopback_ok && docker_ok && mach_ok && pg_v41_ok && wake_default_ok,
+    )
+}
+
+fn check_v42(tmp: &Path) -> io::Result<()> {
+    let path_ok = crate::audit::is_safe_rel_path("src/lib.rs")
+        && !crate::audit::is_safe_rel_path("../x")
+        && !crate::audit::is_safe_rel_path("/abs")
+        && !crate::audit::is_safe_rel_path("a\0b");
+    let v42 = tmp.join("v42");
+    let isolated = v42.join("isolated");
+    fs::create_dir_all(&isolated)?;
+    fs::write(v42.join("before.csv"), "id,name\n1,a\n2,b\n")?;
+    fs::write(v42.join("after.csv"), "id,name\n1,a\n")?;
+    let exe = env::current_exe()?;
+    let run_cli = |args: &[&str]| -> io::Result<std::process::Output> {
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(&v42)
+            .args(args)
+            .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
+            .env("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE", "1");
+        for k in "CHAIN_HOME_PLUGIN_ROOT CHAIN_HOME_STATE_DIR CHAIN_HOME_CONFIG_DIR CHAIN_HOME_CODEX_HOME CHAIN_HOME_CLAUDE_HOME"
+            .split_whitespace()
+        {
+            cmd.env(k, &isolated);
+        }
+        cmd.output()
+    };
+    let help = run_cli(&["audit", "--help"])?;
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    let subs = "all history slop tests skills deletions dataset";
+    let help_ok = help.status.success() && subs.split_whitespace().all(|s| help_out.contains(s));
+    let same = run_cli(&["audit", "dataset", "before.csv", "before.csv", "--json"])?;
+    let shrunk = run_cli(&["audit", "dataset", "before.csv", "after.csv", "--json"])?;
+    let missing = run_cli(&["audit", "dataset", "missing.csv", "after.csv", "--json"])?;
+    let ds_ok = same.status.code() == Some(0)
+        && shrunk.status.code() == Some(1)
+        && missing.status.code() == Some(2)
+        && serde_json::from_slice::<serde_json::Value>(&same.stdout)
+            .is_ok_and(|report| report["passed"] == true)
+        && serde_json::from_slice::<serde_json::Value>(&shrunk.stdout)
+            .is_ok_and(|report| report["passed"] == false);
+    let del = run_cli(&["audit", "deletions", "--json"])?;
+    let del_out = String::from_utf8_lossy(&del.stdout);
+    let del_ok = del.status.code() == Some(0) && del_out.trim() == "[]";
+    let legacy = run_cli(&["garden", "--help"])?;
+    verify(
+        "v42 audit consolidation and exit code propagation",
+        path_ok && help_ok && ds_ok && del_ok && legacy.status.code() == Some(0),
     )
 }
 

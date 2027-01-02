@@ -1,4 +1,5 @@
 pub mod allocate;
+pub mod audit;
 pub mod automerge;
 pub mod boost;
 pub mod bug_check;

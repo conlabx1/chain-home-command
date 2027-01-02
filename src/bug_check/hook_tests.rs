@@ -18,16 +18,7 @@ fn init_git_repo(tmp: &TempDir) {
         "pub fn safe(x: Option<i32>) -> i32 {\n    x.unwrap_or(0)\n}\n",
     )
     .unwrap();
-    tmp.git(&["add", "-A"]);
-    tmp.git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "init",
-    ]);
+    tmp.commit_all("init");
 }
 
 fn gate_cfg(max_retries: u8) -> ChainHomeConfig {

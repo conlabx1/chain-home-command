@@ -1,7 +1,7 @@
 use crate::{
+    audit::{git_ls_files, read_safe_rel_text},
     child_env::clean_with_credentials,
     paths::{find_git_root, resolve_path},
-    receipt::read_regular_file_bounded,
     runner::{kill_tree, process_group},
     slop::count_tautological_assertions,
     status::{print_json, write_stdout},
@@ -12,7 +12,7 @@ use std::{
     collections::BTreeSet,
     fmt::Write as _,
     io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -100,18 +100,10 @@ fn collect_regression_catchers(root: &Path, days: i64) -> io::Result<(BTreeSet<S
     if find_git_root(root).is_none() {
         return Ok((BTreeSet::new(), false));
     }
-    let has_head = Command::new("git")
+    let has_head = crate::paths::git_command()
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "rev-parse",
-            "--verify",
-            "HEAD",
-        ])
+        .args(["rev-parse", "--verify", "HEAD"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -120,14 +112,10 @@ fn collect_regression_catchers(root: &Path, days: i64) -> io::Result<(BTreeSet<S
         return Ok((BTreeSet::new(), false));
     }
     let since = format!("{} days ago", days.clamp(1, 365));
-    let out = Command::new("git")
+    let out = crate::paths::git_command()
         .arg("-C")
         .arg(root)
         .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
             "log",
             &format!("--since={since}"),
             "--name-only",
@@ -155,42 +143,18 @@ fn collect_regression_catchers(root: &Path, days: i64) -> io::Result<(BTreeSet<S
     Ok((protected, true))
 }
 
-fn is_safe_rel_path(rel: &str) -> bool {
-    let p = Path::new(rel);
-    !rel.is_empty()
-        && !rel.contains('\0')
-        && !p.is_absolute()
-        && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
 fn collect_test_files(root: &Path) -> io::Result<Vec<String>> {
     if find_git_root(root).is_none() {
         return Ok(Vec::new());
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "ls-files",
-            "-z",
-        ])
-        .output()?;
-    if !out.status.success() {
+    let Some(paths) = git_ls_files(root)? else {
         return Err(io::Error::other(
             "git ls-files failed while listing test files",
         ));
-    }
-    Ok(out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|b| !b.is_empty())
-        .filter_map(|b| std::str::from_utf8(b).ok())
-        .filter(|p| is_safe_rel_path(p) && crate::static_audit::is_test_file(p))
-        .map(str::to_owned)
+    };
+    Ok(paths
+        .into_iter()
+        .filter(|p| crate::static_audit::is_test_file(p))
         .collect())
 }
 
@@ -312,31 +276,7 @@ pub fn audit_tests(
     let mut skipped_files = 0usize;
     let mut recommendations = Vec::new();
     for rel in &files {
-        let mut cur = root.to_owned();
-        let mut safe = true;
-        for comp in Path::new(rel).components() {
-            cur.push(comp);
-            match std::fs::symlink_metadata(&cur) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    safe = false;
-                    break;
-                }
-                Ok(_) => (),
-                Err(_) => {
-                    safe = false;
-                    break;
-                }
-            }
-        }
-        if !safe {
-            skipped_files += 1;
-            continue;
-        }
-        let Ok(bytes) = read_regular_file_bounded(&cur, MAX_TEST_FILE_BYTES, false) else {
-            skipped_files += 1;
-            continue;
-        };
-        let Ok(content) = String::from_utf8(bytes) else {
+        let Some(content) = read_safe_rel_text(root, rel, MAX_TEST_FILE_BYTES) else {
             skipped_files += 1;
             continue;
         };

@@ -858,6 +858,8 @@ mod v211_guards;
 mod v34_guards;
 #[path = "cli/v3_guards.rs"]
 mod v3_guards;
+#[path = "cli/v42_audit.rs"]
+mod v42_audit;
 #[cfg(unix)]
 #[path = "cli/watchdog.rs"]
 mod watchdog;

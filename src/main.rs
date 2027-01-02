@@ -1,9 +1,9 @@
 use chain_home_command::{
-    allocate,
+    allocate, audit,
     automerge::evaluate_automerge,
     boost, bug_check, checklist,
     config::{load_config, load_config_with_repo_toml},
-    dataset, deletion_watch, garden, history_audit,
+    dataset, garden, history_audit,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
@@ -38,7 +38,8 @@ use std::{
   chain-home engines
   chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
   chain-home checklist --mode dev --diff HEAD~1
-  chain-home static-audit ."#
+  chain-home static-audit .
+  chain-home audit all ."#
 )]
 struct Cli {
     #[arg(
@@ -92,22 +93,25 @@ enum Commands {
         after_help = "예시:\n  chain-home pipeline plan --tier deep --blinded --json\n  chain-home pipeline check --impl-pool openai --audit-pool agy-gemini --json"
     )]
     Pipeline(pipeline::PipelineArgs),
-    #[command(about = "Chain Home 장부·삭제감시 실측 기반 병목 감사(Claude 이력 제외)")]
+    #[command(
+        about = "리포트 전용·삭제·데이터셋 선택형 감사 통합 실행(all|history|slop|tests|skills|deletions|dataset)",
+        after_help = "예시:\n  chain-home audit all . --days 7 --json\n  chain-home audit history --days 30 --json\n  chain-home audit slop . --json\n  chain-home audit tests . --days 30 --json\n  chain-home audit skills .\n  chain-home audit deletions --blocked-only --json\n  chain-home audit dataset --git data/items.csv --base HEAD --json"
+    )]
+    Audit(audit::AuditArgs),
+    #[command(hide = true)]
     AuditHistory(history_audit::HistoryAuditArgs),
-    #[command(about = "0토큰 리포트 전용 코드 슬롭 감사 및 내장 Defender 참조 검증")]
+    #[command(hide = true)]
     SlopAudit(slop::SlopAuditArgs),
-    #[command(about = "30일 회귀 방지 보호 및 N회 플래키 검출 기반 리포트 전용 테스트 감사")]
+    #[command(hide = true)]
     TestAudit(test_audit::TestAuditArgs),
     #[command(
         about = "다국어 실측 버그 패턴(42종) 및 언어별 읽기 전용 도구 검사(리포트 전용)",
         after_help = "예시:\n  chain-home bug-check . --fail-on p1\n  chain-home bug-check . --full --json"
     )]
     BugCheck(bug_check::BugCheckArgs),
-    #[command(about = "0토큰 리포트 전용 스킬·규칙 비대화·기계규칙·중복 지침 감사")]
+    #[command(hide = true)]
     SkillAudit(skill_audit::SkillAuditArgs),
-    #[command(
-        about = "장부·슬롭·암묵적 상태 머신·테스트·버그 감사를 묶은 리포트 전용 정원 가꾸기"
-    )]
+    #[command(hide = true)]
     Garden(garden::GardenArgs),
     #[command(
         about = "세션별 자동 모드(Claude UltraCode, GPT Astra Persistent) 조회 및 ON/OFF 전환"
@@ -183,7 +187,7 @@ enum Commands {
         visible_alias = "automerge",
         about = "변경 규모·위험 경로·정적 감사를 묶어 자동 머지 가능 여부 판정"
     )]
-    CheckAutomerge(AuditArgs),
+    CheckAutomerge(StaticDiffArgs),
     #[command(about = "워커 실행 통계, 무변경률, 차단 건수와 최근 장부 조회")]
     Status {
         #[arg(long, default_value_t = 20, help = "표시할 최근 장부 항목 수")]
@@ -191,16 +195,9 @@ enum Commands {
         #[arg(long, help = "통계와 최근 장부를 JSON으로 출력")]
         json: bool,
     },
-    #[command(about = "클로드·에이전트 삭제 감시 및 차단 감사 로그 조회")]
-    DeletionAudit {
-        #[arg(long, default_value_t = 50, help = "표시할 최근 감사 항목 수")]
-        limit: usize,
-        #[arg(long, help = "차단·승인요청·은밀감지·미보고차단 항목만 표시")]
-        blocked_only: bool,
-        #[arg(long, help = "JSON으로 출력")]
-        json: bool,
-    },
-    #[command(about = "JSON·JSONL·CSV·TSV·SQLite·XLSX 데이터셋의 행·컬럼·필드 축소 비교")]
+    #[command(hide = true)]
+    DeletionAudit(audit::DeletionAuditArgs),
+    #[command(hide = true)]
     DatasetDiff(dataset::DatasetDiffArgs),
     #[command(about = "지정한 경로의 가드 강제 여부와 판정 이유 확인")]
     Check {
@@ -363,7 +360,7 @@ enum TokenAction {
 #[derive(Args)]
 struct StaticAuditArgs {
     #[command(flatten)]
-    audit: AuditArgs,
+    audit: StaticDiffArgs,
     #[arg(
         long,
         help = "미검사(바이너리·초대형·서브모듈) 파일이 있어도 위반이 없으면 종료 코드 0으로 허용(수동 CLI 점검 전용)"
@@ -372,7 +369,7 @@ struct StaticAuditArgs {
 }
 
 #[derive(Args)]
-struct AuditArgs {
+struct StaticDiffArgs {
     #[arg(default_value = ".", help = "검사할 Git 저장소 또는 그 하위 경로")]
     path: String,
     #[arg(
@@ -482,7 +479,7 @@ fn print_static_audit(
     status::write_stdout(&text)
 }
 
-impl AuditArgs {
+impl StaticDiffArgs {
     fn run(&self, automatic: bool, allow_skipped: bool) -> io::Result<bool> {
         let dir = resolve_path(&self.path, None);
         let repo = find_git_root(&dir);
@@ -535,29 +532,30 @@ fn optional<T: std::str::FromStr>(s: &str, name: &str) -> io::Result<Option<T>> 
 }
 
 fn dispatch_audits(command: Commands) -> io::Result<i32> {
-    match command {
+    use audit::{AuditArgs, AuditCommand};
+    let audit_cmd = match command {
+        Commands::Audit(args) => return audit::run(args),
+        Commands::AuditHistory(a) => AuditCommand::History(a),
+        Commands::SlopAudit(a) => AuditCommand::Slop(a),
+        Commands::TestAudit(a) => AuditCommand::Tests(a),
+        Commands::SkillAudit(a) => AuditCommand::Skills(a),
+        Commands::Garden(a) => AuditCommand::All(a),
+        Commands::DeletionAudit(a) => AuditCommand::Deletions(a),
+        Commands::DatasetDiff(a) => AuditCommand::Dataset(a),
         Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
-        Commands::AuditHistory(args) => history_audit::run(args)?,
-        Commands::SlopAudit(args) => slop::run(args)?,
-        Commands::TestAudit(args) => test_audit::run(args)?,
         Commands::BugCheck(args) => return bug_check::run(args),
-        Commands::SkillAudit(args) => skill_audit::run(args)?,
-        Commands::Garden(args) => garden::run_report(args)?,
         Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
-        Commands::Report(args) => report::run(args)?,
+        Commands::Report(args) => {
+            report::run(args)?;
+            return Ok(0);
+        }
         Commands::StaticAudit(args) => {
             return Ok(i32::from(!args.audit.run(false, args.allow_skipped)?))
         }
         Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true, false)?)),
-        Commands::DeletionAudit {
-            limit,
-            blocked_only,
-            json,
-        } => deletion_watch::run_deletion_audit(limit, blocked_only, json)?,
-        Commands::DatasetDiff(args) => return dataset::run_dataset_diff_cli(args),
         other => return dispatch_setup(other),
-    }
-    Ok(0)
+    };
+    audit::run(AuditArgs { command: audit_cmd })
 }
 
 fn dispatch_setup(command: Commands) -> io::Result<i32> {

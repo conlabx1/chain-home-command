@@ -73,13 +73,15 @@ function syncDuration() {
   boostExtendAll.title = '활성 부스트 전체 ' + durationLabel() + ' 연장';
 }
 syncDuration();
+const pageController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+const listenOpts = pageController ? {signal: pageController.signal} : undefined;
 for (const b of durationButtons) {
   b.addEventListener('click', () => {
     boostDuration = Number(b.dataset.duration);
     writeStore(boostDurationKey, String(boostDuration));
     syncDuration();
     if (data) { quotas(); tick(); }
-  });
+  }, listenOpts);
 }
 const boosting = new Set();
 const togglingModes = new Set();
@@ -215,7 +217,7 @@ if (unlockBtn) {
       return;
     }
     submitUnlock({method: 'macos_approval', challenge}, {fallbackOn501: true, challenge});
-  });
+  }, listenOpts);
 }
 if (unlockForm) {
   unlockForm.addEventListener('submit', event => {
@@ -226,13 +228,13 @@ if (unlockForm) {
       return;
     }
     submitUnlock({method: 'token', token}, {fallbackOn501: false});
-  });
+  }, listenOpts);
 }
 if (unlockCancel) {
   unlockCancel.addEventListener('click', () => {
     if (unlockPanel) unlockPanel.hidden = true;
     if (unlockTokenInput) unlockTokenInput.value = '';
-  });
+  }, listenOpts);
 }
 const toggleUltracode = byId('toggleUltracode');
 const togglePersistent = byId('togglePersistent');
@@ -285,8 +287,8 @@ async function toggleMode(key) {
     renderSessionModes();
   }
 }
-if (toggleUltracode) toggleUltracode.addEventListener('click', () => toggleMode('claudeUltracode'));
-if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMode('gptAstraPersistent'));
+if (toggleUltracode) toggleUltracode.addEventListener('click', () => toggleMode('claudeUltracode'), listenOpts);
+if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMode('gptAstraPersistent'), listenOpts);
 
 let controlsBusy = false, controlsRefreshLocked = false, renderedControls;
 function renderOpsControls() {
@@ -500,7 +502,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   byId('theme').setAttribute('aria-pressed', String(dark));
 }
-theme.addEventListener('change', applyTheme);
+theme.addEventListener('change', applyTheme, listenOpts);
 byId('theme').onclick = () => {
   choice = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   writeStore('chain-home-theme', choice);
@@ -1153,9 +1155,19 @@ if (embedded) {
     statusLabel();
     if (!paused) load();
   };
-  document.addEventListener('visibilitychange', () => load());
-  setInterval(load, 3000);
-  setInterval(tick, 1000);
+  document.addEventListener('visibilitychange', () => load(), listenOpts);
+  const pollTimer = setInterval(load, 3000);
+  const tickTimer = setInterval(tick, 1000);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', event => {
+      if (event && event.persisted) return;
+      if (pageController) pageController.abort();
+      if (typeof clearInterval === 'function') {
+        clearInterval(pollTimer);
+        clearInterval(tickTimer);
+      }
+    }, listenOpts);
+  }
   if (bootstrapNonce) {
     submitUnlock({method: 'bootstrap', nonce: bootstrapNonce}, {fallbackOn501: false});
   }

@@ -3,6 +3,7 @@ mod state_machine;
 mod tests;
 
 use crate::{
+    audit::{git_ls_files, is_safe_rel_path, read_safe_rel_text},
     paths::resolve_path,
     status::{print_json, write_stdout},
 };
@@ -14,8 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Write as _,
     fs, io,
-    path::{Component, Path, PathBuf},
-    process::Command,
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -137,14 +137,6 @@ pub(crate) fn count_tautological_assertions(content: &str) -> usize {
     count
 }
 
-fn is_safe_rel_path(rel: &str) -> bool {
-    let p = Path::new(rel);
-    !rel.is_empty()
-        && !rel.contains('\0')
-        && !p.is_absolute()
-        && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
-
 fn is_source_file(rel: &str) -> bool {
     Path::new(rel)
         .extension()
@@ -173,30 +165,9 @@ fn is_entry_or_config(rel: &str) -> bool {
 }
 
 fn collect_repo_files(root: &Path) -> Vec<String> {
-    if let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "ls-files",
-            "-z",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            return out
-                .stdout
-                .split(|&b| b == 0)
-                .filter(|b| !b.is_empty())
-                .filter_map(|b| std::str::from_utf8(b).ok())
-                .filter(|s| is_safe_rel_path(s))
-                .map(str::to_owned)
-                .take(MAX_DEFENDER_FILES)
-                .collect();
-        }
+    if let Ok(Some(mut paths)) = git_ls_files(root) {
+        paths.truncate(MAX_DEFENDER_FILES);
+        return paths;
     }
     let mut out = Vec::new();
     let mut queue = VecDeque::from([(root.to_owned(), String::new())]);
@@ -231,22 +202,6 @@ fn collect_repo_files(root: &Path) -> Vec<String> {
         }
     }
     out
-}
-
-fn read_bounded_text(root: &Path, rel: &str) -> Option<String> {
-    if !is_safe_rel_path(rel) {
-        return None;
-    }
-    let mut cur = root.to_owned();
-    for comp in Path::new(rel).components() {
-        cur.push(comp);
-        let meta = fs::symlink_metadata(&cur).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-    }
-    let bytes = crate::receipt::read_regular_file_bounded(&cur, MAX_SCAN_FILE_BYTES, false).ok()?;
-    String::from_utf8(bytes).ok()
 }
 
 fn detect_noop_wrappers(rel: &str, lines: &[&str], out: &mut Vec<SlopFinding>) {
@@ -484,7 +439,7 @@ pub fn scan_repo(root: &Path, max_files: usize, min_dup_lines: usize) -> SlopAud
     let mut findings = Vec::new();
     let cap = max_files.max(1);
     for rel in candidates {
-        let Some(text) = read_bounded_text(root, &rel) else {
+        let Some(text) = read_safe_rel_text(root, &rel, MAX_SCAN_FILE_BYTES) else {
             continue;
         };
         if is_entry_or_config(&rel) {

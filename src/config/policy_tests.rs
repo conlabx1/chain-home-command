@@ -196,7 +196,12 @@ fn strict_config_rejects_unknown_nested_and_top_level_toml_keys_and_preserves_le
 
     fs::write(
         dir.0.join("projects.json"),
-        r#"{"legacyVersion":1,"registeredProjects":{"p":{"paths":["/home/example/p"],"extra":1}}}"#,
+        r#"{
+            "legacyVersion":1,
+            "registeredProjects":{"p":{"paths":["/home/example/p"],"extra":1}},
+            "autoDetect":{"minGitTrackedFiles":15,"requireGit":true,"note":"legacy"},
+            "protectedPaths":[{"path":"/vault","allowExceptions":[],"reason":"legacy"}]
+        }"#,
     )
     .unwrap();
     fs::write(
@@ -207,6 +212,16 @@ fn strict_config_rejects_unknown_nested_and_top_level_toml_keys_and_preserves_le
     let ok = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap();
     assert_eq!(ok.registered_projects["p"].paths, ["/home/example/p"]);
     assert_eq!(ok.policy.sandbox_mode, SandboxMode::Auto);
+    assert_eq!(ok.auto_detect.min_git_tracked_files, 15);
+    assert!(ok.protected_paths.iter().any(|p| p.path == "/vault"));
+
+    fs::write(
+        dir.0.join("projects.json"),
+        r#"{"autoDetect":{"minGitTrackedFiles":"bad"}}"#,
+    )
+    .unwrap();
+    let err = load_from(&dir.0, &dir.0, Some(&dir.0)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
