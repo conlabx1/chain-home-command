@@ -88,7 +88,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 `chain-home --help` lists 25 public top-level commands, excluding help, aliases, and hidden hooks. v5.0.0 removed the `audit` umbrella, its five optional report-only subcommands (`all`, `history`, `slop`, `tests`, and `skills`, with `garden` as an alias for `all`), the hidden audit aliases, and the Web UI workflow and milestone scrapers. `deletion-audit` and `dataset-diff` are now public top-level commands. Workers run through CLI engines.
 
-v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI split into `dashboard-core.js` and `dashboard-controls.js`, and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Common filesystem helpers moved into `fs_util`, and `LazyLock` caches static regexes. Compared with the previous release, `src/` fell from 88,285 to 66,061 lines (-25.2%), and all Rust under `src/` and `tests/` fell from 100,201 to 73,548 lines (-26.6%).
+v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI split into `dashboard-core.js` and `dashboard-controls.js`, and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Common filesystem helpers moved into `fs_util`, and `LazyLock` caches static regexes. Compared with the previous release, `src/` fell from 88,285 to 66,197 lines (-25.0%), and all Rust under `src/` and `tests/` fell from 100,201 to 73,684 lines (-26.5%).
 
 ### Execution, allocation, and observability
 
@@ -559,7 +559,7 @@ Internal host integration commands:
 | `chain-home record-worker --event worker_start --run-id ID` | Log external worker start and completion (`worker_run --change-verdict`). |
 | `chain-home leaf-token issue --run-id ID --mode write --workdir .` | Issue a scoped write token; revoke with `leaf-token revoke --run-id ID`. |
 | `chain-home resolve-path PATH` | Resolve home directories, relative paths, and existing symlinks. |
-| `chain-home --self-test` | Run isolated end-to-end checks across default, strict, and subsystems through v4.2.0. |
+| `chain-home --self-test` | Run isolated end-to-end checks across default, strict, and subsystems through v5.0.0. |
 
 </details>
 
