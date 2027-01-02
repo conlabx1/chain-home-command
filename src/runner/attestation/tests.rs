@@ -8,26 +8,23 @@ fn init_repo() -> TempDir {
     fs::create_dir_all(dir.0.join("src")).unwrap();
     fs::write(dir.0.join("src/lib.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
     dir.git(&["add", "-A"]);
-    dir.git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "init",
-    ]);
+    dir.git(&["config", "user.name", "Test"]);
+    dir.git(&["config", "user.email", "test@example.invalid"]);
+    dir.git(&["commit", "-qm", "init"]);
     dir
 }
 
-fn make_attestation(
-    root: &Path,
-    fp: &TreeFingerprint,
-    source: GateSource,
-    cmd: &str,
-    trusted: Option<&str>,
-    dirty: bool,
-) -> VerificationAttestation {
+use AttestationFreshness::*;
+use GateSource::{CliAdvisory, TrustedVerifyCmd};
+const CMD: &str = "cargo test";
+
+fn make_attestation(root: &Path, source: GateSource, dirty: bool) -> VerificationAttestation {
+    let fp = capture_tree_fingerprint(root).unwrap();
+    let cmd = if source == TrustedVerifyCmd {
+        CMD
+    } else {
+        "true"
+    };
     let valid = !dirty;
     let official = source == GateSource::TrustedVerifyCmd && valid;
     VerificationAttestation {
@@ -39,9 +36,9 @@ fn make_attestation(
         valid,
         dirty_during_verify: dirty,
         execution_mode: VerifyExecutionMode::InPlace,
-        tree_hash: fp.tree_hash.clone(),
-        exclude_hash: fp.exclude_hash.clone(),
-        cmd_hash: compute_cmd_hash(source, cmd, trusted),
+        tree_hash: fp.tree_hash,
+        exclude_hash: fp.exclude_hash,
+        cmd_hash: compute_cmd_hash(source, cmd, Some(CMD)),
         exit_code: 0,
         timed_out: false,
         test_files_changed: false,
@@ -54,90 +51,38 @@ fn make_attestation(
 fn fingerprint_invalidation_covers_tracked_untracked_gitignore_and_exclude() {
     let repo = init_repo();
     let state = TempDir::new();
-    let cmd = "cargo test";
-    let fresh = || check_attestation_freshness(&state.0, &repo.0, Some(cmd)).unwrap();
-    assert_eq!(fresh(), AttestationFreshness::Missing);
-    let fp0 = capture_tree_fingerprint(&repo.0).unwrap();
-    let att = make_attestation(
-        &repo.0,
-        &fp0,
-        GateSource::TrustedVerifyCmd,
-        cmd,
-        Some(cmd),
-        false,
-    );
+    let fresh = |cmd| check_attestation_freshness(&state.0, &repo.0, cmd).unwrap();
+    let trusted = Some(CMD);
+    assert_eq!(fresh(trusted), Missing);
+    let att = make_attestation(&repo.0, TrustedVerifyCmd, false);
+    assert!(att.official);
     save_attestation(&state.0, &att).unwrap();
     for _ in 0..20 {
-        assert_eq!(fresh(), AttestationFreshness::FreshOfficial);
+        assert_eq!(fresh(trusted), FreshOfficial);
     }
-    fs::write(repo.0.join("src/lib.rs"), "pub fn x() -> i32 { 2 }\n").unwrap();
-    assert_eq!(fresh(), AttestationFreshness::Stale);
-    fs::write(repo.0.join("src/lib.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
-    assert_eq!(fresh(), AttestationFreshness::FreshOfficial);
-
-    fs::write(repo.0.join("extra.rs"), "// new\n").unwrap();
-    assert_eq!(fresh(), AttestationFreshness::Stale);
-    fs::remove_file(repo.0.join("extra.rs")).unwrap();
-
-    fs::write(repo.0.join(".gitignore"), "*.log\n").unwrap();
-    assert_eq!(fresh(), AttestationFreshness::Stale);
-    fs::remove_file(repo.0.join(".gitignore")).unwrap();
-    assert_eq!(fresh(), AttestationFreshness::FreshOfficial);
-
-    let exclude = repo.0.join(".git/info/exclude");
-    let orig = fs::read_to_string(&exclude).unwrap_or_default();
-    fs::write(&exclude, format!("{orig}\n*.tmp\n")).unwrap();
-    assert_eq!(fresh(), AttestationFreshness::Stale);
-    fs::write(&exclude, orig).unwrap();
-    assert_eq!(fresh(), AttestationFreshness::FreshOfficial);
-}
-
-#[test]
-fn verify_cmd_change_dirty_verify_and_cli_advisory_semantics() {
-    let repo = init_repo();
-    let state = TempDir::new();
-    let fp = capture_tree_fingerprint(&repo.0).unwrap();
-    let fresh = |c| check_attestation_freshness(&state.0, &repo.0, c).unwrap();
-
-    let trusted = make_attestation(
-        &repo.0,
-        &fp,
-        GateSource::TrustedVerifyCmd,
-        "cargo test",
-        Some("cargo test"),
-        false,
-    );
-    assert!(trusted.official);
-    save_attestation(&state.0, &trusted).unwrap();
-    assert_eq!(fresh(Some("cargo test --all")), AttestationFreshness::Stale);
-    assert_eq!(fresh(None), AttestationFreshness::Stale);
-
-    let dirty = make_attestation(
-        &repo.0,
-        &fp,
-        GateSource::TrustedVerifyCmd,
-        "cargo test",
-        Some("cargo test"),
-        true,
-    );
-    assert!(!dirty.official && !dirty.valid && dirty.dirty_during_verify);
-    save_attestation(&state.0, &dirty).unwrap();
-    assert_eq!(fresh(Some("cargo test")), AttestationFreshness::Stale);
-
-    let advisory = make_attestation(
-        &repo.0,
-        &fp,
-        GateSource::CliAdvisory,
-        "true",
-        Some("cargo test"),
-        false,
-    );
-    assert!(!advisory.official && advisory.valid);
-    save_attestation(&state.0, &advisory).unwrap();
-    assert_eq!(
-        fresh(Some("cargo test")),
-        AttestationFreshness::FreshAdvisory
-    );
+    for path in ["src/lib.rs", "extra.rs", ".gitignore", ".git/info/exclude"] {
+        let path = repo.0.join(path);
+        let original = fs::read(&path).ok();
+        fs::write(&path, "*.tmp\n").unwrap();
+        assert_eq!(fresh(trusted), Stale);
+        match original {
+            Some(data) => fs::write(path, data).unwrap(),
+            None => fs::remove_file(path).unwrap(),
+        }
+        assert_eq!(fresh(trusted), FreshOfficial);
+    }
+    for cmd in [Some("cargo test --all"), None] {
+        assert_eq!(fresh(cmd), Stale);
+    }
+    for (src, dirty, expected) in [
+        (TrustedVerifyCmd, true, Stale),
+        (CliAdvisory, false, FreshAdvisory),
+    ] {
+        let att = make_attestation(&repo.0, src, dirty);
+        assert!(!att.official && att.valid != dirty && att.dirty_during_verify == dirty);
+        save_attestation(&state.0, &att).unwrap();
+        assert_eq!(fresh(trusted), expected);
+    }
 }
 
 #[test]
@@ -175,34 +120,16 @@ fn bounded_excludes_hash_the_last_byte_and_reject_oversize_and_non_files() {
     assert_ne!(first.exclude_hash, second.exclude_hash);
     bytes.push(b'\n');
     fs::write(&path, bytes).unwrap();
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    invalid(&repo.0);
     assert!(prepare_clean_checkout(&repo.0).is_err());
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(capture_tree_fingerprint(&repo.0).is_err());
 }
 
-#[cfg(unix)]
-#[test]
-fn symlinked_info_exclude_cannot_supply_an_attestation_or_clean_checkout() {
-    use std::os::unix::fs::symlink;
-    let repo = init_repo();
-    let path = repo.0.join(".git/info/exclude");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    if path.exists() {
-        fs::remove_file(&path).unwrap();
-    }
-    let target = repo.0.join(".git/alternate-rules");
-    fs::write(&target, "hidden.rs\n").unwrap();
-    symlink(target, path).unwrap();
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-    assert!(prepare_clean_checkout(&repo.0).is_err());
+fn invalid(root: &Path) {
+    let error = capture_tree_fingerprint(root).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -269,32 +196,31 @@ fn unborn_repo_and_test_path_detection() {
 #[test]
 fn nested_gitignore_gitattributes_and_gitmodules_invalidate_exclude_hash() {
     let repo = init_repo();
-    let fp0 = capture_tree_fingerprint(&repo.0).unwrap();
-
-    fs::create_dir_all(repo.0.join("sub")).unwrap();
-    fs::write(repo.0.join("sub/.gitignore"), "*.tmp\n").unwrap();
-    let fp_sub = capture_tree_fingerprint(&repo.0).unwrap();
-    assert_ne!(fp0.exclude_hash, fp_sub.exclude_hash);
-
-    // Even when .gitignore itself is excluded by info/exclude, nested rules remain hashed.
-    let exclude = repo.0.join(".git/info/exclude");
-    let orig_exclude = fs::read_to_string(&exclude).unwrap_or_default();
-    fs::write(&exclude, format!("{orig_exclude}\n.gitignore\n")).unwrap();
-    let fp_hidden_a = capture_tree_fingerprint(&repo.0).unwrap();
-    fs::write(repo.0.join("sub/.gitignore"), "*.bak\n").unwrap();
-    let fp_hidden_b = capture_tree_fingerprint(&repo.0).unwrap();
-    assert_ne!(fp_hidden_a.exclude_hash, fp_hidden_b.exclude_hash);
-    fs::write(&exclude, orig_exclude).unwrap();
-    fs::remove_file(repo.0.join("sub/.gitignore")).unwrap();
-
-    fs::write(repo.0.join(".gitattributes"), "* text=auto\n").unwrap();
-    let fp_attr = capture_tree_fingerprint(&repo.0).unwrap();
-    assert_ne!(fp0.exclude_hash, fp_attr.exclude_hash);
-    fs::remove_file(repo.0.join(".gitattributes")).unwrap();
-
-    fs::write(repo.0.join(".gitmodules"), "[submodule \"m\"]\n").unwrap();
-    let fp_mod = capture_tree_fingerprint(&repo.0).unwrap();
-    assert_ne!(fp0.exclude_hash, fp_mod.exclude_hash);
+    let hash = || capture_tree_fingerprint(&repo.0).unwrap().exclude_hash;
+    fs::create_dir_all(repo.0.join("sub/nested")).unwrap();
+    for (name, rules) in [
+        ("sub/.gitignore", "*.tmp"),
+        (".gitattributes", "* text=auto"),
+        (".gitmodules", "[submodule \"m\"]"),
+    ] {
+        let before = hash();
+        let path = repo.0.join(name);
+        fs::write(&path, rules).unwrap();
+        assert_ne!(before, hash());
+        fs::remove_file(path).unwrap();
+    }
+    for (rule, pattern, hidden) in [
+        (".git/info/exclude", ".gitignore", "sub/.gitignore"),
+        (".gitignore", "sub/", "sub/nested/.gitignore"),
+    ] {
+        fs::write(repo.0.join(rule), pattern).unwrap();
+        let path = repo.0.join(hidden);
+        fs::write(&path, "*.tmp").unwrap();
+        let before = hash();
+        fs::write(path, "*.bak").unwrap();
+        assert_ne!(before, hash());
+        fs::remove_file(repo.0.join(rule)).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -305,17 +231,16 @@ fn symlinked_nested_rules_fail_closed() {
     fs::create_dir_all(repo.0.join("sub")).unwrap();
     let target = repo.0.join("rules.txt");
     fs::write(&target, "*.cache\n").unwrap();
-    symlink(&target, repo.0.join("sub/.gitignore")).unwrap();
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-    fs::remove_file(repo.0.join("sub/.gitignore")).unwrap();
-    symlink(&target, repo.0.join(".gitattributes")).unwrap();
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    for name in ["sub/.gitignore", ".gitattributes", ".git/info/exclude"] {
+        let path = repo.0.join(name);
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        symlink(&target, &path).unwrap();
+        invalid(&repo.0);
+        assert!(prepare_clean_checkout(&repo.0).is_err());
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
@@ -331,23 +256,12 @@ fn dirty_submodule_is_rejected_and_clean_submodule_passes() {
         sub_src.0.to_str().unwrap(),
         "vendor/sub",
     ]);
-    repo.git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "add submodule",
-    ]);
+    repo.git(&["commit", "-qm", "add submodule"]);
     assert!(capture_tree_fingerprint(&repo.0).is_ok());
 
     let extra = repo.0.join("vendor/sub/untracked.txt");
     fs::write(&extra, "dirty\n").unwrap();
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    invalid(&repo.0);
     fs::remove_file(&extra).unwrap();
     assert!(capture_tree_fingerprint(&repo.0).is_ok());
 
@@ -358,22 +272,7 @@ fn dirty_submodule_is_rejected_and_clean_submodule_passes() {
     } else {
         fs::remove_file(&sub_git).unwrap();
     }
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-}
-
-#[test]
-fn ignored_nested_dir_gitignore_invalidates_exclude_hash() {
-    let repo = init_repo();
-    fs::create_dir_all(repo.0.join("sub/nested")).unwrap();
-    fs::write(repo.0.join(".gitignore"), "sub/\n").unwrap();
-    fs::write(repo.0.join("sub/nested/.gitignore"), "*.a\n").unwrap();
-    let fp1 = capture_tree_fingerprint(&repo.0).unwrap();
-    fs::write(repo.0.join("sub/nested/.gitignore"), "*.b\n").unwrap();
-    let fp2 = capture_tree_fingerprint(&repo.0).unwrap();
-    assert_ne!(fp1.exclude_hash, fp2.exclude_hash);
+    invalid(&repo.0);
 }
 
 #[cfg(unix)]
@@ -392,62 +291,24 @@ fn non_utf8_nested_rule_path_fails_closed() {
         return; // macOS APFS rejects invalid UTF-8 filenames (EILSEQ); Linux CI exercises FS path.
     }
     fs::write(bad_dir.join(".gitignore"), "*.x\n").unwrap();
-    assert_eq!(
-        capture_tree_fingerprint(&repo.0).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    invalid(&repo.0);
 }
 
 #[test]
 fn signed_attestation_enforces_signature_and_require_signed_policy() {
     let repo = init_repo();
     let state = TempDir::new();
-    let key_path = state.0.join("cfg").join("receipt.key");
-    let fp = capture_tree_fingerprint(&repo.0).unwrap();
-    let cmd = "cargo test";
-    let att = make_attestation(
-        &repo.0,
-        &fp,
-        GateSource::TrustedVerifyCmd,
-        cmd,
-        Some(cmd),
-        false,
-    );
+    let key = state.0.join("cfg/receipt.key");
+    let wrong = state.0.join("cfg/other.key");
+    let att = make_attestation(&repo.0, TrustedVerifyCmd, false);
+    let check = |k: &Path| {
+        let dir = &state.0;
+        check_attestation_freshness_with_policy(dir, Some(k), &repo.0, Some(CMD), true).unwrap()
+    };
     save_attestation(&state.0, &att).unwrap();
-    assert_eq!(
-        check_attestation_freshness_with_policy(
-            &state.0,
-            Some(&key_path),
-            &repo.0,
-            Some(cmd),
-            true
-        )
-        .unwrap(),
-        AttestationFreshness::InvalidSignature
-    );
-    save_signed_attestation(&state.0, &key_path, &att).unwrap();
-    assert_eq!(
-        check_attestation_freshness_with_policy(
-            &state.0,
-            Some(&key_path),
-            &repo.0,
-            Some(cmd),
-            true
-        )
-        .unwrap(),
-        AttestationFreshness::FreshOfficial
-    );
-    let wrong_key = state.0.join("cfg").join("other.key");
-    crate::receipt::ensure_or_load_key(&wrong_key).unwrap();
-    assert_eq!(
-        check_attestation_freshness_with_policy(
-            &state.0,
-            Some(&wrong_key),
-            &repo.0,
-            Some(cmd),
-            true
-        )
-        .unwrap(),
-        AttestationFreshness::InvalidSignature
-    );
+    assert_eq!(check(&key), InvalidSignature);
+    save_signed_attestation(&state.0, &key, &att).unwrap();
+    assert_eq!(check(&key), FreshOfficial);
+    crate::receipt::ensure_or_load_key(&wrong).unwrap();
+    assert_eq!(check(&wrong), InvalidSignature);
 }

@@ -3,12 +3,12 @@ use super::{
     attestation::{GateSource, VerificationAttestation},
     gate,
     guard::{AttemptOutcome, AttemptPolicy},
-    handoff::{self, HandoffBundle, HandoffReason},
+    handoff::{self, build_handoff_bundle, save_handoff_logged, HandoffBundle, HandoffReason},
     preflight::{self, EngineHealthStore},
     process::{Invocation, Output},
     registry::{Engines, CLIS},
     tree::Tree,
-    tx_flow::sandbox_spec_for_attempt,
+    tx_flow::{check_sandbox_write, sandbox_spec_for_attempt},
     RunContext,
 };
 use crate::{
@@ -48,13 +48,12 @@ impl WorkflowLoopConfig<'_> {
 }
 
 fn execute_attempt(
-    canonical: &str,
-    engine: &EngineConfig,
     request: &Invocation<'_>,
     run: &Run,
-    model: &str,
+    engine: &EngineConfig,
     pool: &str,
 ) -> io::Result<Output> {
+    let (canonical, model) = (request.engine, request.model);
     run.update_active(canonical, model, pool, None);
     let mut owned;
     let engine = if CLIS.contains(&canonical)
@@ -67,12 +66,7 @@ fn execute_attempt(
     } else {
         engine
     };
-    Invocation {
-        engine: canonical,
-        model,
-        ..*request
-    }
-    .cli(engine, run)
+    request.cli(engine, run)
 }
 
 fn record_limits(
@@ -82,9 +76,7 @@ fn record_limits(
     engine: &EngineConfig,
     routed: bool,
 ) -> io::Result<bool> {
-    if !output.rate_limit_events.is_empty() {
-        quota::record_claude_stream_events(state_dir, pool, &output.rate_limit_events)?;
-    }
+    quota::record_claude_stream_events(state_dir, pool, &output.rate_limit_events)?;
     let limited = output.limit_hit(engine, routed)?;
     if limited {
         quota::record_limit_hit(
@@ -105,120 +97,26 @@ fn next_escalation_tier(tier: &str) -> Option<&'static str> {
     }
 }
 
-fn next_healthy_candidate(
-    queue: &[TierCandidate],
-    seen: &BTreeSet<String>,
-    state_dir: &Path,
-    cooldown_sec: i64,
-) -> io::Result<Option<String>> {
-    let current = now();
-    let health = if cooldown_sec > 0 {
-        Some(EngineHealthStore::load(state_dir, current)?)
-    } else {
-        None
-    };
-    Ok(queue
-        .iter()
-        .find(|c| {
-            !seen.contains(&c.engine)
-                && health
-                    .as_ref()
-                    .is_none_or(|store| store.is_unhealthy(&c.engine, current).is_none())
-        })
-        .map(|c| c.engine.clone()))
-}
-
-fn build_handoff_bundle(
-    run: &Run,
-    policy: &AttemptPolicy<'_>,
-    reason: HandoffReason,
-    engine: &str,
-    gate_cmd: Option<&str>,
-    gate_res: Option<&gate::GateResult>,
-    note: &str,
-) -> io::Result<HandoffBundle> {
-    let (run_id, mode, branch) = {
-        let st = run.lock();
-        (
-            st.worker.run_id.clone(),
-            st.worker.mode.clone(),
-            st.worker.branch.clone(),
-        )
-    };
-    let (changed_files, diff_stat) = match (policy.root, policy.before) {
-        (Some(root), Some(before)) => {
-            let owned_after;
-            let after = match &policy.after {
-                Some(tree) => tree,
-                None => {
-                    owned_after = Tree::read(root)?;
-                    &owned_after
-                }
-            };
-            let diff_stat = if policy.untrusted {
-                String::new()
-            } else {
-                Tree::stat(root, &before.base)?
-            };
-            (after.changed_files(root, before)?, diff_stat)
-        }
-        _ => (Vec::new(), String::new()),
-    };
-    let changed_file_hashes = handoff::compute_changed_file_hashes(policy.root, &changed_files);
-    Ok(HandoffBundle {
-        run_id,
-        timestamp: now(),
-        reason,
-        engine: engine.to_owned(),
-        mode,
-        untrusted_target: policy.untrusted,
-        branch,
-        changed_files,
-        changed_file_hashes,
-        diff_stat,
-        gate_cmd: gate_cmd.map(str::to_owned),
-        gate_exit_code: gate_res.map(|g| g.exit_code),
-        gate_output: gate_res
-            .map(|g| g.output_summary.clone())
-            .unwrap_or_default(),
-        note: note.to_owned(),
-    })
-}
-
-fn save_handoff_logged(state_dir: &Path, bundle: &HandoffBundle) {
-    if let Err(e) = handoff::save_handoff(state_dir, bundle) {
-        eprintln!("chain-home: could not save handoff bundle: {e}");
+impl AttemptEnv<'_> {
+    fn handoff(
+        &self,
+        policy: &AttemptPolicy<'_>,
+        engine: &str,
+        reason: HandoffReason,
+        note: &str,
+    ) -> io::Result<()> {
+        let bundle = build_handoff_bundle(self.run, policy, reason, engine, None, None, note)?;
+        save_handoff_logged(&self.state_dir, &bundle);
+        Ok(())
     }
 }
-
-fn tree_unchanged(policy: &mut AttemptPolicy<'_>, mode: &str) -> io::Result<bool> {
-    match (policy.root, policy.before) {
-        (Some(root), Some(before)) => {
-            let after = match policy.after.take() {
-                Some(tree) => policy.after.insert(tree),
-                None => policy.after.insert(Tree::read(root)?),
-            };
-            Ok(after.hash == before.hash)
-        }
-        _ => Ok(mode != "write"),
-    }
-}
-
-enum GateStep {
-    Passed,
-    Retry(Box<HandoffBundle>),
-    Exhausted,
-}
-
 fn evaluate_gate(
-    cfg: &WorkflowLoopConfig<'_>,
-    state_dir: &Path,
-    run: &Run,
+    env: &AttemptEnv<'_>,
     policy: &AttemptPolicy<'_>,
     canonical: &str,
     gate_cmd: &str,
-    retries_used: u32,
-) -> io::Result<GateStep> {
+) -> io::Result<Option<HandoffBundle>> {
+    let (cfg, state_dir, run) = (env.wf, &env.state_dir, env.run);
     let timeout = Duration::from_secs(cfg.ctx.cfg.workflow.gate_timeout_sec);
     let max_chars = cfg.ctx.cfg.workflow.gate_log_max_chars.clamp(400, 20000);
     let (result, dirty_during_verify) =
@@ -238,7 +136,7 @@ fn evaluate_gate(
     );
     if gate_passed {
         run.lock().worker.gate_passed = Some(true);
-        return Ok(GateStep::Passed);
+        return Ok(None);
     }
     if !result.output_summary.is_empty() {
         if cfg.ctx.untrusted {
@@ -268,12 +166,7 @@ fn evaluate_gate(
         Some(&result),
         &note,
     )?;
-    save_handoff_logged(state_dir, &bundle);
-    if retries_used < cfg.max_gate_retries {
-        return Ok(GateStep::Retry(Box::new(bundle)));
-    }
-    run.lock().worker.gate_passed = Some(false);
-    Ok(GateStep::Exhausted)
+    Ok(Some(bundle))
 }
 
 fn evaluate_bug_gate(
@@ -282,10 +175,9 @@ fn evaluate_bug_gate(
     canonical: &str,
     after_tree: &Tree,
     worker_stdout: &str,
-    retries_used: u32,
-) -> io::Result<GateStep> {
+) -> io::Result<Option<HandoffBundle>> {
     let (Some(root), Some(before)) = (policy.root, policy.before) else {
-        return Ok(GateStep::Passed);
+        return Ok(None);
     };
     let base = (!before.base.is_empty()).then_some(before.base.as_str());
     let tree_changed = after_tree.hash != before.hash;
@@ -300,7 +192,7 @@ fn evaluate_bug_gate(
     )?;
     if res.passed {
         eprintln!("[ORCH-BUG-GATE] status=PASS");
-        return Ok(GateStep::Passed);
+        return Ok(None);
     }
     eprintln!(
         "[ORCH-BUG-GATE] status=FAIL findings={} deferred={}",
@@ -328,12 +220,7 @@ fn evaluate_bug_gate(
         &res.note,
     )?;
     bundle.gate_output = res.summary;
-    save_handoff_logged(&env.state_dir, &bundle);
-    if retries_used < env.wf.max_gate_retries {
-        return Ok(GateStep::Retry(Box::new(bundle)));
-    }
-    env.run.lock().worker.gate_passed = Some(false);
-    Ok(GateStep::Exhausted)
+    Ok(Some(bundle))
 }
 
 fn escalate_capabilities(
@@ -362,9 +249,7 @@ fn apply_gate_retry(
     st: &mut LoopState,
     engine: &EngineConfig,
     bundle: &HandoffBundle,
-    suffix: Option<&str>,
 ) -> StepAction {
-    st.gate_ever_failed = true;
     st.gate_retries_used += 1;
     {
         let mut active = env.run.lock();
@@ -390,9 +275,8 @@ fn apply_gate_retry(
         }
     }
     let mut prompt = handoff::build_retry_prompt(env.wf.base_prompt, bundle);
-    if let Some(extra) = suffix {
-        prompt.push('\n');
-        prompt.push_str(extra);
+    if matches!(bundle.reason, HandoffReason::BugGateFailed) {
+        prompt.push_str("\n발견된 버그를 하나도 빠짐없이 모두 수정한 뒤 다시 검증하세요.");
     }
     st.current_prompt = prompt;
     st.current_prompt_file = None;
@@ -418,19 +302,8 @@ fn try_escalate(
             return None;
         }
     };
-    let mut ordered = Vec::with_capacity(queue.len());
-    ordered.extend(
-        queue
-            .iter()
-            .filter(|c| !st.seen.contains(&c.engine))
-            .cloned(),
-    );
-    ordered.extend(
-        queue
-            .iter()
-            .filter(|c| st.seen.contains(&c.engine))
-            .cloned(),
-    );
+    let mut ordered = queue;
+    ordered.sort_by_key(|c| st.seen.contains(&c.engine));
     let escalated_sandbox = env.wf.preflight_sandbox.map(|(spec, mode)| {
         let mut tightened = spec.clone();
         tightened.capabilities = super::tx_flow::tighten_capabilities_for_tier(
@@ -488,11 +361,43 @@ struct LoopState {
     max_deletions_cap: Option<usize>,
     stall_retries: u32,
     gate_retries_used: u32,
-    gate_ever_failed: bool,
     escalated: bool,
     seen: BTreeSet<String>,
 }
 
+impl LoopState {
+    fn new(
+        request: &Invocation<'_>,
+        wf: &WorkflowLoopConfig<'_>,
+        queue: &[TierCandidate],
+        max_deletions_cap: Option<usize>,
+    ) -> Self {
+        let initial_caps = request
+            .sandbox
+            .map(|(spec, _)| spec.capabilities.clone())
+            .unwrap_or_else(|| {
+                crate::policy::resolve_capabilities(
+                    &wf.ctx.cfg.policy,
+                    wf.initial_tier,
+                    request.mode,
+                    wf.ctx.untrusted,
+                )
+            });
+        Self {
+            active_queue: queue.to_vec(),
+            current_engine: request.engine.to_owned(),
+            current_prompt: request.prompt.to_owned(),
+            current_prompt_file: request.prompt_file.map(Path::to_path_buf),
+            current_tier: wf.initial_tier.map(str::to_owned),
+            current_caps: initial_caps,
+            max_deletions_cap,
+            stall_retries: 0,
+            gate_retries_used: 0,
+            escalated: false,
+            seen: BTreeSet::new(),
+        }
+    }
+}
 struct AttemptEnv<'a> {
     registry: &'a Engines,
     request: &'a Invocation<'a>,
@@ -527,30 +432,17 @@ fn handle_stall(
         trip.warn(canonical, pool, policy.untrusted);
         eprintln!("[ORCH-STALL-HALT] engine={canonical} idle_sec={idle_sec} mode={mode}");
         env.run.lock().worker.stalled = true;
-        let bundle = build_handoff_bundle(
-            env.run,
+        env.handoff(
             policy,
-            HandoffReason::DeletionGuard,
             canonical,
-            None,
-            None,
+            HandoffReason::DeletionGuard,
             "stalled with excessive deletion",
         )?;
-        save_handoff_logged(&env.state_dir, &bundle);
         output.print_for_trust(env.wf.ctx.untrusted);
         return Ok(StepAction::Done(AttemptOutcome::DeletionBlocked));
     }
     let note = format!("worker stalled after {idle_sec}s");
-    let bundle = build_handoff_bundle(
-        env.run,
-        policy,
-        HandoffReason::WorkerStall,
-        canonical,
-        None,
-        None,
-        &note,
-    )?;
-    save_handoff_logged(&env.state_dir, &bundle);
+    env.handoff(policy, canonical, HandoffReason::WorkerStall, &note)?;
     let Some(recovery) = policy.stall_recovery(
         mode,
         pool,
@@ -597,21 +489,15 @@ fn handle_launch_failure(
         reason
     };
     eprintln!("[ORCH-ENGINE-UNHEALTHY] engine={canonical} reason={reason}");
-    let bundle = build_handoff_bundle(
-        env.run,
-        policy,
-        HandoffReason::LaunchFailure,
-        canonical,
-        None,
-        None,
-        &reason,
-    )?;
-    save_handoff_logged(&env.state_dir, &bundle);
+    env.handoff(policy, canonical, HandoffReason::LaunchFailure, &reason)?;
     if !st.active_queue.is_empty() {
-        if let Some(next) =
-            next_healthy_candidate(&st.active_queue, &st.seen, &env.state_dir, cooldown)?
-        {
-            st.current_engine = next;
+        let health = env.wf.ctx.routing_health(&env.state_dir, now())?;
+        let next = st
+            .active_queue
+            .iter()
+            .find(|c| !st.seen.contains(&c.engine) && !health.unhealthy.contains_key(&c.engine));
+        if let Some(next) = next {
+            st.current_engine.clone_from(&next.engine);
             return Ok(StepAction::Continue);
         }
     }
@@ -630,96 +516,54 @@ fn handle_completed_attempt(
     output: &Output,
     policy: &mut AttemptPolicy<'_>,
 ) -> io::Result<StepAction> {
+    use AttemptOutcome::Completed;
+    use StepAction::Done;
     if env.request.mode == "write" && output.code == 0 {
-        let mut checked_after = None;
-        if let (Some(root), Some(before)) = (policy.root, policy.before) {
-            let after_tree = Tree::read(root)?;
-            if super::review_changes(env.wf.ctx, root, &after_tree, before)?.blocked() {
-                return Ok(StepAction::Done(AttemptOutcome::Completed(
-                    2,
-                    Some(after_tree),
-                )));
+        let cfg = env.wf;
+        let checked = if let (Some(root), Some(before)) = (policy.root, policy.before) {
+            let tree = Tree::read(root)?;
+            if super::review_changes(cfg.ctx, root, &tree, before)?.blocked() {
+                return Ok(Done(Completed(2, Some(tree))));
             }
-            if env.wf.gate_cmd.is_none() && !env.wf.bug_gate_active() {
-                policy.after = Some(after_tree);
-            } else {
-                checked_after = Some(after_tree);
-            }
-        }
-        if let Some(gate_cmd) = env.wf.gate_cmd {
-            match evaluate_gate(
-                env.wf,
-                &env.state_dir,
-                env.run,
-                policy,
-                canonical,
-                gate_cmd,
-                st.gate_retries_used,
-            )? {
-                GateStep::Passed => (),
-                GateStep::Exhausted => {
-                    st.gate_ever_failed = true;
-                    gate::flush_deferred_attestation(env.wf, &env.state_dir, env.run)?;
-                    return Ok(StepAction::Done(AttemptOutcome::Completed(1, None)));
-                }
-                GateStep::Retry(bundle) => {
-                    return Ok(apply_gate_retry(env, st, engine, &bundle, None));
+            Some(tree)
+        } else {
+            None
+        };
+        let mut failed = match cfg.gate_cmd {
+            Some(cmd) => evaluate_gate(env, policy, canonical, cmd)?,
+            None => None,
+        };
+        if failed.is_none() && cfg.bug_gate_active() {
+            if let Some(tree) = &checked {
+                failed = evaluate_bug_gate(env, policy, canonical, tree, &output.stdout)?;
+                if failed.is_none() {
+                    gate::flush_deferred_attestation(cfg, &env.state_dir, env.run)?;
                 }
             }
         }
-        if env.wf.bug_gate_active() && policy.root.is_some() && policy.before.is_some() {
-            if let Some(after_tree) = checked_after.as_ref() {
-                match evaluate_bug_gate(
-                    env,
-                    policy,
-                    canonical,
-                    after_tree,
-                    &output.stdout,
-                    st.gate_retries_used,
-                )? {
-                    GateStep::Passed => {
-                        gate::flush_deferred_attestation(env.wf, &env.state_dir, env.run)?;
-                        if env.wf.gate_cmd.is_none() {
-                            policy.after = checked_after.take();
-                        }
-                    }
-                    GateStep::Exhausted => {
-                        st.gate_ever_failed = true;
-                        env.run.lock().worker.gate_passed = Some(false);
-                        return Ok(StepAction::Done(AttemptOutcome::Completed(1, None)));
-                    }
-                    GateStep::Retry(bundle) => {
-                        return Ok(apply_gate_retry(
-                            env,
-                            st,
-                            engine,
-                            &bundle,
-                            Some("발견된 버그를 하나도 빠짐없이 모두 수정한 뒤 다시 검증하세요."),
-                        ));
-                    }
-                }
+        if let Some(bundle) = failed {
+            save_handoff_logged(&env.state_dir, &bundle);
+            if st.gate_retries_used < cfg.max_gate_retries {
+                return Ok(apply_gate_retry(env, st, engine, &bundle));
             }
+            env.run.lock().worker.gate_passed = Some(false);
+            if matches!(bundle.reason, HandoffReason::GateFailed) {
+                gate::flush_deferred_attestation(cfg, &env.state_dir, env.run)?;
+            }
+            return Ok(Done(Completed(1, None)));
         }
-        return Ok(StepAction::Done(AttemptOutcome::Completed(
-            0,
-            policy.after.take(),
-        )));
+        if cfg.gate_cmd.is_none() && checked.is_some() {
+            policy.after = checked;
+        }
     } else if output.code != 0 {
-        let bundle = build_handoff_bundle(
-            env.run,
+        env.handoff(
             policy,
-            HandoffReason::NonZeroExit,
             canonical,
-            None,
-            None,
+            HandoffReason::NonZeroExit,
             &format!("worker exited with code {}", output.code),
         )?;
-        save_handoff_logged(&env.state_dir, &bundle);
     }
-    Ok(StepAction::Done(AttemptOutcome::Completed(
-        output.code,
-        policy.after.take(),
-    )))
+    Ok(Done(Completed(output.code, policy.after.take())))
 }
 
 fn handle_deletion_and_downgrade(
@@ -731,63 +575,49 @@ fn handle_deletion_and_downgrade(
     policy: &mut AttemptPolicy<'_>,
 ) -> io::Result<Option<StepAction>> {
     let (canonical, model, pool) = (target.canonical, target.model, target.pool);
-    let routed = !st.active_queue.is_empty();
-    if let Some(trip) = policy.inspect_deletion(env.request.mode, pool)? {
+    let trip = policy.inspect_deletion(env.request.mode, pool)?;
+    let reroute = if let Some(trip) = &trip {
         trip.warn(canonical, pool, policy.untrusted);
-        let bundle = build_handoff_bundle(
-            env.run,
+        env.handoff(
             policy,
-            HandoffReason::DeletionGuard,
             canonical,
-            None,
-            None,
+            HandoffReason::DeletionGuard,
             "excessive deletion guard triggered",
         )?;
-        save_handoff_logged(&env.state_dir, &bundle);
-        if routed && trip.clean_rollback {
-            if let Some(next) = policy.alternate_pool_target(pool, &st.active_queue, &st.seen) {
-                if mismatch.is_some() {
-                    env.run.lock().record_downgrade()?;
-                }
-                env.run.lock().record_deletion_guard()?;
-                eprintln!(
-                    "[ORCH-DELETION-REROUTE] {canonical} -> {} (deleted_files={} deleted_lines={} restored={})",
-                    next.engine,
-                    trip.deleted_files.len(),
-                    trip.deleted_lines,
-                    trip.restored_files.len()
-                );
-                st.current_engine = next.engine.clone();
-                return Ok(Some(StepAction::Continue));
-            }
+        trip.clean_rollback
+    } else {
+        mismatch.is_some()
+            && !st.active_queue.is_empty()
+            && policy.safe_to_retry(env.request.mode)?
+    };
+    let alternate = || policy.alternate_pool_target(pool, &st.active_queue, &st.seen);
+    let Some(next) = reroute.then(alternate).flatten() else {
+        if trip.is_some() {
+            output.print_for_trust(env.wf.ctx.untrusted);
+            return Ok(Some(StepAction::Done(AttemptOutcome::DeletionBlocked)));
         }
-        output.print_for_trust(env.wf.ctx.untrusted);
-        return Ok(Some(StepAction::Done(AttemptOutcome::DeletionBlocked)));
-    }
-    if let Some(actual) = mismatch {
-        if routed && policy.safe_to_retry(env.request.mode)? {
-            if let Some(next) = policy.alternate_pool_target(pool, &st.active_queue, &st.seen) {
-                let bundle = build_handoff_bundle(
-                    env.run,
-                    policy,
-                    HandoffReason::ModelDowngrade,
-                    canonical,
-                    None,
-                    None,
-                    &format!("model downgraded from {model} to {actual}"),
-                )?;
-                save_handoff_logged(&env.state_dir, &bundle);
-                env.run.lock().record_downgrade()?;
-                eprintln!(
-                    "[ORCH-DOWNGRADE-REROUTE] {canonical} -> {} (requested={model} actual={actual})",
-                    next.engine
-                );
-                st.current_engine = next.engine.clone();
-                return Ok(Some(StepAction::Continue));
-            }
+        return Ok(None);
+    };
+    if let Some(trip) = trip {
+        if mismatch.is_some() {
+            env.run.lock().record_downgrade()?;
         }
+        env.run.lock().record_deletion_guard()?;
+        eprintln!(
+            "[ORCH-DELETION-REROUTE] {canonical} -> {} (deleted_files={} deleted_lines={} restored={})",
+            next.engine, trip.deleted_files.len(), trip.deleted_lines, trip.restored_files.len()
+        );
+    } else if let Some(actual) = mismatch {
+        let note = format!("model downgraded from {model} to {actual}");
+        env.handoff(policy, canonical, HandoffReason::ModelDowngrade, &note)?;
+        env.run.lock().record_downgrade()?;
+        eprintln!(
+            "[ORCH-DOWNGRADE-REROUTE] {canonical} -> {} (requested={model} actual={actual})",
+            next.engine
+        );
     }
-    Ok(None)
+    st.current_engine = next.engine.clone();
+    Ok(Some(StepAction::Continue))
 }
 
 fn handle_guards_and_finish(
@@ -807,7 +637,7 @@ fn handle_guards_and_finish(
         .observe_models(model, &output.observed_models);
     let limited = record_limits(output, &env.state_dir, pool, engine, routed)?;
     if !limited && output.code != 0 {
-        let unchanged = tree_unchanged(policy, env.request.mode)?;
+        let unchanged = policy.tree_unchanged()?;
         if let Some(reason) = preflight::detect_launch_failure(output, elapsed, unchanged) {
             return handle_launch_failure(env, st, canonical, &reason, output, policy);
         }
@@ -822,20 +652,14 @@ fn handle_guards_and_finish(
     }
     output.print_for_trust(env.wf.ctx.untrusted);
     if limited {
-        let cooldown = env.wf.ctx.cfg.workflow.broken_engine_cooldown_sec;
-        let current = now();
-        let health = if cooldown > 0 {
-            Some(EngineHealthStore::load(&env.state_dir, current)?)
-        } else {
-            None
-        };
+        let health = env.wf.ctx.routing_health(&env.state_dir, now())?;
         if let Some(next) = policy.limit_fallback(
             env.registry,
             canonical,
             engine,
             &st.active_queue,
             &st.seen,
-            health.as_ref().map(|store| (store, current)),
+            &health,
         )? {
             if mismatch.is_some() {
                 env.run.lock().record_downgrade()?;
@@ -864,31 +688,7 @@ pub(super) fn attempts(
         wf,
         state_dir: run.lock().dir.clone(),
     };
-    let initial_caps = request
-        .sandbox
-        .map(|(spec, _)| spec.capabilities.clone())
-        .unwrap_or_else(|| {
-            crate::policy::resolve_capabilities(
-                &wf.ctx.cfg.policy,
-                wf.initial_tier,
-                request.mode,
-                wf.ctx.untrusted,
-            )
-        });
-    let mut st = LoopState {
-        active_queue: tier_queue.to_vec(),
-        current_engine: request.engine.to_owned(),
-        current_prompt: request.prompt.to_owned(),
-        current_prompt_file: request.prompt_file.map(Path::to_path_buf),
-        current_tier: wf.initial_tier.map(str::to_owned),
-        current_caps: initial_caps,
-        max_deletions_cap: *max_deletions_cap,
-        stall_retries: 0,
-        gate_retries_used: 0,
-        gate_ever_failed: false,
-        escalated: false,
-        seen: BTreeSet::new(),
-    };
+    let mut st = LoopState::new(request, wf, tier_queue, *max_deletions_cap);
     loop {
         policy.after = None;
         let (canonical, engine) = registry.resolve(&st.current_engine)?;
@@ -899,37 +699,26 @@ pub(super) fn attempts(
         st.seen.insert(canonical.clone());
         let model = selected_model(engine, request.model);
         let pool = engine.effective_pool(&canonical);
-        let attempt_sandbox = match request.sandbox {
-            Some((base_spec, mode)) => {
-                if mode != crate::policy::SandboxMode::Off
-                    && request.mode == "write"
-                    && !st.current_caps.capabilities.fs_write
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "policy denies fs_write for sandboxed write run (tier={}, untrusted={})",
-                            st.current_caps.tier, st.current_caps.untrusted
-                        ),
-                    ));
-                }
-                Some((
-                    sandbox_spec_for_attempt(
-                        base_spec,
-                        &st.current_caps,
-                        &crate::paths::home_dir(),
-                        &env.state_dir,
-                        request.dir,
-                        &canonical,
-                        &pool,
-                    ),
-                    mode,
-                ))
-            }
-            None => None,
+        let attempt_sandbox = if let Some((spec, mode)) = request.sandbox {
+            let caps = &st.current_caps;
+            check_sandbox_write(mode, request.mode, caps)?;
+            let home = crate::paths::home_dir();
+            let sandbox = sandbox_spec_for_attempt(
+                spec,
+                caps,
+                &home,
+                &env.state_dir,
+                request.dir,
+                &canonical,
+                &pool,
+            );
+            Some((sandbox, mode))
+        } else {
+            None
         };
         let attempt = Invocation {
             engine: &canonical,
+            model,
             idle_timeout: policy.effective_idle_timeout(engine),
             prompt: &st.current_prompt,
             prompt_file: st.current_prompt_file.as_deref(),
@@ -937,16 +726,11 @@ pub(super) fn attempts(
             ..*request
         };
         let attempt_started = Instant::now();
-        let output = execute_attempt(&canonical, engine, &attempt, run, model, &pool)?;
+        let output = execute_attempt(&attempt, run, engine, &pool)?;
         if let Some(tokens) = output.total_tokens {
             let mut active = run.lock();
-            active.worker.total_tokens = Some(
-                active
-                    .worker
-                    .total_tokens
-                    .unwrap_or(0)
-                    .saturating_add(tokens),
-            );
+            let total = &mut active.worker.total_tokens;
+            *total = Some(total.unwrap_or(0).saturating_add(tokens));
         }
         let step = if output.stalled {
             handle_stall(&env, &mut st, &canonical, &pool, &output, &mut policy)?
@@ -968,11 +752,8 @@ pub(super) fn attempts(
         };
         if let StepAction::Done(outcome) = step {
             *max_deletions_cap = st.max_deletions_cap;
-            if st.gate_ever_failed {
-                let mut active = run.lock();
-                if active.worker.gate_passed.is_none() {
-                    active.worker.gate_passed = Some(false);
-                }
+            if st.gate_retries_used > 0 {
+                run.lock().worker.gate_passed.get_or_insert(false);
             }
             return Ok(outcome);
         }

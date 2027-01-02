@@ -302,93 +302,53 @@ mod tests {
     }
 
     #[test]
-    fn usage_overrides_requested_turn_model() {
-        assert_eq!(models(format!("{TURN}\n{USAGE}")), ["gpt-6-luna"]);
-    }
-
-    #[test]
-    fn unique_usage_models_keep_the_first_downgrade() {
-        assert_eq!(
-            models(format!("{USAGE}\n{MATCH}\n{USAGE}")),
-            ["gpt-6-luna", "gpt-6.3-astra"]
-        );
-    }
-
-    #[test]
-    fn turns_are_used_only_without_real_usage() {
-        assert_eq!(models(TURN), ["gpt-6.3-astra"]);
-        let synthetic = USAGE.replace("gpt-6-luna", "<synthetic>");
-        assert_eq!(
-            models(format!("{TURN}\n{TURN}\n{synthetic}")),
-            ["gpt-6.3-astra"]
-        );
-    }
-
-    #[test]
-    fn mismatched_session_invalidates_all_observations() {
+    fn usage_precedes_turns_unless_synthetic_and_must_match_session() {
         let meta = r#"{"type":"session_meta","payload":{"id":"other_id"}}"#;
-        assert!(models(format!("{USAGE}\n{meta}")).is_empty());
-        assert_eq!(
-            models(format!("{}\n{USAGE}", meta.replace("other_id", ID))),
-            ["gpt-6-luna"]
-        );
+        let synthetic = USAGE.replace("gpt-6-luna", "<synthetic>");
+        let (luna, astra) = ("gpt-6-luna", "gpt-6.3-astra");
+        for (rows, expected) in [
+            (vec![TURN, USAGE], vec![luna]),
+            (vec![USAGE, MATCH, USAGE], vec![luna, astra]),
+            (vec![TURN], vec![astra]),
+            (vec![TURN, TURN, &synthetic], vec![astra]),
+            (vec![USAGE, meta], vec![]),
+            (vec![&meta.replace("other_id", ID), USAGE], vec![luna]),
+        ] {
+            assert_eq!(models(rows.join("\n")), expected, "{rows:?}");
+        }
+        for mut data in [
+            vec![b'x'; MAX_ROLLOUT_LINE_BYTES + 128],
+            b"tool output \xff\xfe\ntoken_usage_record {".to_vec(),
+        ] {
+            data.push(b'\n');
+            data.extend_from_slice(USAGE.as_bytes());
+            assert_eq!(models(data), [luna]);
+        }
     }
 
     #[test]
-    fn oversized_line_is_skipped_without_hiding_later_usage() {
-        let mut data = vec![b'x'; MAX_ROLLOUT_LINE_BYTES + 128];
-        data.push(b'\n');
-        data.extend_from_slice(USAGE.as_bytes());
-        assert_eq!(models(data), ["gpt-6-luna"]);
-    }
-
-    #[test]
-    fn newest_same_day_rollout_wins() {
-        let home = TempDir::new();
-        let day = home.0.join("sessions/2026/12/21");
-        fs::create_dir_all(&day).unwrap();
-        fs::write(
-            day.join(format!("rollout-2026-12-21T10-00-00-{ID}.jsonl")),
-            MATCH,
-        )
-        .unwrap();
-        fs::write(
-            day.join(format!("rollout-2026-12-21T12-00-00-{ID}.jsonl")),
-            USAGE,
-        )
-        .unwrap();
-        assert_eq!(
-            observed_models_in_home(&home.0, "", &format!("session id: {ID}")),
-            ["gpt-6-luna"]
-        );
-    }
-
-    #[test]
-    fn invalid_utf8_does_not_hide_later_usage() {
-        let mut data = b"tool output \xff\xfe\ntoken_usage_record {\n".to_vec();
-        data.extend_from_slice(USAGE.as_bytes());
-        assert_eq!(models(data), ["gpt-6-luna"]);
-    }
-
-    #[test]
-    fn newest_directory_wins_with_strict_name_and_depth() {
+    fn newest_rollout_wins_with_strict_name_and_depth() {
         let home = TempDir::new();
         let root = home.0.join("sessions");
         let recent = root.join("2026/12/21");
         let older = root.join("2025/12/21");
         fs::create_dir_all(recent.join("extra")).unwrap();
         fs::create_dir_all(&older).unwrap();
-        let name = format!("rollout-test-{ID}.jsonl");
-        fs::write(recent.join("extra").join(&name), MATCH).unwrap();
-        fs::write(recent.join(format!("other-{ID}.jsonl")), MATCH).unwrap();
-        fs::write(recent.join(format!("rollout-test-x{ID}.jsonl")), MATCH).unwrap();
+        let write = |dir: &Path, prefix: &str, data| {
+            fs::write(dir.join(format!("{prefix}{ID}.jsonl")), data).unwrap();
+        };
+        write(&recent.join("extra"), "rollout-test-", MATCH);
+        write(&recent, "other-", MATCH);
+        write(&recent, "rollout-test-x", MATCH);
         assert_eq!(find_rollout(&root, ID), None);
-        fs::write(older.join(&name), MATCH).unwrap();
-        fs::write(recent.join(&name), USAGE).unwrap();
-        assert_eq!(
-            observed_models_in_home(&home.0, "", &format!("session id: {ID}")),
-            ["gpt-6-luna"]
-        );
+        let observed = || observed_models_in_home(&home.0, "", &format!("session id: {ID}"));
+        let early = "rollout-2026-12-21T10-00-00-";
+        write(&older, "rollout-test-", MATCH);
+        write(&recent, early, USAGE);
+        assert_eq!(observed(), ["gpt-6-luna"]);
+        write(&recent, early, MATCH);
+        write(&recent, "rollout-2026-12-21T12-00-00-", USAGE);
+        assert_eq!(observed(), ["gpt-6-luna"]);
     }
 
     #[cfg(unix)]

@@ -5,13 +5,72 @@ mod codex;
 pub(crate) mod gate;
 pub(crate) mod guard;
 mod handoff;
-mod history;
+mod history {
+    use std::{
+        fs, io,
+        path::{Path, PathBuf},
+        time::UNIX_EPOCH,
+    };
+
+    pub(super) const MAX_FILES: usize = 50;
+
+    pub(super) fn validate_run_id(id: &str, error: &'static str) -> io::Result<()> {
+        if matches!(id, "" | "." | "..")
+            || id.len() > 200
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+        }
+        Ok(())
+    }
+
+    pub(super) fn oldest_first(dir: &Path, extension: &str) -> io::Result<Vec<PathBuf>> {
+        let read = match fs::read_dir(dir) {
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut entries = Vec::new();
+        for entry in read {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != extension) || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            entries.push((modified, path));
+        }
+        entries.sort_unstable();
+        Ok(entries.into_iter().map(|(_, path)| path).collect())
+    }
+
+    // The caller holds the corresponding history lock across publication and pruning.
+    pub(super) fn prune(dir: &Path, extension: &str) -> io::Result<()> {
+        let entries = oldest_first(dir, extension)?;
+        let excess = entries.len().saturating_sub(MAX_FILES);
+        for path in entries.into_iter().take(excess) {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
 mod listing;
 mod preflight;
 pub(crate) mod process;
 pub(crate) mod redact;
 mod registry;
 pub(crate) mod scope;
+mod snapshot;
 pub(crate) mod tree;
 mod tx_flow;
 
@@ -23,7 +82,7 @@ use crate::{
     },
     ledger::{now, WorkerRunSummary},
     paths::{find_git_root, resolve_path},
-    quota::{self, TierCandidate},
+    quota,
     static_audit::{evaluate_static_audit, DiffOptions},
     status::print_json,
 };
@@ -41,13 +100,14 @@ pub use handoff::{
 };
 pub use listing::engines;
 pub(crate) use listing::{engine_list, filter_ui_engines, inspect_engine_pools, EngineRow};
-use preflight::EngineHealthStore;
-pub use preflight::{build_turn0_snapshot, run_preflight, PreflightArgs};
+pub use preflight::{run_preflight, PreflightArgs};
 use process::Invocation;
 pub(crate) use process::{
     claude_error_limits, collect_output, executable, kill_tree, process_group, ClaudeRateLimitEvent,
 };
 pub(crate) use registry::{engine_entries, Engines, CLIS};
+use registry::{filter_queue_preflight, filter_queue_repo_policy, select_engine};
+pub use snapshot::build_turn0_snapshot;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
@@ -161,6 +221,7 @@ pub struct RunArgs {
     positional: Vec<String>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct RunContext {
     name: String,
     pub(super) mode: String,
@@ -306,209 +367,6 @@ fn prepare_run(args: &RunArgs) -> io::Result<RunContext> {
         untrusted: args.untrusted,
         allowed_paths,
     })
-}
-
-pub(super) fn filter_queue_preflight(
-    ctx: &RunContext,
-    registry: &Engines,
-    queue: Vec<TierCandidate>,
-    exec_dir: &Path,
-    sandbox: Option<SandboxRef<'_>>,
-) -> io::Result<Vec<TierCandidate>> {
-    let state = state_dir_path();
-    let timeout = Duration::from_secs(ctx.cfg.workflow.preflight_timeout_sec);
-    let cooldown = ctx.cfg.workflow.broken_engine_cooldown_sec;
-    for (idx, cand) in queue.iter().enumerate() {
-        let Some(engine) = registry.entries.get(&cand.engine) else {
-            continue;
-        };
-        match preflight::probe_engine_binary(
-            &state,
-            &cand.engine,
-            engine,
-            exec_dir,
-            timeout,
-            cooldown,
-            sandbox,
-        ) {
-            Ok(_) => return Ok(queue[idx..].to_vec()),
-            Err(reason) => eprintln!(
-                "[ORCH-PREFLIGHT-SKIP] engine={} reason={reason}",
-                cand.engine
-            ),
-        }
-    }
-    Err(io::Error::other("all candidate engines failed preflight"))
-}
-
-fn effective_engine_model<'a>(
-    model_override: Option<&'a str>,
-    engine: &'a EngineConfig,
-) -> Option<&'a str> {
-    model_override
-        .filter(|s| !s.trim().is_empty())
-        .or(engine.model.as_deref())
-}
-
-fn repo_denial(ctx: &RunContext, name: &str, pool: &str, model: Option<&str>) -> Option<String> {
-    crate::policy::repo_rule_denies_engine(
-        &ctx.dir,
-        &ctx.cfg.policy.repo_model_rules,
-        name,
-        pool,
-        model,
-        &ctx.mode,
-    )
-}
-
-pub(super) fn filter_queue_repo_policy(
-    ctx: &RunContext,
-    registry: &Engines,
-    queue: Vec<TierCandidate>,
-    model_override: Option<&str>,
-) -> io::Result<Vec<TierCandidate>> {
-    if ctx.cfg.policy.repo_model_rules.is_empty() || queue.is_empty() {
-        return Ok(queue);
-    }
-    let mut allowed = Vec::with_capacity(queue.len());
-    let mut first_denial: Option<String> = None;
-    for cand in queue {
-        let model = registry
-            .entries
-            .get(&cand.engine)
-            .and_then(|e| effective_engine_model(model_override, e));
-        if let Some(reason) = repo_denial(ctx, &cand.engine, &cand.pool, model) {
-            first_denial.get_or_insert(reason);
-            continue;
-        }
-        allowed.push(cand);
-    }
-    if allowed.is_empty() {
-        let msg = first_denial
-            .unwrap_or_else(|| "all candidate engines are denied by repo policy".into());
-        return Err(io::Error::other(msg));
-    }
-    Ok(allowed)
-}
-
-fn select_auto_engine<'a>(
-    ctx: &RunContext,
-    registry: &'a Engines,
-    model_override: Option<&str>,
-    untiered_only: bool,
-    health: Option<&EngineHealthStore>,
-    now_ts: i64,
-) -> io::Result<&'a str> {
-    let mut skipped_unhealthy = Vec::new();
-    let mut first_denial: Option<String> = None;
-    let defaults = CLIS.as_slice();
-    let custom = registry
-        .entries
-        .keys()
-        .map(String::as_str)
-        .filter(|name| !defaults.contains(name));
-    for name in defaults.iter().copied().chain(custom) {
-        let e = &registry.entries[name];
-        let pool = e.effective_pool(name);
-        if e.kind != "cli"
-            || e.tier == "security"
-            || (untiered_only && !e.tier.is_empty())
-            || ctx.excluded.contains(&pool.trim().to_ascii_lowercase())
-            || !Engines::ready(e, &ctx.dir)
-        {
-            continue;
-        }
-        if let Some(r) = repo_denial(ctx, name, &pool, effective_engine_model(model_override, e)) {
-            first_denial.get_or_insert(r);
-            continue;
-        }
-        if health.is_some_and(|store| store.is_unhealthy(name, now_ts).is_some()) {
-            skipped_unhealthy.push(name);
-            continue;
-        }
-        return Ok(name);
-    }
-    if !skipped_unhealthy.is_empty() {
-        return Err(io::Error::other(format!(
-            "all ready worker engines are temporarily unhealthy: {}",
-            skipped_unhealthy.join(", ")
-        )));
-    }
-    if let Some(reason) = first_denial {
-        return Err(io::Error::other(reason));
-    }
-    let msg = if ctx.excluded.is_empty() {
-        "no available worker engine".to_owned()
-    } else {
-        let pools: Vec<_> = ctx.excluded.iter().map(String::as_str).collect();
-        format!(
-            "no available worker engine (excluded pools: {})",
-            pools.join(", ")
-        )
-    };
-    Err(io::Error::other(msg))
-}
-
-fn select_engine<'a>(
-    ctx: &RunContext,
-    registry: &'a Engines,
-    tier_queue: &[TierCandidate],
-    args: &RunArgs,
-) -> io::Result<(&'a str, &'a EngineConfig)> {
-    let name = if let (Some(tier), Some(first)) = (&args.tier, tier_queue.first()) {
-        let pace = if !first.pace_status.is_empty() && first.pace_status != "unknown" {
-            format!(" pace={}({:+.1})", first.pace_status, first.pace_adjustment)
-        } else {
-            String::new()
-        };
-        let boost = if first.boosted {
-            format!(" boost=+{:.0}", first.boost_bonus)
-        } else {
-            String::new()
-        };
-        eprintln!(
-            "[ORCH-ROUTE] tier={tier} engine={} pool={} remaining={}{}{boost}",
-            first.engine,
-            first.pool,
-            quota::percent(first.remaining_percent),
-            pace
-        );
-        &first.engine
-    } else if ctx.name == "auto" {
-        let current = now();
-        let health = if ctx.cfg.workflow.broken_engine_cooldown_sec > 0 {
-            Some(EngineHealthStore::load(&state_dir_path(), current)?)
-        } else {
-            None
-        };
-        select_auto_engine(
-            ctx,
-            registry,
-            args.model.as_deref(),
-            false,
-            health.as_ref(),
-            current,
-        )?
-    } else {
-        &ctx.name
-    };
-    let (name, engine) = registry.resolve(name)?;
-    let pool = engine.effective_pool(name);
-    let base_excluded = resolve_excluded_pools(
-        &ctx.cfg,
-        matched_project(&ctx.cfg, &ctx.dir),
-        &args.exclude_pool,
-    );
-    if base_excluded.contains(&pool.trim().to_ascii_lowercase()) {
-        return Err(io::Error::other(format!(
-            "engine '{name}' uses excluded pool '{pool}'"
-        )));
-    }
-    let model = effective_engine_model(args.model.as_deref(), engine);
-    if let Some(reason) = repo_denial(ctx, name, &pool, model) {
-        return Err(io::Error::other(reason));
-    }
-    Ok((name, engine))
 }
 
 fn conversation_id(id: Option<String>) -> String {
@@ -660,39 +518,40 @@ fn new_worker_summary(
     (id, worker)
 }
 
+impl RunContext {
+    fn attempt_policy<'a>(
+        &'a self,
+        args: &RunArgs,
+        req: &Invocation<'a>,
+        root: Option<&'a Path>,
+        before: Option<&'a Tree>,
+    ) -> AttemptPolicy<'a> {
+        let watchdog = &self.cfg.watchdog;
+        AttemptPolicy {
+            max_stall_retries: watchdog.worker_max_stall_retries,
+            default_idle_timeout: (watchdog.enabled && watchdog.stall_timeout_sec > 0)
+                .then(|| Duration::from_secs(watchdog.stall_timeout_sec)),
+            allow_deletions: args.allow_deletions,
+            untrusted: self.untrusted,
+            deletion_guard: &self.cfg.deletion_guard,
+            dir: req.dir,
+            repo_dir: &self.dir,
+            repo_model_rules: &self.cfg.policy.repo_model_rules,
+            mode: &self.mode,
+            requested_model: req.model,
+            protected_paths: &self.protected_paths,
+            excluded: &self.excluded,
+            root,
+            before,
+            after: None,
+        }
+    }
+}
 pub fn run(args: RunArgs) -> io::Result<i32> {
     let ctx = prepare_run(&args)?;
     let registry = Engines::new(&load_engine_config()?)?;
     let preflight_enabled = args.preflight || ctx.cfg.workflow.preflight_probe;
-    let mut tier_queue = args
-        .tier
-        .as_deref()
-        .map(|tier| registry.route(tier, &ctx))
-        .transpose()?
-        .unwrap_or_default();
-    if !tier_queue.is_empty() {
-        let untiered = args
-            .tier
-            .as_deref()
-            .is_some_and(|t| !registry.entries.values().any(|e| e.tier == t));
-        let model_ovr = args.model.as_deref();
-        tier_queue = match filter_queue_repo_policy(&ctx, &registry, tier_queue, model_ovr) {
-            Ok(q) => q,
-            Err(_) if untiered => {
-                let current = now();
-                let health = (ctx.cfg.workflow.broken_engine_cooldown_sec > 0)
-                    .then(|| EngineHealthStore::load(&state_dir_path(), current))
-                    .transpose()?;
-                let name =
-                    select_auto_engine(&ctx, &registry, model_ovr, true, health.as_ref(), current)?;
-                let mut cand =
-                    TierCandidate::from_engine(name, &registry.entries[name], &BTreeMap::new());
-                cand.pace_adjustment = 0.0;
-                vec![cand]
-            }
-            Err(e) => return Err(e),
-        };
-    }
+    let mut tier_queue = registry::initial_queue(&ctx, &registry, &args)?;
     let (prompt, prompt_file) = resolve_prompt(&ctx, &args)?;
     let before = ctx.root.as_deref().map(Tree::read).transpose()?;
     let (prelim_name, prelim_tier) = match tier_queue.first() {
@@ -725,17 +584,8 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
     };
     worker.engine = name.into();
     if preflight_enabled && tier_queue.is_empty() {
-        let wf_cfg = &ctx.cfg.workflow;
-        preflight::probe_engine_binary(
-            &state_dir_path(),
-            name,
-            engine,
-            &exec_dir,
-            Duration::from_secs(wf_cfg.preflight_timeout_sec),
-            wf_cfg.broken_engine_cooldown_sec,
-            preflight_sandbox,
-        )
-        .map_err(|r| io::Error::other(format!("engine '{name}' failed preflight: {r}")))?;
+        ctx.probe(name, engine, &exec_dir, preflight_sandbox)
+            .map_err(|r| io::Error::other(format!("engine '{name}' failed preflight: {r}")))?;
     }
     let model = args.model.as_deref().unwrap_or_default();
     let tier = args.tier.as_deref().unwrap_or(&engine.tier);
@@ -772,25 +622,7 @@ pub fn run(args: RunArgs) -> io::Result<i32> {
         &tier_queue,
         &req,
         &run,
-        AttemptPolicy {
-            max_stall_retries: ctx.cfg.watchdog.worker_max_stall_retries,
-            default_idle_timeout: (ctx.cfg.watchdog.enabled
-                && ctx.cfg.watchdog.stall_timeout_sec > 0)
-                .then(|| Duration::from_secs(ctx.cfg.watchdog.stall_timeout_sec)),
-            allow_deletions: args.allow_deletions,
-            untrusted: ctx.untrusted,
-            deletion_guard: &ctx.cfg.deletion_guard,
-            dir: &exec_dir,
-            repo_dir: &ctx.dir,
-            repo_model_rules: &ctx.cfg.policy.repo_model_rules,
-            mode: &ctx.mode,
-            requested_model: model,
-            protected_paths: &ctx.protected_paths,
-            excluded: &ctx.excluded,
-            root: exec_root.as_deref(),
-            before: attempt_before,
-            after: None,
-        },
+        ctx.attempt_policy(&args, &req, exec_root.as_deref(), attempt_before),
         &wf,
         &mut max_deletions_cap,
     );

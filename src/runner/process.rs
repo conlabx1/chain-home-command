@@ -10,7 +10,7 @@ use crate::{
 use regex::{Captures, Regex};
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -20,11 +20,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stream::extract_cli_telemetry;
 pub use stream::ClaudeRateLimitEvent;
 pub(crate) use stream::{claude_error_limits, detect_model_mismatch, models_match};
 #[cfg(test)]
 use stream::{extract_claude_stream_json, extract_stream_json_response, is_claude_subagent_frame};
+use stream::{
+    extract_cli_telemetry, finalize_collected_output, spawn_pipe_reader, wait_for_pipes_drained,
+};
+#[cfg(test)]
+use stream::{read_pipe_capped, PIPE_TRUNCATED_NOTICE};
 pub(super) use stream::{real_model, Output};
 
 #[cfg(any(windows, test))]
@@ -92,20 +96,33 @@ pub(super) fn process_group_kill_args(signal: &str, pid: u32) -> Option<[String;
 }
 
 pub(crate) fn kill_tree(pid: u32) {
+    signal_tree(pid, "KILL");
+}
+
+fn interrupt_tree(pid: u32) {
+    #[cfg(unix)]
+    signal_tree(pid, "INT");
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn signal_tree(pid: u32, signal: &str) {
+    let (action, event) = match signal {
+        "KILL" => ("terminate", "termination"),
+        _ => ("interrupt", "interrupt"),
+    };
     #[cfg(unix)]
     let result = {
-        let Some(args) = process_group_kill_args("KILL", pid) else {
-            eprintln!("chain-home: refusing to terminate invalid worker process group pid={pid}");
+        let Some(args) = process_group_kill_args(signal, pid) else {
+            eprintln!("chain-home: refusing to {action} invalid worker process group pid={pid}");
             return;
         };
         Command::new("/bin/kill")
-            .args(&args)
+            .args(args)
             .stderr(Stdio::null())
             .status()
     };
-    // Windows lacks Win32 Job Object assignment here (this crate forbids unsafe FFI),
-    // so taskkill /T terminates the process tree best-effort; any detached descendant
-    // that escapes the tree is bounded by wait_for_pipes_drained.
+    // Windows has no job object here. Pipe draining bounds the wait for detached descendants.
     #[cfg(windows)]
     let result = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -115,9 +132,9 @@ pub(crate) fn kill_tree(pid: u32) {
     #[cfg(any(unix, windows))]
     match result {
         Ok(status) if !status.success() => {
-            eprintln!("chain-home: worker group termination returned {status}")
+            eprintln!("chain-home: worker group {event} returned {status}")
         }
-        Err(e) => eprintln!("chain-home: could not terminate worker group: {e}"),
+        Err(e) => eprintln!("chain-home: could not {action} worker group: {e}"),
         Ok(_) => (),
     }
 }
@@ -384,14 +401,7 @@ pub(crate) fn prepare_masked_dirs_in(spec: &crate::sandbox::SandboxSpec, raw_sta
             continue;
         }
         if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            if let Err(e) = builder.create(dir) {
+            if let Err(e) = crate::fs_util::ensure_private_dir(&dir) {
                 eprintln!("chain-home: warning: failed to prepare masked sandbox dir: {e}");
             }
         }
@@ -476,6 +486,48 @@ impl Invocation<'_> {
         Ok((command, secrets))
     }
 
+    fn wrap_worker(
+        &self,
+        cmd: &Path,
+        engine: &EngineConfig,
+        argv: &[String],
+        leaf_token_file: Option<&PathBuf>,
+    ) -> io::Result<Option<crate::sandbox::WrappedCommand>> {
+        let wrapped = match self.sandbox {
+            Some((spec, mode)) => {
+                let mut attempt_spec;
+                let effective_spec = if let Some(token_file) = leaf_token_file {
+                    attempt_spec = spec.clone();
+                    if !attempt_spec.allow_read_files.contains(token_file) {
+                        attempt_spec.allow_read_files.push(token_file.clone());
+                    }
+                    &attempt_spec
+                } else {
+                    spec
+                };
+                prepare_masked_dirs(effective_spec);
+                let mut sandbox_argv = argv.to_vec();
+                if crate::modes::is_claude_cli(engine)
+                    && !crate::modes::apply_claude_disable_hooks(&mut sandbox_argv)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing sandboxed claude launch without disableAllHooks",
+                    ));
+                }
+                let w = crate::sandbox::wrap_command(cmd, &sandbox_argv, mode, effective_spec)?;
+                if w.active {
+                    eprintln!("[ORCH-SANDBOX] active backend={}", w.backend);
+                    Some(w)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        Ok(wrapped)
+    }
     pub fn cli(&self, engine: &EngineConfig, run: &Run) -> io::Result<Output> {
         let cmd = executable(&engine.command, self.dir)
             .ok_or_else(|| io::Error::other("worker executable unavailable"))?;
@@ -511,38 +563,7 @@ impl Invocation<'_> {
         } else {
             (None, None, None)
         };
-        let wrapped = match self.sandbox {
-            Some((spec, mode)) => {
-                let mut attempt_spec;
-                let effective_spec = if let Some(token_file) = &leaf_token_file {
-                    attempt_spec = spec.clone();
-                    if !attempt_spec.allow_read_files.contains(token_file) {
-                        attempt_spec.allow_read_files.push(token_file.clone());
-                    }
-                    &attempt_spec
-                } else {
-                    spec
-                };
-                prepare_masked_dirs(effective_spec);
-                let mut sandbox_argv = prepared.argv.clone();
-                if crate::modes::is_claude_cli(engine)
-                    && !crate::modes::apply_claude_disable_hooks(&mut sandbox_argv)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "refusing sandboxed claude launch without disableAllHooks",
-                    ));
-                }
-                let w = crate::sandbox::wrap_command(&cmd, &sandbox_argv, mode, effective_spec)?;
-                if w.active {
-                    eprintln!("[ORCH-SANDBOX] active backend={}", w.backend);
-                    Some(w)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+        let wrapped = self.wrap_worker(&cmd, engine, &prepared.argv, leaf_token_file.as_ref())?;
         let keys = allowed_keys(&cmd, engine);
         let (mut command, mut secrets) =
             self.build_worker_command(&cmd, &prepared.argv, engine, wrapped.as_ref(), &keys)?;
@@ -626,29 +647,6 @@ pub(crate) struct CollectOutcome {
     pub idle_sec: u64,
 }
 
-fn interrupt_tree(pid: u32) {
-    #[cfg(unix)]
-    {
-        let Some(args) = process_group_kill_args("INT", pid) else {
-            eprintln!("chain-home: refusing to interrupt invalid worker process group pid={pid}");
-            return;
-        };
-        match Command::new("/bin/kill")
-            .args(&args)
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(status) if !status.success() => {
-                eprintln!("chain-home: worker group interrupt returned {status}")
-            }
-            Err(e) => eprintln!("chain-home: could not interrupt worker group: {e}"),
-            Ok(_) => (),
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_stat_is_zombie(stat: &str) -> bool {
     stat.rfind(')')
@@ -697,7 +695,7 @@ fn probe_zombie_unix(pid: u32) -> ZombieProbe {
     }
 }
 
-fn wait_child_bounded(
+pub(crate) fn wait_child_bounded(
     child: &mut std::process::Child,
     limit: Duration,
 ) -> io::Result<Option<std::process::ExitStatus>> {
@@ -735,115 +733,6 @@ fn stop_worker(
     wait_child_bounded(child, Duration::from_secs(2))
 }
 
-const MAX_PIPE_BYTES: usize = 16 * 1024 * 1024;
-const PIPE_TRUNCATED_NOTICE: &[u8] = b"\n... [output truncated at 16 MiB]\n";
-
-fn read_pipe_capped(
-    mut pipe: impl Read,
-    max_bytes: usize,
-    started: Instant,
-    last_activity_ms: &AtomicU64,
-) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut buf = [0; 8192];
-    let mut truncated = false;
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(0) => {
-                if truncated {
-                    data.extend_from_slice(PIPE_TRUNCATED_NOTICE);
-                }
-                return Ok(data);
-            }
-            Ok(n) => {
-                last_activity_ms.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                let remaining = max_bytes.saturating_sub(data.len());
-                if remaining > 0 {
-                    let take = remaining.min(n);
-                    data.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn spawn_pipe_reader(
-    pipe: impl Read + Send + 'static,
-    started: Instant,
-    last_activity_ms: Arc<AtomicU64>,
-) -> thread::JoinHandle<io::Result<Vec<u8>>> {
-    thread::spawn(move || read_pipe_capped(pipe, MAX_PIPE_BYTES, started, &last_activity_ms))
-}
-
-fn join_pipe<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
-    handle
-        .join()
-        .map_err(|_| io::Error::other("worker pipe thread panicked"))?
-}
-
-fn finish_input(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
-    match join_pipe(handle) {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        result => result,
-    }
-}
-
-fn wait_for_pipes_drained(
-    finished: &impl Fn() -> bool,
-    expired: &impl Fn() -> bool,
-    respect_timeout: bool,
-) -> bool {
-    let start = Instant::now();
-    while !finished()
-        && start.elapsed() < Duration::from_millis(300)
-        && !(respect_timeout && expired())
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
-    finished()
-}
-
-fn finalize_collected_output(
-    exit: Option<std::process::ExitStatus>,
-    timed_out: bool,
-    outcome: CollectOutcome,
-    pipes_drained: bool,
-    output: thread::JoinHandle<io::Result<Vec<u8>>>,
-    errors: thread::JoinHandle<io::Result<Vec<u8>>>,
-    input: Option<thread::JoinHandle<io::Result<()>>>,
-) -> io::Result<CollectOutcome> {
-    // A detached descendant can keep a pipe open even after the process group exits.
-    if !pipes_drained {
-        return Ok(CollectOutcome {
-            code: if timed_out { 124 } else { 2 },
-            stdout: vec![],
-            stderr: b"worker pipes remained open\n".to_vec(),
-            ..outcome
-        });
-    }
-    let code = if timed_out {
-        124
-    } else {
-        exit.and_then(|s| s.code()).unwrap_or(130)
-    };
-    if let Some(input) = input {
-        finish_input(input)?;
-    }
-    Ok(CollectOutcome {
-        code,
-        stdout: join_pipe(output)?,
-        stderr: join_pipe(errors)?,
-        ..outcome
-    })
-}
-
 pub(crate) fn collect_output_with_idle(
     child: &mut std::process::Child,
     stdin: Option<Vec<u8>>,
@@ -875,13 +764,11 @@ pub(crate) fn collect_output_with_idle(
     let mut last_zombie_check = Instant::now()
         .checked_sub(Duration::from_millis(100))
         .unwrap_or_else(Instant::now);
-    let mut timed_out = false;
+    let timed_out;
     let exit = loop {
         if finished() {
             if let Some(status) = child.try_wait()? {
-                if expired() {
-                    timed_out = true;
-                }
+                timed_out = expired();
                 break Some(status);
             }
         }
@@ -911,9 +798,7 @@ pub(crate) fn collect_output_with_idle(
                             kill_tree(child.id());
                         }
                         let status = wait_child_bounded(child, Duration::from_secs(2))?;
-                        if expired() {
-                            timed_out = true;
-                        }
+                        timed_out = expired();
                         break status;
                     }
                     ZombieProbe::Unknown => {
@@ -922,9 +807,7 @@ pub(crate) fn collect_output_with_idle(
                             if !wait_for_pipes_drained(&finished, &expired, true) {
                                 kill_tree(child.id());
                             }
-                            if expired() {
-                                timed_out = true;
-                            }
+                            timed_out = expired();
                             break Some(status);
                         }
                     }
@@ -934,9 +817,7 @@ pub(crate) fn collect_output_with_idle(
             #[cfg(not(unix))]
             if let Some(status) = child.try_wait()? {
                 let _ = wait_for_pipes_drained(&finished, &expired, true);
-                if expired() {
-                    timed_out = true;
-                }
+                timed_out = expired();
                 break Some(status);
             }
         }

@@ -23,16 +23,7 @@ impl GateTempDir {
         let base = std::env::temp_dir();
         for _ in 0..8 {
             let dir = base.join(format!("chain-home-gate-{:016x}", rand::random::<u64>()));
-            #[cfg(unix)]
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            #[cfg(not(unix))]
-            let builder = fs::DirBuilder::new();
-            match builder.create(&dir) {
+            match crate::fs_util::create_private_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -94,11 +85,7 @@ fn token_basename(tok: &str) -> &str {
 
 fn detect_test_runners(cmd: &str) -> Vec<TestRunnerKind> {
     let mut found = Vec::new();
-    let mut push_unique = |kind: TestRunnerKind| {
-        if !found.contains(&kind) {
-            found.push(kind);
-        }
-    };
+    use TestRunnerKind::*;
     for segment in cmd.split([';', '|', '&', '\n']) {
         let tokens: Vec<String> = segment
             .split_whitespace()
@@ -111,26 +98,19 @@ fn detect_test_runners(cmd: &str) -> Vec<TestRunnerKind> {
             let base = token_basename(tok);
             let rest = &tokens[idx + 1..];
             let has_test = rest.iter().any(|t| t == "test");
-            if base == "cargo" && has_test {
-                push_unique(TestRunnerKind::Cargo);
-            } else if base == "swift" && has_test {
-                push_unique(TestRunnerKind::Swift);
-            } else if base == "go" && has_test {
-                push_unique(TestRunnerKind::Go);
-            } else if matches!(base, "npm" | "pnpm") && has_test {
-                push_unique(TestRunnerKind::Js);
-            } else if base == "gradlew" && has_test {
-                push_unique(TestRunnerKind::Gradle);
-            } else if base == "pytest"
-                || (tok == "-m" && rest.first().is_some_and(|t| t == "pytest"))
-            {
-                push_unique(TestRunnerKind::Pytest);
-            } else if base == "unittest"
-                || (tok == "-m" && rest.first().is_some_and(|t| t == "unittest"))
-            {
-                push_unique(TestRunnerKind::Unittest);
-            } else if matches!(base, "jest" | "vitest") {
-                push_unique(TestRunnerKind::Js);
+            let kind = match base {
+                "cargo" if has_test => Cargo,
+                "swift" if has_test => Swift,
+                "go" if has_test => Go,
+                "npm" | "pnpm" if has_test => Js,
+                "gradlew" if has_test => Gradle,
+                "pytest" => Pytest,
+                "unittest" => Unittest,
+                "jest" | "vitest" => Js,
+                _ => continue,
+            };
+            if !found.contains(&kind) {
+                found.push(kind);
             }
         }
     }
@@ -199,22 +179,17 @@ fn check_runner_zero_work(kind: TestRunnerKind, output: &str) -> Option<&'static
                 return Some("go_test_zero_tests");
             }
         }
-        TestRunnerKind::Js => {
-            let zero_total = JS_ZERO_TOTAL.as_ref().is_some_and(|re| re.is_match(output));
+        TestRunnerKind::Js | TestRunnerKind::Gradle => {
+            let (pattern, reason) = if kind == TestRunnerKind::Js {
+                (&JS_ZERO_TOTAL, "js_test_zero_tests")
+            } else {
+                (&GRADLE_ZERO_COMPLETED, "gradle_test_zero_tests")
+            };
+            let zero = pattern.as_ref().is_some_and(|r| r.is_match(output));
             if count_matches(&ANY_PASSED, output) == 0
-                && (zero_total || output.to_ascii_lowercase().contains("no tests found"))
+                && (zero || output.to_ascii_lowercase().contains("no tests found"))
             {
-                return Some("js_test_zero_tests");
-            }
-        }
-        TestRunnerKind::Gradle => {
-            let zero_completed = GRADLE_ZERO_COMPLETED
-                .as_ref()
-                .is_some_and(|re| re.is_match(output));
-            if count_matches(&ANY_PASSED, output) == 0
-                && (zero_completed || output.to_ascii_lowercase().contains("no tests found"))
-            {
-                return Some("gradle_test_zero_tests");
+                return Some(reason);
             }
         }
     }
@@ -485,41 +460,24 @@ pub(super) fn run_gate_with_attestation(
     timeout: Duration,
     max_chars: usize,
 ) -> io::Result<(GateResult, bool)> {
-    let sandbox_mode = match cfg.preflight_sandbox {
-        Some((_, mode)) if cfg.ctx.untrusted && mode == crate::policy::SandboxMode::Off => {
-            crate::policy::SandboxMode::Auto
-        }
-        Some((_, mode)) => mode,
-        None if cfg.ctx.untrusted => crate::policy::SandboxMode::Auto,
-        None => crate::policy::SandboxMode::Off,
+    use crate::policy::SandboxMode;
+    let mode = cfg.preflight_sandbox.map_or(SandboxMode::Off, |(_, m)| m);
+    let mode = if cfg.ctx.untrusted && mode == SandboxMode::Off {
+        SandboxMode::Auto
+    } else {
+        mode
     };
-    let run_with_sandbox = |run_dir: &Path, run_root: Option<&Path>| {
-        if sandbox_mode == crate::policy::SandboxMode::Off {
-            run_gate_sandboxed(run_dir, gate_cmd, timeout, max_chars, None)
-        } else {
-            let spec = super::tx_flow::build_gate_sandbox_spec(
-                cfg.ctx,
-                state_dir,
-                run_dir,
-                run_root,
-                None,
-                sandbox_mode,
-            );
-            run_gate_sandboxed(
-                run_dir,
-                gate_cmd,
-                timeout,
-                max_chars,
-                Some((&spec, sandbox_mode)),
-            )
-        }
+    let run_with_sandbox = |dir: &Path, root: Option<&Path>| {
+        let spec = (mode != SandboxMode::Off).then(|| {
+            super::tx_flow::build_gate_sandbox_spec(cfg.ctx, state_dir, dir, root, None, mode)
+        });
+        let sandbox = spec.as_ref().map(|s| (s, mode));
+        let mut result = run_gate_sandboxed(dir, gate_cmd, timeout, max_chars, sandbox)?;
+        result.passed &= cfg.allow_zero_work || result.zero_work_reason.is_none();
+        Ok::<_, io::Error>(result)
     };
     let Some(root) = policy.root else {
-        let mut res = run_with_sandbox(policy.dir, None)?;
-        if !cfg.allow_zero_work && res.zero_work_reason.is_some() {
-            res.passed = false;
-        }
-        return Ok((res, false));
+        return Ok((run_with_sandbox(policy.dir, None)?, false));
     };
     let source = cfg.gate_source.unwrap_or(GateSource::CliAdvisory);
     let execution_mode = if cfg.clean_verify {
@@ -527,7 +485,7 @@ pub(super) fn run_gate_with_attestation(
     } else {
         VerifyExecutionMode::InPlace
     };
-    let (before_fp, mut result) = if cfg.clean_verify {
+    let (before_fp, result) = if cfg.clean_verify {
         let (checkout, fp) = attestation::prepare_clean_checkout(root)?;
         let run_dir = policy
             .dir
@@ -543,14 +501,9 @@ pub(super) fn run_gate_with_attestation(
         let res = run_with_sandbox(policy.dir, Some(root))?;
         (fp, res)
     };
-    let zero_work_blocked = !cfg.allow_zero_work && result.zero_work_reason.is_some();
-    if zero_work_blocked {
-        result.passed = false;
-    }
     let after_fp = attestation::capture_tree_fingerprint(root)?;
     let dirty_during_verify = before_fp != after_fp;
-    let valid =
-        !dirty_during_verify && !result.timed_out && result.exit_code == 0 && !zero_work_blocked;
+    let valid = result.passed && !dirty_during_verify;
     let official = source == GateSource::TrustedVerifyCmd && valid;
     let before = policy
         .before
@@ -650,23 +603,18 @@ mod tests {
     #[test]
     fn run_gate_handles_pass_fail_timeout_and_redaction() {
         let dir = TempDir::new();
-        let ok = run_gate(&dir.0, "printf 'all green\n'", Duration::from_secs(5), 500).unwrap();
-        assert!(ok.passed && ok.exit_code == 0 && !ok.timed_out);
-        assert!(ok.output_summary.contains("all green"));
-
-        let fail = run_gate(
-            &dir.0,
-            "printf 'failing test\n' >&2; exit 3",
-            Duration::from_secs(5),
-            500,
-        )
-        .unwrap();
-        assert!(!fail.passed && fail.exit_code == 3 && !fail.timed_out);
-        assert!(fail.output_summary.contains("failing test"));
-
-        let timed = run_gate(&dir.0, "sleep 5", Duration::from_millis(200), 500).unwrap();
-        assert!(!timed.passed && timed.timed_out && timed.exit_code == 124);
-
+        for (cmd, code, output) in [
+            ("printf 'all green\n'", 0, "all green"),
+            ("printf 'failing test\n' >&2; exit 3", 3, "failing test"),
+            ("sleep 5", 124, ""),
+        ] {
+            let timeout = Duration::from_millis(if code == 124 { 200 } else { 5000 });
+            let result = run_gate(&dir.0, cmd, timeout, 500).unwrap();
+            assert_eq!(result.passed, code == 0);
+            assert_eq!(result.timed_out, code == 124);
+            assert_eq!(result.exit_code, code);
+            assert!(result.output_summary.contains(output));
+        }
         let redact = process::redactor(vec!["sk-super-secret-token-999".into()]);
         assert_eq!(
             redact("leaked sk-super-secret-token-999 here".into()),
@@ -709,120 +657,43 @@ mod tests {
     }
 
     #[test]
-    fn detect_zero_work_output_covers_all_runners_without_false_positives() {
-        assert_eq!(
-            detect_zero_work_output(
-                "cargo test --lib",
-                "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;"
-            ),
-            Some("cargo_test_zero_tests")
-        );
-        // Never falsely flag unit=500 + doc-tests=0!
+    fn zero_work_by_runner_and_platform() {
         let cargo_multi = "running 500 tests\ntest result: ok. 500 passed; 0 failed;\n\n   Doc-tests app\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;\n";
-        assert_eq!(detect_zero_work_output("cargo test", cargo_multi), None);
-        // Non-test-runner command is ignored.
-        assert_eq!(
-            detect_zero_work_output("echo ok", "running 0 tests\n0 passed; 0 failed"),
-            None
-        );
-
-        assert_eq!(
-            detect_zero_work_output("pytest -q", "collected 0 items\nno tests ran in 0.01s"),
-            Some("pytest_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("pytest -q", "3 passed in 0.12s\ncollected 0 items"),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output("python3 -m unittest", "Ran 0 tests in 0.000s\n\nOK"),
-            Some("unittest_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("swift test", "Executed 0 tests, with 0 failures"),
-            Some("swift_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("swift test", "Executed 4 tests, with 0 failures"),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output("go test ./...", "?   pkg/a   [no test files]\n"),
-            Some("go_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output(
-                "go test -v -run DoesNotMatch ./...",
-                "testing: warning: no tests to run\nPASS\nok  \texample.com/zw\t0.356s [no tests to run]\n"
-            ),
-            Some("go_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output(
-                "go test ./...",
-                "ok  \texample.com/zw/a\t0.284s\n?   \texample.com/zw/b\t[no test files]\n"
-            ),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output("npx jest", "No tests found, exiting with code 0"),
-            Some("js_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("pnpm test", "Tests: 0 total\n"),
-            Some("js_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("./gradlew test", "0 tests completed"),
-            Some("gradle_test_zero_tests")
-        );
-    }
-
-    #[test]
-    fn detect_zero_work_handles_gradle_boundaries_and_windows_extensions() {
-        assert_eq!(
-            detect_zero_work_output("./gradlew test", "10 tests completed"),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output("./gradlew test", "20 tests completed"),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output("./gradlew test", "100 tests completed"),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output("gradlew.bat test", "0 tests completed"),
-            Some("gradle_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("gradlew.bat test", "10 tests completed"),
-            None
-        );
-        assert_eq!(
-            detect_zero_work_output(
-                "cargo.exe test --lib",
-                "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;"
-            ),
-            Some("cargo_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("go.exe test ./...", "?   pkg/a   [no test files]\n"),
-            Some("go_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("C:\\Tools\\PYTEST.EXE -q", "collected 0 items"),
-            Some("pytest_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("npm.cmd test", "Tests: 0 total\n"),
-            Some("js_test_zero_tests")
-        );
-        assert_eq!(
-            detect_zero_work_output("pnpm.cmd test", "Tests: 0 total\n"),
-            Some("js_test_zero_tests")
-        );
+        let cargo = Some("cargo_test_zero_tests");
+        let pytest = Some("pytest_zero_tests");
+        let unittest = Some("unittest_zero_tests");
+        let swift = Some("swift_test_zero_tests");
+        let go = Some("go_test_zero_tests");
+        let js = Some("js_test_zero_tests");
+        let gradle = Some("gradle_test_zero_tests");
+        for (cmd, output, reason) in [
+            ("cargo test --lib", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;", cargo),
+            ("cargo test", cargo_multi, None),
+            ("echo ok", "running 0 tests\n0 passed; 0 failed", None),
+            ("pytest -q", "collected 0 items\nno tests ran in 0.01s", pytest),
+            ("pytest -q", "3 passed in 0.12s\ncollected 0 items", None),
+            ("python3 -m unittest", "Ran 0 tests in 0.000s\n\nOK", unittest),
+            ("swift test", "Executed 0 tests, with 0 failures", swift),
+            ("swift test", "Executed 4 tests, with 0 failures", None),
+            ("go test ./...", "?   pkg/a   [no test files]\n", go),
+            ("go test -v -run DoesNotMatch ./...", "testing: warning: no tests to run\nPASS\nok  \texample.com/zw\t0.356s [no tests to run]\n", go),
+            ("go test ./...", "ok  \texample.com/zw/a\t0.284s\n?   \texample.com/zw/b\t[no test files]\n", None),
+            ("npx jest", "No tests found, exiting with code 0", js),
+            ("pnpm test", "Tests: 0 total\n", js),
+            ("./gradlew test", "0 tests completed", gradle),
+            ("./gradlew test", "10 tests completed", None),
+            ("./gradlew test", "20 tests completed", None),
+            ("./gradlew test", "100 tests completed", None),
+            ("gradlew.bat test", "0 tests completed", gradle),
+            ("gradlew.bat test", "10 tests completed", None),
+            ("cargo.exe test --lib", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed;", cargo),
+            ("go.exe test ./...", "?   pkg/a   [no test files]\n", go),
+            ("C:\\Tools\\PYTEST.EXE -q", "collected 0 items", pytest),
+            ("npm.cmd test", "Tests: 0 total\n", js),
+            ("pnpm.cmd test", "Tests: 0 total\n", js),
+        ] {
+            assert_eq!(detect_zero_work_output(cmd, output), reason, "{cmd} {output}");
+        }
     }
 
     #[cfg(unix)]
@@ -849,76 +720,25 @@ mod tests {
         caps.capabilities.fs_write = true;
         caps.capabilities.network = false;
         caps.capabilities.allow_loopback = false;
-        let spec = crate::sandbox::SandboxSpec {
-            workdir: run_dir.clone(),
-            allowed_paths: Vec::new(),
-            protected_paths: Vec::new(),
-            deny_write_paths: vec![state.clone(), git_dir.clone()],
-            deny_read_paths: crate::sandbox::default_deny_read_paths(
-                &home, &state, &run_dir, None, None,
-            ),
-            home_read_allows: crate::sandbox::default_home_read_allows(
-                &home,
-                &run_dir,
-                Some(&run_dir),
-                None,
-                None,
-            ),
-            allow_read_files: Vec::new(),
-            deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, &state),
-            deny_loopback: true,
-            ephemeral_codex_home: false,
-            workspace_root: None,
-            codex_staging_root: Some(state.join("ephemeral-codex")),
-            receipt_key_path: state.join("receipt.key"),
-            capabilities: caps,
-            temp_dir: None,
-        };
-        for mode in [
-            crate::policy::SandboxMode::Auto,
-            crate::policy::SandboxMode::Enforce,
-        ] {
-            let ok = run_gate_sandboxed(
-                &run_dir,
-                "echo ok > inside.txt && touch \"$TMPDIR/scratch.tmp\"",
-                Duration::from_secs(5),
-                500,
-                Some((&spec, mode)),
-            )
-            .unwrap();
-            assert!(
-                ok.passed,
-                "legitimate gate should pass: {}",
-                ok.output_summary
-            );
-
-            let esc = outside.join("escaped.txt");
-            let outside_res = run_gate_sandboxed(
-                &run_dir,
-                &format!("echo bad > '{}'", esc.display()),
-                Duration::from_secs(5),
-                500,
-                Some((&spec, mode)),
-            )
-            .unwrap();
-            assert!(
-                !outside_res.passed && !esc.exists(),
-                "gate must not write outside run_dir in mode {mode:?}"
-            );
-
-            let git_cfg = git_dir.join("pwned");
-            let git_res = run_gate_sandboxed(
-                &run_dir,
-                &format!("echo bad > '{}'", git_cfg.display()),
-                Duration::from_secs(5),
-                500,
-                Some((&spec, mode)),
-            )
-            .unwrap();
-            assert!(
-                !git_res.passed && !git_cfg.exists(),
-                "gate must not write into .git in mode {mode:?}"
-            );
+        use crate::{policy::SandboxMode, runner::tx_flow::base_spec, sandbox};
+        let mut spec = base_spec(&run_dir, None, &state, &home, caps);
+        spec.deny_write_paths.push(git_dir.clone());
+        spec.deny_read_paths =
+            sandbox::default_deny_read_paths(&home, &state, &run_dir, None, None);
+        spec.home_read_allows =
+            sandbox::default_home_read_allows(&home, &run_dir, Some(&run_dir), None, None);
+        spec.receipt_key_path = state.join("receipt.key");
+        for mode in [SandboxMode::Auto, SandboxMode::Enforce] {
+            let timeout = Duration::from_secs(5);
+            let run = |cmd: &str| {
+                run_gate_sandboxed(&run_dir, cmd, timeout, 500, Some((&spec, mode))).unwrap()
+            };
+            let ok = run(r#"echo ok > inside.txt && touch "$TMPDIR/scratch.tmp""#);
+            assert!(ok.passed, "{}", ok.output_summary);
+            for path in [outside.join("escaped.txt"), git_dir.join("pwned")] {
+                let result = run(&format!("echo bad > '{}'", path.display()));
+                assert!(!result.passed && !path.exists(), "{mode:?} {path:?}");
+            }
         }
     }
 }

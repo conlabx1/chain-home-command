@@ -5,14 +5,22 @@ use std::{
 };
 
 pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    private_builder(true).create(path)
+}
+
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    private_builder(false).create(path)
+}
+
+fn private_builder(recursive: bool) -> DirBuilder {
     let mut builder = DirBuilder::new();
-    builder.recursive(true);
+    builder.recursive(recursive);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(path)
+    builder
 }
 
 pub(crate) fn atomic_write_bytes(
@@ -49,14 +57,20 @@ pub(crate) fn atomic_write_bytes(
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
-        Ok(())
+        file.sync_all()
     })();
     drop(file);
     let result = written.and_then(|()| fs::rename(&temp_path, path));
     if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+        if let Err(rm_err) = fs::remove_file(&temp_path) {
+            eprintln!("chain-home: warning: failed to remove temp file: {rm_err}");
+        }
     }
     result
+}
+
+pub(crate) fn write_private_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    atomic_write_bytes(path, &serde_json::to_vec(value)?, Some(0o600))
 }
 
 pub(crate) fn is_safe_rel_path(rel: &str) -> bool {

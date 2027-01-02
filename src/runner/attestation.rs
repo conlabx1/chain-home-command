@@ -1,5 +1,6 @@
 use crate::{
-    ledger::{atomic_json, with_lock},
+    fs_util::{ensure_private_dir, write_private_json},
+    ledger::with_lock,
     paths::resolve_path,
 };
 use serde::{Deserialize, Serialize};
@@ -375,7 +376,7 @@ pub fn prepare_clean_checkout(root: &Path) -> io::Result<(TempCheckoutDir, TreeF
     let (index_guard, fp) = build_temp_index(root)?;
     let dir =
         std::env::temp_dir().join(format!("chain-home-verify-{:032x}", rand::random::<u128>()));
-    fs::create_dir_all(&dir)?;
+    ensure_private_dir(&dir)?;
     let checkout = TempCheckoutDir { path: dir };
     if index_guard.0.exists() {
         let mut prefix = checkout.path.to_string_lossy().replace('\\', "/");
@@ -435,12 +436,12 @@ fn validate_repo_hash(hash: &str) -> io::Result<()> {
 
 pub fn save_attestation(state_dir: &Path, att: &VerificationAttestation) -> io::Result<()> {
     validate_repo_hash(&att.repo_hash)?;
-    fs::create_dir_all(state_dir)?;
+    ensure_private_dir(state_dir)?;
     let path = state_dir
         .join("attestations")
         .join(format!("{}.json", att.repo_hash));
     with_lock(&state_dir.join("attestations.lock"), || {
-        atomic_json(&path, att)
+        write_private_json(&path, att)
     })
 }
 

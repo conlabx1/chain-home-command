@@ -1,5 +1,11 @@
 use super::*;
 use serde_json::Value;
+const STREAM_ARGS: [&str; 4] = [
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+];
 
 #[test]
 fn keys_are_selected_by_stem_and_explicit_secret() {
@@ -89,46 +95,29 @@ fn agy_switches_to_stream_json_only_above_the_threshold() {
             &["--mode", "accept-edits", "--dangerously-skip-permissions"],
         ),
     ];
+    let threshold = AGY_STREAM_JSON_THRESHOLD;
     for &(mode, prefix) in cases {
-        for len in [5, AGY_STREAM_JSON_THRESHOLD] {
-            let prompt = "p".repeat(len);
-            let prepared = prepare("agy", mode, &prompt);
-            let mut expected: Vec<&str> = prefix.to_vec();
-            expected.extend(["--print", prompt.as_str()]);
-            assert_eq!(prepared.argv, expected);
-            if mode == "readonly" {
-                assert!(!prepared
-                    .argv
-                    .iter()
-                    .any(|arg| arg == "--dangerously-skip-permissions"));
+        for len in [5, threshold, threshold + 1] {
+            let input = format!("\"line\"\n{}", "p".repeat(len));
+            let prompt = &input[..len];
+            let p = prepare("agy", mode, prompt);
+            assert_eq!(p.stream_json, len > threshold);
+            assert_eq!(&p.argv[..prefix.len()], prefix);
+            let args = &p.argv[prefix.len()..];
+            if len <= threshold {
+                assert_eq!(args, ["--print", prompt]);
+                assert!(p.stdin.is_none());
+            } else {
+                assert_eq!(args, STREAM_ARGS);
+                let line = String::from_utf8(p.stdin.unwrap()).unwrap();
+                assert!(line.ends_with('\n') && line.trim_end().lines().count() == 1);
+                let event: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(
+                    event,
+                    serde_json::json!({"event":"user","message":{"content":prompt}})
+                );
             }
-            assert!(prepared.stdin.is_none() && !prepared.stream_json);
         }
-        let prompt = format!("\"line\"\n{}", "p".repeat(AGY_STREAM_JSON_THRESHOLD));
-        let prompt = &prompt[..AGY_STREAM_JSON_THRESHOLD + 1];
-        let prepared = prepare("agy", mode, prompt);
-        let mut expected: Vec<&str> = prefix.to_vec();
-        expected.extend([
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-        ]);
-        assert_eq!(prepared.argv, expected);
-        if mode == "readonly" {
-            assert!(!prepared
-                .argv
-                .iter()
-                .any(|arg| arg == "--dangerously-skip-permissions"));
-        }
-        assert!(prepared.stream_json);
-        let input = String::from_utf8(prepared.stdin.unwrap()).unwrap();
-        assert!(input.ends_with('\n') && input.trim_end().lines().count() == 1);
-        let event: Value = serde_json::from_str(&input).unwrap();
-        assert_eq!(
-            event,
-            serde_json::json!({"event":"user","message":{"content":prompt}})
-        );
     }
     let long = "p".repeat(AGY_STREAM_JSON_THRESHOLD + 1);
     assert!(!prepare("gemini", "readonly", &long).stream_json);
@@ -156,15 +145,7 @@ fn agy_alias_accepts_both_print_flags_for_long_prompts() {
             ..Default::default()
         };
         let prepared = prepare_cli(&invocation, &cfg, "id", None).unwrap();
-        assert_eq!(
-            prepared.argv,
-            [
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json"
-            ]
-        );
+        assert_eq!(prepared.argv, STREAM_ARGS);
         let message: Value = serde_json::from_slice(&prepared.stdin.unwrap()).unwrap();
         assert_eq!(message["message"]["content"], prompt);
     }
@@ -352,27 +333,36 @@ fn stream_json_response_is_the_final_result_event() {
 }
 
 #[cfg(unix)]
-fn timed_shell(script: &str) -> CollectOutcome {
+fn shell(script: &str, path: &Path) -> std::process::Child {
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", script])
+    cmd.args(["-c", script, "sh"])
+        .arg(path)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process_group(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
-    collect_output_with_idle(
-        &mut child,
-        None,
-        Some(Duration::from_secs(5)),
-        Some(Duration::from_millis(500)),
-        None,
-    )
-    .unwrap()
+    cmd.spawn().unwrap()
+}
+
+#[cfg(unix)]
+fn timed_shell(script: &str, path: &Path, wall: u64, idle: u64) -> CollectOutcome {
+    let mut child = shell(script, path);
+    let ms = |n| Some(Duration::from_millis(n));
+    collect_output_with_idle(&mut child, None, ms(wall), ms(idle), None).unwrap()
+}
+#[cfg(unix)]
+fn await_exit(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while crate::ledger::process_alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!crate::ledger::process_alive(pid));
 }
 
 #[cfg(unix)]
 #[test]
 fn silent_child_is_stopped() {
-    let out = timed_shell("printf start; sleep 10");
+    let out = timed_shell("printf start; sleep 10", Path::new("."), 5000, 500);
     assert!(out.stalled);
     assert!(!out.timed_out);
     assert_eq!(out.code, 124);
@@ -382,20 +372,12 @@ fn silent_child_is_stopped() {
 #[cfg(unix)]
 #[test]
 fn wall_timeout_sets_timed_out_without_stalled() {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "while true; do printf x; sleep 0.05; done"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    process_group(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
-    let out = collect_output_with_idle(
-        &mut child,
-        None,
-        Some(Duration::from_millis(250)),
-        Some(Duration::from_secs(5)),
-        None,
-    )
-    .unwrap();
+    let out = timed_shell(
+        "while true; do printf x; sleep 0.05; done",
+        Path::new("."),
+        250,
+        5000,
+    );
     assert!(out.timed_out);
     assert!(!out.stalled);
     assert_eq!(out.code, 124);
@@ -427,7 +409,12 @@ fn read_pipe_capped_limits_buffer_and_marks_truncation() {
 #[cfg(unix)]
 #[test]
 fn either_pipe_keeps_child_alive() {
-    let out = timed_shell("for i in 1 2 3 4; do printf x >&2; sleep 0.2; done");
+    let out = timed_shell(
+        "for i in 1 2 3 4; do printf x >&2; sleep 0.2; done",
+        Path::new("."),
+        5000,
+        500,
+    );
     assert!(!out.stalled);
     assert_eq!(out.code, 0);
     assert_eq!(out.stderr, b"xxxx");
@@ -435,31 +422,15 @@ fn either_pipe_keeps_child_alive() {
 
 #[test]
 fn process_group_kill_args_rejects_unsafe_pids_and_uses_end_of_options() {
-    for invalid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
-        assert_eq!(process_group_kill_args("KILL", invalid), None, "{invalid}");
-        assert_eq!(process_group_kill_args("INT", invalid), None, "{invalid}");
+    for signal in ["INT", "KILL"] {
+        for pid in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
+            assert!(process_group_kill_args(signal, pid).is_none());
+        }
+        for pid in [2, 12345, i32::MAX as u32] {
+            let args = process_group_kill_args(signal, pid).unwrap();
+            assert_eq!(args, ["-s", signal, "--", &format!("-{pid}")]);
+        }
     }
-    assert_eq!(
-        process_group_kill_args("KILL", 12345),
-        Some(["-s".into(), "KILL".into(), "--".into(), "-12345".into()])
-    );
-    assert_eq!(
-        process_group_kill_args("INT", 12345),
-        Some(["-s".into(), "INT".into(), "--".into(), "-12345".into()])
-    );
-    assert_eq!(
-        process_group_kill_args("KILL", 2),
-        Some(["-s".into(), "KILL".into(), "--".into(), "-2".into()])
-    );
-    assert_eq!(
-        process_group_kill_args("INT", i32::MAX as u32),
-        Some([
-            "-s".into(),
-            "INT".into(),
-            "--".into(),
-            format!("-{}", i32::MAX)
-        ])
-    );
 }
 
 #[cfg(unix)]
@@ -467,18 +438,7 @@ fn process_group_kill_args_rejects_unsafe_pids_and_uses_end_of_options() {
 fn kill_tree_and_interrupt_tree_signal_isolated_process_groups() {
     let tmp = crate::test_support::TempDir::new();
     let pid_file = tmp.0.join("grandchild.pid");
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args([
-        "-c",
-        "sleep 30 & echo $! > \"$1\"; exec sleep 30",
-        "sh",
-        pid_file.to_str().unwrap(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    process_group(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
+    let mut child = shell(r#"sleep 30 & echo $! > "$1"; exec sleep 30"#, &pid_file);
     let deadline = Instant::now() + Duration::from_secs(5);
     let grandchild_pid: u32 = loop {
         if let Ok(text) = fs::read_to_string(&pid_file) {
@@ -492,26 +452,12 @@ fn kill_tree_and_interrupt_tree_signal_isolated_process_groups() {
     assert!(crate::ledger::process_alive(grandchild_pid));
     kill_tree(child.id());
     let _ = child.wait().unwrap();
-    let dead_deadline = Instant::now() + Duration::from_secs(3);
-    while crate::ledger::process_alive(grandchild_pid) && Instant::now() < dead_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!crate::ledger::process_alive(grandchild_pid));
-
+    await_exit(grandchild_pid);
     let ready_file = tmp.0.join("int.ready");
-    let mut int_cmd = Command::new("/bin/sh");
-    int_cmd
-        .args([
-            "-c",
-            "trap 'exit 42' INT; touch \"$1\"; sleep 30 & wait",
-            "sh",
-            ready_file.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    process_group(&mut int_cmd);
-    let mut int_child = int_cmd.spawn().unwrap();
+    let mut int_child = shell(
+        r#"trap 'exit 42' INT; touch "$1"; sleep 30 & wait"#,
+        &ready_file,
+    );
     let ready_deadline = Instant::now() + Duration::from_secs(5);
     while !ready_file.is_file() && Instant::now() < ready_deadline {
         thread::sleep(Duration::from_millis(20));
@@ -536,15 +482,10 @@ fn executable_ignores_relative_and_empty_path_entries() {
 
     let evil = work.join(name);
     let real = abs_bin.join(name);
-    fs::write(&evil, "#!/bin/sh\necho evil\n").unwrap();
-    fs::write(&real, "#!/bin/sh\necho real\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    for (path, what) in [(&evil, "evil"), (&real, "real")] {
+        let script = format!("#!/bin/sh\necho {what}\n");
+        crate::fs_util::atomic_write_bytes(path, script.as_bytes(), Some(0o755)).unwrap();
     }
-
     let only_relative =
         env::join_paths([Path::new("."), Path::new(""), Path::new("./bin")]).unwrap();
     assert_eq!(executable_in_path(name, &work, Some(&only_relative)), None);
@@ -558,77 +499,18 @@ fn executable_ignores_relative_and_empty_path_entries() {
 fn stall_and_zombie_paths_kill_surviving_background_descendant_holding_pipes() {
     let tmp = crate::test_support::TempDir::new();
 
-    // 1) Stall path: leader is silent while background descendant holds stdout/stderr open.
-    let stall_pid_file = tmp.0.join("stall-desc.pid");
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args([
-        "-c",
-        "sleep 30 & echo $! > \"$1\"; printf start; sleep 30",
-        "sh",
-        stall_pid_file.to_str().unwrap(),
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    process_group(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
-    let out = collect_output_with_idle(
-        &mut child,
-        None,
-        Some(Duration::from_secs(5)),
-        Some(Duration::from_millis(300)),
-        None,
-    )
-    .unwrap();
-    assert!(out.stalled);
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("worker pipes remained open"));
-    assert_eq!(out.code, 124);
-    assert_eq!(out.stdout, b"start");
-    let desc_pid: u32 = fs::read_to_string(&stall_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let dead_deadline = Instant::now() + Duration::from_secs(3);
-    while crate::ledger::process_alive(desc_pid) && Instant::now() < dead_deadline {
-        thread::sleep(Duration::from_millis(20));
+    for (leader, idle, code, expected) in
+        [("sleep 30", 300, 124, "start"), ("exit 0", 5000, 0, "done")]
+    {
+        let file = tmp.0.join(expected);
+        let script = format!(r#"sleep 30 & echo $! > "$1"; printf {expected}; {leader}"#);
+        let out = timed_shell(&script, &file, 5000, idle);
+        assert_eq!(out.stalled, code == 124);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("worker pipes remained open"));
+        assert_eq!(out.code, code);
+        assert_eq!(out.stdout, expected.as_bytes());
+        await_exit(fs::read_to_string(file).unwrap().trim().parse().unwrap());
     }
-    assert!(!crate::ledger::process_alive(desc_pid));
-
-    // 2) Zombie path: leader exits immediately while background descendant holds stdout open.
-    let zombie_pid_file = tmp.0.join("zombie-desc.pid");
-    let mut zcmd = Command::new("/bin/sh");
-    zcmd.args([
-        "-c",
-        "sleep 30 & echo $! > \"$1\"; printf done; exit 0",
-        "sh",
-        zombie_pid_file.to_str().unwrap(),
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    process_group(&mut zcmd);
-    let mut zchild = zcmd.spawn().unwrap();
-    let zout = collect_output_with_idle(
-        &mut zchild,
-        None,
-        Some(Duration::from_secs(5)),
-        Some(Duration::from_secs(5)),
-        None,
-    )
-    .unwrap();
-    assert!(!zout.stalled);
-    assert!(!String::from_utf8_lossy(&zout.stderr).contains("worker pipes remained open"));
-    assert_eq!(zout.code, 0);
-    assert_eq!(zout.stdout, b"done");
-    let zdesc_pid: u32 = fs::read_to_string(&zombie_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let zdead_deadline = Instant::now() + Duration::from_secs(3);
-    while crate::ledger::process_alive(zdesc_pid) && Instant::now() < zdead_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!crate::ledger::process_alive(zdesc_pid));
 }
 
 #[test]
@@ -646,13 +528,7 @@ fn parse_proc_stat_is_zombie_handles_tricky_comm_names() {
 #[cfg(unix)]
 #[test]
 fn wait_child_bounded_returns_none_before_hanging_and_reaps_after_kill() {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 30"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    process_group(&mut cmd);
-    let mut child = cmd.spawn().unwrap();
+    let mut child = shell("sleep 30", Path::new("."));
     let started = Instant::now();
     let still_running = wait_child_bounded(&mut child, Duration::from_millis(80)).unwrap();
     assert!(still_running.is_none());

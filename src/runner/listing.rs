@@ -168,106 +168,42 @@ pub fn engines(json: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn row(
-        name: &str,
-        kind: &str,
-        available: bool,
-        model: &str,
-        tier: &str,
-        configured: bool,
-        command_stem: &str,
-    ) -> EngineRow {
-        EngineRow {
-            name: name.into(),
-            kind: kind.into(),
-            available,
-            aliases: Vec::new(),
-            fallback_engine: String::new(),
-            model: model.into(),
-            tier: tier.into(),
-            provider_pool: name.into(),
-            remaining_percent: None,
-            in_cooldown: false,
-            configured,
-            command_stem: command_stem.into(),
-        }
-    }
-
     #[test]
-    fn filter_ui_engines_removes_unconfigured_unavailable_and_shadowed_bare_clis() {
-        let rows = vec![
-            row("gemini", "cli", false, "", "", false, "gemini"),
-            row("agy", "cli", true, "", "", false, "agy"),
-            row("agy-neon", "cli", true, "gemini-neon", "deep", true, "agy"),
-            row("claude", "cli", true, "", "", false, "claude"),
-            row(
-                "claude-opus",
-                "cli",
-                true,
-                "claude-opus-5-6",
-                "deep",
-                true,
-                "claude",
-            ),
-            row(
-                "claude-opus-api",
-                "cli",
-                false,
-                "claude-opus-5-6",
-                "deep",
-                true,
-                "claude",
-            ),
-            row("codex", "cli", true, "", "", false, "codex"),
-        ];
-
-        let kept = filter_ui_engines(rows);
-        let names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["agy-neon", "claude-opus", "claude-opus-api", "codex"]
+    fn ui_keeps_configured_engines_and_unshadowed_available_clis() {
+        let check = |rows: &[(&str, bool, &str, &str)], expected: &[&str]| {
+            let rows = rows.iter().map(|&(name, available, model, tier)| {
+                let stem = name.split('-').next().unwrap();
+                EngineRow::test_fixture(name, name, available, model, tier, !tier.is_empty(), stem)
+            });
+            let kept = filter_ui_engines(rows.collect());
+            let names: Vec<_> = kept.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, expected);
+            let serialized = serde_json::to_value(&kept[0]).unwrap();
+            for key in ["configured", "command_stem", "commandStem"] {
+                assert!(serialized.get(key).is_none());
+            }
+        };
+        let bare = ("codex", true, "", "");
+        let security = ("codex-sec", true, "gpt-5-sec", "security");
+        check(
+            &[
+                ("gemini", false, "", ""),
+                ("agy", true, "", ""),
+                ("agy-neon", true, "gemini-neon", "deep"),
+                ("claude", true, "", ""),
+                ("claude-opus", true, "claude-opus-5-6", "deep"),
+                ("claude-opus-api", false, "claude-opus-5-6", "deep"),
+                bare,
+            ],
+            &["agy-neon", "claude-opus", "claude-opus-api", "codex"],
         );
-
-        let serialized = serde_json::to_value(&kept[0]).expect("serialize engine row");
-        assert!(serialized.get("configured").is_none());
-        assert!(serialized.get("command_stem").is_none());
-        assert!(serialized.get("commandStem").is_none());
-    }
-
-    #[test]
-    fn filter_ui_engines_keeps_bare_cli_when_only_unavailable_or_security_tier_configured() {
-        let rows = vec![
-            row("codex", "cli", true, "", "", false, "codex"),
-            row(
-                "codex-sec",
-                "cli",
-                true,
-                "gpt-5-sec",
-                "security",
-                true,
-                "codex",
-            ),
-            row("codex-down", "cli", false, "gpt-5", "deep", true, "codex"),
-        ];
-        let kept = filter_ui_engines(rows);
-        let names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["codex", "codex-sec", "codex-down"]);
-
-        let rows_with_active = vec![
-            row("codex", "cli", true, "", "", false, "codex"),
-            row(
-                "codex-sec",
-                "cli",
-                true,
-                "gpt-5-sec",
-                "security",
-                true,
-                "codex",
-            ),
-            row("codex-deep", "cli", true, "gpt-5", "deep", true, "codex"),
-        ];
-        let kept_active = filter_ui_engines(rows_with_active);
-        let active_names: Vec<&str> = kept_active.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(active_names, vec!["codex-sec", "codex-deep"]);
+        check(
+            &[bare, security, ("codex-down", false, "gpt-5", "deep")],
+            &["codex", "codex-sec", "codex-down"],
+        );
+        check(
+            &[bare, security, ("codex-deep", true, "gpt-5", "deep")],
+            &["codex-sec", "codex-deep"],
+        );
     }
 }

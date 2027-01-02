@@ -1,4 +1,116 @@
-use super::PreparedCli;
+use super::{CollectOutcome, PreparedCli};
+use std::{
+    io::Read,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+const MAX_PIPE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const PIPE_TRUNCATED_NOTICE: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+
+pub(super) fn read_pipe_capped(
+    mut pipe: impl Read,
+    max_bytes: usize,
+    started: Instant,
+    last_activity_ms: &AtomicU64,
+) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0; 8192];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                if truncated {
+                    data.extend_from_slice(PIPE_TRUNCATED_NOTICE);
+                }
+                return Ok(data);
+            }
+            Ok(n) => {
+                last_activity_ms.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let remaining = max_bytes.saturating_sub(data.len());
+                let take = remaining.min(n);
+                data.extend_from_slice(&buf[..take]);
+                truncated |= take < n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(super) fn spawn_pipe_reader(
+    pipe: impl Read + Send + 'static,
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || read_pipe_capped(pipe, MAX_PIPE_BYTES, started, &last_activity_ms))
+}
+
+fn join_pipe<T>(handle: thread::JoinHandle<io::Result<T>>) -> io::Result<T> {
+    handle
+        .join()
+        .map_err(|_| io::Error::other("worker pipe thread panicked"))?
+}
+
+fn finish_input(handle: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    match join_pipe(handle) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+pub(super) fn wait_for_pipes_drained(
+    finished: &impl Fn() -> bool,
+    expired: &impl Fn() -> bool,
+    respect_timeout: bool,
+) -> bool {
+    let start = Instant::now();
+    while !finished()
+        && start.elapsed() < Duration::from_millis(300)
+        && !(respect_timeout && expired())
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    finished()
+}
+
+pub(super) fn finalize_collected_output(
+    exit: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    outcome: CollectOutcome,
+    pipes_drained: bool,
+    output: thread::JoinHandle<io::Result<Vec<u8>>>,
+    errors: thread::JoinHandle<io::Result<Vec<u8>>>,
+    input: Option<thread::JoinHandle<io::Result<()>>>,
+) -> io::Result<CollectOutcome> {
+    // A detached descendant can keep a pipe open even after the process group exits.
+    if !pipes_drained {
+        return Ok(CollectOutcome {
+            code: if timed_out { 124 } else { 2 },
+            stdout: vec![],
+            stderr: b"worker pipes remained open\n".to_vec(),
+            ..outcome
+        });
+    }
+    let code = if timed_out {
+        124
+    } else {
+        exit.and_then(|s| s.code()).unwrap_or(130)
+    };
+    if let Some(input) = input {
+        finish_input(input)?;
+    }
+    Ok(CollectOutcome {
+        code,
+        stdout: join_pipe(output)?,
+        stderr: join_pipe(errors)?,
+        ..outcome
+    })
+}
+
 use crate::config::EngineConfig;
 use regex::Regex;
 use serde_json::Value;
@@ -63,8 +175,19 @@ fn matches_output(pattern: &str, output: &Output) -> io::Result<bool> {
     if pattern.is_empty() {
         return Ok(false);
     }
-    let regex = Regex::new(pattern).map_err(|_| io::Error::other("invalid fallback pattern"))?;
-    Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
+    // Keep the last pattern per worker thread, without retaining arbitrary config history.
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Regex>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        let regex = match last {
+            Some(re) if re.as_str() == pattern => re,
+            _ => last.insert(
+                Regex::new(pattern).map_err(|_| io::Error::other("invalid fallback pattern"))?,
+            ),
+        };
+        Ok(regex.is_match(&output.stdout) || regex.is_match(&output.stderr))
+    })
 }
 
 const RATE_LIMIT_PATTERN: &str = r"(?i)(rate[ -]?limit|usage[ -]?limit|limit reached|hit your limit|quota|too many requests|status[: =]*429|HTTP[/0-9. ]*429|overloaded)";
@@ -326,7 +449,27 @@ pub(super) fn extract_cli_telemetry(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_claude_stream_json;
+    use super::{extract_claude_stream_json, matches_output, Output};
+
+    #[test]
+    fn fallback_patterns_are_isolated_and_invalid_patterns_fail_closed() {
+        let out = Output {
+            stdout: "done".into(),
+            stderr: "retry".into(),
+            ..Default::default()
+        };
+        for (pattern, expected) in [
+            ("retry", true),
+            ("retry", true),
+            ("fail", false),
+            ("", false),
+            ("^done$", true),
+        ] {
+            assert_eq!(matches_output(pattern, &out).unwrap(), expected);
+        }
+        assert!(matches_output("[", &out).is_err());
+        assert!(matches_output("^done$", &out).unwrap());
+    }
 
     #[test]
     fn empty_result_frame_falls_back_to_assistant_text_blocks() {

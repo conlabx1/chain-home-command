@@ -25,19 +25,18 @@ fn normalize_rejects_escape_and_control_chars_and_folds_case_and_nfc() {
     assert_eq!(root_norm.display, "");
     assert!(root_norm.key_components.is_empty());
 
-    let a_lower = normalize_repo_path(&dir.0, "src/a").unwrap();
-    let a_upper = normalize_repo_path(&dir.0, "src/A/../a").unwrap();
-    let ab = normalize_repo_path(&dir.0, "src/ab").unwrap();
-    let a_sub = normalize_repo_path(&dir.0, "src/a/sub").unwrap();
-    assert!(paths_overlap(&a_lower, &a_upper));
-    assert!(paths_overlap(&a_lower, &a_sub));
-    assert!(paths_overlap(&root_norm, &a_sub));
-    assert!(!paths_overlap(&a_lower, &ab));
-
-    let nfd = normalize_repo_path(&dir.0, "cafe\u{301}/file.rs").unwrap();
-    let nfc_path = normalize_repo_path(&dir.0, "CAFÉ/FILE.rs").unwrap();
-    assert!(paths_overlap(&nfd, &nfc_path));
-    assert!(path_allowed(&nfd, &[nfc_path]));
+    let norm = |rel| normalize_repo_path(&dir.0, rel).unwrap();
+    for (parent, path, allowed) in [
+        ("src/a", "src/A/../a", true),
+        ("src/a", "src/a/sub", true),
+        (".", "src/a/sub", true),
+        ("src/a", "src/ab", false),
+        ("CAFÉ/FILE.rs", "cafe\u{301}/file.rs", true),
+    ] {
+        let (parent, path) = (norm(parent), norm(path));
+        assert_eq!(paths_overlap(&parent, &path), allowed);
+        assert_eq!(path_allowed(&path, &[parent]), allowed);
+    }
 }
 
 #[test]
@@ -70,11 +69,12 @@ fn normalize_resolves_in_repo_symlink_and_rejects_escape_symlink() {
     symlink(&outside.0, dir.0.join("escape")).unwrap();
     symlink(outside.0.join("missing"), dir.0.join("dangling_escape")).unwrap();
 
-    let aliased = normalize_repo_path(&dir.0, "alias/mod.rs").unwrap();
-    let direct = normalize_repo_path(&dir.0, "src/a/mod.rs").unwrap();
-    assert_eq!(aliased.key_components, direct.key_components);
-    assert!(normalize_repo_path(&dir.0, "escape/file").is_err());
-    assert!(normalize_repo_path(&dir.0, "dangling_escape").is_err());
+    let norm = |rel| normalize_repo_path(&dir.0, rel);
+    let keys = |p| norm(p).unwrap().key_components;
+    assert_eq!(keys("alias/mod.rs"), keys("src/a/mod.rs"));
+    for raw in ["escape/file", "dangling_escape"] {
+        assert!(norm(raw).is_err());
+    }
 }
 
 #[cfg(unix)]
@@ -166,24 +166,16 @@ fn symlink_walk_accepts_32_hops_and_rejects_longer_chains_and_cycles() {
 fn collect_scope_violations_checks_prefix_boundary_and_both_rename_sides() {
     let dir = TempDir::new();
     let allowed = vec![normalize_repo_path(&dir.0, "src/a").unwrap()];
-    let changed = vec![
-        "src/a/ok.rs".into(),
-        "src/ab/not_ok.rs".into(),
-        "src/b/out.rs".into(),
-    ];
-    let renames = vec![
-        ("src/a/old.rs".into(), "src/c/moved_out.rs".into()),
-        ("src/d/moved_in.rs".into(), "src/a/new.rs".into()),
-    ];
-    let violations = collect_scope_violations(&dir.0, &changed, &renames, &allowed).unwrap();
+    let changed = ["src/a/ok.rs", "src/ab/not_ok.rs", "src/b/out.rs"].map(String::from);
+    let renames = [
+        ("src/a/old.rs", "src/c/moved_out.rs"),
+        ("src/d/moved_in.rs", "src/a/new.rs"),
+    ]
+    .map(|(a, b)| (a.into(), b.into()));
+    let bad = collect_scope_violations(&dir.0, &changed, &renames, &allowed).unwrap();
     assert_eq!(
-        violations,
-        vec![
-            "src/ab/not_ok.rs",
-            "src/b/out.rs",
-            "src/c/moved_out.rs",
-            "src/d/moved_in.rs",
-        ]
+        bad,
+        [&changed[1], &changed[2], &renames[0].1, &renames[1].0].map(String::as_str)
     );
 }
 
@@ -194,15 +186,9 @@ fn init_repo() -> TempDir {
     fs::write(repo.0.join("src/lib.rs"), "v1\n").unwrap();
     fs::write(repo.0.join("src/unrelated.rs"), "original\n").unwrap();
     repo.git(&["add", "-A"]);
-    repo.git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "init",
-    ]);
+    repo.git(&["config", "user.name", "Test"]);
+    repo.git(&["config", "user.email", "test@example.invalid"]);
+    repo.git(&["commit", "-qm", "init"]);
     repo
 }
 
@@ -214,15 +200,9 @@ fn save_scope_patch_persists_diff_and_untracked_without_reverting_worktree() {
     fs::write(repo.0.join("src/extra.rs"), "new\n").unwrap();
     fs::write(repo.0.join("src/unrelated.rs"), "private dirty edit\n").unwrap();
 
-    let patch_path = save_scope_patch(
-        &state.0,
-        &repo.0,
-        "HEAD",
-        "ORCH-SCOPE-1",
-        &["src/lib.rs".into(), "src/extra.rs".into()],
-        &["src/lib.rs".into(), "src/extra.rs".into()],
-    )
-    .unwrap();
+    let paths = ["src/lib.rs", "src/extra.rs"].map(String::from);
+    let patch_path =
+        save_scope_patch(&state.0, &repo.0, "HEAD", "ORCH-SCOPE-1", &paths, &paths).unwrap();
     let content = fs::read_to_string(&patch_path).unwrap();
     assert!(content.contains("# violation: src/lib.rs"));
     assert!(content.contains("# untracked_changed: src/extra.rs"));

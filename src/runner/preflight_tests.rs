@@ -1,86 +1,66 @@
 use super::*;
+use crate::config::ProtectedPathConfig;
 use crate::runner::redact::{sanitize_reason_with_secrets, MAX_REASON_CHARS};
 use crate::test_support::TempDir;
 
 #[test]
 fn detect_launch_failure_matches_stderr_only_and_respects_guards() {
-    let broken = process::Output {
-        code: 1,
-        stderr: "Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall codex.\n"
-            .into(),
-        ..Default::default()
-    };
-    let reason = detect_launch_failure(&broken, Duration::from_secs(1), true).unwrap();
-    assert!(reason.contains("Missing optional dependency"));
-    assert!(reason.chars().count() <= MAX_REASON_CHARS);
-
-    let stdout_only = process::Output {
-        code: 1,
-        stdout: "Error: Cannot find module 'test-fixture'\n".into(),
-        stderr: "test failed\n".into(),
-        ..Default::default()
-    };
-    assert!(detect_launch_failure(&stdout_only, Duration::from_secs(1), true).is_none());
-
-    let app_enoent = process::Output {
-        code: 1,
-        stderr: "Error: ENOENT: no such file or directory, open 'fixture.txt'\n".into(),
-        ..Default::default()
-    };
-    assert!(detect_launch_failure(&app_enoent, Duration::from_secs(1), true).is_none());
-
-    let spawn_enoent = process::Output {
-        code: 1,
-        stderr: "Error: spawn /Users/example/bin/codex ENOENT\n".into(),
-        ..Default::default()
-    };
-    let spawn_reason = detect_launch_failure(&spawn_enoent, Duration::from_secs(1), true).unwrap();
-    assert!(spawn_reason.contains("<path>"), "{spawn_reason}");
-    assert!(!spawn_reason.contains("/Users/example"), "{spawn_reason}");
-
-    let rate_limited = process::Output {
-        code: 1,
-        stderr: "429 Too Many Requests\nnode:internal SyntaxError: bad json\n".into(),
-        ..Default::default()
-    };
-    assert!(detect_launch_failure(&rate_limited, Duration::from_secs(1), true).is_none());
-
-    let auth_err = process::Output {
-        code: 1,
-        stderr: "Unauthorized: please login again\ncommand not found\n".into(),
-        ..Default::default()
-    };
-    assert!(detect_launch_failure(&auth_err, Duration::from_secs(1), true).is_none());
-
-    assert!(detect_launch_failure(&broken, Duration::from_secs(15), true).is_none());
-    assert!(detect_launch_failure(&broken, Duration::from_secs(1), false).is_none());
-    let ok = process::Output {
-        code: 0,
-        stderr: broken.stderr.clone(),
-        ..Default::default()
-    };
-    assert!(detect_launch_failure(&ok, Duration::from_secs(1), true).is_none());
+    let missing =
+        "Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall codex.\n";
+    let file = "Error: ENOENT: no such file or directory, open 'fixture.txt'\n";
+    let spawn = "Error: spawn /Users/example/bin/codex ENOENT\n";
+    let limit = "429 Too Many Requests\nnode:internal SyntaxError: bad json\n";
+    let auth = "Unauthorized: please login again\ncommand not found\n";
+    for (stderr, code, seconds, clean, expected) in [
+        (missing, 1, 1, true, Some("Missing optional dependency")),
+        (missing, 0, 1, true, None),
+        (missing, 1, 15, true, None),
+        (missing, 1, 1, false, None),
+        ("test failed\n", 1, 1, true, None),
+        (file, 1, 1, true, None),
+        (spawn, 1, 1, true, Some("<path>")),
+        (limit, 1, 1, true, None),
+        (auth, 1, 1, true, None),
+    ] {
+        let mut out = process::Output {
+            code,
+            stderr: stderr.into(),
+            ..Default::default()
+        };
+        if stderr == "test failed\n" {
+            out.stdout = "Error: Cannot find module 'test-fixture'\n".into();
+        }
+        let reason = detect_launch_failure(&out, Duration::from_secs(seconds), clean);
+        assert_eq!(reason.is_some(), expected.is_some(), "{stderr}");
+        if let Some(reason) = reason {
+            assert!(reason.contains(expected.unwrap()));
+            assert!(
+                reason.chars().count() <= MAX_REASON_CHARS && !reason.contains("/Users/example")
+            );
+        }
+    }
 }
 
 #[test]
 fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
-    for raw in [
-        "\x1b]0;title\x07/Users/example/secret",
-        "\x1b]0;title\x1b\\/Users/example/secret",
-        "\u{9b}31m/Users/example/secret",
-        "\x1b[31m/Users/example/secret",
-        "\u{9d}0;title\x07/Users/example/secret",
-        "\x1b]0;title\u{9c}/Users/example/secret",
-        "\x1b[>4;2m/Users/example/secret",
-        "\u{9b}38:2:1:2:3m/Users/example/secret",
-        "\x1bPfoo\x1b\\/Users/example/secret",
-        "\u{9f}foo\u{9c}/Users/example/secret",
-        "\x1b(B/Users/example/secret",
-        "\x1b7/Users/example/secret",
-        "\x1bM/Users/example/secret",
-        "\x1b]0;a\x1b]1;b\x07c\x07/Users/example/secret",
+    for escape in [
+        "\x1b]0;title\x07",
+        "\x1b]0;title\x1b\\",
+        "\u{9b}31m",
+        "\x1b[31m",
+        "\u{9d}0;title\x07",
+        "\x1b]0;title\u{9c}",
+        "\x1b[>4;2m",
+        "\u{9b}38:2:1:2:3m",
+        "\x1bPfoo\x1b\\",
+        "\u{9f}foo\u{9c}",
+        "\x1b(B",
+        "\x1b7",
+        "\x1bM",
+        "\x1b]0;a\x1b]1;b\x07c\x07",
     ] {
-        assert_eq!(sanitize_reason(raw), "<path>");
+        let raw = format!("{escape}/Users/example/secret");
+        assert_eq!(sanitize_reason(&raw), "<path>", "{escape:?}");
     }
     for raw in [
         "\x1b]0;a\x1b]1;b\x07/Users/example/secret",
@@ -102,38 +82,35 @@ fn sanitize_reason_strips_terminal_sequences_before_redacting_paths() {
 
 #[test]
 fn sanitize_reason_preserves_path_boundaries_after_terminal_sequences() {
-    for raw in [
-        "err\x1b%G/Users/example/secret",
-        "err\x1b#8/Users/example/secret",
-        "err\x1b$B/Users/example/secret",
-        "err\x1b$(B/Users/example/secret",
-        "err\x1b F/Users/example/secret",
-        "err\x1b!p/Users/example/secret",
-        "err\x1b]0;x\x07/Users/example/secret",
-        "err\x1b[31m/Users/example/secret",
-        "err\x1b[31m\u{200b}/Users/example/secret",
-        "err\x1b[31m\x07/Users/example/secret",
-        "err\x1b[31m\x00/Users/example/secret",
-        "err\x1b[31m/Users/\x1b[0mexample/secret",
-        "err\x1b[31mC:\\Users\\example\\secret",
-        "err \x1b[31m /Users/example/secret",
+    for seq in [
+        "\x1b%G",
+        "\x1b#8",
+        "\x1b$B",
+        "\x1b$(B",
+        "\x1b F",
+        "\x1b!p",
+        "\x1b]0;x\x07",
+        "\x1b[31m",
+        "\x1b[31m\u{200b}",
+        "\x1b[31m\x07",
+        "\x1b[31m\x00",
+        " \x1b[31m ",
+        "\x1b\x00[31m",
+        "\x1b[\x0031m",
+        "\x1b[3\x001m",
+        "\x1b[\x7f31m",
+        "\x1b(\x00B",
+        "\u{9b}\x0031m",
+        "\x1b[3\u{200b}1m",
     ] {
-        assert_eq!(sanitize_reason(raw), "err <path>", "{raw:?}");
-    }
-}
-
-#[test]
-fn sanitize_reason_ignores_controls_and_format_chars_inside_terminal_sequences() {
-    for raw in [
-        "err\x1b\x00[31m/Users/example/secret",
-        "err\x1b[\x0031m/Users/example/secret",
-        "err\x1b[3\x001m/Users/example/secret",
-        "err\x1b[\x7f31m/Users/example/secret",
-        "err\x1b(\x00B/Users/example/secret",
-        "err\u{9b}\x0031m/Users/example/secret",
-        "err\x1b[3\u{200b}1m/Users/example/secret",
-    ] {
-        assert_eq!(sanitize_reason(raw), "err <path>", "{raw:?}");
+        for path in [
+            "/Users/example/secret",
+            "/Users/\x1b[0mexample/secret",
+            r"C:\Users\example\secret",
+        ] {
+            let raw = format!("err{seq}{path}");
+            assert_eq!(sanitize_reason(&raw), "err <path>", "{raw:?}");
+        }
     }
     assert_eq!(
         sanitize_reason_with_secrets(
@@ -274,31 +251,14 @@ fn turn0_snapshot_caps_lines_excludes_secrets_and_detects_hints() {
     tmp.git(&["init", "-q"]);
     fs::write(tmp.0.join("Cargo.toml"), "[package]\n").unwrap();
     fs::write(tmp.0.join("check"), "#!/bin/sh\n").unwrap();
-    for secret in [
-        ".env",
-        ".env.local",
-        "auth.json",
-        "private.key",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        "credentials.json",
-        ".npmrc",
-        ".netrc",
-        "cert.p12",
-        "vault.pfx",
-        "keys.kdbx",
-        "passwords.txt",
-    ] {
+    let secrets = ".env .env.local auth.json private.key id_rsa id_ed25519 id_ecdsa id_dsa \
+                   credentials.json .npmrc .netrc cert.p12 vault.pfx keys.kdbx passwords.txt";
+    for secret in secrets.split_whitespace() {
         fs::write(tmp.0.join(secret), "secret\n").unwrap();
     }
-    fs::create_dir_all(tmp.0.join(".aws")).unwrap();
-    fs::write(tmp.0.join(".aws/credentials"), "secret\n").unwrap();
-    fs::create_dir_all(tmp.0.join(".ssh")).unwrap();
-    fs::write(tmp.0.join(".ssh/config"), "host\n").unwrap();
-    fs::create_dir_all(tmp.0.join("secret_dir")).unwrap();
-    fs::write(tmp.0.join("secret_dir/data.txt"), "hi\n").unwrap();
+    for file in [".aws/credentials", ".ssh/config", "secret_dir/data.txt"] {
+        crate::fs_util::atomic_write_bytes(&tmp.0.join(file), b"secret\n", None).unwrap();
+    }
     fs::create_dir_all(tmp.0.join("src")).unwrap();
     for i in 0..25 {
         fs::write(tmp.0.join(format!("src/file_{i:02}.rs")), "// ok\n").unwrap();
@@ -312,24 +272,8 @@ fn turn0_snapshot_caps_lines_excludes_secrets_and_detects_hints() {
     assert!(snap.contains("[CHAIN-HOME TURN-0 SNAPSHOT]"));
     assert!(snap.contains("./check"));
     assert!(snap.contains("cargo test"));
-    for forbidden in [
-        ".env",
-        "auth.json",
-        "private.key",
-        "id_rsa",
-        "id_ed25519",
-        "credentials.json",
-        ".npmrc",
-        ".netrc",
-        "cert.p12",
-        "vault.pfx",
-        "keys.kdbx",
-        ".aws",
-        ".ssh",
-        "passwords.txt",
-        "secret_dir",
-        "/Users/",
-    ] {
+    let paths = [".aws", ".ssh", "secret_dir", "/Users/"];
+    for forbidden in secrets.split_whitespace().chain(paths) {
         assert!(!snap.contains(forbidden), "leaked {forbidden} in:\n{snap}");
     }
 }
@@ -365,43 +309,20 @@ fn turn0_snapshot_sanitizes_control_chars_and_blocks_secret_symlinks() {
 fn no_change_hint_triggers_only_on_clean_write_runs_and_ignores_failures() {
     use crate::ledger::{append_event, LedgerEvent, WorkerRunSummary};
 
-    assert!(should_emit_write_no_change_hint(
-        "write",
-        "NO_CHANGES_DETECTED",
-        Some(0),
-        false
-    ));
-    assert!(!should_emit_write_no_change_hint(
-        "write",
-        "NO_CHANGES_DETECTED",
-        Some(1),
-        false
-    ));
-    assert!(!should_emit_write_no_change_hint(
-        "write",
-        "NO_CHANGES_DETECTED",
-        Some(124),
-        false
-    ));
-    assert!(!should_emit_write_no_change_hint(
-        "write",
-        "NO_CHANGES_DETECTED",
-        None,
-        false
-    ));
-    assert!(!should_emit_write_no_change_hint(
-        "write",
-        "NO_CHANGES_DETECTED",
-        Some(0),
-        true
-    ));
-    assert!(!should_emit_write_no_change_hint(
-        "readonly",
-        "NO_CHANGES_DETECTED",
-        Some(0),
-        false
-    ));
-
+    let no = "NO_CHANGES_DETECTED";
+    for (mode, code, stalled, emit) in [
+        ("write", Some(0), false, true),
+        ("write", Some(1), false, false),
+        ("write", Some(124), false, false),
+        ("write", None, false, false),
+        ("write", Some(0), true, false),
+        ("readonly", Some(0), false, false),
+    ] {
+        assert_eq!(
+            should_emit_write_no_change_hint(mode, no, code, stalled),
+            emit
+        );
+    }
     let run_hint = format_write_no_change_hint("codex", 0);
     assert!(run_hint.starts_with("[ORCH-NO-CHANGE-HINT]"));
     assert!(run_hint.contains("engine=codex"));
@@ -448,102 +369,48 @@ fn no_change_hint_triggers_only_on_clean_write_runs_and_ignores_failures() {
         (None, false),
         (Some(0), true),
     ] {
-        push(
-            "broken",
-            "write",
-            &other_repo,
-            "NO_CHANGES_DETECTED",
-            code,
-            stalled,
-        );
+        push("broken", "write", &other_repo, no, code, stalled);
     }
-
-    // 3 clean write runs (100% no-change) for "few" -> below 4-run threshold.
-    for _ in 0..3 {
-        push(
-            "few",
-            "write",
-            &other_repo,
-            "NO_CHANGES_DETECTED",
-            Some(0),
-            false,
-        );
-    }
-    // Readonly no-change runs must not count toward write runs.
-    for _ in 0..5 {
-        push(
-            "few",
-            "readonly",
-            &repo,
-            "NO_CHANGES_DETECTED",
-            Some(0),
-            false,
-        );
-    }
-    // 5 clean write runs with 2 no-change (40%) for "healthy" -> below 50% threshold.
-    for v in [
-        "NO_CHANGES_DETECTED",
-        "NO_CHANGES_DETECTED",
-        "CHANGES_DETECTED",
-        "CHANGES_DETECTED",
-        "CHANGES_DETECTED",
+    for (name, mode, path, total, unchanged) in [
+        ("few", "write", &other_repo, 3, 3),
+        ("few", "readonly", &repo, 5, 5),
+        ("healthy", "write", &other_repo, 5, 2),
+        ("flaky", "write", &repo, 4, 2),
     ] {
-        push("healthy", "write", &other_repo, v, Some(0), false);
+        for i in 0..total {
+            let verdict = if i < unchanged {
+                no
+            } else {
+                "CHANGES_DETECTED"
+            };
+            push(name, mode, path, verdict, Some(0), false);
+        }
     }
-    // 4 clean write runs with 2 no-change (50%) for "flaky" in target repo -> triggers engine & workdir.
-    for v in [
-        "NO_CHANGES_DETECTED",
-        "NO_CHANGES_DETECTED",
-        "CHANGES_DETECTED",
-        "CHANGES_DETECTED",
-    ] {
-        push("flaky", "write", &repo, v, Some(0), false);
-    }
-
-    let engines = vec![
-        "broken".into(),
-        "few".into(),
-        "healthy".into(),
-        "flaky".into(),
-    ];
+    let engines = ["broken", "few", "healthy", "flaky"].map(String::from);
     let hints = collect_no_change_hints(&state, &repo, &engines);
-    assert_eq!(hints.len(), 2, "{hints:?}");
-    assert_eq!(hints[0].scope, "engine");
-    assert_eq!(hints[0].target, "flaky");
-    assert_eq!((hints[0].no_change_runs, hints[0].total_write_runs), (2, 4));
-    assert!(hints[0].format_line().starts_with("[ORCH-NO-CHANGE-HINT]"));
-    assert_eq!(hints[1].scope, "workdir");
-    assert_eq!(hints[1].target, "target-repo");
-    assert_eq!((hints[1].no_change_runs, hints[1].total_write_runs), (2, 4));
-    assert!(hints[1].format_line().starts_with("[ORCH-NO-CHANGE-HINT]"));
+    assert_eq!(hints.len(), 2);
+    for (hint, (scope, target)) in hints
+        .iter()
+        .zip([("engine", "flaky"), ("workdir", "target-repo")])
+    {
+        assert_eq!(hint.scope, scope);
+        assert_eq!(hint.target, target);
+        assert_eq!((hint.no_change_runs, hint.total_write_runs), (2, 4));
+        assert!(hint.format_line().starts_with("[ORCH-NO-CHANGE-HINT]"));
+    }
 }
 
+fn untrusted(work: &Path, state: &Path) -> crate::sandbox::SandboxSpec {
+    let caps =
+        crate::policy::resolve_capabilities(&Default::default(), Some("fast"), "readonly", true);
+    let mut spec = crate::runner::tx_flow::base_spec(work, None, state, state, caps);
+    spec.receipt_key_path = state.join("receipt.key");
+    spec
+}
 #[test]
 fn untrusted_preflight_gate_fails_closed_when_sandbox_unavailable() {
     let tmp = TempDir::new();
-    let caps = crate::policy::resolve_capabilities(
-        &crate::policy::PolicyConfig::default(),
-        Some("fast"),
-        "readonly",
-        true,
-    );
-    let spec = crate::sandbox::SandboxSpec {
-        workdir: tmp.0.clone(),
-        allowed_paths: vec![],
-        protected_paths: vec![],
-        deny_write_paths: vec![],
-        deny_read_paths: vec![],
-        home_read_allows: vec![],
-        allow_read_files: vec![],
-        deny_ipc_dirs: vec![],
-        deny_loopback: true,
-        receipt_key_path: tmp.0.join("receipt.key"),
-        capabilities: caps,
-        temp_dir: None,
-        ephemeral_codex_home: false,
-        workspace_root: None,
-        codex_staging_root: None,
-    };
+    let spec = untrusted(&tmp.0, &tmp.0);
     for mode in [
         crate::policy::SandboxMode::Off,
         crate::policy::SandboxMode::Auto,
@@ -600,29 +467,7 @@ fn untrusted_preflight_probe_runs_inside_sandbox_and_blocks_writes() {
     .unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let caps = crate::policy::resolve_capabilities(
-        &crate::policy::PolicyConfig::default(),
-        Some("fast"),
-        "readonly",
-        true,
-    );
-    let spec = crate::sandbox::SandboxSpec {
-        workdir: work.clone(),
-        allowed_paths: vec![],
-        protected_paths: vec![],
-        deny_write_paths: vec![state.clone()],
-        deny_read_paths: vec![],
-        home_read_allows: vec![],
-        allow_read_files: vec![],
-        deny_ipc_dirs: vec![],
-        deny_loopback: true,
-        receipt_key_path: state.join("receipt.key"),
-        capabilities: caps,
-        temp_dir: None,
-        ephemeral_codex_home: false,
-        workspace_root: None,
-        codex_staging_root: None,
-    };
+    let spec = untrusted(&work, &state);
     let engine = EngineConfig {
         kind: "cli".into(),
         command: stub.to_string_lossy().into_owned(),

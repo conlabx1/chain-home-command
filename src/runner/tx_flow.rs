@@ -1,4 +1,5 @@
 use super::{attestation, guard::AttemptOutcome, RunContext};
+use crate::sandbox::{self, SandboxSpec};
 use crate::{
     config::state_dir_path,
     paths::{home_dir, resolve_path},
@@ -12,11 +13,28 @@ use std::{
 pub(super) type TxSandboxSetup = (
     Option<crate::tx::WorkspaceTx>,
     policy::SandboxMode,
-    crate::sandbox::SandboxSpec,
+    SandboxSpec,
     Option<usize>,
     Option<PathBuf>,
     PathBuf,
 );
+
+pub(super) fn check_sandbox_write(
+    sandbox: policy::SandboxMode,
+    mode: &str,
+    caps: &policy::EffectiveCapabilities,
+) -> io::Result<()> {
+    if sandbox != policy::SandboxMode::Off && mode == "write" && !caps.capabilities.fs_write {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "policy denies fs_write for sandboxed write run (tier={}, untrusted={})",
+                caps.tier, caps.untrusted
+            ),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn prepare_tx_and_sandbox(
     ctx: &RunContext,
@@ -30,29 +48,16 @@ pub(super) fn prepare_tx_and_sandbox(
         policy::resolve_capabilities(&ctx.cfg.policy, Some(tier), &ctx.mode, ctx.untrusted);
     let mut sandbox_mode = match cli_sandbox {
         Some(m) if !ctx.untrusted || m.rank() >= effective_caps.sandbox_mode.rank() => m,
-        Some(_) => effective_caps.sandbox_mode,
-        None => effective_caps.sandbox_mode,
+        _ => effective_caps.sandbox_mode,
     };
     if ctx.untrusted && sandbox_mode == policy::SandboxMode::Off {
         sandbox_mode = policy::SandboxMode::Auto;
     }
     let tx_mode = match cli_tx {
         Some(m) if !ctx.untrusted || m.rank() >= effective_caps.tx_mode.rank() => m,
-        Some(_) => effective_caps.tx_mode,
-        None => effective_caps.tx_mode,
+        _ => effective_caps.tx_mode,
     };
-    if sandbox_mode != policy::SandboxMode::Off
-        && ctx.mode == "write"
-        && !effective_caps.capabilities.fs_write
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "policy denies fs_write for sandboxed write run (tier={tier}, untrusted={})",
-                ctx.untrusted
-            ),
-        ));
-    }
+    check_sandbox_write(sandbox_mode, &ctx.mode, &effective_caps)?;
     let tx = start_workspace_tx(ctx, tx_mode, run_id)?;
     let (exec_root, exec_dir) = match &tx {
         Some(active_tx) => {
@@ -107,17 +112,7 @@ pub(super) fn tighten_capabilities_for_tier(
     escalated
 }
 
-fn default_deny_read_paths(
-    home: &Path,
-    state_dir: &Path,
-    exec_dir: &Path,
-    engine_name: &str,
-    pool: Option<&str>,
-) -> Vec<PathBuf> {
-    crate::sandbox::default_deny_read_paths(home, state_dir, exec_dir, Some(engine_name), pool)
-}
-
-impl crate::sandbox::SandboxSpec {
+impl SandboxSpec {
     fn restrict_offline_home_reads(&mut self, home: &Path) {
         if self.capabilities.untrusted && !self.capabilities.capabilities.network {
             let private = [
@@ -191,135 +186,124 @@ impl crate::sandbox::SandboxSpec {
     }
 }
 
-fn build_sandbox_spec(
-    ctx: &RunContext,
-    engine_name: &str,
-    exec_root: Option<&Path>,
-    exec_dir: &Path,
-    capabilities: policy::EffectiveCapabilities,
-) -> crate::sandbox::SandboxSpec {
-    let base = exec_root.unwrap_or(exec_dir);
-    let state_dir = state_dir_path();
-    let home = home_dir();
-    let mut protected_paths = Vec::new();
-    for entry in ctx.protected_paths.iter().filter(|p| !p.path.is_empty()) {
-        let p = resolve_path(&entry.path, Some(base));
-        if !protected_paths.contains(&p) {
-            protected_paths.push(p);
-        }
-        if let Some(live_root) = ctx.root.as_deref().filter(|r| *r != base) {
-            let live_p = resolve_path(&entry.path, Some(live_root));
-            if !protected_paths.contains(&live_p) {
-                protected_paths.push(live_p);
+fn protected_paths(
+    entries: &[crate::config::ProtectedPathConfig],
+    base: &Path,
+    live: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = vec![];
+    for entry in entries.iter().filter(|e| !e.path.is_empty()) {
+        for root in [Some(base), live].into_iter().flatten() {
+            let p = resolve_path(&entry.path, Some(root));
+            if !paths.contains(&p) {
+                paths.push(p);
             }
         }
     }
-    let mut deny_write_paths = vec![state_dir.clone(), base.join(".git")];
-    if let Some(live_root) = ctx.root.as_deref().filter(|r| *r != base) {
-        deny_write_paths.push(live_root.join(".git"));
+    paths
+}
+
+pub(super) fn base_spec(
+    dir: &Path,
+    root: Option<&Path>,
+    state: &Path,
+    home: &Path,
+    caps: policy::EffectiveCapabilities,
+) -> SandboxSpec {
+    SandboxSpec {
+        workdir: dir.into(),
+        workspace_root: root.map(Path::to_owned),
+        protected_paths: vec![],
+        allowed_paths: vec![],
+        deny_write_paths: vec![state.into()],
+        deny_read_paths: vec![],
+        home_read_allows: vec![],
+        allow_read_files: vec![],
+        deny_ipc_dirs: sandbox::default_deny_ipc_paths(home, state),
+        deny_loopback: !caps.capabilities.allow_loopback,
+        receipt_key_path: crate::receipt::default_key_path(),
+        capabilities: caps,
+        temp_dir: None,
+        ephemeral_codex_home: false,
+        codex_staging_root: Some(state.join("ephemeral-codex")),
+    }
+}
+
+impl SandboxSpec {
+    fn configure_worker(
+        &mut self,
+        home: &Path,
+        state: &Path,
+        dir: &Path,
+        root: Option<&Path>,
+        engine: &str,
+        pool: Option<&str>,
+    ) {
+        let caps = &self.capabilities;
+        let (name, provider) = sandbox::credential_provider(caps, engine, pool);
+        self.deny_read_paths = sandbox::default_deny_read_paths(home, state, dir, name, provider);
+        let name = Some(engine);
+        self.home_read_allows = sandbox::default_home_read_allows(home, dir, root, name, pool);
+        self.allow_read_files = sandbox::default_allow_read_files(home, name, pool, caps.untrusted);
+        self.ephemeral_codex_home =
+            sandbox::should_use_ephemeral_codex_home(name, pool, caps.untrusted);
+        self.deny_loopback = !caps.capabilities.allow_loopback;
+        self.restrict_offline_home_reads(home);
+        self.isolate_staged_codex_home(home, dir);
+    }
+}
+
+impl RunContext {
+    fn allowed_paths_in(&self, base: &Path) -> Vec<PathBuf> {
+        self.allowed_paths
+            .iter()
+            .map(|p| base.join(&p.display))
+            .collect()
+    }
+}
+fn build_sandbox_spec(
+    ctx: &RunContext,
+    engine: &str,
+    root: Option<&Path>,
+    dir: &Path,
+    caps: policy::EffectiveCapabilities,
+) -> SandboxSpec {
+    let base = root.unwrap_or(dir);
+    let live = ctx.root.as_deref().filter(|r| *r != base);
+    let (state, home) = (state_dir_path(), home_dir());
+    let mut spec = base_spec(dir, root, &state, &home, caps);
+    spec.protected_paths = protected_paths(&ctx.protected_paths, base, live);
+    spec.allowed_paths = ctx.allowed_paths_in(base);
+    for path in [Some(base), live].into_iter().flatten() {
+        spec.deny_write_paths.push(path.join(".git"));
     }
     let pool = ctx
         .cfg
         .engines
-        .get(engine_name)
-        .map(|cfg| cfg.effective_pool(engine_name));
-    let (cred_engine, cred_pool) =
-        crate::sandbox::credential_provider(&capabilities, engine_name, pool.as_deref());
-    let deny_read_paths = crate::sandbox::default_deny_read_paths(
-        &home,
-        &state_dir,
-        exec_dir,
-        cred_engine,
-        cred_pool,
-    );
-    let home_read_allows = crate::sandbox::default_home_read_allows(
-        &home,
-        exec_dir,
-        exec_root,
-        Some(engine_name),
-        pool.as_deref(),
-    );
-    let deny_ipc_dirs = crate::sandbox::default_deny_ipc_paths(&home, &state_dir);
-    let deny_loopback = !capabilities.capabilities.allow_loopback;
-    let allow_read_files = crate::sandbox::default_allow_read_files(
-        &home,
-        Some(engine_name),
-        pool.as_deref(),
-        ctx.untrusted,
-    );
-    let ephemeral_codex_home = crate::sandbox::should_use_ephemeral_codex_home(
-        Some(engine_name),
-        pool.as_deref(),
-        ctx.untrusted,
-    );
-    let mut spec = crate::sandbox::SandboxSpec {
-        workdir: exec_dir.to_owned(),
-        allowed_paths: ctx
-            .allowed_paths
-            .iter()
-            .map(|p| base.join(&p.display))
-            .collect(),
-        protected_paths,
-        deny_write_paths,
-        deny_read_paths,
-        home_read_allows,
-        allow_read_files,
-        deny_ipc_dirs,
-        deny_loopback,
-        receipt_key_path: crate::receipt::default_key_path(),
-        capabilities,
-        temp_dir: None,
-        ephemeral_codex_home,
-        workspace_root: exec_root.map(Path::to_owned),
-        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
-    };
-    spec.restrict_offline_home_reads(&home);
-    spec.isolate_staged_codex_home(&home, exec_dir);
+        .get(engine)
+        .map(|e| e.effective_pool(engine));
+    spec.configure_worker(&home, &state, dir, root, engine, pool.as_deref());
     spec
 }
 
 pub(super) fn sandbox_spec_for_attempt(
-    base_spec: &crate::sandbox::SandboxSpec,
-    capabilities: &policy::EffectiveCapabilities,
+    base: &SandboxSpec,
+    caps: &policy::EffectiveCapabilities,
     home: &Path,
-    state_dir: &Path,
-    exec_dir: &Path,
-    canonical: &str,
+    state: &Path,
+    dir: &Path,
+    engine: &str,
     pool: &str,
-) -> crate::sandbox::SandboxSpec {
-    let mut spec = base_spec.clone();
-    spec.capabilities = capabilities.clone();
-    spec.deny_loopback = !capabilities.capabilities.allow_loopback;
-    let (cred_engine, cred_pool) =
-        crate::sandbox::credential_provider(capabilities, canonical, Some(pool));
-    spec.deny_read_paths =
-        crate::sandbox::default_deny_read_paths(home, state_dir, exec_dir, cred_engine, cred_pool);
-    let exec_root = base_spec
+) -> SandboxSpec {
+    let mut spec = base.clone();
+    spec.capabilities = caps.clone();
+    let root = base
         .home_read_allows
         .iter()
-        .find(|p| exec_dir != p.as_path() && exec_dir.starts_with(p))
+        .find(|p| dir != p.as_path() && dir.starts_with(p))
         .map(PathBuf::as_path);
-    spec.home_read_allows = crate::sandbox::default_home_read_allows(
-        home,
-        exec_dir,
-        exec_root,
-        Some(canonical),
-        Some(pool),
-    );
-    spec.allow_read_files = crate::sandbox::default_allow_read_files(
-        home,
-        Some(canonical),
-        Some(pool),
-        capabilities.untrusted,
-    );
-    spec.ephemeral_codex_home = crate::sandbox::should_use_ephemeral_codex_home(
-        Some(canonical),
-        Some(pool),
-        capabilities.untrusted,
-    );
-    spec.restrict_offline_home_reads(home);
-    spec.isolate_staged_codex_home(home, exec_dir);
-    spec.codex_staging_root = Some(state_dir.join("ephemeral-codex"));
+    spec.configure_worker(home, state, dir, root, engine, Some(pool));
+    spec.codex_staging_root = Some(state.join("ephemeral-codex"));
     spec
 }
 
@@ -330,68 +314,35 @@ pub(super) fn build_gate_sandbox_spec(
     root: Option<&Path>,
     temp_dir: Option<PathBuf>,
     sandbox_mode: policy::SandboxMode,
-) -> crate::sandbox::SandboxSpec {
+) -> SandboxSpec {
     let home = home_dir();
     let base = root.unwrap_or(run_dir);
-    let mut protected_paths = Vec::new();
-    for entry in ctx.protected_paths.iter().filter(|p| !p.path.is_empty()) {
-        for a in [Some(base), ctx.root.as_deref()].into_iter().flatten() {
-            let p = resolve_path(&entry.path, Some(a));
-            if !protected_paths.contains(&p) {
-                protected_paths.push(p);
-            }
-        }
+    let mut caps = policy::resolve_capabilities(&ctx.cfg.policy, None, "write", ctx.untrusted);
+    caps.sandbox_mode = sandbox_mode;
+    caps.capabilities.fs_write |= !ctx.untrusted;
+    caps.capabilities.network = !ctx.untrusted && ctx.cfg.workflow.gate_network;
+    caps.capabilities.allow_loopback = !ctx.untrusted && ctx.cfg.workflow.gate_allow_loopback;
+    let mut spec = base_spec(run_dir, root, state_dir, &home, caps);
+    spec.temp_dir = temp_dir;
+    spec.protected_paths = protected_paths(&ctx.protected_paths, base, ctx.root.as_deref());
+    if spec.capabilities.capabilities.fs_write {
+        spec.allowed_paths = ctx.allowed_paths_in(base);
     }
-    let mut deny_write_paths = vec![state_dir.to_owned()];
-    let mut deny_read_paths =
-        crate::sandbox::default_deny_read_paths(&home, state_dir, run_dir, None, None);
+    spec.home_read_allows = sandbox::default_home_read_allows(&home, run_dir, root, None, None);
+    spec.deny_read_paths = sandbox::default_deny_read_paths(&home, state_dir, run_dir, None, None);
     for dir in [Some(run_dir), root, ctx.root.as_deref()]
         .into_iter()
         .flatten()
     {
         let git = dir.join(".git");
-        if ctx.untrusted && git.exists() && !deny_read_paths.contains(&git) {
-            deny_read_paths.push(git.clone());
+        if ctx.untrusted && git.exists() && !spec.deny_read_paths.contains(&git) {
+            spec.deny_read_paths.push(git.clone());
         }
-        if !deny_write_paths.contains(&git) {
-            deny_write_paths.push(git);
+        if !spec.deny_write_paths.contains(&git) {
+            spec.deny_write_paths.push(git);
         }
     }
-    let allow_loopback = !ctx.untrusted && ctx.cfg.workflow.gate_allow_loopback;
-    let mut caps = policy::resolve_capabilities(&ctx.cfg.policy, None, "write", ctx.untrusted);
-    caps.sandbox_mode = sandbox_mode;
-    if !ctx.untrusted {
-        caps.capabilities.fs_write = true;
-    }
-    caps.capabilities.network = !ctx.untrusted && ctx.cfg.workflow.gate_network;
-    caps.capabilities.allow_loopback = allow_loopback;
-    let allowed_paths = if caps.capabilities.fs_write {
-        ctx.allowed_paths
-            .iter()
-            .map(|p| base.join(&p.display))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    crate::sandbox::SandboxSpec {
-        workdir: run_dir.to_owned(),
-        allowed_paths,
-        protected_paths,
-        deny_write_paths,
-        deny_read_paths,
-        home_read_allows: crate::sandbox::default_home_read_allows(
-            &home, run_dir, root, None, None,
-        ),
-        allow_read_files: Vec::new(),
-        deny_ipc_dirs: crate::sandbox::default_deny_ipc_paths(&home, state_dir),
-        deny_loopback: !allow_loopback,
-        receipt_key_path: crate::receipt::default_key_path(),
-        capabilities: caps,
-        temp_dir,
-        ephemeral_codex_home: false,
-        workspace_root: root.map(Path::to_owned),
-        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
-    }
+    spec
 }
 
 pub(super) fn preflight_spec(
@@ -400,55 +351,28 @@ pub(super) fn preflight_spec(
     dir: &Path,
     base: &Path,
     engine_name: &str,
-) -> Option<crate::sandbox::SandboxSpec> {
+) -> Option<SandboxSpec> {
     if cfg.policy.sandbox_mode == policy::SandboxMode::Off {
         return None;
     }
     let state_dir = state_dir_path();
     let home = home_dir();
-    let mut protected = Vec::new();
-    for entry in protected_paths.iter().filter(|p| !p.path.is_empty()) {
-        let p = resolve_path(&entry.path, Some(base));
-        if !protected.contains(&p) {
-            protected.push(p);
-        }
-    }
     let (pool, tier) = cfg
         .engines
         .get(engine_name)
         .map(|e| (e.effective_pool(engine_name), e.tier.as_str()))
         .unwrap_or_else(|| (engine_name.to_owned(), "readonly"));
     let caps = policy::resolve_capabilities(&cfg.policy, Some(tier), "readonly", false);
-    let home_read_allows = crate::sandbox::default_home_read_allows(
-        &home,
-        dir,
-        (base != dir).then_some(base),
-        Some(engine_name),
-        Some(&pool),
-    );
-    let deny_ipc_dirs = crate::sandbox::default_deny_ipc_paths(&home, &state_dir);
-    let deny_loopback = !caps.capabilities.allow_loopback;
-    let allow_read_files =
-        crate::sandbox::default_allow_read_files(&home, Some(engine_name), Some(&pool), false);
-    let ephemeral_codex_home =
-        crate::sandbox::should_use_ephemeral_codex_home(Some(engine_name), Some(&pool), false);
-    let mut spec = crate::sandbox::SandboxSpec {
-        workdir: dir.to_owned(),
-        allowed_paths: Vec::new(),
-        protected_paths: protected,
-        deny_write_paths: vec![state_dir.clone(), base.join(".git")],
-        deny_read_paths: default_deny_read_paths(&home, &state_dir, dir, engine_name, Some(&pool)),
-        home_read_allows,
-        allow_read_files,
-        deny_ipc_dirs,
-        deny_loopback,
-        receipt_key_path: crate::receipt::default_key_path(),
-        capabilities: caps,
-        temp_dir: None,
-        ephemeral_codex_home,
-        workspace_root: None,
-        codex_staging_root: Some(state_dir.join("ephemeral-codex")),
-    };
+    let mut spec = base_spec(dir, None, &state_dir, &home, caps);
+    spec.protected_paths = self::protected_paths(protected_paths, base, None);
+    spec.deny_write_paths.push(base.join(".git"));
+    let name = Some(engine_name);
+    let pool = Some(pool.as_str());
+    let root = (base != dir).then_some(base);
+    spec.deny_read_paths = sandbox::default_deny_read_paths(&home, &state_dir, dir, name, pool);
+    spec.home_read_allows = sandbox::default_home_read_allows(&home, dir, root, name, pool);
+    spec.allow_read_files = sandbox::default_allow_read_files(&home, name, pool, false);
+    spec.ephemeral_codex_home = sandbox::should_use_ephemeral_codex_home(name, pool, false);
     spec.isolate_staged_codex_home(&home, dir);
     Some(spec)
 }
@@ -491,12 +415,8 @@ fn persist_tx_receipt(
 ) -> Option<PathBuf> {
     let receipt = signed?;
     let dir = state_dir.join("receipts");
-    if let Err(e) = fs::create_dir_all(&dir) {
-        eprintln!("chain-home: warning: failed to create receipts dir: {e}");
-        return None;
-    }
     let path = dir.join(format!("tx-{run_id}.json"));
-    if let Err(e) = crate::ledger::atomic_json(&path, receipt) {
+    if let Err(e) = crate::fs_util::write_private_json(&path, receipt) {
         eprintln!("chain-home: warning: failed to persist tx receipt: {e}");
         return None;
     }
@@ -599,55 +519,35 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&work).unwrap();
 
-        let claude = default_deny_read_paths(&home, &state, &work, "claude-opus", None);
-        assert!(claude.contains(&resolve_path(".ssh", Some(&home))));
-        assert!(claude.contains(&resolve_path(".aws", Some(&home))));
-        assert!(claude.contains(&resolve_path("leaf-tokens", Some(&state))));
-        assert!(!claude.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(claude.contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(claude.contains(&resolve_path(".gemini", Some(&home))));
-
-        let anthropic_alias =
-            default_deny_read_paths(&home, &state, &work, "custom-writer", Some("anthropic"));
-        assert!(anthropic_alias.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(anthropic_alias.contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(anthropic_alias.contains(&resolve_path(".gemini", Some(&home))));
-
-        let codex = default_deny_read_paths(&home, &state, &work, "codex", None);
-        assert!(codex.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(!codex.contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(codex.contains(&resolve_path(".gemini", Some(&home))));
-
-        let openai_alias =
-            default_deny_read_paths(&home, &state, &work, "openai-deep", Some("openai"));
-        assert!(openai_alias.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(!openai_alias.contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(openai_alias.contains(&resolve_path(".gemini", Some(&home))));
-
-        let agy = default_deny_read_paths(&home, &state, &work, "agy-pro", Some("agy-gemini"));
-        assert!(agy.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(agy.contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(!agy.contains(&resolve_path(".gemini", Some(&home))));
-
-        let agy_3p = default_deny_read_paths(&home, &state, &work, "agy-3p", Some("agy-3p"));
-        assert!(agy_3p.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(agy_3p.contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(!agy_3p.contains(&resolve_path(".gemini", Some(&home))));
-
-        for (eng, pool) in [("gemini", None), ("google-pro", Some("google"))] {
-            let gem = default_deny_read_paths(&home, &state, &work, eng, pool);
-            assert!(gem.contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-            assert!(gem.contains(&resolve_path(".codex/auth.json", Some(&home))));
-            assert!(
-                !gem.contains(&resolve_path(".gemini", Some(&home))),
-                "{eng} must not be locked out of ~/.gemini"
-            );
+        let paths = [
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".gemini",
+            ".ssh",
+            ".aws",
+        ];
+        for (name, pool, allowed) in [
+            ("claude-opus", None, Some(0)),
+            ("custom-writer", Some("anthropic"), None),
+            ("codex", None, Some(1)),
+            ("openai-deep", Some("openai"), Some(1)),
+            ("agy-pro", Some("agy-gemini"), Some(2)),
+            ("agy-3p", Some("agy-3p"), Some(2)),
+            ("gemini", None, Some(2)),
+            ("google-pro", Some("google"), Some(2)),
+        ] {
+            let deny = sandbox::default_deny_read_paths(&home, &state, &work, Some(name), pool);
+            assert!(deny.contains(&resolve_path("leaf-tokens", Some(&state))));
+            for (i, path) in paths.iter().enumerate() {
+                let p = resolve_path(path, Some(&home));
+                assert_eq!(deny.contains(&p), Some(i) != allowed, "{name} {path}");
+            }
         }
-
         // Working inside ~/.aws skips ~/.aws so the worker isn't locked out of its own workdir.
         let inside_aws = home.join(".aws/project");
         fs::create_dir_all(&inside_aws).unwrap();
-        let skipped = default_deny_read_paths(&home, &state, &inside_aws, "gemini", None);
+        let skipped =
+            sandbox::default_deny_read_paths(&home, &state, &inside_aws, Some("gemini"), None);
         assert!(!skipped.contains(&resolve_path(".aws", Some(&home))));
         assert!(skipped.contains(&resolve_path(".ssh", Some(&home))));
     }
@@ -724,15 +624,7 @@ mod tests {
             name: "codex".into(),
             mode: "write".into(),
             dir: non_git.clone(),
-            root: None,
-            _repo_lock: None,
-            cfg: crate::config::ChainHomeConfig::default(),
-            excluded: std::collections::BTreeSet::new(),
-            protected_paths: vec![],
-            prompt_file: None,
-            verify_cmd: None,
-            untrusted: false,
-            allowed_paths: vec![],
+            ..Default::default()
         };
         let caps = policy::resolve_capabilities(&ctx.cfg.policy, Some("fast"), "write", false);
         let spec = build_sandbox_spec(&ctx, "codex", None, &non_git, caps);
@@ -758,14 +650,9 @@ mod tests {
             mode: "readonly".into(),
             dir: work.clone(),
             root: Some(work.clone()),
-            _repo_lock: None,
             cfg,
-            excluded: std::collections::BTreeSet::new(),
-            protected_paths: vec![],
-            prompt_file: None,
-            verify_cmd: None,
             untrusted: true,
-            allowed_paths: vec![],
+            ..Default::default()
         };
         let (_tx, sb_mode, spec, _max_del, _root, _dir) = prepare_tx_and_sandbox(
             &ctx,
@@ -785,17 +672,16 @@ mod tests {
 
         let home = home_dir();
         let claude = build_sandbox_spec(&ctx, "claude", None, &work, spec.capabilities.clone());
+        let path = |s: &str| resolve_path(s, Some(&home));
         assert!(claude
             .deny_read_paths
-            .contains(&resolve_path(".claude/.credentials.json", Some(&home))));
+            .contains(&path(".claude/.credentials.json")));
         for rel in [".claude", ".claude.json"] {
-            assert!(!claude
-                .home_read_allows
-                .contains(&resolve_path(rel, Some(&home))));
+            assert!(!claude.home_read_allows.contains(&path(rel)));
         }
         assert!(claude
             .home_read_allows
-            .contains(&resolve_path(".local/share/claude", Some(&home))));
+            .contains(&path(".local/share/claude")));
         let gemini = sandbox_spec_for_attempt(
             &claude,
             &spec.capabilities,
@@ -806,12 +692,8 @@ mod tests {
             "google",
         );
         for rel in [".gemini", ".config/antigravity", ".config/agy"] {
-            assert!(gemini
-                .deny_read_paths
-                .contains(&resolve_path(rel, Some(&home))));
-            assert!(!gemini
-                .home_read_allows
-                .contains(&resolve_path(rel, Some(&home))));
+            assert!(gemini.deny_read_paths.contains(&path(rel)));
+            assert!(!gemini.home_read_allows.contains(&path(rel)));
         }
 
         let clone_root = tmp.0.join("clone");
@@ -843,22 +725,11 @@ mod tests {
             Some(state.join("ephemeral-codex"))
         );
         for cred in [".claude", ".claude.json", ".codex", ".gemini"] {
-            assert!(
-                !gate_spec
-                    .home_read_allows
-                    .contains(&resolve_path(cred, Some(&home))),
-                "gate must not allow reading {cred}"
-            );
+            assert!(!gate_spec.home_read_allows.contains(&path(cred)), "{cred}");
         }
-        assert!(gate_spec
-            .deny_read_paths
-            .contains(&resolve_path(".claude/.credentials.json", Some(&home))));
-        assert!(gate_spec
-            .deny_read_paths
-            .contains(&resolve_path(".codex/auth.json", Some(&home))));
-        assert!(gate_spec
-            .deny_read_paths
-            .contains(&resolve_path(".gemini", Some(&home))));
+        for cred in [".claude/.credentials.json", ".codex/auth.json", ".gemini"] {
+            assert!(gate_spec.deny_read_paths.contains(&path(cred)), "{cred}");
+        }
         assert!(!gate_spec.ephemeral_codex_home);
 
         // Trusted gate_allow_loopback enables loopback only when !untrusted, and preserves allowed_paths.

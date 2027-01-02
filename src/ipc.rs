@@ -14,7 +14,7 @@ mod imp {
         fs, io,
         os::unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
@@ -39,12 +39,9 @@ mod imp {
         PathBuf::from(os)
     }
 
-    fn ensure_private_dir(parent: &Path) -> io::Result<()> {
+    fn secure_socket_parent(parent: &Path) -> io::Result<()> {
         if !parent.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
+            crate::fs_util::ensure_private_dir(parent)?;
         }
         let meta = fs::symlink_metadata(parent)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -81,7 +78,7 @@ mod imp {
             let parent = path.parent().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "socket path needs parent dir")
             })?;
-            ensure_private_dir(parent)?;
+            secure_socket_parent(parent)?;
             let lock_path = lock_path_for(path);
             let (listener, dev, ino) = with_lock(&lock_path, || {
                 if let Ok(meta) = fs::symlink_metadata(path) {
@@ -255,9 +252,18 @@ mod tests {
     };
 
     fn short_tmp(label: &str) -> PathBuf {
-        let dir = PathBuf::from(format!("/tmp/ch-{label}-{:08x}", rand::random::<u32>()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        loop {
+            let name = format!("ch-{label}-{:08x}", rand::random::<u32>());
+            let mut dir = std::env::temp_dir().join(&name);
+            if default_socket_path(&dir).as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+                dir = Path::new("/tmp").join(name);
+            }
+            match crate::fs_util::create_private_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create socket directory: {e}"),
+            }
+        }
     }
 
     #[test]
@@ -294,7 +300,7 @@ mod tests {
     fn recovers_stale_socket_and_rejects_non_socket_or_symlink() {
         let root = short_tmp("ipc2");
         let sock = root.join("run").join("ch.sock");
-        fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        crate::fs_util::ensure_private_dir(sock.parent().unwrap()).unwrap();
         let listener = UnixListener::bind(&sock).unwrap();
         drop(listener);
         assert!(sock.exists());

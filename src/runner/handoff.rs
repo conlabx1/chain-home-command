@@ -1,7 +1,8 @@
-use super::{history, process};
+use super::{gate, history, process, AttemptPolicy, Run, Tree};
 use crate::{
     config::state_dir_path,
-    ledger::{atomic_json, with_lock},
+    fs_util::{ensure_private_dir, write_private_json},
+    ledger::{now, with_lock},
     status::print_json,
 };
 use clap::Args;
@@ -310,9 +311,9 @@ fn sanitize_bundle(bundle: &HandoffBundle) -> HandoffBundle {
 pub fn save_handoff(state_dir: &Path, bundle: &HandoffBundle) -> io::Result<()> {
     let path = handoff_path(state_dir, &bundle.run_id)?;
     let clean = sanitize_bundle(bundle);
-    fs::create_dir_all(state_dir)?;
+    ensure_private_dir(state_dir)?;
     with_lock(&state_dir.join("handoffs.lock"), || {
-        atomic_json(&path, &clean)?;
+        write_private_json(&path, &clean)?;
         history::prune(&state_dir.join("handoffs"), "json")
     })
 }
@@ -434,6 +435,69 @@ pub fn run_handoff(args: HandoffArgs) -> io::Result<()> {
         println!("게이트 출력:\n{}", bundle.gate_output);
     }
     Ok(())
+}
+
+pub(super) fn build_handoff_bundle(
+    run: &Run,
+    policy: &AttemptPolicy<'_>,
+    reason: HandoffReason,
+    engine: &str,
+    gate_cmd: Option<&str>,
+    gate_res: Option<&gate::GateResult>,
+    note: &str,
+) -> io::Result<HandoffBundle> {
+    let (run_id, mode, branch) = {
+        let st = run.lock();
+        (
+            st.worker.run_id.clone(),
+            st.worker.mode.clone(),
+            st.worker.branch.clone(),
+        )
+    };
+    let (changed_files, diff_stat) = match (policy.root, policy.before) {
+        (Some(root), Some(before)) => {
+            let owned_after;
+            let after = match &policy.after {
+                Some(tree) => tree,
+                None => {
+                    owned_after = Tree::read(root)?;
+                    &owned_after
+                }
+            };
+            let diff_stat = if policy.untrusted {
+                String::new()
+            } else {
+                Tree::stat(root, &before.base)?
+            };
+            (after.changed_files(root, before)?, diff_stat)
+        }
+        _ => (Vec::new(), String::new()),
+    };
+    let changed_file_hashes = compute_changed_file_hashes(policy.root, &changed_files);
+    Ok(HandoffBundle {
+        run_id,
+        timestamp: now(),
+        reason,
+        engine: engine.to_owned(),
+        mode,
+        untrusted_target: policy.untrusted,
+        branch,
+        changed_files,
+        changed_file_hashes,
+        diff_stat,
+        gate_cmd: gate_cmd.map(str::to_owned),
+        gate_exit_code: gate_res.map(|g| g.exit_code),
+        gate_output: gate_res
+            .map(|g| g.output_summary.clone())
+            .unwrap_or_default(),
+        note: note.to_owned(),
+    })
+}
+
+pub(super) fn save_handoff_logged(state_dir: &Path, bundle: &HandoffBundle) {
+    if let Err(e) = save_handoff(state_dir, bundle) {
+        eprintln!("chain-home: could not save handoff bundle: {e}");
+    }
 }
 
 #[cfg(test)]

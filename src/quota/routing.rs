@@ -1,5 +1,5 @@
 use super::{
-    cli::display_time, is_false, PoolCache, PoolStatus, DEFAULT_QUOTA_THRESHOLD,
+    cli::display_time, is_default, PoolCache, PoolStatus, DEFAULT_QUOTA_THRESHOLD,
     FIVE_HOUR_MIN_ELAPSED_SEC, FIVE_HOUR_WINDOW_SEC, PACE_SCORE_CAP, WEEKLY_MIN_ELAPSED_SEC,
     WEEKLY_WINDOW_SEC,
 };
@@ -90,20 +90,14 @@ pub(crate) fn compute_pool_pace(pool: &str, cache: &PoolCache, now_ts: i64) -> P
     if cache.cooldown_until.is_some() || matches!(cache.remaining_percent, None | Some(0.0)) {
         return PoolPace::default();
     }
-    let w5 = window_pace(
-        "5h",
-        cache.five_hour_remaining,
-        cache.five_hour_resets_at,
-        cache.five_hour_window_sec.unwrap_or(FIVE_HOUR_WINDOW_SEC),
-        now_ts,
-    );
-    let w7 = window_pace(
-        "weekly",
-        cache.weekly_remaining,
-        cache.weekly_resets_at,
-        cache.weekly_window_sec.unwrap_or(WEEKLY_WINDOW_SEC),
-        now_ts,
-    );
+    let [w5, w7] = cache.windows().map(|(kind, left, reset, duration)| {
+        let default = if kind == "5h" {
+            FIVE_HOUR_WINDOW_SEC
+        } else {
+            WEEKLY_WINDOW_SEC
+        };
+        window_pace(kind, left, reset, duration.unwrap_or(default), now_ts)
+    });
     let weekly_protected = cache.weekly_remaining.is_some_and(|r| r <= 20.0)
         || w7.as_ref().is_some_and(|p| p.status == "fast");
     let governing = if weekly_protected {
@@ -144,16 +138,12 @@ pub(crate) fn compute_pool_pace(pool: &str, cache: &PoolCache, now_ts: i64) -> P
     }
 }
 
-fn is_zero_f64(v: &f64) -> bool {
-    *v == 0.0
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TierCandidate {
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub boosted: bool,
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub boost_bonus: f64,
     pub engine: String,
     pub pool: String,
@@ -223,24 +213,8 @@ pub fn select_tier_candidates(
     candidates: &[(&str, &EngineConfig)],
     pools: &BTreeMap<String, PoolStatus>,
 ) -> io::Result<Vec<TierCandidate>> {
-    select_tier_candidates_with_penalty(tier, candidates, pools, 12)
+    select_tier_candidates_with_boosts(tier, candidates, pools, 12, &Default::default())
 }
-
-pub(crate) fn select_tier_candidates_with_penalty(
-    tier: &str,
-    candidates: &[(&str, &EngineConfig)],
-    pools: &BTreeMap<String, PoolStatus>,
-    active_load_penalty: u8,
-) -> io::Result<Vec<TierCandidate>> {
-    select_tier_candidates_with_boosts(
-        tier,
-        candidates,
-        pools,
-        active_load_penalty,
-        &crate::boost::BoostStore::default(),
-    )
-}
-
 pub(crate) fn select_tier_candidates_with_boosts(
     tier: &str,
     candidates: &[(&str, &EngineConfig)],
@@ -249,6 +223,7 @@ pub(crate) fn select_tier_candidates_with_boosts(
     boosts: &crate::boost::BoostStore,
 ) -> io::Result<Vec<TierCandidate>> {
     validate_tier(tier)?;
+    let boosts = boosts.filter_out_stale(pools, candidates);
     let mut ranked = Vec::new();
     let mut blocked = BTreeMap::new();
     for &(name, e) in candidates {
@@ -270,15 +245,16 @@ pub(crate) fn select_tier_candidates_with_boosts(
         candidate.boosted = boost_active;
         candidate.boost_bonus = if boost_active { eff.score_bonus } else { 0.0 };
         let degraded = remaining.is_some_and(|r| r <= 100.0 - threshold) && !overrides_priority;
-        let effective_priority = if overrides_priority {
-            e.priority.min(0)
+        let priority = e.priority;
+        let cost = if overrides_priority {
+            priority.min(0)
         } else {
-            e.priority
+            priority
         };
         let saturated = status.and_then(|s| s.available_slots) == Some(0);
         let active_load = status.map_or(0, |s| s.active_workers.saturating_add(s.reserved_slots));
         let score = candidate.base_score(status) + candidate.boost_bonus
-            - f64::from(effective_priority)
+            - f64::from(cost)
             - load_penalty(active_load, active_load_penalty);
         ranked.push(((degraded || saturated, degraded), score, candidate));
     }

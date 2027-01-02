@@ -307,7 +307,7 @@ pub fn save_scope_patch(
     let truncated = diff_bytes.len() > MAX_SCOPE_PATCH_BYTES || end < diff.len();
     let dir = state_dir.join("scope-patches");
     let patch_path = dir.join(format!("{run_id}.patch"));
-    fs::create_dir_all(state_dir)?;
+    crate::fs_util::ensure_private_dir(state_dir)?;
     with_lock(&state_dir.join("scope-patches.lock"), || {
         atomic_write(&patch_path, |file| {
             writeln!(file, "# Chain Home Scope Violation Patch")?;
