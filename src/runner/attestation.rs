@@ -459,6 +459,7 @@ pub fn save_signed_attestation(
     Ok(signed)
 }
 
+#[cfg(test)]
 pub fn check_attestation_freshness(
     state_dir: &Path,
     root: &Path,

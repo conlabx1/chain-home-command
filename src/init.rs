@@ -524,6 +524,7 @@ impl Layout {
         })
     }
 
+    #[cfg(test)]
     pub fn init(
         &self,
         mode: Mode,

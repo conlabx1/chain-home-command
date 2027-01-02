@@ -47,10 +47,6 @@ pub(super) fn pace_summary(pace: &PoolPace) -> String {
     }
 }
 
-pub fn run_quota_status(json: bool, refresh: bool) -> io::Result<()> {
-    run_quota_status_with_options(json, refresh, true)
-}
-
 pub fn run_quota_status_with_options(
     json: bool,
     refresh: bool,

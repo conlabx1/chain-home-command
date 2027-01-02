@@ -1,5 +1,5 @@
 use super::*;
-use chain_home_command::ledger::now;
+use chain_home_command::testing::now;
 fn probe(f: &Sandbox, name: &str, marker: &Path) -> Output {
     let binary = mock!(f, name; &format!("echo called > \"{}\"\nexit 0", marker.display()),
         &format!("echo called > \"{}\"\r\nexit /b 0", marker.display()));

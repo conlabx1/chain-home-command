@@ -43,6 +43,7 @@ impl ModePaths {
         }
     }
 
+    #[cfg(test)]
     pub fn isolated(root: &Path) -> Self {
         Self {
             config_dir: root.to_owned(),
@@ -320,10 +321,6 @@ pub fn codex_model_supports_persistent_in(codex_home: &Path, model: &str) -> boo
         }
     }
     is_gpt_6_3_astra(trimmed)
-}
-
-pub fn codex_model_supports_persistent(model: &str) -> bool {
-    codex_model_supports_persistent_in(&codex_home_dir(), model)
 }
 
 pub fn detected_persistent_models(codex_home: &Path) -> Vec<String> {

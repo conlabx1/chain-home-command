@@ -1,8 +1,5 @@
 mod audit;
-pub use audit::{
-    append_deletion_audit, read_deletion_audit, run_deletion_audit, DeletionAuditArgs,
-    DeletionAuditEntry,
-};
+pub use audit::{append_deletion_audit, run_deletion_audit, DeletionAuditArgs, DeletionAuditEntry};
 mod disclosure;
 pub mod snapshot;
 
@@ -24,10 +21,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub use snapshot::{
-    capture_baseline, check_unreported_deletions, detect_silent_changes, ObservedDeletion,
-    WorkspaceBaseline,
-};
+pub use snapshot::{capture_baseline, detect_silent_changes, ObservedDeletion, WorkspaceBaseline};
 
 const SILENT_CATEGORY: &str = category_name(DeletionCategory::SilentFsChange);
 const MAX_STOP_RETRIES: u32 = 2;

@@ -1,5 +1,5 @@
 use super::*;
-use chain_home_command::runner::attestation::{
+use chain_home_command::testing::{
     check_attestation_freshness_with_policy as inspect, repo_hash, AttestationFreshness as Fresh,
 };
 fn extract_run_id(out: &str) -> String {
@@ -197,7 +197,7 @@ fn run_untrusted_enforces_isolation_and_strips_canary_in_handoff_and_retry() {
         .arg("printf 'CANARY_PROMPT_INJECTION_V211\\n' >&2; exit 2")
         .words("--gate-retries 1")
         .exec();
-    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+    if !chain_home_command::testing::detect_sandbox_support().is_supported() {
         assert_eq!(allowed.status.code(), Some(2));
         return;
     }
@@ -280,7 +280,7 @@ message='MESSAGE_CANARY'
         let result=f.exec("run --engine stub --mode write --workdir . --prompt edit --untrusted --isolated --allowed-path src");
         let err = stderr(&result);
         excludes(&err, "CANARY");
-        if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+        if !chain_home_command::testing::detect_sandbox_support().is_supported() {
             assert_eq!(result.status.code(), Some(2));
             continue;
         }
@@ -455,7 +455,7 @@ fn assert_clean_verification_and_staleness(f: &Sandbox, verify_cmd: &str) -> Pat
     assert!(att_file.is_file());
     let key_path = f.0.join("settings/receipt.key");
     let wrong_key = f.0.join("settings/wrong.key");
-    chain_home_command::receipt::ensure_or_load_key(&wrong_key).unwrap();
+    chain_home_command::testing::ensure_or_load_key(&wrong_key).unwrap();
     freshness(f, &wrong_key, verify_cmd, Fresh::InvalidSignature);
     freshness(f, &key_path, verify_cmd, Fresh::FreshOfficial);
     // 1-byte post-verify mutation -> Stale!
@@ -491,7 +491,7 @@ fn trusted_verify_cmd_vs_cli_gate_clean_verify_test_changes_and_staleness() {
 #[cfg(unix)]
 #[test]
 fn untrusted_launch_failure_suppresses_stderr_and_preserves_engine_health() {
-    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+    if !chain_home_command::testing::detect_sandbox_support().is_supported() {
         return;
     }
     let f = Sandbox::new();

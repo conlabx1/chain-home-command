@@ -41,7 +41,7 @@ fn checklist_records_only_requested_ids_and_routes_brief() {
     commit_fixture(&f);
     let state = f.0.join("state/checklist").join(format!(
         "{}.json",
-        chain_home_command::runner::attestation::repo_hash(&f.repo())
+        chain_home_command::testing::repo_hash(&f.repo())
     ));
     let brief = f.text(0, "checklist --mode release --format ai-brief");
     assert_text!(brief; "[AI-BRIEF]", "#06 [P0][security]");
@@ -141,7 +141,7 @@ fn checklist_blocks_worker_attest_out_of_range_ttl_and_tampered_state() {
         assert!(!res.status.success(), "expected failure for ttl={bad_ttl}");
     }
     // 2. Worker cannot invoke --attest OR --record-pass
-    let token = chain_home_command::ledger::issue_leaf_token_for(
+    let token = chain_home_command::testing::issue_leaf_token_for(
         &f.0.join("state"),
         "ORCH-LEAF-1",
         "write",
@@ -168,7 +168,7 @@ fn checklist_blocks_worker_attest_out_of_range_ttl_and_tampered_state() {
     f.text(0, "checklist --attest 39 --ttl-days 30");
     let state_path = f.0.join("state/checklist").join(format!(
         "{}.json",
-        chain_home_command::runner::attestation::repo_hash(&f.repo())
+        chain_home_command::testing::repo_hash(&f.repo())
     ));
     let mut tampered: Value = read_json(&state_path);
     tampered["attestations"]["39"]["ttl_days"] = json!(90);

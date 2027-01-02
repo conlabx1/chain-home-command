@@ -35,6 +35,7 @@ pub struct AuditProgress {
     pub classified_path: String,
 }
 
+#[cfg(test)]
 pub type AuditEvidence = AuditProgress;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

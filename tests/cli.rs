@@ -49,7 +49,7 @@ impl Sandbox {
         for dir in ["repo", "home", "plugin", "settings"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let root = chain_home_command::paths::resolve_path(&root.to_string_lossy(), None);
+        let root = chain_home_command::testing::resolve_path(&root.to_string_lossy(), None);
         let sandbox = Self(root);
         sandbox.git(&["init", "-q"]);
         sandbox
@@ -152,6 +152,7 @@ impl Sandbox {
         fs::create_dir_all(&path).unwrap();
         path
     }
+    #[cfg(unix)]
     fn set_quota(&self, pool: &str, remaining: &str) {
         self.cli("quota set")
             .args([pool, remaining])
@@ -176,6 +177,7 @@ impl Sandbox {
             .env("ORCA_CLI_COMMAND", path);
         cmd
     }
+    #[cfg(unix)]
     fn latest_worker(&self) -> Value {
         read(self.0.join("state/ledger.jsonl"))
             .lines()
@@ -395,7 +397,7 @@ mod guard {
         let state = f.dir("state");
         let stale = json!({
             "event":"worker_run", "runId":"ORCH-old", "mode":"write", "workdir":f.repo(),
-            "changeVerdict":"NO_CHANGES_DETECTED", "timestamp":chain_home_command::ledger::now() - 60
+            "changeVerdict":"NO_CHANGES_DETECTED", "timestamp":chain_home_command::testing::now() - 60
         });
         write_file(state.join("ledger.jsonl"), format!("{stale}\n"));
         shell(&f, "PostToolUse", "chain-home run --mode write . p", 130);

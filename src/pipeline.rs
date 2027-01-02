@@ -1,13 +1,9 @@
 mod blinded;
 pub mod evidence;
-pub use blinded::{
-    build_blinded_plan_from_ranked, select_blinded_plan, BlindedPipelinePlan,
-    BlindedReviewerContext, BlindedSlot,
-};
+pub use blinded::{build_blinded_plan_from_ranked, select_blinded_plan};
 pub use evidence::{
     approve_human_gate, resolve_effective_base, sanitize_gate_filename, verify_ledger_runs,
-    verify_signed_human_approvals, EffectiveBase, HumanApprovalPayload, VerifiedRunEvidence,
-    HUMAN_APPROVAL_TTL_SEC,
+    EffectiveBase,
 };
 
 use crate::{

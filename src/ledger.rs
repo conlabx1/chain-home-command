@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 pub(crate) use sessions::session_exists;
-pub use sessions::{update_session, AuditEvidence, AuditProgress, OrcaWorkerRecord, SessionState};
+pub use sessions::{update_session, AuditProgress, OrcaWorkerRecord, SessionState};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -538,6 +538,7 @@ pub fn read_events(dir: &Path) -> io::Result<Vec<LedgerEvent>> {
     })
 }
 
+#[cfg(test)]
 pub fn issue_leaf_token(dir: &Path, id: &str, mode: &str) -> io::Result<String> {
     issue_leaf_token_for(dir, id, mode, None)
 }

@@ -1,4 +1,4 @@
-use super::*;
+use super::{audit::read_deletion_audit, disclosure::check_unreported_deletions, *};
 use crate::ledger::read_events;
 use crate::{
     config::{DeletionWatchConfig, DeletionWatchMode, ProtectedPathConfig},

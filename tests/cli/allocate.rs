@@ -1,5 +1,5 @@
 use super::*;
-use chain_home_command::ledger::now;
+use chain_home_command::testing::now;
 fn fixture() -> Sandbox {
     let f = Sandbox::new();
     let worker = shell_tool(f.0.join("worker"), "echo ready");

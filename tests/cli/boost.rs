@@ -131,7 +131,7 @@ fn boost_routes_to_mock_expands_slots_and_never_rewrites_quota() -> std::io::Res
 #[test]
 fn stale_pool_ignores_active_boost_in_allocate_and_routing() -> std::io::Result<()> {
     let f = fixture()?;
-    let stale_time = chain_home_command::ledger::now() - 3600;
+    let stale_time = chain_home_command::testing::now() - 3600;
     fs::create_dir_all(f.0.join("state"))?;
     let pools = json!({
         "openai":{"source":"manual","updatedAt":stale_time+3500,

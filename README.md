@@ -1,4 +1,4 @@
-# Chain Home Command 5.0.0
+# Chain Home Command 5.0.1
 
 Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 `bug-check`를 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 워커를 실행하기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
@@ -39,8 +39,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. `gh`가 있으면 `gh attestation verify`로 출처 증명을 자동 검증합니다(`--require-attestation`으로 필수 강제). 버전을 고정하려면 `bash install.sh --version 5.0.0 --prefix "$HOME/bin"`을 실행합니다. |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. `gh`가 있으면 `gh attestation verify`를 자동 검증합니다(`-RequireAttestation`으로 필수 강제). 버전을 고정하려면 `.\install.ps1 -Version 5.0.0`을 실행합니다. |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. `gh`가 있으면 `gh attestation verify`로 출처 증명을 자동 검증합니다(`--require-attestation`으로 필수 강제). 버전을 고정하려면 `bash install.sh --version 5.0.1 --prefix "$HOME/bin"`을 실행합니다. |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. `gh`가 있으면 `gh attestation verify`를 자동 검증합니다(`-RequireAttestation`으로 필수 강제). 버전을 고정하려면 `.\install.ps1 -Version 5.0.1`을 실행합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 

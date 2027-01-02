@@ -1,7 +1,7 @@
 use super::*;
 use std::{collections::BTreeSet, fs::OpenOptions, io::Write};
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn default_allow_read_files_for_macos(
     home: &Path,
     engine_name: Option<&str>,

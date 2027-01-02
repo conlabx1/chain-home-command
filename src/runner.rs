@@ -94,9 +94,7 @@ pub use gate::truncate_head_tail;
 pub(crate) use guard::is_protected_path;
 use guard::{resolve_excluded_pools, AttemptOutcome, AttemptPolicy};
 pub use handoff::{
-    build_retry_prompt, compute_changed_file_hashes, load_handoff, run_handoff,
-    sanitize_untrusted_field, save_handoff, FileHashEntry, HandoffArgs, HandoffBundle,
-    HandoffReason,
+    load_handoff, run_handoff, sanitize_untrusted_field, save_handoff, HandoffArgs, HandoffBundle,
 };
 pub use listing::engines;
 pub(crate) use listing::{engine_list, filter_ui_engines, inspect_engine_pools, EngineRow};

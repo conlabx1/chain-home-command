@@ -1,5 +1,5 @@
 use super::*;
-use chain_home_command::ledger::{process_alive, read_active_runs};
+use chain_home_command::testing::{process_alive, read_active_runs};
 use std::{
     io::{BufRead, BufReader, Read},
     net::TcpStream,
@@ -58,7 +58,7 @@ fn worker_visible_during_execution_and_removed_on_exit() {
 #[test]
 fn snapshot_displays_pace_and_clears_advice_when_fast_pools_change() {
     let f = Sandbox::new();
-    let time = chain_home_command::ledger::now();
+    let time = chain_home_command::testing::now();
     let sessions = f.dir("codex/sessions");
     let limits = json!({"rate_limits":{
         "primary":{"used_percent":40,"window_minutes":300,"resets_at":time+2700},
@@ -374,9 +374,9 @@ fn snapshot_exports_and_command_guards() {
     for key in ["pools", "engines", "recent", "activeRuns"] {
         assert!(json[key].is_array(), "{key}");
     }
-    chain_home_command::ledger::append_event(
+    chain_home_command::testing::append_event(
         &f.0.join("state"),
-        &chain_home_command::ledger::LedgerEvent {
+        &chain_home_command::testing::LedgerEvent {
             event: "worker_run".into(),
             detail: json!("</script>"),
             ..Default::default()

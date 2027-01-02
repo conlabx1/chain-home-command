@@ -259,7 +259,7 @@ fn static_audit_text_truncates_skipped_files_list_beyond_ten() {
 fn report_exports_anonymized_json_markdown_and_text_without_paths_or_ids() {
     let f = Sandbox::new();
     let state = f.dir("state");
-    let now = chain_home_command::ledger::now();
+    let now = chain_home_command::testing::now();
     let event = json!({
         "event":"worker_run", "timestamp":now, "engine":"claude", "mode":"write",
         "modelDowngraded":true, "requestedModel":"claude-opus-6-0", "actualModel":"claude-opus-5-5",
@@ -666,7 +666,7 @@ deny_pools = ["openai"]
 
 #[test]
 fn deletion_audit_filters_and_prints_json() {
-    use chain_home_command::deletion_watch::DeletionAuditEntry;
+    use chain_home_command::testing::DeletionAuditEntry;
     let f = Sandbox::new();
     let state_dir = f.dir("state");
     let entry = DeletionAuditEntry {

@@ -62,7 +62,6 @@ pub struct TxVerification {
 }
 
 pub struct TxCommitOutcome {
-    pub receipt: TxCommitReceipt,
     pub signed: Option<SignedReceipt<TxCommitReceipt>>,
 }
 
@@ -759,6 +758,9 @@ impl WorkspaceTx {
             return Err(e);
         }
         self.committed = true;
+        let Some(key) = loaded_key else {
+            return Ok(TxCommitOutcome { signed: None });
+        };
         let receipt = TxCommitReceipt {
             tx_id: self.tx_id.clone(),
             repo_hash: attestation::repo_hash(&self.repo_root),
@@ -769,16 +771,10 @@ impl WorkspaceTx {
             deleted_files: verification.deleted_files.clone(),
             committed: true,
         };
-        let signed = match loaded_key {
-            Some(key) => Some(receipt::sign_receipt(
-                ReceiptKind::TxCommit,
-                receipt.clone(),
-                now(),
-                &key,
-            )?),
-            None => None,
-        };
-        Ok(TxCommitOutcome { receipt, signed })
+        let signed = receipt::sign_receipt(ReceiptKind::TxCommit, receipt, now(), &key)?;
+        Ok(TxCommitOutcome {
+            signed: Some(signed),
+        })
     }
 
     fn apply_verified_changes(

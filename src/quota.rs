@@ -14,7 +14,7 @@ use crate::{
 #[cfg(test)]
 use cli::{clear_quota_in, pace_summary};
 pub(crate) use cli::{display_pool, percent};
-pub use cli::{run_quota_clear, run_quota_set, run_quota_status, run_quota_status_with_options};
+pub use cli::{run_quota_clear, run_quota_set, run_quota_status_with_options};
 use codex_probe::{probe_codex_app_server_usage, CODEX_CACHE_TTL_SEC};
 pub use probes::record_claude_stream_events;
 use probes::{probe_agy_usage, probe_orca_claude_usage};

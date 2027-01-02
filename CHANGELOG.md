@@ -4,10 +4,12 @@
 
 ### 변경 사항
 
+- CLI를 `src/main.rs`에서 `src/cli.rs`로 옮기고 `src/lib.rs`의 공개 프로덕션 모듈을 28개에서 0개로 줄여 크레이트 전체에서 rustc의 `dead_code` 검사가 작동하도록 했습니다. 사용하지 않는 항목 5개(필드 2개, 래퍼 함수 2개, 정규식 1개)를 삭제하고 5개는 테스트에서만, 3개는 플랫폼에 따라 컴파일하도록 했습니다.
 - Windows CI(`check (windows-latest)`, `-D warnings`)에서 발생한 `#[cfg(unix)]` 전용 미사용 import 경고 3건을 정리했습니다(`src/deletion_watch/audit.rs`, `src/config/policy_tests.rs`, `src/quota/tests.rs`).
 
-### Changes
+### English
 
+- Moved the CLI from `src/main.rs` to `src/cli.rs` and reduced public production modules in `src/lib.rs` from 28 to 0, enabling crate-wide `dead_code` checks by rustc. Removed 5 unused items (2 fields, 2 wrappers, 1 regex), gated 5 for tests only, and added platform gates to 3.
 - Gated or qualified three Unix-only imports to resolve `-D warnings` failures in `check (windows-latest)` CI (`src/deletion_watch/audit.rs`, `src/config/policy_tests.rs`, `src/quota/tests.rs`).
 
 ## [5.0.0] - 2027-01-02

@@ -373,10 +373,10 @@ fn direct_exit_does_not_wait_for_a_grandchild_holding_pipes() {
     assert_eq!(records(&f).last().unwrap()["exitCode"], 124);
     let grandchild_pid: u32 = read(&pid_file).trim().parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while chain_home_command::ledger::process_alive(grandchild_pid) && Instant::now() < deadline {
+    while chain_home_command::testing::process_alive(grandchild_pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(!chain_home_command::ledger::process_alive(grandchild_pid));
+    assert!(!chain_home_command::testing::process_alive(grandchild_pid));
 }
 
 #[test]

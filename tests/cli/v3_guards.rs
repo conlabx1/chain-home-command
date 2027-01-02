@@ -1,5 +1,5 @@
 use super::*;
-use chain_home_command::{ledger, runner::attestation};
+use chain_home_command::testing;
 fn source_repo() -> Sandbox {
     let f = Sandbox::new();
     f.dir("repo/src");
@@ -41,7 +41,7 @@ fn seed(f: &Sandbox, id: &str, engine: &str, model: &str, mode: &str, verdict: &
     };
     let state = f.dir("state");
     let key_path = f.0.join("settings/receipt.key");
-    let mut worker = ledger::WorkerRunSummary {
+    let mut worker = testing::WorkerRunSummary {
         run_id: id.into(),
         engine: engine.into(),
         actual_model: model.into(),
@@ -51,13 +51,13 @@ fn seed(f: &Sandbox, id: &str, engine: &str, model: &str, mode: &str, verdict: &
         workdir: f.repo().to_string_lossy().into_owned(),
         change_verdict: verdict.into(),
         exit_code: Some(0),
-        timestamp: ledger::now(),
+        timestamp: testing::now(),
         ..Default::default()
     };
-    ledger::sign_worker_summary_with_key_path(&mut worker, &key_path).unwrap();
-    ledger::append_event(
+    testing::sign_worker_summary_with_key_path(&mut worker, &key_path).unwrap();
+    testing::append_event(
         &state,
-        &ledger::LedgerEvent {
+        &testing::LedgerEvent {
             event: "worker_run".into(),
             worker,
             ..Default::default()
@@ -70,7 +70,7 @@ fn seed_pair(f: &Sandbox, implementation: &str, audit: &str) {
     seed_ledger_worker_run(f, audit, "agy-deep");
 }
 fn seed_ledger_worker_run_mode(f: &Sandbox, run_id: &str, engine: &str, mode: &str) {
-    let fp = attestation::capture_tree_fingerprint(&f.repo()).unwrap();
+    let fp = testing::capture_tree_fingerprint(&f.repo()).unwrap();
     let verdict = if mode == "write" {
         "CHANGES_DETECTED"
     } else {
@@ -108,8 +108,8 @@ fn pipeline_check_catches_porcelain_rename_unsigned_attestation_and_json_verify(
         .text(0);
     // Unsigned attestation must be rejected when --require-attestation is passed.
     let state_att = f.dir("state/attestations");
-    let fp = attestation::capture_tree_fingerprint(&f.repo()).unwrap();
-    let repo_h = attestation::repo_hash(&f.repo());
+    let fp = testing::capture_tree_fingerprint(&f.repo()).unwrap();
+    let repo_h = testing::repo_hash(&f.repo());
     let unsigned = json!({
         "runId": "ORCH-1", "timestamp": 1700000000, "repoHash": repo_h,
         "source": "trusted_verify_cmd", "official": true, "valid": true,
@@ -184,20 +184,20 @@ fn run_sandbox_and_tx_block_git_write_persist_receipt_and_preserve_attestation()
     // 2. Worker attempting .git/config write is blocked by Seatbelt inside tx,
     //    and a pre-existing signed live attestation survives TX_ROLLED_BACK untouched.
     let prior_lib = read(f.repo().join("src/lib.rs"));
-    let repo_h = attestation::repo_hash(&f.repo());
-    let fp = attestation::capture_tree_fingerprint(&f.repo()).unwrap();
+    let repo_h = testing::repo_hash(&f.repo());
+    let fp = testing::capture_tree_fingerprint(&f.repo()).unwrap();
     let att_path =
         f.0.join("state/attestations")
             .join(format!("{repo_h}.json"));
-    let seeded_att = attestation::VerificationAttestation {
+    let seeded_att = testing::VerificationAttestation {
         run_id: "ORCH-SEED".into(),
         timestamp: 1_700_000_000,
         repo_hash: repo_h,
-        source: attestation::GateSource::TrustedVerifyCmd,
+        source: testing::GateSource::TrustedVerifyCmd,
         official: true,
         valid: true,
         dirty_during_verify: false,
-        execution_mode: attestation::VerifyExecutionMode::InPlace,
+        execution_mode: testing::VerifyExecutionMode::InPlace,
         tree_hash: fp.tree_hash,
         exclude_hash: fp.exclude_hash,
         cmd_hash: "0".repeat(64),
@@ -207,7 +207,7 @@ fn run_sandbox_and_tx_block_git_write_persist_receipt_and_preserve_attestation()
         receipt_sig: None,
         receipt_key_id: None,
     };
-    attestation::save_signed_attestation(
+    testing::save_signed_attestation(
         &f.0.join("state"),
         &f.0.join("settings/receipt.key"),
         &seeded_att,
@@ -355,7 +355,7 @@ fn check_owner_approval() {
     f.write("src/login.rs", "pub fn login() {}\n");
     seed_pair(&f, "ORCH-IMPL-4", "ORCH-AUDIT-4");
     // Worker cannot call pipeline approve.
-    let token = ledger::issue_leaf_token_for(
+    let token = testing::issue_leaf_token_for(
         &f.0.join("state"),
         "ORCH-WORKER-BLOCK",
         "write",
@@ -412,8 +412,8 @@ fn check_owner_approval() {
 fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_hash() {
     // 1. sanitize_gate_filename distinguishes "foo/bar" from "foo.bar".
     assert_ne!(
-        chain_home_command::pipeline::sanitize_gate_filename("foo/bar"),
-        chain_home_command::pipeline::sanitize_gate_filename("foo.bar")
+        testing::sanitize_gate_filename("foo/bar"),
+        testing::sanitize_gate_filename("foo.bar")
     );
     // 2. Missing impl run (even when --impl-run-id is omitted and audit run exists) -> ready=false.
     {
@@ -461,7 +461,7 @@ fn pipeline_wave4a_impl_required_pool_match_base_head_receipt_guards_and_gate_ha
 }
 fn check_signed_models() {
     let f = source_repo();
-    let fp = attestation::capture_tree_fingerprint(&f.repo()).unwrap();
+    let fp = testing::capture_tree_fingerprint(&f.repo()).unwrap();
     let hash = &fp.tree_hash;
     let changed = "CHANGES_DETECTED";
     let unchanged = "NO_CHANGES_DETECTED";

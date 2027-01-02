@@ -251,7 +251,7 @@ fn untrusted_deletion_guard_reports_counts_without_filenames() {
     f.config(format!("[policy]\nsandbox_mode = \"off\"\n[policy.capabilities.untrusted]\nfs_write = true\n{engine_cfg}"));
     let result =
         f.exec("run --engine stub --mode write --workdir . --prompt edit --untrusted --isolated");
-    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+    if !chain_home_command::testing::detect_sandbox_support().is_supported() {
         assert_eq!(result.status.code(), Some(2));
         return;
     }
@@ -285,7 +285,7 @@ fn assert_untrusted_isolation_modes(f: &Sandbox) {
         assert!(!String::from_utf8_lossy(&blocked.stdout).contains("ok"));
     }
     let readonly_ok = untrusted("readonly", "safe review").arg("--turn0").exec();
-    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+    if !chain_home_command::testing::detect_sandbox_support().is_supported() {
         assert_eq!(readonly_ok.status.code(), Some(2));
         return;
     }
@@ -304,7 +304,7 @@ fn untrusted_mode_requires_isolation_disables_turn0_and_strips_raw_gate_output()
     let engine_cfg = "[engines.untrusted-eng]\nkind = 'cli'\ncommand = '/bin/sh'\nargs = ['-c', \"cat; printf 'draft\\\\n' >> work.txt; printf 'ok\\\\n'\"]\n".to_owned();
     f.config(format!("[policy]\nsandbox_mode = \"off\"\n[policy.capabilities.untrusted]\nfs_write = true\n{engine_cfg}"));
     assert_untrusted_isolation_modes(&f);
-    if !chain_home_command::sandbox::detect_sandbox_support().is_supported() {
+    if !chain_home_command::testing::detect_sandbox_support().is_supported() {
         return;
     }
     // Untrusted write+gate succeeds with CHAIN_HOME_ISOLATED=1 and suppresses raw gate canary.

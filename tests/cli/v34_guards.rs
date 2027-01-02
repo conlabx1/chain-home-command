@@ -72,7 +72,7 @@ fn default_auto_policy_denies_untrusted_write_and_blocks_sandbox_escape() {
         "[engines.stub]\nkind = 'cli'\ncommand = '{}'\n",
         worker.display()
     ));
-    let support = chain_home_command::sandbox::detect_sandbox_support();
+    let support = chain_home_command::testing::detect_sandbox_support();
     #[cfg(target_os = "macos")]
     assert!(
         support.is_supported(),

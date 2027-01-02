@@ -1,4 +1,4 @@
-# Chain Home Command 5.0.0
+# Chain Home Command 5.0.1
 
 Chain Home Command is a single-binary Rust control and verification layer for multi-model orchestration. It brings together trusted-only declarative policy (`[policy]`), OS kernel sandboxing (macOS Seatbelt and Linux `bwrap`), APFS CoW workspace transactions, HMAC-SHA256 signed receipts, a Unix domain socket (`ch.sock`) control channel, 3-layer deletion and dataset integrity monitoring, quota- and pace-aware worker routing, a typed multi-vendor pipeline, zero-token static audits, and `bug-check`. Once connected, run `chain-home ui --open --watch` so most checks run in the background, and check actual effective permissions with `chain-home policy show` before relying on isolation.
 
@@ -39,8 +39,8 @@ Install Git, then install the single `chain-home` binary using one of the option
 
 | Environment | Installation |
 | --- | --- |
-| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Automatically runs `gh attestation verify` when `gh` is available (`--require-attestation` to enforce). Pin a version with `bash install.sh --version 5.0.0 --prefix "$HOME/bin"`. |
-| Windows x64 | Run `.\install.ps1` in PowerShell. Automatically runs `gh attestation verify` when `gh` is available (`-RequireAttestation` to enforce). Pin a version with `.\install.ps1 -Version 5.0.0`. |
+| macOS or GNU/Linux | Run `bash install.sh` and add `$HOME/.local/bin` to `PATH`. Automatically runs `gh attestation verify` when `gh` is available (`--require-attestation` to enforce). Pin a version with `bash install.sh --version 5.0.1 --prefix "$HOME/bin"`. |
+| Windows x64 | Run `.\install.ps1` in PowerShell. Automatically runs `gh attestation verify` when `gh` is available (`-RequireAttestation` to enforce). Pin a version with `.\install.ps1 -Version 5.0.1`. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | Manual | Download the archive for your OS and CPU from [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases), verify its SHA-256 against `SHA256SUMS.txt`, and place the binary on `PATH`. |
 
