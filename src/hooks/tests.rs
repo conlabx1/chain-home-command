@@ -152,6 +152,15 @@ pre_tool_use_denies_truncated_removal_loop(f) {
     let command = format!(r#"for p in{dirs} ~/.gemini/settings.json; do rm -f "$p"; done"#);
     f.deny(&f.cfg, "loop-limit", "Bash", json!({"command":command}));
 }
+pre_tool_use_denies_protected_changes_in_implicit_loops(mut f) {
+    f.cfg.protected_paths.push(ProtectedPathConfig { path: "~/.gemini".into(), allow_exceptions: vec![] });
+    f.deny(&f.cfg, "loop-write", "Bash", json!({
+        "command": "set -- a; for p; do echo x > ~/.gemini/settings.json; done"
+    }));
+    f.deny(&f.cfg, "loop-remove", "Bash", json!({
+        "command": r#"set -- ~/.gemini/settings.json; for p; do rm -f "$p"; done"#
+    }));
+}
 corrupt_modes_do_not_block_hook_decisions(mut f) {
     fs::write(f.state.0.join("modes.json"), "{").unwrap();
     f.cfg.direct_edit_guard = false;

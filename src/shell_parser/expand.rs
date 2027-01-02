@@ -368,10 +368,22 @@ pub(super) fn record_local_declarations(words: &[String], scope: &mut HashSet<St
 fn is_positional_var(name: &str) -> bool {
     matches!(name, "@" | "*") || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
 }
-fn positional_args(ctx: &Context) -> Vec<String> {
+pub(super) fn positional_args(ctx: &Context) -> Vec<String> {
     (1..)
         .map_while(|n| ctx.vars.get(&n.to_string()).cloned())
         .collect()
+}
+pub(super) fn clear_positional_args(ctx: &mut Context) {
+    ctx.vars.retain(|k, _| !is_positional_var(k));
+}
+pub(super) fn set_positional_args(ctx: &mut Context, args: &[String]) {
+    clear_positional_args(ctx);
+    for (i, arg) in args.iter().enumerate() {
+        ctx.vars.insert((i + 1).to_string(), arg.clone());
+    }
+    let joined = args.join(" ");
+    ctx.vars.insert("@".into(), joined.clone());
+    ctx.vars.insert("*".into(), joined);
 }
 
 impl Inspector<'_> {
@@ -426,6 +438,8 @@ impl Inspector<'_> {
             if items.len() > MAX_LOOP_ITEMS {
                 truncated = true;
             }
+        } else {
+            truncated = true;
         }
         items.truncate(MAX_LOOP_ITEMS);
         let prior = self.attest;
@@ -506,13 +520,7 @@ impl Inspector<'_> {
         }
         let body = body.clone();
         let mut local = call_env.clone();
-        local.vars.retain(|k, _| !is_positional_var(k));
-        for (i, arg) in args.iter().enumerate() {
-            local.vars.insert((i + 1).to_string(), arg.clone());
-        }
-        let joined = args.join(" ");
-        local.vars.insert("@".into(), joined.clone());
-        local.vars.insert("*".into(), joined);
+        set_positional_args(&mut local, args);
         self.fn_expansions += 1;
         self.fn_depth += 1;
         self.local_scopes.push(HashSet::new());

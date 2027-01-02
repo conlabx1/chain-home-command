@@ -590,6 +590,9 @@ impl Layout {
         } else {
             b"[auto_detect]\nenabled = true\n"
         };
+        if !dry {
+            crate::fs_util::ensure_private_dir(&self.config)?;
+        }
         let cfg_path = self.config.join("config.toml");
         install_under(&self.config, &cfg_path, default_cfg, false, dry, false)?;
         if !options.no_scaffold {

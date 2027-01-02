@@ -345,6 +345,34 @@ fn functions_and_loops() {
 }
 
 #[test]
+fn implicit_loops_use_shell_positional_args() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    targets!(base, shell_write_targets;
+        ["~/.gemini/settings.json"] =>
+            "set -- a; for p; do touch ~/.gemini/settings.json; done",
+            r#"f() { set -- ~/.gemini/settings.json; for p; do rm -f "$p"; done; }; f"#;
+        ["keep"] => r#"f() { shift; for p; do touch "$p"; done; }; f skip keep"#;
+    );
+
+    let settings = resolve_path("~/.gemini/settings.json", Some(base));
+    let removal = inspect(
+        r#"set -- ~/.gemini/settings.json; for p; do rm -f "$p"; done"#,
+        base,
+    );
+    assert!(removal.shell_write_targets.contains(&settings));
+    assert!(!removal.deletion_signals.is_empty());
+
+    let unknown = inspect("for p; do touch ~/.gemini/settings.json; done", base);
+    assert!(unknown.analysis_incomplete);
+    assert!(unknown.shell_write_targets.contains(&settings));
+
+    let options = inspect("set -euo pipefail; ls", base);
+    assert!(!options.analysis_incomplete);
+    assert!(options.shell_write_targets.is_empty());
+}
+
+#[test]
 fn loop_limit_and_missing_oldpwd_fail_closed() {
     let tmp = TempDir::new();
     let dirs = (1..=32).map(|i| format!(" /tmp/d{i}")).collect::<String>();

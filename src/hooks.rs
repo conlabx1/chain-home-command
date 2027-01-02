@@ -940,9 +940,11 @@ pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Val
         Ok(result) => result,
         Err(_) => {
             eprintln!("chain-home: warning: hook panicked; failing closed");
-            Ok(host
-                .detect(payload)
-                .decision(event, Some("Chain Home 내부 오류로 안전 측 차단했습니다.")))
+            let detected = host.detect(payload);
+            if event == HookEvent::Stop && payload["stop_hook_active"].as_bool() == Some(true) {
+                return Ok(detected.decision(event, None));
+            }
+            Ok(detected.decision(event, Some("Chain Home 내부 오류로 안전 측 차단했습니다.")))
         }
     }
 }
