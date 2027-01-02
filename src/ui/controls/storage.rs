@@ -1,277 +1,278 @@
-use super::{ClaudeSyncOutcome, ControlError};
-use crate::{ledger, modes::ModePaths, paths::open_regular_nofollow};
+use super::super::{
+    auth::{regular_file, reject_symlink_dir},
+    ensure_private_dir, write_checked,
+};
+use super::{toml_edit_ops, ControlError as Error, ControlRequest, Result};
+use crate::{config::ChainHomeConfig, ledger, modes::ModePaths, paths::open_regular_nofollow};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    io::{self, Read},
+    path::Path,
 };
+use subtle::ConstantTimeEq;
 
-pub(super) const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-pub(super) const MAX_SETTINGS_MODEL_CHARS: usize = 128;
-pub(super) const MAX_RETAINED_BACKUPS: usize = 20;
-pub(super) const LOCAL_BACKUP_PREFIX: &str = "local.toml.pre-ui-";
-pub(super) const SETTINGS_BACKUP_PREFIX: &str = "claude-settings.json.pre-ui-";
+const LIMIT: u64 = 4 * 1024 * 1024;
+const LOCAL: &str = "local.toml.pre-ui-";
+const SETTINGS: &str = "claude-settings.json.pre-ui-";
+const MAX_RETAINED_BACKUPS: usize = 20;
 
-pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => s[..idx].to_owned(),
-        None => s.to_owned(),
+fn check_paths(p: &ModePaths, sync: bool) -> Result<()> {
+    reject_symlink_dir(&p.config_dir)?;
+    reject_symlink_dir(&p.config_dir.join("backups"))?;
+    for file in ["controls.lock", "modes.lock", "local.toml"] {
+        regular_file(&p.config_dir.join(file))?;
     }
+    if sync {
+        reject_symlink_dir(&p.claude_home)?;
+        regular_file(&p.claude_home.join("settings.json"))?;
+    }
+    Ok(())
 }
 
-pub(super) fn reject_symlink_dir(path: &Path) -> Result<(), ControlError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ControlError::PermissionDenied(format!(
-                    "refusing symlink directory: {}",
-                    path.display()
-                )));
-            }
-            if !meta.file_type().is_dir() {
-                return Err(ControlError::PermissionDenied(format!(
-                    "expected regular directory: {}",
-                    path.display()
-                )));
-            }
-            Ok(())
+fn checked_dir(path: &Path) -> Result<()> {
+    reject_symlink_dir(path)?;
+    ensure_private_dir(path)?;
+    Ok(reject_symlink_dir(path)?)
+}
+
+fn locked<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    regular_file(path)?;
+    ledger::with_lock(path, || Ok(action())).map_err(lock_error)?
+}
+fn lock_error(e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => {
+            Error::PermissionDenied(e.to_string())
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(ControlError::Io(e)),
+        _ => Error::Io(e),
     }
 }
 
-pub(super) fn reject_symlink_file(path: &Path) -> Result<Option<fs::Metadata>, ControlError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(ControlError::PermissionDenied(format!(
-                    "refusing symlink or non-regular file: {}",
-                    path.display()
-                )));
-            }
-            Ok(Some(meta))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ControlError::Io(e)),
-    }
+#[derive(Default)]
+pub(super) struct ConfigFile {
+    pub(super) raw: String,
+    mode: Option<u32>,
 }
-
-pub(super) fn read_regular_file_nofollow(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<Option<(String, fs::Metadata)>, ControlError> {
-    let Some(pre) = reject_symlink_file(path)? else {
-        return Ok(None);
+pub(super) fn read(path: &Path) -> Result<ConfigFile> {
+    let Some(pre) = regular_file(path)? else {
+        return Ok(ConfigFile::default());
     };
     let file = match open_regular_nofollow(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            return Err(ControlError::PermissionDenied(e.to_string()));
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ConfigFile::default()),
+        Err(e) => return Err(lock_error(e)),
+    };
+    let meta = ledger::verify_opened_regular(path, &file, Some(&pre)).map_err(lock_error)?;
+    if meta.len() > LIMIT {
+        return Err(Error::InvalidData("file exceeds 4 MiB".into()));
+    }
+    let mut raw = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut raw)?;
+    check_size(&raw)?;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777;
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = meta;
+        0o600
+    };
+    Ok(ConfigFile {
+        raw,
+        mode: Some(mode),
+    })
+}
+fn check_size(raw: &str) -> Result<()> {
+    if raw.len() as u64 > LIMIT {
+        return Err(Error::InvalidData("file exceeds 4 MiB".into()));
+    }
+    Ok(())
+}
+
+fn write(path: &Path, raw: &str, mode: u32) -> Result<()> {
+    Ok(write_checked(path, raw, mode)?)
+}
+
+impl ConfigFile {
+    fn fingerprint(&self) -> [u8; 33] {
+        let mut digest = [0; 33];
+        if self.mode.is_some() {
+            digest[0] = 1;
+            digest[1..].copy_from_slice(&Sha256::digest(self.raw.as_bytes()));
         }
-        Err(e) => return Err(ControlError::Io(e)),
-    };
-    let post =
-        ledger::verify_opened_regular(path, &file, Some(&pre)).map_err(|e| match e.kind() {
-            io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput => {
-                ControlError::PermissionDenied(e.to_string())
-            }
-            _ => ControlError::Io(e),
-        })?;
-    if post.len() > max_bytes {
-        return Err(ControlError::InvalidData(format!(
-            "file exceeds {max_bytes} byte limit: {}",
-            path.display()
-        )));
+        digest
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(ControlError::InvalidData(format!(
-            "file exceeds {max_bytes} byte limit: {}",
-            path.display()
-        )));
+    fn commit(&self, path: &Path, updated: &str, backup: &Path) -> Result<()> {
+        if self.raw == updated {
+            return Ok(());
+        }
+        if self.mode.is_some() {
+            write(backup, &self.raw, 0o600)?;
+        }
+        write(path, updated, self.mode.unwrap_or(0o600))
     }
-    let text = String::from_utf8(bytes).map_err(|e| {
-        ControlError::InvalidData(format!("invalid UTF-8 in {}: {e}", path.display()))
-    })?;
-    Ok(Some((text, post)))
+    fn restore(&self, path: &Path) -> Result<()> {
+        if let Some(mode) = self.mode {
+            return write(path, &self.raw, mode);
+        }
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
-pub(super) struct ClaudeSettingsInfo {
-    pub(super) model: Option<String>,
-    pub(super) status: &'static str,
-}
-
-pub(super) fn read_claude_settings_info(claude_home: &Path) -> ClaudeSettingsInfo {
-    let invalid = || ClaudeSettingsInfo {
-        model: None,
-        status: "invalid",
+pub(super) fn settings_info(home: &Path) -> (Option<String>, &'static str) {
+    let invalid = (None, "invalid");
+    let Ok(file) = reject_symlink_dir(home)
+        .map_err(Error::from)
+        .and_then(|_| read(&home.join("settings.json")))
+    else {
+        return invalid;
     };
-    let absent = || ClaudeSettingsInfo {
-        model: None,
-        status: "absent",
-    };
-    match fs::symlink_metadata(claude_home) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return absent(),
-        _ => return invalid(),
+    if file.mode.is_none() {
+        return (None, "absent");
     }
-    let raw = match read_regular_file_nofollow(&claude_home.join("settings.json"), MAX_CONFIG_BYTES)
-    {
-        Ok(Some((raw, _))) => raw,
-        Ok(None) => return absent(),
-        Err(_) => return invalid(),
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return invalid();
-    };
-    let Some(map) = value.as_object() else {
-        return invalid();
+    let Ok(Value::Object(map)) = serde_json::from_str(&file.raw) else {
+        return invalid;
     };
     match map.get("model") {
-        None | Some(serde_json::Value::Null) => ClaudeSettingsInfo {
-            model: None,
-            status: "missing_model",
-        },
-        Some(serde_json::Value::String(model)) if model.is_empty() => ClaudeSettingsInfo {
-            model: None,
-            status: "missing_model",
-        },
-        Some(serde_json::Value::String(model)) => ClaudeSettingsInfo {
-            model: Some(truncate_chars(model, MAX_SETTINGS_MODEL_CHARS)),
-            status: "ok",
-        },
-        Some(_) => invalid(),
+        Some(Value::String(s)) if !s.is_empty() => (Some(s.chars().take(128).collect()), "ok"),
+        None | Some(Value::Null | Value::String(_)) => (None, "missing_model"),
+        _ => invalid,
     }
 }
 
-fn create_dir_private(path: &Path, recursive: bool) -> Result<(), ControlError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(recursive);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+fn updated_settings(file: &ConfigFile, model: &str) -> Result<Option<String>> {
+    if file.mode.is_none() {
+        return Ok(None);
     }
-    match builder.create(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(ControlError::Io(e)),
+    let invalid = || Error::InvalidData("invalid settings.json".into());
+    let mut map: serde_json::Map<String, Value> =
+        serde_json::from_str(&file.raw).map_err(|_| invalid())?;
+    let target = Value::String(format!("{model}[1m]"));
+    match map.get("model") {
+        Some(v) if v == &target => return Ok(None),
+        None | Some(Value::Null | Value::String(_)) => (),
+        _ => return Err(invalid()),
     }
+    map.insert("model".into(), target);
+    let updated = serde_json::to_string_pretty(&map).map_err(|_| invalid())? + "\n";
+    check_size(&updated)?;
+    let verified: serde_json::Map<String, Value> =
+        serde_json::from_str(&updated).map_err(|_| invalid())?;
+    if verified != map {
+        return Err(invalid());
+    }
+    Ok(Some(updated))
 }
 
-pub(super) fn ensure_private_dir(dir: &Path) -> Result<(), ControlError> {
-    reject_symlink_dir(dir)?;
-    match fs::symlink_metadata(dir) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            create_dir_private(dir, true)?;
-            reject_symlink_dir(dir)
+pub(super) struct Plan {
+    local: ConfigFile,
+    settings: ConfigFile,
+    pub(super) updated: String,
+    updated_settings: Option<String>,
+    pub(super) cfg: ChainHomeConfig,
+}
+
+impl Plan {
+    pub(super) fn prepare(p: &ModePaths, req: &ControlRequest) -> Result<Self> {
+        let model = req.settings_model();
+        check_paths(p, model.is_some())?;
+        let local = read(&p.config_dir.join("local.toml"))?;
+        let (updated, cfg) = toml_edit_ops::edit(&local.raw, req)?;
+        check_size(&updated)?;
+        let mut settings = ConfigFile::default();
+        let updated_settings = if let Some(model) = model {
+            settings = read(&p.claude_home.join("settings.json"))?;
+            updated_settings(&settings, model)?
+        } else {
+            None
+        };
+        Ok(Self {
+            local,
+            settings,
+            updated,
+            updated_settings,
+            cfg,
+        })
+    }
+    pub(super) fn changed(&self) -> bool {
+        self.updated != self.local.raw || self.updated_settings.is_some()
+    }
+    pub(super) fn settings_summary(&self, model: &str) -> String {
+        if self.updated_settings.is_some() {
+            format!("settings.json → {model}[1m]")
+        } else if self.settings.mode.is_some() {
+            format!("settings.json 유지({model}[1m])")
+        } else {
+            "settings.json 없음(건너뜀)".into()
         }
-        Err(e) => Err(ControlError::Io(e)),
     }
-}
-
-pub(super) fn ensure_backups_dir(config_dir: &Path) -> Result<PathBuf, ControlError> {
-    ensure_private_dir(config_dir)?;
-    let backups = config_dir.join("backups");
-    reject_symlink_dir(&backups)?;
-    match fs::symlink_metadata(&backups) {
-        Ok(_) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = fs::Permissions::from_mode(0o700);
-                if let Err(e) = fs::set_permissions(&backups, perms) {
-                    return Err(ControlError::Io(e));
+    pub(super) fn commit(&self, p: &ModePaths, req: &ControlRequest) -> Result<()> {
+        check_paths(p, req.settings_model().is_some())?;
+        checked_dir(&p.config_dir)?;
+        locked(&p.config_dir.join("controls.lock"), || {
+            locked(&p.config_dir.join("modes.lock"), || {
+                let current = Self::prepare(p, req).map_err(|e| match e {
+                    Error::InvalidData(_) => Error::ConfigChanged,
+                    other => other,
+                })?;
+                let same = self.local.fingerprint().ct_eq(&current.local.fingerprint())
+                    & self
+                        .settings
+                        .fingerprint()
+                        .ct_eq(&current.settings.fingerprint());
+                if !bool::from(same) {
+                    return Err(Error::ConfigChanged);
                 }
-            }
-            Ok(backups)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            create_dir_private(&backups, false)?;
-            reject_symlink_dir(&backups)?;
-            Ok(backups)
-        }
-        Err(e) => Err(ControlError::Io(e)),
+                current.write_files(p)
+            })
+        })
     }
-}
-
-pub(super) fn atomic_write_bytes(
-    path: &Path,
-    bytes: &[u8],
-    preserve_perms: Option<fs::Permissions>,
-) -> Result<(), ControlError> {
-    reject_symlink_file(path)?;
-    ledger::atomic_write(path, |file| {
-        file.write_all(bytes)?;
-        file.flush()?;
+    pub(super) fn write_files(&self, p: &ModePaths) -> Result<()> {
+        let dir = p.config_dir.join("backups");
+        checked_dir(&dir)?;
         #[cfg(unix)]
-        if let Some(perms) = preserve_perms {
-            file.set_permissions(perms)?;
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let suffix = format!("{}-{:016x}", ledger::now(), rand::random::<u64>());
+        let local = p.config_dir.join("local.toml");
+        self.local
+            .commit(&local, &self.updated, &dir.join(format!("{LOCAL}{suffix}")))?;
+        if let Some(updated) = &self.updated_settings {
+            let path = p.claude_home.join("settings.json");
+            if let Err(e) =
+                self.settings
+                    .commit(&path, updated, &dir.join(format!("{SETTINGS}{suffix}")))
+            {
+                if self.local.raw != self.updated {
+                    self.local.restore(&local).map_err(|rb| {
+                        Error::RollbackFailed(format!(
+                            "{e} (local.toml rollback ALSO failed: {rb})"
+                        ))
+                    })?;
+                    return Err(match e {
+                        Error::PermissionDenied(msg) => {
+                            Error::PermissionDenied(format!("{msg} (local.toml rolled back)"))
+                        }
+                        Error::Io(err) => Error::Io(io::Error::new(
+                            err.kind(),
+                            format!("{err} (local.toml rolled back)"),
+                        )),
+                        other => other,
+                    });
+                }
+                return Err(e);
+            }
+            prune_backups(&dir, SETTINGS);
         }
-        #[cfg(not(unix))]
-        let _ = preserve_perms;
+        if self.local.mode.is_some() && self.local.raw != self.updated {
+            prune_backups(&dir, LOCAL);
+        }
         Ok(())
-    })?;
-    Ok(())
-}
-
-pub(super) fn restore_local_toml(
-    local_path: &Path,
-    original: Option<&str>,
-    original_perms: Option<fs::Permissions>,
-) -> Result<(), ControlError> {
-    match original {
-        Some(bytes) => atomic_write_bytes(local_path, bytes.as_bytes(), original_perms),
-        None => match fs::remove_file(local_path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            res => res.map_err(ControlError::Io),
-        },
     }
 }
-
-pub(super) fn annotate_rollback_error(err: ControlError, note: &str) -> ControlError {
-    match err {
-        ControlError::InvalidInput(msg) => ControlError::InvalidInput(format!("{msg} ({note})")),
-        #[cfg(any(target_os = "macos", test))]
-        ControlError::ApprovalDenied(msg) => {
-            ControlError::ApprovalDenied(format!("{msg} ({note})"))
-        }
-        ControlError::Unsupported(msg) => ControlError::Unsupported(format!("{msg} ({note})")),
-        ControlError::PermissionDenied(msg) => {
-            ControlError::PermissionDenied(format!("{msg} ({note})"))
-        }
-        ControlError::ConfigChanged => ControlError::ConfigChanged,
-        ControlError::InFlight(msg) => ControlError::InFlight(msg),
-        ControlError::InvalidData(msg) => ControlError::InvalidData(format!("{msg} ({note})")),
-        ControlError::Io(io_err) => {
-            ControlError::Io(io::Error::new(io_err.kind(), format!("{io_err} ({note})")))
-        }
-        ControlError::RollbackFailed(msg) => {
-            ControlError::RollbackFailed(format!("{msg} ({note})"))
-        }
-    }
-}
-
-pub(super) fn check_target_symlinks(
-    mode_paths: &ModePaths,
-    check_claude: bool,
-) -> Result<(), ControlError> {
-    reject_symlink_dir(&mode_paths.config_dir)?;
-    reject_symlink_file(&mode_paths.config_dir.join("local.toml"))?;
-    reject_symlink_file(&mode_paths.config_dir.join("controls.lock"))?;
-    reject_symlink_dir(&mode_paths.config_dir.join("backups"))?;
-    reject_symlink_file(&mode_paths.config_dir.join("modes.lock"))?;
-    if check_claude {
-        reject_symlink_dir(&mode_paths.claude_home)?;
-        reject_symlink_file(&mode_paths.claude_home.join("settings.json"))?;
-    }
-    Ok(())
-}
-
 fn parse_generated_backup_ts(rest: &str) -> Option<i64> {
     let (ts_str, nonce) = rest.split_once('-')?;
     if ts_str.is_empty()
@@ -320,149 +321,4 @@ pub(super) fn prune_backups(backups_dir: &Path, prefix: &str) {
             }
         }
     }
-}
-
-pub(super) struct PreparedClaudeUpdate {
-    pub(super) settings_path: PathBuf,
-    pub(super) raw_before: String,
-    pub(super) updated_bytes: String,
-    pub(super) orig_perms: fs::Permissions,
-    pub(super) new_model: String,
-}
-
-pub(super) enum PreparedClaudeSettings {
-    Update(PreparedClaudeUpdate),
-    Unchanged(String),
-    SkippedMissing,
-}
-
-impl PreparedClaudeSettings {
-    pub(super) fn needs_write(&self) -> bool {
-        matches!(self, Self::Update(_))
-    }
-
-    pub(super) fn settings_info(&self) -> ClaudeSettingsInfo {
-        match self {
-            Self::Update(u) => ClaudeSettingsInfo {
-                model: Some(truncate_chars(&u.new_model, MAX_SETTINGS_MODEL_CHARS)),
-                status: "ok",
-            },
-            Self::Unchanged(model) => ClaudeSettingsInfo {
-                model: Some(truncate_chars(model, MAX_SETTINGS_MODEL_CHARS)),
-                status: "ok",
-            },
-            Self::SkippedMissing => ClaudeSettingsInfo {
-                model: None,
-                status: "absent",
-            },
-        }
-    }
-
-    pub(super) fn outcome(&self) -> ClaudeSyncOutcome {
-        match self {
-            Self::Update(_) => ClaudeSyncOutcome::Updated,
-            Self::Unchanged(_) => ClaudeSyncOutcome::Unchanged,
-            Self::SkippedMissing => ClaudeSyncOutcome::SkippedMissing,
-        }
-    }
-}
-
-pub(super) fn prepare_claude_settings(
-    claude_home: &Path,
-    model: &str,
-    existing: super::ConfigFile,
-) -> Result<PreparedClaudeSettings, ControlError> {
-    let settings_path = claude_home.join("settings.json");
-    let Some((raw, meta)) = existing else {
-        return Ok(PreparedClaudeSettings::SkippedMissing);
-    };
-    let mut root: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| ControlError::InvalidData(format!("corrupt settings.json: {e}")))?;
-    let map = root.as_object_mut().ok_or_else(|| {
-        ControlError::InvalidData("settings.json root must be a JSON object".into())
-    })?;
-    let expected_model = format!("{model}[1m]");
-    match map.get("model") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::String(existing)) if existing == &expected_model => {
-            return Ok(PreparedClaudeSettings::Unchanged(expected_model));
-        }
-        Some(serde_json::Value::String(_)) => {}
-        Some(_) => {
-            return Err(ControlError::InvalidData(
-                "settings.json model must be a string".into(),
-            ));
-        }
-    }
-
-    let original_map = map.clone();
-    map.insert(
-        "model".into(),
-        serde_json::Value::String(expected_model.clone()),
-    );
-    let mut updated = serde_json::to_string_pretty(&root).map_err(|e| {
-        ControlError::InvalidData(format!("failed to serialize settings.json: {e}"))
-    })?;
-    updated.push('\n');
-    if updated.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(ControlError::InvalidData(
-            "updated settings.json exceeds 4 MiB".into(),
-        ));
-    }
-
-    verify_claude_settings_change(&original_map, &updated, &expected_model)?;
-    Ok(PreparedClaudeSettings::Update(PreparedClaudeUpdate {
-        settings_path,
-        raw_before: raw,
-        updated_bytes: updated,
-        orig_perms: meta.permissions(),
-        new_model: expected_model,
-    }))
-}
-
-fn verify_claude_settings_change(
-    original_map: &serde_json::Map<String, serde_json::Value>,
-    updated: &str,
-    expected_model: &str,
-) -> Result<(), ControlError> {
-    let verified: serde_json::Value = serde_json::from_str(updated).map_err(|e| {
-        ControlError::InvalidData(format!("settings.json verification failed: {e}"))
-    })?;
-    let verified_map = verified
-        .as_object()
-        .ok_or_else(|| ControlError::InvalidData("settings.json verification failed".into()))?;
-    if verified_map
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        != Some(expected_model)
-    {
-        return Err(ControlError::InvalidData(
-            "settings.json model verification failed".into(),
-        ));
-    }
-    let mut orig_other = original_map.clone();
-    let mut ver_other = verified_map.clone();
-    orig_other.remove("model");
-    ver_other.remove("model");
-    if orig_other != ver_other {
-        return Err(ControlError::InvalidData(
-            "settings.json structural verification failed".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn commit_claude_settings(
-    update: &PreparedClaudeUpdate,
-    backups_dir: &Path,
-    ts: i64,
-    nonce: &str,
-) -> Result<(), ControlError> {
-    let backup_path = backups_dir.join(format!("{SETTINGS_BACKUP_PREFIX}{ts}-{nonce}"));
-    atomic_write_bytes(&backup_path, update.raw_before.as_bytes(), None)?;
-    atomic_write_bytes(
-        &update.settings_path,
-        update.updated_bytes.as_bytes(),
-        Some(update.orig_perms.clone()),
-    )
 }

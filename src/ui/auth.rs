@@ -1,11 +1,10 @@
-use super::controls;
+use super::{controls, ensure_private_dir, write_checked};
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use std::{
-    borrow::Cow,
     fmt::Write as _,
     fs,
-    io::{self, Read, Write as _},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -16,13 +15,7 @@ fn private_run_dir(state_dir: &Path) -> io::Result<PathBuf> {
     reject_symlink_dir(state_dir)?;
     let run_dir = state_dir.join("run");
     reject_symlink_dir(&run_dir)?;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(&run_dir)?;
+    ensure_private_dir(&run_dir)?;
     reject_symlink_dir(state_dir)?;
     reject_symlink_dir(&run_dir)?;
     #[cfg(unix)]
@@ -87,32 +80,7 @@ const HTTP_OWS: [char; 2] = [' ', '\t'];
 
 pub(super) enum ApiError {
     Reject(&'static str),
-    Json(&'static str, Cow<'static, [u8]>),
-}
-
-pub(super) fn respond_with_headers(
-    stream: &mut impl io::Write,
-    status: &str,
-    mime: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-    head: bool,
-) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
-         Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n",
-        body.len()
-    )?;
-    for (name, value) in extra_headers {
-        write!(stream, "{name}: {value}\r\n")?;
-    }
-    stream.write_all(b"\r\n")?;
-    if !head {
-        stream.write_all(body)?;
-    }
-    Ok(())
+    Json(&'static str, Vec<u8>),
 }
 
 pub(super) fn respond(
@@ -121,26 +89,37 @@ pub(super) fn respond(
     mime: &str,
     body: &[u8],
     head: bool,
+    session: Option<&str>,
 ) -> io::Result<()> {
-    respond_with_headers(stream, status, mime, &[], body, head)
-}
-
-pub(super) fn forbidden_post(stream: &mut impl io::Write) -> io::Result<()> {
-    respond(
+    write!(
         stream,
-        "403 Forbidden",
-        JSON,
-        br#"{"ok":false,"error":"forbidden"}"#,
-        false,
-    )
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+         Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n",
+        body.len()
+    )?;
+    if let Some(secret) = session {
+        write!(
+            stream,
+            "Set-Cookie: {SESSION_COOKIE_NAME}={secret}; HttpOnly; SameSite=Strict; Path=/\r\n"
+        )?;
+    }
+    stream.write_all(b"\r\n")?;
+    if !head {
+        stream.write_all(body)?;
+    }
+    Ok(())
 }
 
 pub(super) fn reject(stream: &mut impl io::Write, status: &str) -> io::Result<()> {
-    respond(stream, status, "text/plain; charset=utf-8", &[], false)
-}
-
-fn trim_ows(s: &str) -> &str {
-    s.trim_matches(HTTP_OWS)
+    respond(
+        stream,
+        status,
+        "text/plain; charset=utf-8",
+        &[],
+        false,
+        None,
+    )
 }
 
 pub(super) fn new_token() -> io::Result<String> {
@@ -170,7 +149,7 @@ pub(super) fn valid_session_cookie(header: &str, expected: &str) -> bool {
     };
     let mut found: Option<&str> = None;
     for part in cookie_header.split(';') {
-        let trimmed = trim_ows(part);
+        let trimmed = part.trim_matches(HTTP_OWS);
         if trimmed.is_empty() {
             continue;
         }
@@ -180,18 +159,14 @@ pub(super) fn valid_session_cookie(header: &str, expected: &str) -> bool {
             }
             continue;
         };
-        if trim_ows(name) == SESSION_COOKIE_NAME {
+        if name.trim_matches(HTTP_OWS) == SESSION_COOKIE_NAME {
             if found.is_some() {
                 return false;
             }
-            found = Some(trim_ows(value));
+            found = Some(value.trim_matches(HTTP_OWS));
         }
     }
     found.is_some_and(|value| ct_eq_str(expected, value))
-}
-
-pub(super) fn session_cookie_header(session_secret: &str) -> String {
-    format!("{SESSION_COOKIE_NAME}={session_secret}; HttpOnly; SameSite=Strict; Path=/")
 }
 
 pub(super) fn field<'a>(header: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
@@ -219,162 +194,57 @@ pub(super) fn validate_loopback_host(host: &str) -> io::Result<&'static str> {
     }
 }
 
-fn valid_port(port: &str) -> Option<u16> {
-    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    port.parse::<u16>().ok()
-}
-
-fn split_authority(value: &str) -> (&str, Option<&str>) {
-    match value.rsplit_once(':') {
-        Some((host, port)) if !value.ends_with(']') => (host, Some(port)),
-        _ => (value, None),
-    }
-}
-
-fn normalize_authority_host(host: &str) -> Option<&'static str> {
-    if host.eq_ignore_ascii_case("localhost") {
-        Some("localhost")
-    } else if host == "127.0.0.1" {
-        Some("127.0.0.1")
-    } else if host == "[::1]" {
-        Some("[::1]")
-    } else {
-        None
-    }
-}
-
-fn normalized_authority(value: &str) -> Option<(&'static str, u16)> {
-    let (host, port) = split_authority(value);
-    let norm_host = normalize_authority_host(host)?;
-    let norm_port = match port {
-        Some(p) => valid_port(p)?,
-        None => 80,
-    };
-    Some((norm_host, norm_port))
-}
-
-pub(super) fn valid_authority(value: &str) -> bool {
-    normalized_authority(value).is_some()
-}
-
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    let Some(host_auth) = normalized_authority(host) else {
-        return false;
-    };
-    origin
-        .strip_prefix("http://")
-        .and_then(normalized_authority)
-        .is_some_and(|origin_auth| origin_auth == host_auth)
-}
-
-fn referer_matches_host(referer: &str, host: &str) -> bool {
-    let Some(host_auth) = normalized_authority(host) else {
-        return false;
-    };
-    let Some(rest) = referer.strip_prefix("http://") else {
-        return false;
-    };
-    let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    normalized_authority(auth).is_some_and(|ref_auth| ref_auth == host_auth)
-}
-
-fn sec_fetch_site_allowed(header: &str, allow_none: bool) -> bool {
-    match field(header, "Sec-Fetch-Site") {
-        Ok(None) => true,
-        Ok(Some(v)) => {
-            v.eq_ignore_ascii_case("same-origin") || (allow_none && v.eq_ignore_ascii_case("none"))
-        }
-        Err(()) => false,
-    }
-}
-
-pub(super) fn browser_origin_allowed(
-    header: &str,
-    host: &str,
-    allow_none_fetch_site: bool,
-    check_referer: bool,
-) -> bool {
-    if !sec_fetch_site_allowed(header, allow_none_fetch_site) {
-        return false;
-    }
-    let origin_ok = match field(header, "Origin") {
-        Ok(None) => true,
-        Ok(Some(origin)) => origin_matches_host(origin, host),
-        Err(()) => false,
-    };
-    if !origin_ok {
-        return false;
-    }
-    if !check_referer {
-        return true;
-    }
-    match field(header, "Referer") {
-        Ok(None) => true,
-        Ok(Some(referer)) => referer_matches_host(referer, host),
-        Err(()) => false,
-    }
-}
-
-#[cfg(unix)]
-pub(super) fn unix_origin_allowed(header: &str) -> bool {
-    if !sec_fetch_site_allowed(header, true) {
-        return false;
-    }
-    let origin_ok = match field(header, "Origin") {
-        Ok(None) => true,
-        Ok(Some(origin)) => origin.strip_prefix("http://").is_some_and(valid_authority),
-        Err(()) => false,
-    };
-    if !origin_ok {
-        return false;
-    }
-    match field(header, "Referer") {
-        Ok(None) => true,
-        Ok(Some(referer)) => referer.strip_prefix("http://").is_some_and(|rest| {
-            let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-            valid_authority(auth)
-        }),
-        Err(()) => false,
-    }
-}
-
-pub(super) fn action_allowed(header: &str, host: &str, expected: &str) -> bool {
-    field(header, "X-Chain-Home-Action") == Ok(Some(expected))
-        && browser_origin_allowed(header, host, false, true)
-}
-
-fn reject_symlink_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "token directory must be a non-symlink directory",
-                ));
+pub(super) fn authority(value: &str) -> Option<(&'static str, u16)> {
+    let (host, port) = match value.rsplit_once(':') {
+        Some((host, port)) if !value.ends_with(']') => {
+            if port.starts_with('0') || !port.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
             }
-            Ok(())
+            (host, port.parse().ok()?)
         }
+        _ => (value, 80),
+    };
+    ["localhost", "127.0.0.1", "[::1]"]
+        .into_iter()
+        .find(|name| host.eq_ignore_ascii_case(name))
+        .map(|name| (name, port))
+}
+
+// A Unix socket has no HTTP Host requirement, but browser origins must still be local.
+pub(super) fn origin_allowed(header: &str, host: Option<&str>, allow_none: bool) -> bool {
+    let matches = |value: &str| {
+        authority(value).is_some_and(|a| host.is_none_or(|h| authority(h) == Some(a)))
+    };
+    let optional =
+        |key, check: &dyn Fn(&str) -> bool| field(header, key).is_ok_and(|v| v.is_none_or(check));
+    optional("Sec-Fetch-Site", &|v| {
+        v.eq_ignore_ascii_case("same-origin") || (allow_none && v.eq_ignore_ascii_case("none"))
+    }) && optional("Origin", &|v| {
+        v.strip_prefix("http://").is_some_and(matches)
+    }) && optional("Referer", &|v| {
+        v.strip_prefix("http://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .is_some_and(matches)
+    })
+}
+
+pub(super) fn reject_symlink_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a non-symlink directory",
+        )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-fn reject_symlink_file(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "token file must be a regular non-symlink file",
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+pub(super) fn regular_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    crate::ledger::check_regular_pre(path, true).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => io::Error::new(io::ErrorKind::PermissionDenied, e),
+        _ => e,
+    })
 }
 
 fn remove_file_if_present(path: &Path) {
@@ -400,36 +270,7 @@ pub(super) fn write_open_redirect_html(
     let html = format!(
         r#"<!doctype html><meta http-equiv="refresh" content="0;url={open_url}"><script>location.replace("{open_url}")</script>"#
     );
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&path)?;
-    let result = file
-        .write_all(html.as_bytes())
-        .and_then(|()| file.metadata());
-    drop(file);
-    let meta = result.inspect_err(|_| remove_file_if_present(&path))?;
-    #[cfg(unix)]
-    let guard = {
-        use std::os::unix::fs::MetadataExt;
-        BootstrapTokenFile {
-            path,
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }
-    };
-    #[cfg(not(unix))]
-    let guard = {
-        let _ = meta;
-        BootstrapTokenFile {
-            path,
-            expected_token: html,
-        }
-    };
+    let guard = BootstrapTokenFile::write(path, &html)?;
     let cleanup = guard.clone();
     std::thread::Builder::new().spawn(move || {
         std::thread::sleep(Duration::from_secs(15));
@@ -450,83 +291,41 @@ pub(super) struct BootstrapTokenFile {
 }
 
 impl BootstrapTokenFile {
-    #[cfg(unix)]
     pub(super) fn create(state_dir: &Path, token: &str) -> io::Result<Self> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-
-        let run_dir = private_run_dir(state_dir)?;
-        let path = run_dir.join("ui.token");
-        reject_symlink_file(&path)?;
-
-        let nonce = rand::random::<u64>();
-        let tmp_path = run_dir.join(format!(".ui.token.{nonce:016x}"));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
-            drop(file);
-            remove_file_if_present(&tmp_path);
-            return Err(e);
-        }
-        let meta = match file.metadata() {
-            Ok(meta) => meta,
-            Err(e) => {
-                drop(file);
-                remove_file_if_present(&tmp_path);
-                return Err(e);
-            }
+        #[cfg(unix)]
+        let dir = private_run_dir(state_dir)?;
+        #[cfg(not(unix))]
+        let dir = {
+            reject_symlink_dir(state_dir)?;
+            ensure_private_dir(state_dir)?;
+            reject_symlink_dir(state_dir)?;
+            state_dir
         };
-        let (dev, ino) = (meta.dev(), meta.ino());
-        drop(file);
-        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-            .and_then(|()| reject_symlink_file(&path))
-            .and_then(|()| fs::rename(&tmp_path, &path))
-        {
-            remove_file_if_present(&tmp_path);
-            return Err(e);
-        }
-        Ok(Self { path, dev, ino })
+        Self::write(dir.join("ui.token"), token)
     }
 
-    #[cfg(not(unix))]
-    pub(super) fn create(state_dir: &Path, token: &str) -> io::Result<Self> {
-        reject_symlink_dir(state_dir)?;
-        fs::create_dir_all(state_dir)?;
-        reject_symlink_dir(state_dir)?;
-        let path = state_dir.join("ui.token");
-        reject_symlink_file(&path)?;
-
-        let nonce = rand::random::<u64>();
-        let tmp_path = state_dir.join(format!(".ui.token.{nonce:016x}"));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.flush()) {
-            drop(file);
-            remove_file_if_present(&tmp_path);
-            return Err(e);
+    fn write(path: PathBuf, contents: &str) -> io::Result<Self> {
+        write_checked(&path, contents, 0o600)?;
+        // A second server may have published its token between rename and stat.
+        let meta = regular_file(&path)?;
+        let file = crate::paths::open_regular_nofollow(&path)?;
+        let _meta = crate::ledger::verify_opened_regular(&path, &file, meta.as_ref())?;
+        let mut actual = Vec::new();
+        file.take(contents.len() as u64 + 1)
+            .read_to_end(&mut actual)?;
+        if !bool::from(actual.ct_eq(contents.as_bytes())) {
+            return Err(io::Error::other("bootstrap file replaced"));
         }
-        drop(file);
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                remove_file_if_present(&tmp_path);
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "token file must be a regular non-symlink file",
-                ));
-            }
-            remove_file_if_present(&path);
-        }
-        if let Err(e) = fs::rename(&tmp_path, &path) {
-            remove_file_if_present(&tmp_path);
-            return Err(e);
-        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         Ok(Self {
             path,
-            expected_token: token.to_owned(),
+            #[cfg(unix)]
+            dev: _meta.dev(),
+            #[cfg(unix)]
+            ino: _meta.ino(),
+            #[cfg(not(unix))]
+            expected_token: contents.to_owned(),
         })
     }
 
@@ -537,37 +336,26 @@ impl BootstrapTokenFile {
 
 impl Drop for BootstrapTokenFile {
     fn drop(&mut self) {
+        let Ok(Some(_meta)) = regular_file(&self.path) else {
+            return;
+        };
         #[cfg(unix)]
-        {
+        let ours = {
             use std::os::unix::fs::MetadataExt;
-            if let Ok(meta) = fs::symlink_metadata(&self.path) {
-                if !meta.file_type().is_symlink()
-                    && meta.file_type().is_file()
-                    && meta.dev() == self.dev
-                    && meta.ino() == self.ino
-                {
-                    remove_file_if_present(&self.path);
-                }
-            }
-        }
+            _meta.dev() == self.dev && _meta.ino() == self.ino
+        };
         #[cfg(not(unix))]
-        {
-            if let Ok(meta) = fs::symlink_metadata(&self.path) {
-                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-                    if let Ok(contents) = fs::read_to_string(&self.path) {
-                        if ct_eq_str(&contents, &self.expected_token) {
-                            remove_file_if_present(&self.path);
-                        }
-                    }
-                }
-            }
+        let ours =
+            fs::read_to_string(&self.path).is_ok_and(|s| ct_eq_str(&s, &self.expected_token));
+        if ours {
+            remove_file_if_present(&self.path);
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct OpenNonce {
-    slot: Mutex<Option<(String, Instant)>>,
+    pub(super) slot: Mutex<Option<(String, Instant)>>,
 }
 
 impl OpenNonce {
@@ -598,33 +386,18 @@ impl OpenNonce {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CooldownAttempt {
-    Allowed,
-    CooldownActive,
-    Rejected,
-}
-
 #[derive(Default)]
-pub(super) struct UnlockCooldown {
-    until: Mutex<Option<Instant>>,
-}
+pub(super) struct UnlockCooldown(Mutex<Option<Instant>>);
 
 impl UnlockCooldown {
-    pub(super) fn verify_and_record_failure(
-        &self,
-        verify: impl FnOnce() -> bool,
-    ) -> CooldownAttempt {
-        if verify() {
-            return CooldownAttempt::Allowed;
-        }
-        let mut guard = self.until.lock().unwrap_or_else(|e| e.into_inner());
+    fn rejection(&self) -> ApiError {
+        let mut until = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if guard.is_some_and(|deadline| now < deadline) {
-            return CooldownAttempt::CooldownActive;
+        if until.is_some_and(|deadline| now < deadline) {
+            return json_error("429 Too Many Requests", "unlock cooldown active");
         }
-        *guard = Some(now + UNLOCK_FAILURE_COOLDOWN);
-        CooldownAttempt::Rejected
+        *until = Some(now + UNLOCK_FAILURE_COOLDOWN);
+        json_error("403 Forbidden", "invalid bootstrap token")
     }
 }
 
@@ -646,10 +419,10 @@ pub(super) fn unlock_dialog_summary(challenge: &str) -> String {
     )
 }
 
-fn json_error(status: &'static str, msg: &str) -> ApiError {
+pub(super) fn json_error(status: &'static str, msg: &str) -> ApiError {
     let body = serde_json::to_vec(&serde_json::json!({"ok": false, "error": msg}))
         .unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
-    ApiError::Json(status, Cow::Owned(body))
+    ApiError::Json(status, body)
 }
 
 pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
@@ -662,42 +435,24 @@ pub(super) fn read_header(stream: &mut impl Read) -> io::Result<String> {
         }
         len += 1;
         if buf[len - 1] == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NUL byte in request headers",
-            ));
+            break;
         }
         if let Some(head) = buf[..len]
             .strip_suffix(b"\r\n\r\n")
             .or_else(|| buf[..len].strip_suffix(b"\n\n"))
         {
-            let text = String::from_utf8(head.to_vec())
+            let text = std::str::from_utf8(head)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            // Reject bare CR or whitespace inside header field names.
-            let bytes = text.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bare CR in request headers",
-                    ));
-                }
+            if text.replace("\r\n", "\n").contains('\r')
+                || !text.lines().skip(1).all(|line| {
+                    line.split_once(':').is_some_and(|(key, _)| {
+                        !key.is_empty() && !key.bytes().any(|b| b.is_ascii_whitespace())
+                    })
+                })
+            {
+                break;
             }
-            for line in text.lines().skip(1).take_while(|l| !l.is_empty()) {
-                let Some((key, _)) = line.split_once(':') else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed header line",
-                    ));
-                };
-                if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid header field name",
-                    ));
-                }
-            }
-            return Ok(text);
+            return Ok(text.to_owned());
         }
     }
     Err(io::Error::new(
@@ -750,14 +505,6 @@ pub(super) fn read_json_body<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&buf).map_err(|_| BAD)
 }
 
-pub(super) fn read_unlock(
-    header: &str,
-    stream: &mut impl Read,
-) -> Result<UnlockRequest, &'static str> {
-    ensure_json_content_type(header)?;
-    read_json_body(header, stream)
-}
-
 pub(super) fn control_error_response(err: controls::ControlError) -> ApiError {
     use controls::ControlError;
     match err {
@@ -802,17 +549,8 @@ pub(super) fn handle_unlock_request(
 ) -> Result<Vec<u8>, ApiError> {
     match req {
         UnlockRequest::Token { token } => {
-            match cooldown.verify_and_record_failure(|| ct_eq_str(bootstrap_token, token)) {
-                CooldownAttempt::Allowed => {}
-                CooldownAttempt::CooldownActive => {
-                    return Err(json_error(
-                        "429 Too Many Requests",
-                        "unlock cooldown active",
-                    ));
-                }
-                CooldownAttempt::Rejected => {
-                    return Err(json_error("403 Forbidden", "invalid bootstrap token"));
-                }
+            if !ct_eq_str(bootstrap_token, token) {
+                return Err(cooldown.rejection());
             }
         }
         UnlockRequest::Bootstrap { nonce } => {

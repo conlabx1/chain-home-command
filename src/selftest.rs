@@ -344,14 +344,11 @@ fn check_report(repo: &Path, dir: &Path) -> io::Result<()> {
 }
 
 fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
-    fs::write(
-        repo.join(".chain-home-milestones.json"),
-        r#"{"milestones":[{"title":"check </script>","progress":50}]}"#,
-    )?;
     write_active_run(
         &dir,
         &ActiveRunRecord {
             run_id: "ui-test".into(),
+            branch: "check </script>".into(),
             pid: std::process::id(),
             started_at: now(),
             ..Default::default()
@@ -377,7 +374,6 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
     verify(
         "ui snapshot",
         data["activeRuns"][0]["runId"] == "ui-test"
-            && data["milestones"][0]["milestones"][0]["progress"] == 50
             && html.contains(r#"<script id="chain-home-snapshot""#)
             && html.contains(r"check \u003c/script\u003e")
             && !html.contains("check </script>"),
@@ -458,7 +454,12 @@ fn verify_v3(tmp: &Path, repo: &Path) -> io::Result<()> {
 
     #[cfg(unix)]
     {
-        let sock_dir = PathBuf::from(format!("/tmp/ch-st-{:08x}", rand::random::<u32>()));
+        let name = format!("ch-st-{:08x}", rand::random::<u32>());
+        let mut sock_dir = env::temp_dir().join(&name);
+        if sock_dir.join("ch.sock").as_os_str().len() > crate::ipc::MAX_UNIX_SOCKET_PATH_BYTES {
+            sock_dir = Path::new("/tmp").join(name);
+        }
+        fs::create_dir(&sock_dir)?;
         let sock_path = sock_dir.join("ch.sock");
         let server = crate::ipc::UnixSocketServer::bind(&sock_path)?;
         drop(server);

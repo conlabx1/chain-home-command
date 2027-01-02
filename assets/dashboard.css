@@ -138,11 +138,6 @@ small,.muted,.meta,code { font-size:12px; color:var(--muted) }
 .card .mono { font-size:12px }
 .card time { color:var(--accent); font-weight:600 }
 .card .note { border-left:2px solid var(--border); padding-left:10px; color:var(--muted) }
-.wf-box { border:1px solid var(--border); background:var(--bg); border-radius:7px; padding:8px 10px; display:grid; gap:6px }
-.wf-phases { display:flex; flex-wrap:wrap; gap:5px }
-.wf-agent { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px }
-.wf-dot { width:6px; height:6px; border-radius:50%; background:var(--tone,var(--muted)); flex:none }
-.board { display:grid; gap:10px; min-width:0 }
 .empty { display:grid; justify-items:center; text-align:center; padding:24px 5px; gap:9px; color:var(--muted) }
 .empty h3 { color:var(--ink) }
 .empty code { background:var(--surface-2); padding:10px 12px; text-align:left; border-radius:7px; user-select:all; white-space:pre-wrap; max-width:100% }

@@ -149,14 +149,10 @@ assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 
 assert(runTags.some(e => e.className === 'badge blue mono' && e.textContent === 'persistent'));
 const agentsHost = element();
 agentCard(agentsHost, {project:'demo', branch:'main'}, {
-  agentType:'claude', state:'working', title:'Flow',
-  workflow:{workflowId:'wf_1', name:'Audit', status:'running', currentPhase:'Test', startedAgents:2, completedAgents:1,
-    phases:[{title:'Build', status:'completed'}, {title:'Test', status:'running'}],
-    agents:[{agentId:'a1', label:'Runner', phase:'Test', status:'running', lastTool:'Bash', changedFilesCount:2, updatedAt:data.generatedAt - 30}]}
+  agentType:'claude', state:'working', stalled:true, escalated:true, idleSec:1300
 });
-const wfTags = agentsHost.children[0].children[0].children;
-assert(wfTags.some(e => e.className === 'badge blue signal' && e.textContent === 'Workflow · Test (1/2)'));
-assert(agentsHost.children[0].children.some(e => e.className === 'wf-box'));
+assert(agentsHost.children[0].className.includes('alert'));
+assert(agentsHost.children[0].children[0].children.some(e => e.textContent === '에스컬레이션'));
 assert.equal(ids.get('toggleUltracode').disabled, true);
 assert.equal(ids.get('togglePersistent').disabled, true);
 assert.equal(ids.get('togglePersistent').textContent, 'GPT Persistent · OFF');
@@ -229,7 +225,12 @@ async function checkLiveRefresh() {
   ids.set('pause', element());
   const events = {}, intervals = {}, requests = [];
   document.addEventListener = (name, fn) => { events[name] = fn; };
-  const every = (fn, ms) => { intervals[ms] = fn; };
+  const every = (fn, ms) => { intervals[ms] = fn; return ms; };
+  const cleared = [];
+  const window = {addEventListener(name, fn, opts) {
+    events[name] = fn;
+    events.signal = opts?.signal;
+  }};
   const fetch = (url, opts) => new Promise(resolve => requests.push({url, opts, resolve}));
   const finish = async url => {
     assert.equal(requests.length, 1);
@@ -241,7 +242,12 @@ async function checkLiveRefresh() {
     assert.equal(ids.get('status').className, 'badge good');
   };
   const regular = '/api/snapshot', forced = regular + '?refresh=1';
-  new Function('document', 'matchMedia', 'fetch', 'setInterval', script)(document, matchMedia, fetch, every);
+  const live = new Function('document', 'matchMedia', 'fetch', 'setInterval', 'clearInterval', 'window',
+    script + '\nreturn {wakeAgent, postControls, submitUnlock};');
+  const actions = live(document, matchMedia, fetch, every, id => cleared.push(id), window);
+  events.pagehide({persisted:true});
+  assert.deepEqual(cleared, []);
+  if (events.signal) assert.equal(events.signal.aborted, false);
   assert.equal(refresh.disabled, false);
   await finish(regular);
   events.visibilitychange();
@@ -373,6 +379,31 @@ async function checkLiveRefresh() {
   await togglePost('toggleUltracode', {claudeUltracode:false}, {claudeUltracode:false, gptAstraPersistent:true, updatedAt:12});
   assert.equal(ids.get('toggleUltracode').className, 'mode-toggle');
   assert.equal(ids.get('toggleUltracode').textContent, 'Claude UltraCode · OFF');
+  const unlock = actions.submitUnlock({method:'token',token:'test-only'});
+  const auth = requests.shift();
+  assert.equal(auth.url, '/api/unlock');
+  assert.equal(auth.opts.headers['X-Chain-Home-Action'], 'unlock');
+  assert(!('X-Chain-Home-Token' in auth.opts.headers));
+  auth.resolve({ok:true, json:async () => ({ok:true,token:'fresh-token'})});
+  await unlock;
+  data.controls = {supported:true, modelControls:[]};
+  const pending = actions.postControls({action:'set_quota_probes', disableCodexProbe:true});
+  const ops = requests.shift();
+  assert.equal(ops.url, '/api/controls');
+  assert.equal(ops.opts.headers['X-Chain-Home-Token'], 'fresh-token');
+  ops.resolve({status:409, json:async () => ({error:'configuration changed during approval'})});
+  await pending;
+  assert(ids.get('notice').textContent.includes('승인 중'));
+  const waking = actions.wakeAgent({address:'dispatch:demo'}, element());
+  const wake = requests.shift();
+  assert.equal(wake.url, '/api/wake');
+  assert.deepEqual(JSON.parse(wake.opts.body), {address:'dispatch:demo', interrupt:true});
+  wake.resolve({ok:true,json:async () => ({ok:true, interrupted:true})});
+  await waking;
+  await finish(regular + '?refresh=orca');
+  events.pagehide({persisted:false});
+  assert.deepEqual(cleared, [3000,1000]);
+  if (events.signal) assert(events.signal.aborted);
 }
 checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 "#;
@@ -380,21 +411,24 @@ checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 #[test]
 fn snapshot_exports_and_command_guards() {
     let f = Sandbox::new();
-    fs::write(
-        f.repo().join(".chain-home-milestones.json"),
-        json!({"milestones":[{"title":"</script>","steps":[{"done":true},{}]}]}).to_string(),
-    )
-    .unwrap();
     let json = json_output(f.run(&["dashboard", "--json", "--limit", "0"]));
     assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json["mode"], "snapshot");
     assert!(json["generatedAt"].is_i64());
     assert!(json["summary"]["completedWorkers"].is_u64());
     assert_eq!(json["orca"]["available"], false);
-    assert_eq!(json["milestones"][0]["milestones"][0]["progress"], 50);
     for key in ["pools", "engines", "recent", "activeRuns"] {
         assert!(json[key].is_array(), "{key}");
     }
+    chain_home_command::ledger::append_event(
+        &f.0.join("state"),
+        &chain_home_command::ledger::LedgerEvent {
+            event: "worker_run".into(),
+            detail: json!("</script>"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let out = f.repo().join("out.html");
     stdout(&f.run(&["ui", "--snapshot", "out.html"]), 0);
     let html = fs::read_to_string(&out).unwrap();
@@ -498,57 +532,6 @@ if "%2"=="item" echo {items}"#
     assert_eq!(off["orca"]["available"], false);
 }
 
-#[test]
-fn ui_json_includes_claude_workflow_progress_and_avoids_false_stall() {
-    let f = Sandbox::new();
-    let now_ts = chain_home_command::ledger::now();
-    let wt_path = f.repo().to_string_lossy().into_owned();
-    let slug: String = wt_path
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let wf_dir =
-        f.0.join("claude/projects")
-            .join(slug)
-            .join("sess-cli/subagents/workflows/wf_cli");
-    fs::create_dir_all(&wf_dir).unwrap();
-    fs::write(
-        wf_dir.join("journal.jsonl"),
-        format!(
-            "{}\n{}\n",
-            json!({"type":"launched","name":"CLI Flow","timestamp": now_ts - 900}),
-            json!({"type":"started","agentId":"w1","label":"Analyze","phase":"Review","timestamp": now_ts - 15})
-        ),
-    )
-    .unwrap();
-    let trees = json!({"result":{"worktrees":[{
-        "workspaceKind":"git","repo":"demo-repo","path":wt_path,
-        "agents":[{"agentType":"claude","state":"working","address":"orca_session_id:wf1","updatedAt":now_ts - 1200}]
-    }]}});
-    let unix = format!(
-        r#"case "$*" in
-  "worktree ps --since 24h --limit 40 --json") echo '{trees}' ;;
-  *) exit 1 ;;
-esac"#
-    );
-    let windows = format!(r#"if "%1"=="worktree" echo {trees}"#);
-    let binary = mock(&f, "orca-wf", &unix, &windows);
-    let data = json_output(orca_command(&f, &binary).output().unwrap());
-    let agent = &data["orca"]["worktrees"][0]["agents"][0];
-    assert_eq!(agent["stalled"], false);
-    assert_eq!(agent["workflow"]["workflowId"], "wf_cli");
-    assert_eq!(agent["workflow"]["name"], "CLI Flow");
-    assert_eq!(agent["workflow"]["status"], "running");
-    assert_eq!(agent["workflow"]["runningAgents"], 1);
-    assert_eq!(data["watchdog"]["stalledSessions"], 0);
-}
-
 #[cfg(unix)]
 #[test]
 fn bot_discovery_deduplicates_skips_paused_and_caps_queries() {
@@ -568,30 +551,6 @@ esac"#;
     assert_eq!(data["orca"]["available"], true);
     let calls = fs::read_to_string(f.repo().join("calls")).unwrap();
     assert_eq!(calls, "a\nb\nc\nd\ne\nf\n");
-}
-
-#[test]
-fn both_global_and_repository_protections_apply_to_boards() {
-    let f = Sandbox::new();
-    let private = f.0.join("private");
-    fs::create_dir(&private).unwrap();
-    for dir in [f.repo(), private.clone()] {
-        fs::write(dir.join(".chain-home-milestones.json"), "{}").unwrap();
-    }
-    fs::write(
-        f.0.join("settings/config.toml"),
-        format!("[registered_projects.other]\npaths=[{private:?}]\n[[protected_paths]]\npath={private:?}"),
-    )
-    .unwrap();
-    let first = json_output(f.run(&["ui", "--json"]));
-    assert_eq!(first["milestones"].as_array().unwrap().len(), 1);
-    fs::write(
-        f.repo().join(".chain-home.toml"),
-        "[[protected_paths]]\npath='.chain-home-milestones.json'",
-    )
-    .unwrap();
-    let second = json_output(f.run(&["ui", "--json"]));
-    assert_eq!(second["milestones"], json!([]));
 }
 
 #[test]

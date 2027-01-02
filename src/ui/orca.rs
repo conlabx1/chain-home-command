@@ -1,7 +1,6 @@
 use crate::{
     ledger::{epoch_seconds, parse_timestamp},
     runner,
-    ui::workflows::{self, WorkflowChildSignal, WorkflowProgress},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -15,7 +14,7 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(8);
-const BOT_BUDGET: Duration = Duration::from_secs(8);
+const WORKTREES: &[&str] = &["worktree", "ps", "--since", "24h", "--limit", "40"];
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct OrcaSnapshot {
@@ -39,7 +38,7 @@ struct Worktree {
     last_activity_at: i64,
     #[serde(rename = "linkedPR")]
     linked_pr: Option<PullRequest>,
-    agents: Vec<Agent>,
+    agents: Vec<OrcaSession>,
 }
 
 #[derive(Clone, Serialize)]
@@ -49,9 +48,15 @@ struct PullRequest {
     url: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Agent {
+pub(crate) struct OrcaSession {
+    #[serde(skip)]
+    pub(crate) bot: String,
+    #[serde(skip)]
+    pub(crate) branch: String,
+    #[serde(skip)]
+    pub(crate) bot_home: bool,
     pub(crate) address: String,
     pub(crate) interrupted: bool,
     pub(crate) idle_sec: u64,
@@ -59,20 +64,16 @@ struct Agent {
     pub(crate) wake_count: u32,
     pub(crate) wake_stage: String,
     pub(crate) escalated: bool,
-    agent_type: String,
-    state: String,
-    title: String,
-    tool_name: String,
-    summary: String,
-    started_at: i64,
-    updated_at: i64,
-    last_activity_at: i64,
+    pub(crate) agent_type: String,
+    pub(crate) state: String,
+    pub(crate) title: String,
+    pub(crate) tool_name: String,
+    pub(crate) summary: String,
+    pub(crate) started_at: i64,
+    pub(crate) updated_at: i64,
+    pub(crate) last_activity_at: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) working_mode: String,
-    #[serde(skip)]
-    workflow_child: Option<WorkflowChildSignal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) workflow: Option<WorkflowProgress>,
 }
 
 #[derive(Clone, Serialize)]
@@ -119,17 +120,11 @@ fn first_time(value: &Value, fields: &[&str]) -> i64 {
 }
 
 fn address(row: &Value) -> String {
-    for key in [
-        "address",
-        "orchestrationAddress",
-        "sessionAddress",
-        "terminalHandle",
-    ] {
-        if let Some(value) = row[key].as_str().filter(|s| !s.is_empty()) {
-            return value.to_owned();
-        }
-    }
     for (key, prefix) in [
+        ("address", ""),
+        ("orchestrationAddress", ""),
+        ("sessionAddress", ""),
+        ("terminalHandle", ""),
         ("orcaSessionId", "orca_session_id:"),
         ("sessionId", "orca_session_id:"),
         ("dispatchId", "dispatch:"),
@@ -141,46 +136,14 @@ fn address(row: &Value) -> String {
     String::new()
 }
 
-fn workflow_child(row: &Value) -> Option<WorkflowChildSignal> {
-    list(&row["children"])
-        .filter(|child| child["kind"] == "workflow")
-        .map(|child| {
-            let tool = text(&child["operation"], &["toolName"]);
-            WorkflowChildSignal {
-                description: text(child, &["description", "title", "name"]),
-                state: text(child, &["state", "status"]),
-                tool_name: if tool.is_empty() {
-                    text(child, &["toolName"])
-                } else {
-                    tool
-                },
-                observed_at: first_time(child, &["observedAt", "updatedAt", "lastActivityAt"]),
-            }
-        })
-        .max_by_key(|c| {
-            (
-                matches!(
-                    c.state.to_ascii_lowercase().as_str(),
-                    "" | "working" | "running"
-                ),
-                c.observed_at,
-            )
-        })
-}
-
-fn agent(row: &Value) -> Agent {
+fn agent(row: &Value) -> OrcaSession {
     let summary = text(row, &["lastAssistantMessage", "summary", "prompt"])
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    Agent {
+    OrcaSession {
         address: address(row),
         interrupted: row["interrupted"] == true || row["isInterrupted"] == true,
-        idle_sec: 0,
-        stalled: false,
-        wake_count: 0,
-        wake_stage: String::new(),
-        escalated: false,
         agent_type: text(row, &["agentType"]),
         state: text(row, &["state"]),
         title: text(
@@ -193,8 +156,7 @@ fn agent(row: &Value) -> Agent {
         updated_at: time(&row["updatedAt"]),
         last_activity_at: time(&row["lastActivityAt"]),
         working_mode: text(row, &["workingMode"]),
-        workflow_child: workflow_child(row),
-        workflow: None,
+        ..Default::default()
     }
 }
 
@@ -267,16 +229,6 @@ fn note(value: &Value, fields: &[&str]) -> String {
         .unwrap_or_else(|| text(value, fields))
 }
 
-fn rank(status: &str) -> u8 {
-    match status {
-        "needs_you" => 0,
-        "in_progress" => 1,
-        "waiting" => 2,
-        "planned" => 3,
-        _ => 4,
-    }
-}
-
 impl OrcaSnapshot {
     pub(crate) fn working_worker_counts(&self) -> BTreeMap<String, usize> {
         let mut counts = BTreeMap::new();
@@ -293,9 +245,8 @@ impl OrcaSnapshot {
     }
 
     pub(super) fn merge_items_from(&mut self, other: &OrcaSnapshot) {
-        if self.items.is_empty() && !other.items.is_empty() {
-            self.items = other.items.clone();
-        }
+        self.items.clone_from(&other.items);
+        self.items_at = other.items_at;
     }
 
     pub(super) fn add_items(&mut self, results: impl Iterator<Item = Value>) {
@@ -329,28 +280,18 @@ impl OrcaSnapshot {
             }
         }
         self.items = items.into_values().collect();
-        self.items
-            .sort_by_key(|i| (rank(&i.status), Reverse(i.number)));
+        let order = ["needs_you", "in_progress", "waiting", "planned"];
+        self.items.sort_by_key(|i| {
+            let rank = order
+                .iter()
+                .position(|&s| s == i.status)
+                .unwrap_or(order.len());
+            (rank, Reverse(i.number))
+        });
     }
 }
 
-const ENVIRONMENT: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "LANG",
-    "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "XDG_DATA_HOME",
-];
+const ENVIRONMENT: &str = "PATH HOME USERPROFILE APPDATA LOCALAPPDATA SYSTEMROOT COMSPEC PATHEXT TEMP TMP TMPDIR LANG XDG_CONFIG_HOME XDG_RUNTIME_DIR XDG_DATA_HOME";
 
 pub(crate) fn query_cli(dir: &Path, args: &[&str], timeout: Duration) -> Option<Value> {
     let name = env::var_os("ORCA_CLI_COMMAND").unwrap_or_else(|| "orca".into());
@@ -364,7 +305,7 @@ pub(crate) fn query_cli(dir: &Path, args: &[&str], timeout: Duration) -> Option<
         .stderr(Stdio::piped());
     cmd.env_clear().envs(env::vars_os().filter(|(key, _)| {
         let key = key.to_string_lossy().to_ascii_uppercase();
-        key.starts_with("ORCA_") || ENVIRONMENT.contains(&key.as_str())
+        key.starts_with("ORCA_") || ENVIRONMENT.split_ascii_whitespace().any(|k| k == key)
     }));
     runner::process_group(&mut cmd);
     let mut child = cmd.spawn().ok()?;
@@ -386,27 +327,25 @@ pub(crate) fn query_cli(dir: &Path, args: &[&str], timeout: Duration) -> Option<
 }
 
 fn bots(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut distinct = Vec::new();
-    for name in names {
-        if !name.is_empty() && !distinct.contains(&name) {
-            distinct.push(name);
-            if distinct.len() == 6 {
-                break;
-            }
-        }
+    let mut seen = std::collections::BTreeSet::new();
+    names
+        .filter(|n| !n.is_empty() && seen.insert(n.clone()))
+        .take(6)
+        .collect()
+}
+
+fn inspect_rows(dir: &Path, disabled: bool) -> Option<Value> {
+    if disabled || self::disabled() {
+        return None;
     }
-    distinct
+    query_cli(dir, WORKTREES, TIMEOUT)
 }
 
 pub(super) fn inspect_worktrees_only(workdir: &Path, disabled: bool) -> OrcaSnapshot {
-    if disabled || self::disabled() {
-        return OrcaSnapshot::default();
-    }
-    let args = ["worktree", "ps", "--since", "24h", "--limit", "40"];
-    let Some(result) = query_cli(workdir, &args, TIMEOUT) else {
-        return OrcaSnapshot::default();
-    };
-    parse_worktrees(&result)
+    inspect_rows(workdir, disabled)
+        .as_ref()
+        .map(parse_worktrees)
+        .unwrap_or_default()
 }
 
 pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
@@ -415,10 +354,7 @@ pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
         return snapshot;
     }
     let start = Instant::now();
-    let request = |args: &[&str]| {
-        let left = BOT_BUDGET.checked_sub(start.elapsed())?;
-        query_cli(workdir, args, left.min(TIMEOUT))
-    };
+    let request = |args: &[&str]| query_cli(workdir, args, TIMEOUT.checked_sub(start.elapsed())?);
     let mut names = bots(snapshot.worktrees.iter().map(|w| w.bot.clone()));
     if names.is_empty() {
         if let Some(result) = request(&["bot", "list"]) {
@@ -435,72 +371,26 @@ pub(super) fn inspect(workdir: &Path, disabled: bool) -> OrcaSnapshot {
     snapshot
 }
 
-#[derive(Debug, Default, Serialize)]
-pub(crate) struct OrcaSession {
-    pub address: String,
-    pub agent_type: String,
-    pub state: String,
-    pub title: String,
-    pub tool_name: String,
-    pub project: String,
-    #[serde(skip)]
-    pub path: String,
-    pub branch: String,
-    pub bot: String,
-    pub bot_home: bool,
-    pub interrupted: bool,
-    pub started_at: i64,
-    pub updated_at: i64,
-    pub last_activity_at: i64,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub working_mode: String,
-    #[serde(skip)]
-    pub workflow_child: Option<WorkflowChildSignal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<WorkflowProgress>,
-}
-
 impl OrcaSession {
     pub(crate) fn progress(&self) -> i64 {
-        let wf = self.workflow.as_ref().map_or(0, |w| w.last_activity_at);
         self.updated_at
             .max(self.last_activity_at)
             .max(self.started_at)
-            .max(wf)
     }
 }
 
 pub(crate) fn parse_sessions(result: &Value) -> Vec<OrcaSession> {
-    let mut sessions = Vec::new();
-    for row in list(&result["worktrees"]) {
-        let Some(tree) = worktree(row, true) else {
-            continue;
-        };
-        for a in tree.agents {
-            sessions.push(OrcaSession {
-                address: a.address,
-                agent_type: a.agent_type,
-                state: a.state,
-                title: a.title,
-                tool_name: a.tool_name,
-                project: tree.project.clone(),
-                path: tree.path.clone(),
-                branch: tree.branch.clone(),
-                bot: tree.bot.clone(),
-                bot_home: tree.bot_home,
-                interrupted: a.interrupted,
-                started_at: a.started_at,
-                updated_at: a.updated_at,
-                last_activity_at: a.last_activity_at,
-                summary: a.summary,
-                working_mode: a.working_mode,
-                workflow_child: a.workflow_child,
-                workflow: a.workflow,
-            });
-        }
-    }
-    sessions
+    list(&result["worktrees"])
+        .filter_map(|row| worktree(row, true))
+        .flat_map(|tree| {
+            tree.agents.into_iter().map(move |mut agent| {
+                agent.branch.clone_from(&tree.branch);
+                agent.bot.clone_from(&tree.bot);
+                agent.bot_home = tree.bot_home;
+                agent
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn disabled() -> bool {
@@ -508,14 +398,7 @@ pub(crate) fn disabled() -> bool {
 }
 
 pub(crate) fn inspect_sessions(workdir: &Path, disabled: bool) -> Option<Vec<OrcaSession>> {
-    if disabled || self::disabled() {
-        return None;
-    }
-    let result = query_cli(
-        workdir,
-        &["worktree", "ps", "--since", "24h", "--limit", "40"],
-        TIMEOUT,
-    )?;
+    let result = inspect_rows(workdir, disabled)?;
     result["worktrees"].as_array()?;
     Some(parse_sessions(&result))
 }
@@ -528,18 +411,10 @@ pub(crate) struct WakeReceipt {
 }
 
 pub(crate) fn sanitize_receipt_text(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
+    raw.replace(['\r', '\n', '\t'], " ")
         .chars()
-        .map(|c| {
-            if matches!(c, '\r' | '\n' | '\t') {
-                ' '
-            } else {
-                c
-            }
-        })
         .filter(|&c| !c.is_control() && !crate::hooks::prompt_guard::is_invisible_or_format_char(c))
-        .collect();
-    cleaned
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -602,20 +477,8 @@ pub(crate) fn send_wake(
     if disabled() {
         return Err(io::Error::other("Orca disabled"));
     }
-    let mut args = vec![
-        "orchestration",
-        "send",
-        "--to",
-        to,
-        "--type",
-        msg_type,
-        "--priority",
-        priority,
-        "--subject",
-        subject,
-        "--body",
-        body,
-    ];
+    let mut args = vec!["orchestration", "send", "--to", to, "--type", msg_type];
+    args.extend(["--priority", priority, "--subject", subject, "--body", body]);
     if interrupt {
         args.push("--interrupt");
     }
@@ -624,103 +487,24 @@ pub(crate) fn send_wake(
     Ok(parse_wake_receipt(&response))
 }
 
-pub(crate) fn annotate_session_workflows(
-    sessions: &mut [OrcaSession],
-    claude_home: &Path,
-    now_ts: i64,
-) {
-    let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (idx, s) in sessions.iter().enumerate() {
-        if s.agent_type.eq_ignore_ascii_case("claude") {
-            by_path.entry(s.path.clone()).or_default().push(idx);
-        }
-    }
-    for (path, indices) in by_path {
-        let has_child = indices
-            .iter()
-            .any(|&i| sessions[i].workflow_child.is_some());
-        let local = workflows::discover_workflow(claude_home, &path, now_ts, has_child);
-        if has_child {
-            for idx in indices {
-                if let Some(child) = sessions[idx].workflow_child.as_ref() {
-                    sessions[idx].workflow =
-                        Some(workflows::merge_with_child(local.clone(), child, now_ts));
-                }
-            }
-        } else if let Some(wf) = local {
-            if let Some(&target) = indices
-                .iter()
-                .filter(|&&i| sessions[i].state == "working")
-                .max_by_key(|&&i| {
-                    let s = &sessions[i];
-                    s.updated_at.max(s.last_activity_at).max(s.started_at)
-                })
-            {
-                sessions[target].workflow = Some(wf);
-            }
-        }
-    }
-}
-
 impl OrcaSnapshot {
-    pub(crate) fn annotate_workflows(&mut self, claude_home: &Path, now_ts: i64) {
-        for tree in &mut self.worktrees {
-            let claude_indices: Vec<usize> = tree
-                .agents
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.agent_type.eq_ignore_ascii_case("claude"))
-                .map(|(i, _)| i)
-                .collect();
-            if claude_indices.is_empty() {
-                continue;
-            }
-            let has_child = claude_indices
-                .iter()
-                .any(|&i| tree.agents[i].workflow_child.is_some());
-            let local = workflows::discover_workflow(claude_home, &tree.path, now_ts, has_child);
-            if has_child {
-                for idx in claude_indices {
-                    if let Some(child) = tree.agents[idx].workflow_child.as_ref() {
-                        tree.agents[idx].workflow =
-                            Some(workflows::merge_with_child(local.clone(), child, now_ts));
-                    }
-                }
-            } else if let Some(wf) = local {
-                if let Some(&target) = claude_indices
-                    .iter()
-                    .filter(|&&i| tree.agents[i].state == "working")
-                    .max_by_key(|&&i| {
-                        let a = &tree.agents[i];
-                        a.updated_at.max(a.last_activity_at).max(a.started_at)
-                    })
-                {
-                    tree.agents[target].workflow = Some(wf);
-                }
-            }
-        }
-    }
-
     pub(super) fn annotate_watchdog(
         &mut self,
         store: &crate::watchdog::WatchdogStore,
         stall_timeout_sec: u64,
         now_ts: i64,
-    ) {
+    ) -> usize {
+        let mut stalled = 0;
         for a in self
             .worktrees
             .iter_mut()
             .flat_map(|w| &mut w.agents)
             .filter(|a| a.state == "working")
         {
-            let wf = a.workflow.as_ref().map_or(0, |w| w.last_activity_at);
-            let progress = a
-                .updated_at
-                .max(a.last_activity_at)
-                .max(a.started_at)
-                .max(wf);
+            let progress = a.progress();
             a.idle_sec = crate::watchdog::elapsed(now_ts, progress);
             a.stalled = stall_timeout_sec > 0 && a.idle_sec >= stall_timeout_sec;
+            stalled += usize::from(a.stalled);
             if let Some(state) = store
                 .sessions
                 .get(&a.address)
@@ -731,12 +515,6 @@ impl OrcaSnapshot {
                 a.escalated = state.escalated;
             }
         }
-    }
-    pub(super) fn stalled_count(&self) -> usize {
-        self.worktrees
-            .iter()
-            .flat_map(|w| &w.agents)
-            .filter(|a| a.stalled)
-            .count()
+        stalled
     }
 }

@@ -1,23 +1,24 @@
 mod storage;
+#[cfg(test)]
+mod tests;
 mod toml_edit_ops;
 
-use crate::{config::ChainHomeConfig, ledger, modes::ModePaths, quota};
+use crate::{
+    boost,
+    config::ChainHomeConfig,
+    ledger,
+    modes::{self, ModePaths},
+    quota,
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
-    fmt, fs, io,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    fmt, io,
+    path::Path,
+    sync::{Mutex, MutexGuard, TryLockError},
+    time::{Duration, Instant},
 };
-use storage::{
-    annotate_rollback_error, atomic_write_bytes, check_target_symlinks, commit_claude_settings,
-    ensure_backups_dir, ensure_private_dir, prepare_claude_settings, prune_backups,
-    read_claude_settings_info, read_regular_file_nofollow, reject_symlink_file, restore_local_toml,
-    ClaudeSettingsInfo, PreparedClaudeSettings, LOCAL_BACKUP_PREFIX, MAX_CONFIG_BYTES,
-    SETTINGS_BACKUP_PREFIX,
-};
-use subtle::ConstantTimeEq;
-use toml_edit_ops::{edit_local_toml, engine_model_editable, verify_structural_immutability};
+use storage::Plan;
+type Result<T> = std::result::Result<T, ControlError>;
 
 const ALLOWED_ENGINE: &str = "claude-opus";
 const FALLBACK_API_ENGINE: &str = "claude-opus-api";
@@ -28,27 +29,6 @@ const DIALOG_SUMMARY_MAX_CHARS: usize = 600;
 const DIALOG_TIMEOUT_SECS: u64 = 50;
 #[cfg(target_os = "macos")]
 const MAX_OSASCRIPT_STDOUT_BYTES: u64 = 4096;
-const SUCCESS_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
-#[cfg(any(target_os = "macos", test))]
-const REJECTION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(any(target_os = "macos", test))]
-const UNLOCK_MAX_REJECTION_COOLDOWN_SECS: u64 = 300;
-
-#[cfg(any(target_os = "macos", test))]
-use std::sync::atomic::AtomicU32;
-
-static APPROVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static COOLDOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-#[cfg(any(target_os = "macos", test))]
-static UNLOCK_APPROVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-#[cfg(any(target_os = "macos", test))]
-static UNLOCK_COOLDOWN_UNTIL: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
-#[cfg(any(target_os = "macos", test))]
-static UNLOCK_REJECTION_STREAK: AtomicU32 = AtomicU32::new(0);
-#[cfg(test)]
-pub(crate) static CONTROL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QuotaProbeState {
@@ -148,240 +128,181 @@ impl From<io::Error> for ControlError {
 }
 
 impl ControlRequest {
-    pub(crate) fn validate(&self) -> Result<(), ControlError> {
-        match self {
-            Self::SetEngineModel { engine, model, .. } => {
-                if engine != ALLOWED_ENGINE {
-                    return Err(ControlError::InvalidInput(format!(
-                        "engine '{engine}' is not allowlisted for UI controls"
-                    )));
-                }
-                if !ALLOWED_CLAUDE_OPUS_MODELS.contains(&model.as_str()) {
-                    return Err(ControlError::InvalidInput(format!(
-                        "model '{model}' is not in the allowlisted presets"
-                    )));
-                }
-                Ok(())
+    fn engines(&self) -> impl Iterator<Item = &str> {
+        let fallback = matches!(
+            self,
+            Self::SetEngineModel {
+                sync_api_fallback: true,
+                ..
             }
+        );
+        std::iter::once(ALLOWED_ENGINE).chain(fallback.then_some(FALLBACK_API_ENGINE))
+    }
+    fn probes(&self) -> impl Iterator<Item = (&'static str, bool)> {
+        let values = match self {
             Self::SetQuotaProbes {
                 disable_claude_probe,
                 disable_codex_probe,
                 disable_orca_quota_probe,
-            } => {
-                if disable_claude_probe.is_none()
-                    && disable_codex_probe.is_none()
-                    && disable_orca_quota_probe.is_none()
-                {
-                    return Err(ControlError::InvalidInput(
-                        "at least one quota probe toggle must be provided".into(),
-                    ));
-                }
+            } => [
+                *disable_claude_probe,
+                *disable_codex_probe,
+                *disable_orca_quota_probe,
+            ],
+            _ => [None; 3],
+        };
+        [
+            "disable_claude_probe",
+            "disable_codex_probe",
+            "disable_orca_quota_probe",
+        ]
+        .into_iter()
+        .zip(values)
+        .filter_map(|(name, v)| v.map(|b| (name, b)))
+    }
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::SetEngineModel { engine, model, .. }
+                if engine == ALLOWED_ENGINE
+                    && ALLOWED_CLAUDE_OPUS_MODELS.contains(&model.as_str()) =>
+            {
                 Ok(())
             }
+            Self::SetQuotaProbes { .. } if self.probes().next().is_some() => Ok(()),
+            _ => Err(ControlError::InvalidInput(
+                "invalid engine, model, or probe selection".into(),
+            )),
         }
     }
-
-    fn needs_claude_home(&self) -> bool {
-        matches!(
-            self,
+    fn settings_model(&self) -> Option<&str> {
+        match self {
             Self::SetEngineModel {
                 sync_claude_settings: true,
+                model,
                 ..
-            }
-        )
+            } => Some(model),
+            _ => None,
+        }
     }
-
     fn dialog_summary(&self) -> String {
+        let change = match self {
+            Self::SetEngineModel {
+                engine,
+                model,
+                sync_api_fallback,
+                ..
+            } => {
+                let api = if *sync_api_fallback {
+                    "예"
+                } else {
+                    "아니오"
+                };
+                let settings = self
+                    .settings_model()
+                    .map_or_else(|| "아니오".into(), |m| format!("예 ({m}[1m])"));
+                format!("대상 엔진: {engine}\n변경 모델: {model}\nAPI 폴백 동기화({FALLBACK_API_ENGINE}): {api}\nClaude settings.json 동기화: {settings}")
+            }
+            Self::SetQuotaProbes { .. } => {
+                let lines = self
+                    .probes()
+                    .map(|(k, v)| format!("- {k} = {v}"))
+                    .collect::<Vec<_>>();
+                format!("쿼터 프로브 설정 변경:\n{}", lines.join("\n"))
+            }
+        };
+        format!("{change}\nlocal.toml에 적용하려면 [승인]을 누르세요.")
+    }
+    fn result_summary(&self, plan: &Plan) -> String {
         match self {
             Self::SetEngineModel {
                 engine,
                 model,
                 sync_api_fallback,
-                sync_claude_settings,
+                ..
             } => {
-                let lines = [
-                    format!("대상 엔진: {engine}"),
-                    format!("변경 모델: {model}"),
-                    format!(
-                        "API 폴백 동기화({FALLBACK_API_ENGINE}): {}",
-                        if *sync_api_fallback {
-                            "예"
-                        } else {
-                            "아니오"
-                        }
-                    ),
-                    format!(
-                        "Claude settings.json 동기화: {}",
-                        if *sync_claude_settings {
-                            format!("예 ({model}[1m])")
-                        } else {
-                            "아니오".into()
-                        }
-                    ),
-                    "local.toml에 적용하려면 [승인]을 누르세요.".into(),
-                ];
-                lines.join("\n")
+                if !plan.changed() {
+                    return format!("변경 없음: {engine} 이미 {model}");
+                }
+                let mut parts = vec![format!("{engine} → {model}")];
+                if *sync_api_fallback {
+                    parts.push(format!("{FALLBACK_API_ENGINE} 동기화"));
+                }
+                if self.settings_model().is_some() {
+                    parts.push(plan.settings_summary(model));
+                }
+                parts.join(" · ")
             }
-            Self::SetQuotaProbes {
-                disable_claude_probe,
-                disable_codex_probe,
-                disable_orca_quota_probe,
-            } => {
-                let mut lines = vec!["쿼터 프로브 설정 변경:".to_owned()];
-                if let Some(v) = disable_claude_probe {
-                    lines.push(format!("- disable_claude_probe = {v}"));
+            Self::SetQuotaProbes { .. } => {
+                if !plan.changed() {
+                    return "변경 없음: 쿼터 프로브 이미 동일함".into();
                 }
-                if let Some(v) = disable_codex_probe {
-                    lines.push(format!("- disable_codex_probe = {v}"));
-                }
-                if let Some(v) = disable_orca_quota_probe {
-                    lines.push(format!("- disable_orca_quota_probe = {v}"));
-                }
-                lines.push("local.toml에 적용하려면 [승인]을 누르세요.".into());
-                lines.join("\n")
+                let parts = self
+                    .probes()
+                    .map(|(k, v)| {
+                        let key = k
+                            .trim_start_matches("disable_")
+                            .replace("orca_quota", "orca");
+                        format!("{key}={}", if v { "off" } else { "on" })
+                    })
+                    .collect::<Vec<_>>();
+                format!("쿼터 프로브 갱신: {}", parts.join(", "))
             }
         }
     }
 }
 
-struct ApprovalInFlightGuard;
+// Separate locks keep unlock rejections from throttling settings edits.
+// Hold the guard through validation, the native dialog, and commit.
+#[derive(Default)]
+struct Approval {
+    until: Option<Instant>,
+    streak: u32,
+}
 
-impl ApprovalInFlightGuard {
-    fn acquire() -> Result<Self, ControlError> {
-        if APPROVAL_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ControlError::InFlight(
-                "another control approval is already in flight",
-            ));
+static CONTROLS: Mutex<Approval> = Mutex::new(Approval::new());
+static UNLOCK: Mutex<Approval> = Mutex::new(Approval::new());
+
+impl Approval {
+    const fn new() -> Self {
+        Self {
+            until: None,
+            streak: 0,
         }
-        Ok(Self)
+    }
+    fn acquire(lock: &Mutex<Self>) -> Result<MutexGuard<'_, Self>> {
+        let guard = match lock.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(ControlError::InFlight(
+                    "another approval is already in flight",
+                ))
+            }
+        };
+        if guard.until.is_some_and(|t| Instant::now() < t) {
+            return Err(ControlError::InFlight("approval cooldown active"));
+        }
+        Ok(guard)
+    }
+    fn decide(&mut self, decision: Result<()>, _backoff: bool) -> Result<()> {
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(decision, Err(ControlError::ApprovalDenied(_))) {
+            let shift = if _backoff { self.streak.min(4) } else { 0 };
+            self.streak = self.streak.saturating_add(1);
+            self.until = Some(Instant::now() + Duration::from_secs((30u64 << shift).min(300)));
+        }
+        decision
+    }
+    fn success(&mut self) {
+        self.until = Some(Instant::now() + Duration::from_secs(10));
+        self.streak = 0;
     }
 }
-
-impl Drop for ApprovalInFlightGuard {
-    fn drop(&mut self) {
-        APPROVAL_IN_FLIGHT.store(false, Ordering::Release);
-    }
-}
-
-fn check_approval_cooldown() -> Result<(), ControlError> {
-    let until = COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
-    if until.is_some_and(|deadline| std::time::Instant::now() < deadline) {
-        return Err(ControlError::InFlight("approval cooldown active"));
-    }
+pub(super) fn request_serialized_os_approval(title: &str, summary: &str) -> Result<()> {
+    let mut gate = Approval::acquire(&UNLOCK)?;
+    gate.decide(request_os_dialog(title, summary), true)?;
+    gate.success();
     Ok(())
-}
-
-fn record_cooldown(duration: std::time::Duration) {
-    let mut until = COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
-    *until = Some(std::time::Instant::now() + duration);
-}
-
-#[cfg(test)]
-pub(super) fn reset_approval_cooldown_for_test() {
-    *COOLDOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-#[cfg(any(target_os = "macos", test))]
-struct UnlockApprovalInFlightGuard;
-
-#[cfg(any(target_os = "macos", test))]
-impl UnlockApprovalInFlightGuard {
-    fn acquire() -> Result<Self, ControlError> {
-        if UNLOCK_APPROVAL_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(ControlError::InFlight(
-                "another unlock approval is already in flight",
-            ));
-        }
-        Ok(Self)
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl Drop for UnlockApprovalInFlightGuard {
-    fn drop(&mut self) {
-        UNLOCK_APPROVAL_IN_FLIGHT.store(false, Ordering::Release);
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn check_unlock_cooldown() -> Result<(), ControlError> {
-    let until = UNLOCK_COOLDOWN_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if until.is_some_and(|deadline| std::time::Instant::now() < deadline) {
-        return Err(ControlError::InFlight("approval cooldown active"));
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn record_unlock_cooldown(duration: std::time::Duration) {
-    let mut until = UNLOCK_COOLDOWN_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *until = Some(std::time::Instant::now() + duration);
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn unlock_rejection_cooldown(streak: u32) -> std::time::Duration {
-    let shift = streak.saturating_sub(1).min(4);
-    let secs = REJECTION_COOLDOWN
-        .as_secs()
-        .saturating_mul(1u64 << shift)
-        .min(UNLOCK_MAX_REJECTION_COOLDOWN_SECS);
-    std::time::Duration::from_secs(secs)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn bump_unlock_rejection_streak() -> u32 {
-    let mut current = UNLOCK_REJECTION_STREAK.load(Ordering::Acquire);
-    loop {
-        let next = current.saturating_add(1);
-        match UNLOCK_REJECTION_STREAK.compare_exchange_weak(
-            current,
-            next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return next,
-            Err(observed) => current = observed,
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn reset_unlock_cooldown_for_test() {
-    *UNLOCK_COOLDOWN_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-    UNLOCK_REJECTION_STREAK.store(0, Ordering::Release);
-}
-
-#[cfg(test)]
-pub(super) fn clear_unlock_cooldown_deadline_for_test() {
-    *UNLOCK_COOLDOWN_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-#[cfg(test)]
-pub(super) fn unlock_rejection_streak_for_test() -> u32 {
-    UNLOCK_REJECTION_STREAK.load(Ordering::Acquire)
-}
-
-#[cfg(test)]
-pub(super) fn unlock_cooldown_remaining_for_test() -> Option<std::time::Duration> {
-    let now = std::time::Instant::now();
-    let until = UNLOCK_COOLDOWN_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    until.map(|deadline| deadline.saturating_duration_since(now))
 }
 
 fn build_quota_probe_state_with(
@@ -403,12 +324,12 @@ fn build_quota_probe_state_with(
 fn build_controls_state_with(
     cfg: &ChainHomeConfig,
     local_raw: Option<&str>,
-    settings_info: ClaudeSettingsInfo,
+    (settings_model, settings_status): (Option<String>, &'static str),
     env_var: impl Fn(&str) -> Option<String>,
 ) -> UiControlsState {
-    let editable = local_raw.is_some_and(|raw| engine_model_editable(raw, ALLOWED_ENGINE));
-    let has_api_fallback =
-        local_raw.is_some_and(|raw| engine_model_editable(raw, FALLBACK_API_ENGINE));
+    let [editable, has_api_fallback] = local_raw
+        .map(|raw| toml_edit_ops::editable(raw, [ALLOWED_ENGINE, FALLBACK_API_ENGINE]))
+        .unwrap_or_default();
     let mut model_controls = Vec::new();
     if let Some(eng) = cfg.engines.get(ALLOWED_ENGINE) {
         model_controls.push(ModelControlItem {
@@ -416,9 +337,9 @@ fn build_controls_state_with(
             current_model: eng.model.clone().unwrap_or_default(),
             presets: ALLOWED_CLAUDE_OPUS_MODELS.to_vec(),
             has_api_fallback,
-            claude_settings_model: settings_info.model,
+            claude_settings_model: settings_model,
             editable,
-            settings_status: settings_info.status,
+            settings_status,
         });
     }
     UiControlsState {
@@ -438,51 +359,30 @@ pub(crate) fn collect_controls_state(
     config_dir: &Path,
     claude_home: &Path,
 ) -> UiControlsState {
-    let local_raw = read_regular_file_nofollow(&config_dir.join("local.toml"), MAX_CONFIG_BYTES)
-        .ok()
-        .flatten()
-        .map(|(text, _)| text);
-    let settings_info = read_claude_settings_info(claude_home);
-    build_controls_state_with(cfg, local_raw.as_deref(), settings_info, |k| {
-        std::env::var(k).ok()
-    })
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn is_forbidden_dialog_char(c: char) -> bool {
-    if c == '\n' {
-        return false;
-    }
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
+    let file = storage::read(&config_dir.join("local.toml")).ok();
+    build_controls_state_with(
+        cfg,
+        file.as_ref().map(|file| file.raw.as_str()),
+        storage::settings_info(claude_home),
+        |k| std::env::var(k).ok(),
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn sanitize_dialog_summary(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| !is_forbidden_dialog_char(c))
+        .filter(|&c| {
+            c == '\n'
+                || (!c.is_control()
+                    && !matches!(c, '\u{2028}' | '\u{2029}')
+                    && !crate::hooks::prompt_guard::is_invisible_or_format_char(c))
+        })
         .take(DIALOG_SUMMARY_MAX_CHARS)
         .collect()
 }
 
 #[cfg(target_os = "macos")]
-fn request_os_dialog(title: &str, summary: &str) -> Result<(), ControlError> {
+fn request_os_dialog(title: &str, summary: &str) -> Result<()> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::thread;
@@ -572,420 +472,134 @@ fn request_os_dialog(title: &str, summary: &str) -> Result<(), ControlError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn request_os_dialog(_title: &str, _summary: &str) -> Result<(), ControlError> {
+fn request_os_dialog(_title: &str, _summary: &str) -> Result<()> {
     Err(ControlError::Unsupported(
         "UI control approval requires macOS native dialog".into(),
     ))
 }
 
-fn request_os_approval(summary: &str) -> Result<(), ControlError> {
-    request_os_dialog("Chain Home Control 승인", summary)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn run_serialized_unlock_approval_inner<F>(approver: F) -> Result<(), ControlError>
-where
-    F: FnOnce() -> Result<(), ControlError>,
-{
-    let _guard = UnlockApprovalInFlightGuard::acquire()?;
-    check_unlock_cooldown()?;
-    let decision = approver();
-    match &decision {
-        Ok(()) => {
-            UNLOCK_REJECTION_STREAK.store(0, Ordering::Release);
-            record_unlock_cooldown(SUCCESS_COOLDOWN);
-        }
-        Err(ControlError::ApprovalDenied(_)) => {
-            let streak = bump_unlock_rejection_streak();
-            record_unlock_cooldown(unlock_rejection_cooldown(streak));
-        }
-        _ => {}
-    }
-    decision
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn request_serialized_os_approval(
-    title: &str,
-    summary: &str,
-) -> Result<(), ControlError> {
-    run_serialized_unlock_approval_inner(|| request_os_dialog(title, summary))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(super) fn request_serialized_os_approval(
-    _title: &str,
-    _summary: &str,
-) -> Result<(), ControlError> {
-    Err(ControlError::Unsupported(
-        "UI unlock approval requires macOS native dialog".into(),
-    ))
-}
-
-#[cfg(test)]
-pub(super) fn run_serialized_approval_with<F>(approver: F) -> Result<(), ControlError>
-where
-    F: FnOnce() -> Result<(), ControlError>,
-{
-    let _guard = ApprovalInFlightGuard::acquire()?;
-    check_approval_cooldown()?;
-    let decision = approver();
-    match &decision {
-        Ok(()) => record_cooldown(SUCCESS_COOLDOWN),
-        Err(ControlError::ApprovalDenied(_)) => record_cooldown(REJECTION_COOLDOWN),
-        _ => {}
-    }
-    decision
-}
-
-#[cfg(test)]
-pub(super) fn run_serialized_unlock_approval_with<F>(approver: F) -> Result<(), ControlError>
-where
-    F: FnOnce() -> Result<(), ControlError>,
-{
-    run_serialized_unlock_approval_inner(approver)
-}
-
-pub(super) enum ClaudeSyncOutcome {
-    Updated,
-    Unchanged,
-    SkippedMissing,
-}
-
-fn format_result_summary(
+fn apply_control_inner(
+    p: &ModePaths,
     req: &ControlRequest,
-    synced_api_fallback: bool,
-    claude_sync: Option<ClaudeSyncOutcome>,
-) -> String {
-    match req {
-        ControlRequest::SetEngineModel { engine, model, .. } => {
-            let mut parts = vec![format!("{engine} → {model}")];
-            if synced_api_fallback {
-                parts.push(format!("{FALLBACK_API_ENGINE} 동기화"));
-            }
-            match claude_sync {
-                Some(ClaudeSyncOutcome::Updated) => {
-                    parts.push(format!("settings.json → {model}[1m]"));
-                }
-                Some(ClaudeSyncOutcome::Unchanged) => {
-                    parts.push(format!("settings.json 유지({model}[1m])"));
-                }
-                Some(ClaudeSyncOutcome::SkippedMissing) => {
-                    parts.push("settings.json 없음(건너뜀)".into());
-                }
-                None => {}
-            }
-            parts.join(" · ")
-        }
-        ControlRequest::SetQuotaProbes {
-            disable_claude_probe,
-            disable_codex_probe,
-            disable_orca_quota_probe,
-        } => {
-            let mut parts = Vec::new();
-            if let Some(v) = disable_claude_probe {
-                parts.push(format!("claude_probe={}", if *v { "off" } else { "on" }));
-            }
-            if let Some(v) = disable_codex_probe {
-                parts.push(format!("codex_probe={}", if *v { "off" } else { "on" }));
-            }
-            if let Some(v) = disable_orca_quota_probe {
-                parts.push(format!("orca_probe={}", if *v { "off" } else { "on" }));
-            }
-            format!("쿼터 프로브 갱신: {}", parts.join(", "))
-        }
-    }
-}
-
-fn format_unchanged_summary(req: &ControlRequest) -> String {
-    match req {
-        ControlRequest::SetEngineModel { engine, model, .. } => {
-            format!("변경 없음: {engine} 이미 {model}")
-        }
-        ControlRequest::SetQuotaProbes { .. } => "변경 없음: 쿼터 프로브 이미 동일함".into(),
-    }
-}
-
-type ConfigFile = Option<(String, fs::Metadata)>;
-
-struct ControlInputs {
-    local: ConfigFile,
-    settings: ConfigFile,
-}
-
-impl ControlInputs {
-    fn read(paths: &ModePaths, req: &ControlRequest) -> Result<Self, ControlError> {
-        check_target_symlinks(paths, req.needs_claude_home())?;
-        let local =
-            read_regular_file_nofollow(&paths.config_dir.join("local.toml"), MAX_CONFIG_BYTES)?;
-        let settings = if req.needs_claude_home() {
-            read_regular_file_nofollow(&paths.claude_home.join("settings.json"), MAX_CONFIG_BYTES)?
-        } else {
-            None
-        };
-        Ok(Self { local, settings })
-    }
-
-    fn fingerprints(&self) -> [u8; 66] {
-        // A presence byte distinguishes an absent file from an empty one.
-        let mut result = [0; 66];
-        for (file, slot) in [&self.local, &self.settings]
-            .into_iter()
-            .zip(result.as_chunks_mut::<33>().0)
-        {
-            if let Some((raw, _)) = file {
-                slot[0] = 1;
-                slot[1..].copy_from_slice(&Sha256::digest(raw.as_bytes()));
-            }
-        }
-        result
-    }
-
-    fn prepare(
-        self,
-        paths: &ModePaths,
-        req: &ControlRequest,
-    ) -> Result<(PreparedLocalPlan, Option<PreparedClaudeSettings>), ControlError> {
-        let plan = prepare_local_plan(paths, req, self.local)?;
-        let claude = match req {
-            ControlRequest::SetEngineModel {
-                model,
-                sync_claude_settings: true,
-                ..
-            } => Some(prepare_claude_settings(
-                &paths.claude_home,
-                model,
-                self.settings,
-            )?),
-            _ => None,
-        };
-        Ok((plan, claude))
-    }
-}
-
-struct PreparedLocalPlan {
-    local_path: PathBuf,
-    raw_before: String,
-    orig_perms: Option<fs::Permissions>,
-    had_local: bool,
-    updated: String,
-    synced_api_fallback: bool,
-    local_changed: bool,
-    after_cfg: ChainHomeConfig,
-}
-
-fn prepare_local_plan(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-    existing: ConfigFile,
-) -> Result<PreparedLocalPlan, ControlError> {
-    let local_path = mode_paths.config_dir.join("local.toml");
-    let (raw_before, orig_perms, had_local) = match existing {
-        Some((text, meta)) => (text, Some(meta.permissions()), true),
-        None => (String::new(), None, false),
-    };
-    if matches!(req, ControlRequest::SetEngineModel { .. }) && !had_local {
-        return Err(ControlError::InvalidData(
-            "local.toml does not exist for engine model update".into(),
-        ));
-    }
-
-    let edit = edit_local_toml(&raw_before, req)?;
-    if edit.updated.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(ControlError::InvalidData(
-            "updated local.toml exceeds 4 MiB".into(),
-        ));
-    }
-    let after_cfg =
-        verify_structural_immutability(&raw_before, &edit.updated, req, edit.synced_api_fallback)?;
-    let local_changed = edit.updated != raw_before;
-
-    Ok(PreparedLocalPlan {
-        local_path,
-        raw_before,
-        orig_perms,
-        had_local,
-        updated: edit.updated,
-        synced_api_fallback: edit.synced_api_fallback,
-        local_changed,
-        after_cfg,
-    })
-}
-
-fn build_result_state(
-    mode_paths: &ModePaths,
-    plan: &PreparedLocalPlan,
-    claude: Option<&PreparedClaudeSettings>,
-) -> UiControlsState {
-    let settings_info = claude
-        .map(PreparedClaudeSettings::settings_info)
-        .unwrap_or_else(|| read_claude_settings_info(&mode_paths.claude_home));
-    build_controls_state_with(
-        &plan.after_cfg,
-        Some(plan.updated.as_str()),
-        settings_info,
-        |k| std::env::var(k).ok(),
-    )
-}
-
-fn with_control_lock<T>(
-    lock_path: &Path,
-    action: impl FnOnce() -> Result<T, ControlError>,
-) -> Result<T, ControlError> {
-    reject_symlink_file(lock_path)?;
-    let mut result: Option<Result<T, ControlError>> = None;
-    ledger::with_lock(lock_path, || {
-        result = Some(action());
-        Ok(())
-    })
-    .map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => {
-            ControlError::PermissionDenied(e.to_string())
-        }
-        _ => ControlError::Io(e),
-    })?;
-    result.unwrap_or_else(|| Err(ControlError::InvalidData("control lock aborted".into())))
-}
-
-fn commit_prepared(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-    plan: PreparedLocalPlan,
-    claude: Option<PreparedClaudeSettings>,
-) -> Result<(String, UiControlsState), ControlError> {
-    let settings_changed = claude
-        .as_ref()
-        .is_some_and(PreparedClaudeSettings::needs_write);
-    if !plan.local_changed && !settings_changed {
-        let state = build_result_state(mode_paths, &plan, claude.as_ref());
-        return Ok((format_unchanged_summary(req), state));
-    }
-
-    let backups_dir = ensure_backups_dir(&mode_paths.config_dir)?;
-    let ts = ledger::now();
-    let nonce = format!("{:016x}", rand::random::<u64>());
-    if plan.local_changed {
-        if plan.had_local {
-            let backup_path = backups_dir.join(format!("{LOCAL_BACKUP_PREFIX}{ts}-{nonce}"));
-            atomic_write_bytes(&backup_path, plan.raw_before.as_bytes(), None)?;
-        }
-        atomic_write_bytes(
-            &plan.local_path,
-            plan.updated.as_bytes(),
-            plan.orig_perms.clone(),
-        )?;
-    }
-
-    if let Some(PreparedClaudeSettings::Update(ref update)) = claude {
-        if let Err(err) = commit_claude_settings(update, &backups_dir, ts, &nonce) {
-            if plan.local_changed {
-                return Err(
-                    match restore_local_toml(
-                        &plan.local_path,
-                        plan.had_local.then_some(plan.raw_before.as_str()),
-                        plan.orig_perms,
-                    ) {
-                        Ok(()) => annotate_rollback_error(err, "local.toml rolled back"),
-                        Err(rb_err) => {
-                            eprintln!(
-                                "chain-home: failed to roll back {}: {rb_err}",
-                                plan.local_path.display()
-                            );
-                            ControlError::RollbackFailed(format!(
-                                "{err} (local.toml rollback ALSO failed: {rb_err})"
-                            ))
-                        }
-                    },
-                );
-            }
-            return Err(err);
-        }
-    }
-
-    if plan.local_changed && plan.had_local {
-        prune_backups(&backups_dir, LOCAL_BACKUP_PREFIX);
-    }
-    if settings_changed {
-        prune_backups(&backups_dir, SETTINGS_BACKUP_PREFIX);
-    }
-
-    let state = build_result_state(mode_paths, &plan, claude.as_ref());
-    let claude_outcome = claude.as_ref().map(PreparedClaudeSettings::outcome);
-    let summary = format_result_summary(req, plan.synced_api_fallback, claude_outcome);
-    Ok((summary, state))
-}
-
-fn apply_control_inner<F>(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-    approver: F,
-) -> Result<(String, UiControlsState), ControlError>
-where
-    F: FnOnce(&str) -> Result<(), ControlError>,
-{
+    approve: impl FnOnce(&str) -> Result<()>,
+) -> Result<(String, UiControlsState)> {
     req.validate()?;
-    let _guard = ApprovalInFlightGuard::acquire()?;
-    check_approval_cooldown()?;
-
-    // Pre-validate local.toml + settings.json and short-circuit no-ops BEFORE prompting dialog.
-    let inputs = ControlInputs::read(mode_paths, req)?;
-    let approved = inputs.fingerprints();
-    let (pre_plan, pre_claude) = inputs.prepare(mode_paths, req)?;
-    let settings_changed = pre_claude
-        .as_ref()
-        .is_some_and(PreparedClaudeSettings::needs_write);
-    if !pre_plan.local_changed && !settings_changed {
-        let state = build_result_state(mode_paths, &pre_plan, pre_claude.as_ref());
-        return Ok((format_unchanged_summary(req), state));
+    let mut gate = Approval::acquire(&CONTROLS)?;
+    let plan = Plan::prepare(p, req)?;
+    if plan.changed() {
+        gate.decide(approve(&req.dialog_summary()), false)?;
+        plan.commit(p, req)?;
+        gate.success();
     }
+    let state = build_controls_state_with(
+        &plan.cfg,
+        Some(&plan.updated),
+        storage::settings_info(&p.claude_home),
+        |k| std::env::var(k).ok(),
+    );
+    Ok((req.result_summary(&plan), state))
+}
 
-    drop((pre_plan, pre_claude));
-    let decision = approver(&req.dialog_summary());
-    #[cfg(any(target_os = "macos", test))]
-    if matches!(decision, Err(ControlError::ApprovalDenied(_))) {
-        record_cooldown(REJECTION_COOLDOWN);
+pub(super) fn apply_control(
+    p: &ModePaths,
+    req: &ControlRequest,
+) -> Result<(String, UiControlsState)> {
+    apply_control_inner(p, req, |summary| {
+        request_os_dialog("Chain Home Control 승인", summary)
+    })
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+enum BoostAction {
+    Set,
+    Extend,
+    ExtendAll,
+    Clear,
+    ClearAll,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct BoostRequest {
+    action: BoostAction,
+    scope: Option<boost::BoostScope>,
+    target: Option<String>,
+    score_bonus: Option<f64>,
+    max_slots: Option<usize>,
+    duration_sec: Option<i64>,
+    until: Option<String>,
+    note: Option<String>,
+}
+
+impl BoostRequest {
+    pub(super) fn apply(self, dir: &Path) -> io::Result<Vec<boost::RuntimeBoost>> {
+        let now = ledger::now();
+        let target = || {
+            self.target
+                .as_deref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing boost target"))
+        };
+        let has_settings =
+            self.score_bonus.is_some() || self.max_slots.is_some() || self.note.is_some();
+        match self.action {
+            BoostAction::Set => boost::set_boost(
+                dir,
+                self.scope,
+                target()?,
+                self.score_bonus,
+                self.max_slots,
+                self.until.as_deref(),
+                self.duration_sec,
+                self.note.as_deref(),
+                now,
+            ),
+            BoostAction::Extend | BoostAction::ExtendAll if has_settings => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "extensions do not accept scoreBonus, maxSlots, or note",
+            )),
+            BoostAction::Extend => boost::extend_boost(
+                dir,
+                self.scope,
+                target()?,
+                self.until.as_deref(),
+                self.duration_sec,
+                now,
+            ),
+            BoostAction::ExtendAll if self.target.is_some() => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "extendAll does not accept target",
+            )),
+            BoostAction::ExtendAll => boost::extend_all_boosts(
+                dir,
+                self.scope,
+                self.until.as_deref(),
+                self.duration_sec,
+                now,
+            ),
+            BoostAction::Clear => boost::clear_boost(dir, self.scope, target()?, now),
+            BoostAction::ClearAll => boost::clear_all_boosts(dir, now),
+        }
     }
-    decision?;
-
-    check_target_symlinks(mode_paths, req.needs_claude_home())?;
-    ensure_private_dir(&mode_paths.config_dir)?;
-    let controls_lock = mode_paths.config_dir.join("controls.lock");
-    let modes_lock = mode_paths.config_dir.join("modes.lock");
-    let result = with_control_lock(&controls_lock, || {
-        with_control_lock(&modes_lock, || {
-            let current = ControlInputs::read(mode_paths, req).map_err(|err| match err {
-                ControlError::InvalidData(_) => ControlError::ConfigChanged,
-                other => other,
-            })?;
-            if !bool::from(approved.ct_eq(&current.fingerprints())) {
-                return Err(ControlError::ConfigChanged);
-            }
-            let (plan, claude) = current.prepare(mode_paths, req)?;
-            commit_prepared(mode_paths, req, plan, claude)
-        })
-    })?;
-    record_cooldown(SUCCESS_COOLDOWN);
-    Ok(result)
 }
 
-pub(crate) fn apply_control(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-) -> Result<(String, UiControlsState), ControlError> {
-    apply_control_inner(mode_paths, req, request_os_approval)
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ModesRequest {
+    claude_ultracode: Option<bool>,
+    gpt_astra_persistent: Option<bool>,
+    #[serde(default)]
+    clear_all: bool,
 }
 
-#[cfg(test)]
-pub(super) fn apply_control_with_approver<F>(
-    mode_paths: &ModePaths,
-    req: &ControlRequest,
-    approver: F,
-) -> Result<(String, UiControlsState), ControlError>
-where
-    F: FnOnce(&str) -> Result<(), ControlError>,
-{
-    apply_control_inner(mode_paths, req, approver)
+impl ModesRequest {
+    pub(super) fn apply(self, paths: &ModePaths) -> io::Result<modes::SessionModes> {
+        modes::set_modes_and_sync(
+            paths,
+            self.claude_ultracode,
+            self.gpt_astra_persistent,
+            self.clear_all,
+            ledger::now(),
+        )
+    }
 }
-
-#[cfg(test)]
-mod tests;

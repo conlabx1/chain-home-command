@@ -2,13 +2,9 @@ use crate::{
     config::{load_global_config, state_dir_path, WatchdogConfig},
     contracts::{decide_wake_stage, WakeStage},
     ledger::{self, now, LedgerEvent, WorkerRunSummary},
-    modes,
     paths::resolve_path,
     status::print_json,
-    ui::{
-        orca::{self, OrcaSession},
-        workflows::WorkflowProgress,
-    },
+    ui::orca::{self, OrcaSession},
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -155,8 +151,6 @@ struct SessionCheck {
     escalated: bool,
     executed: bool,
     recovered: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    workflow: Option<WorkflowProgress>,
 }
 
 #[derive(Default, Serialize)]
@@ -450,7 +444,6 @@ fn execute_pass_with(
             escalated: state.escalated,
             executed,
             recovered,
-            workflow: s.workflow.clone(),
         });
     }
     Ok(checks)
@@ -480,12 +473,11 @@ pub fn run_pass(
     if opts.no_orca || orca::disabled() {
         return Ok(report);
     }
-    let Some(mut sessions) = orca::inspect_sessions(workdir, false) else {
+    let Some(sessions) = orca::inspect_sessions(workdir, false) else {
         return Ok(report);
     };
     report.orca_available = true;
     let check_time = now();
-    orca::annotate_session_workflows(&mut sessions, &modes::claude_home_dir(), check_time);
     let mut latest = BTreeMap::<String, OrcaSession>::new();
     for s in sessions {
         if s.progress() <= 0 || !orca::is_valid_orca_address(&s.address) {
@@ -519,7 +511,6 @@ pub fn run_pass(
                 escalated: state.escalated,
                 executed: false,
                 recovered,
-                workflow: s.workflow.clone(),
             });
         }
     }
@@ -685,22 +676,6 @@ fn display(report: &WatchReport, opts: WatchOptions) {
             "{} 활동 없음 {}초 {action} {} 기상 {}회",
             s.address, s.idle_sec, s.stage, s.wake_count
         );
-        if let Some(wf) = &s.workflow {
-            let label = if wf.name.is_empty() {
-                wf.workflow_id.as_str()
-            } else {
-                wf.name.as_str()
-            };
-            let phase = if wf.current_phase.is_empty() {
-                wf.status.as_str()
-            } else {
-                wf.current_phase.as_str()
-            };
-            println!(
-                "  workflow {label} [{phase}] {}/{}",
-                wf.completed_agents, wf.started_agents
-            );
-        }
     }
 }
 
