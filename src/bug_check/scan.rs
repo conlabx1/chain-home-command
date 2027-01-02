@@ -3,26 +3,22 @@ use super::{
     rules::{self, Language},
     BugCheckOptions, BugFinding,
 };
-use crate::{paths::find_git_root, receipt::read_regular_file_bounded, static_audit::is_test_file};
+use crate::{
+    fs_util::is_safe_rel_path, paths::find_git_root, receipt::read_regular_file_bounded,
+    static_audit::is_test_file,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read},
-    path::{Component, Path},
+    path::Path,
     process::Stdio,
 };
 
 const MAX_SCAN_FILE_BYTES: u64 = 512 * 1024;
+#[rustfmt::skip]
 const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    ".build",
-    "dist",
-    "build",
-    ".venv",
-    "__pycache__",
-    "vendor",
+    ".git", "target", "node_modules", ".build", "dist", "build", ".venv", "__pycache__", "vendor",
 ];
 
 pub struct ScanOutput {
@@ -33,13 +29,12 @@ pub struct ScanOutput {
     pub truncated: bool,
 }
 
-fn is_safe_rel_path(rel: &str) -> bool {
-    let p = Path::new(rel);
-    !rel.is_empty()
-        && !rel.contains('\0')
-        && !p.is_absolute()
-        && p.components().all(|c| matches!(c, Component::Normal(_)))
-}
+const GIT_OPTIONS: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
 
 fn git_cmd_with(
     root: &Path,
@@ -53,14 +48,8 @@ fn git_cmd_with(
     };
     cmd.arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.quotepath=false",
-        ])
+        .args(GIT_OPTIONS)
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .output()
 }
@@ -73,15 +62,8 @@ fn has_git_head(root: &Path) -> bool {
     crate::paths::git_command()
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "rev-parse",
-            "--verify",
-            "HEAD",
-        ])
+        .args(GIT_OPTIONS)
+        .args(["rev-parse", "--verify", "HEAD"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -254,14 +236,8 @@ fn read_cached_file(root: &Path, rel: &str) -> Option<String> {
     let mut child = crate::paths::git_command_preserving_index()
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "show",
-            &spec,
-        ])
+        .args(GIT_OPTIONS)
+        .args(["show", &spec])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -297,43 +273,44 @@ fn is_cfg_test_attr(code_line: &str) -> bool {
     compact.starts_with("#[cfg(test)]") || compact.starts_with("#[cfg(all(test,")
 }
 
+fn cfg_item_end(code: &[String], masked: &[String], start: usize) -> usize {
+    let inline = code[start]
+        .split_once(']')
+        .is_some_and(|(_, tail)| !tail.trim().is_empty());
+    let mut i = start;
+    if !inline {
+        i += 1;
+        while i < code.len()
+            && (code[i].trim().is_empty() || code[i].trim_start().starts_with("#["))
+        {
+            i += 1;
+        }
+    }
+    let (mut depth, mut saw_brace) = (0, false);
+    while i < code.len() {
+        let mut segment = masked[i].trim();
+        if i == start {
+            segment = segment
+                .split_once(']')
+                .map_or(segment, |(_, tail)| tail.trim());
+        }
+        saw_brace |= segment.contains('{');
+        depth += brace_delta(segment);
+        i += 1;
+        if (saw_brace && depth <= 0) || (!saw_brace && segment.ends_with(';')) {
+            break;
+        }
+    }
+    i
+}
+
 fn rust_cfg_test_lines(code: &[String], masked: &[String]) -> BTreeSet<usize> {
     let mut skip = BTreeSet::new();
-    let mut i = 0usize;
-    while i < code.len() {
-        if is_cfg_test_attr(&code[i]) {
-            let start = i;
-            let attr_tail = code[i].find(']').map_or("", |pos| &code[i][pos + 1..]);
-            let inline_code = !attr_tail.trim().is_empty();
-            if !inline_code {
-                i += 1;
-                while i < code.len() {
-                    let t = code[i].trim();
-                    if t.is_empty() || t.starts_with("#[") {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let (mut depth, mut saw_brace) = (0isize, false);
-            while i < code.len() {
-                let m = masked[i].trim();
-                let seg = if i == start && inline_code {
-                    m.find(']').map_or(m, |pos| m[pos + 1..].trim())
-                } else {
-                    m
-                };
-                saw_brace |= seg.contains('{');
-                depth += brace_delta(seg);
-                i += 1;
-                if (saw_brace && depth <= 0) || (!saw_brace && seg.ends_with(';')) {
-                    break;
-                }
-            }
-            skip.extend(start..i);
-        } else {
-            i += 1;
+    let mut end = 0;
+    for (i, line) in code.iter().enumerate() {
+        if i >= end && is_cfg_test_attr(line) {
+            end = cfg_item_end(code, masked, i);
+            skip.extend(i..end);
         }
     }
     skip

@@ -1,4 +1,4 @@
-use super::{sidecar_path, FieldStat, ParsedTables, TableFingerprint};
+use super::{sidecar_path, ChildGuard, FieldStat, ParsedTables, TableFingerprint};
 use crate::{ledger::private_options, runner};
 use serde_json::Value;
 use std::{
@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -18,28 +18,6 @@ const MAX_SQLITE_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SQLITE_TABLES: usize = 64;
 const MAX_SQLITE_COLUMNS: usize = 128;
 const MAX_SQL_QUERY_BYTES: usize = 64 * 1024;
-
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn take(&mut self) -> Option<Child> {
-        self.0.take()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            runner::kill_tree(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
 
 fn sidecar_present(path: &Path, suffix: &str) -> bool {
     !matches!(
@@ -235,7 +213,7 @@ pub(super) fn run_sqlite_query(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let child = cmd.spawn().map_err(|_| "sqlite3_spawn_failed".to_owned())?;
-    let mut guard = ChildGuard::new(child);
+    let mut guard = ChildGuard(Some(child));
 
     let Some(mut stdin) = guard.0.as_mut().and_then(|c| c.stdin.take()) else {
         return Err("sqlite3_spawn_failed".to_owned());
@@ -272,7 +250,7 @@ pub(super) fn run_sqlite_query(
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     let write_res = wrx.recv_timeout(remaining);
-    let Some(mut child) = guard.take() else {
+    let Some(mut child) = guard.0.take() else {
         return Err("sqlite3_wait_failed".to_owned());
     };
     let status = child.wait().map_err(|_| "sqlite3_wait_failed".to_owned())?;

@@ -1,5 +1,27 @@
 use regex::Regex;
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs, io,
+    path::Path,
+};
+
+#[rustfmt::skip]
+const CLOUD_FILES: &[&str] = &[
+    "Dockerfile", "docker-compose.yml", "docker-compose.yaml", "vercel.json", "fly.toml",
+    "railway.json", "Procfile", "render.yaml",
+];
+#[rustfmt::skip]
+const MANIFESTS: &[&str] = &[
+    "package.json", "Cargo.toml", "Package.swift", "pyproject.toml", "requirements.txt",
+    "go.mod", "Gemfile", "next.config.js", "next.config.mjs", "next.config.ts",
+    "vite.config.ts", "nuxt.config.ts", "svelte.config.js", "astro.config.mjs", "Dockerfile",
+    "docker-compose.yml", "docker-compose.yaml", "vercel.json", "fly.toml", "railway.json",
+];
+#[rustfmt::skip]
+const EXCLUDED_DIRS: &[&str] = &[
+    ".git", ".build", "target", "node_modules", "dist", ".next", ".nuxt", ".svelte-kit",
+    "venv", ".venv", "__pycache__", "build", "vendor", ".cache",
+];
 
 pub(super) fn forbidden(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -134,71 +156,68 @@ fn safe_text(root: &Path, canonical_root: &Path, rel: &str) -> String {
     }
 }
 
-// Outside a Git worktree, apply local ignore rules before descending into directories.
-fn walk(
-    root: &Path,
-    dir: &str,
-    rules: &mut Vec<(Regex, bool)>,
-    out: &mut Vec<String>,
-) -> io::Result<()> {
-    let start = rules.len();
-    for line in safe_text(root, root, &format!("{dir}.gitignore"))
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-    {
-        let pattern = line.trim_start_matches('!').trim_end_matches('/');
-        let prefix = if pattern.contains('/') {
-            ""
-        } else {
-            "(?:.*/)?"
-        };
-        let body = regex::escape(pattern.trim_start_matches('/'))
-            .replace(r"\*\*", ".*")
-            .replace(r"\*", "[^/]*")
-            .replace(r"\?", "[^/]");
-        if let Ok(rx) = Regex::new(&format!("^{}{prefix}{body}$", regex::escape(dir))) {
-            rules.push((rx, !line.starts_with('!')));
+// Match relative to the declaring directory so identical globs share a compiled regex.
+#[derive(Default)]
+struct IgnoreRules {
+    patterns: HashMap<String, Option<Regex>>,
+    active: Vec<(usize, Regex, bool)>,
+}
+
+impl IgnoreRules {
+    fn extend(&mut self, dir: &str, text: &str) {
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            let pattern = line.trim_start_matches('!').trim_end_matches('/');
+            let compiled = self.patterns.entry(pattern.into()).or_insert_with(|| {
+                let prefix = if pattern.contains('/') {
+                    ""
+                } else {
+                    "(?:.*/)?"
+                };
+                let body = regex::escape(pattern.trim_start_matches('/'))
+                    .replace(r"\*\*", ".*")
+                    .replace(r"\*", "[^/]*")
+                    .replace(r"\?", "[^/]");
+                Regex::new(&format!("^{prefix}{body}$")).ok()
+            });
+            if let Some(rx) = compiled {
+                self.active
+                    .push((dir.len(), rx.clone(), !line.starts_with('!')));
+            }
         }
     }
+    fn ignores(&self, rel: &str) -> bool {
+        self.active
+            .iter()
+            .rev()
+            .find(|(offset, rx, _)| rx.is_match(&rel[*offset..]))
+            .is_some_and(|(_, _, skip)| *skip)
+    }
+}
+
+fn walk(root: &Path, dir: &str, rules: &mut IgnoreRules, out: &mut Vec<String>) -> io::Result<()> {
+    let start = rules.active.len();
+    rules.extend(dir, &safe_text(root, root, &format!("{dir}.gitignore")));
     for entry in fs::read_dir(root.join(dir))? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = format!("{dir}{name}");
-        if rules
-            .iter()
-            .rev()
-            .find(|(rx, _)| rx.is_match(&rel))
-            .is_some_and(|(_, skip)| *skip)
-        {
+        if rules.ignores(&rel) {
             continue;
         }
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            if !matches!(
-                name.as_str(),
-                ".git"
-                    | ".build"
-                    | "target"
-                    | "node_modules"
-                    | "dist"
-                    | ".next"
-                    | ".nuxt"
-                    | ".svelte-kit"
-                    | "venv"
-                    | ".venv"
-                    | "__pycache__"
-                    | "build"
-                    | "vendor"
-                    | ".cache"
-            ) {
+            if !EXCLUDED_DIRS.contains(&name.as_str()) {
                 walk(root, &format!("{rel}/"), rules, out)?;
             }
         } else if kind.is_file() {
             out.push(rel);
         }
     }
-    rules.truncate(start);
+    rules.active.truncate(start);
     Ok(())
 }
 
@@ -227,17 +246,8 @@ impl File {
         )
     }
     pub fn cloud(&self) -> bool {
-        matches!(
-            self.name(),
-            "Dockerfile"
-                | "docker-compose.yml"
-                | "docker-compose.yaml"
-                | "vercel.json"
-                | "fly.toml"
-                | "railway.json"
-                | "Procfile"
-                | "render.yaml"
-        ) || self.lower.ends_with(".tf")
+        CLOUD_FILES.contains(&self.name())
+            || self.lower.ends_with(".tf")
             || self.lower.contains("/k8s/")
             || self.lower.starts_with("k8s/")
     }
@@ -252,29 +262,7 @@ impl File {
         let allowed = !forbidden(Path::new(&path));
         let code = source && !test && allowed;
         let image = !test && rx!(r"\.(png|jpe?g|webp|gif|avif)$").is_match(&lower);
-        let manifest = matches!(
-            name,
-            "package.json"
-                | "Cargo.toml"
-                | "Package.swift"
-                | "pyproject.toml"
-                | "requirements.txt"
-                | "go.mod"
-                | "Gemfile"
-                | "next.config.js"
-                | "next.config.mjs"
-                | "next.config.ts"
-                | "vite.config.ts"
-                | "nuxt.config.ts"
-                | "svelte.config.js"
-                | "astro.config.mjs"
-                | "Dockerfile"
-                | "docker-compose.yml"
-                | "docker-compose.yaml"
-                | "vercel.json"
-                | "fly.toml"
-                | "railway.json"
-        );
+        let manifest = MANIFESTS.contains(&name);
         let readable = manifest
             || source
             || rx!(r"\.(css|scss|sh|ps1|toml|ya?ml|json|md|txt|xml)$").is_match(&lower)
@@ -317,7 +305,7 @@ impl Repo {
         let git = tracked.is_some();
         let mut names = tracked.unwrap_or_default();
         if !git {
-            walk(&canonical_root, "", &mut Vec::new(), &mut names)?;
+            walk(&canonical_root, "", &mut IgnoreRules::default(), &mut names)?;
         }
         names.sort();
         names.dedup();

@@ -3,7 +3,8 @@ use crate::{
     classifier::classify_path,
     config::ChainHomeConfig,
     deletion_watch::WatchContext,
-    ledger::{append_event, atomic_json, now, with_lock, LedgerEvent, WorkerRunSummary},
+    fs_util::{ensure_private_dir, write_private_json},
+    ledger::{append_event, now, with_lock, LedgerEvent, WorkerRunSummary},
     paths::{find_git_root, strip_verbatim_prefix},
 };
 use regex::Regex;
@@ -22,58 +23,26 @@ const MAX_STOP_FINDINGS: usize = 8;
 const MAX_CLAUSE_CHARS: usize = 120;
 const MAX_WORKER_SUMMARY_CHARS: usize = 3000;
 
-static NEG_KO_1: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?:남은|미수정|미해결|보류|건너뛴).{0,14}(?:0\s*건|0\s*개|없음|없습니다|없어요|없이)",
-    )
-    .ok()
-});
-static NEG_KO_2: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?:모두|전부|전체|다)\s*(?:수정|해결|고쳤|고침|처리)").ok());
-static NEG_EN_1: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:0|no|zero|none)\s+(?:remaining|unfixed|unresolved|deferred|skipped)\b")
-        .ok()
-});
-static NEG_EN_2: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:all|every)\b.{0,20}\b(?:fixed|resolved)\b").ok());
+macro_rules! claim_patterns {
+    ($($name:ident: $pattern:literal),+ $(,)?) => {
+        $(static $name: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new($pattern).ok());)+
+    };
+}
 
-static STRONG_KO_1: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"일부만\s*(?:수정|고쳤|고침|반영|해결|처리)").ok());
-static STRONG_KO_2: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?:발견된|찾은|감지된|확인된)?\s*(?:버그|결함|이슈|오류|문제).{0,24}(?:중\s*\d+\s*(?:건|개)만\s*(?:수정|고쳤|해결)|(?:추후|나중에|다음에|별도로|후속(?:으로|\s*작업으로)?)\s*(?:수정|고치|해결|처리|남겨|남김|보류)|(?:수정|고치)지\s*않았|건너뛰|보류했|남겨\s*두|남겨두)",
-    )
-    .ok()
-});
-static STRONG_KO_3: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?:남은|미수정|미해결|남겨둔)\s*(?:버그|결함|이슈|오류|항목)(?:\s*\d+\s*(?:건|개))?.{0,24}(?:추후|나중에|후속|보류|남겨|남김|미수정|유지|두고|않았)",
-    )
-    .ok()
-});
-static STRONG_KO_4: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:우선|먼저)\s*(?:치명적|핵심|주요|P0|일부).{0,16}만\s*(?:수정|고쳤|해결)").ok()
-});
-static STRONG_EN_1: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:fixed|resolved)\s+\d+\s*(?:of|out\s+of|/)\s*\d+\s+(?:bugs?|issues?|defects?|findings?)\b",
-    )
-    .ok()
-});
-static STRONG_EN_2: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:partially\s+fixed|left\s+(?:\d+\s+)?(?:bugs?|issues?|defects?|findings?)?\s*unfixed|deferred\s+(?:fixing\s+)?(?:the\s+)?(?:remaining\s+)?(?:bugs?|issues?|fixes?)|skipped\s+fixing|not\s+yet\s+fixed|leave\s+(?:the\s+)?remaining\s+(?:bugs?|issues?)\s+for\s+(?:later|follow-?up))\b",
-    )
-    .ok()
-});
-
-static DIRTY_KO: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:남은|미수정|미해결)\s*(?:버그|결함|오류)\s*[1-9]\d*\s*(?:건|개)").ok()
-});
-static DIRTY_EN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[1-9]\d*\s+(?:remaining|unfixed|unresolved)\s+(?:bugs?|issues?|defects?)\b")
-        .ok()
-});
+claim_patterns! {
+    NEG_KO_1: r"(?:남은|미수정|미해결|보류|건너뛴).{0,14}(?:0\s*건|0\s*개|없음|없습니다|없어요|없이)",
+    NEG_KO_2: r"(?:모두|전부|전체|다)\s*(?:수정|해결|고쳤|고침|처리)",
+    NEG_EN_1: r"(?i)\b(?:0|no|zero|none)\s+(?:remaining|unfixed|unresolved|deferred|skipped)\b",
+    NEG_EN_2: r"(?i)\b(?:all|every)\b.{0,20}\b(?:fixed|resolved)\b",
+    STRONG_KO_1: r"일부만\s*(?:수정|고쳤|고침|반영|해결|처리)",
+    STRONG_KO_2: r"(?:발견된|찾은|감지된|확인된)?\s*(?:버그|결함|이슈|오류|문제).{0,24}(?:중\s*\d+\s*(?:건|개)만\s*(?:수정|고쳤|해결)|(?:추후|나중에|다음에|별도로|후속(?:으로|\s*작업으로)?)\s*(?:수정|고치|해결|처리|남겨|남김|보류)|(?:수정|고치)지\s*않았|건너뛰|보류했|남겨\s*두|남겨두)",
+    STRONG_KO_3: r"(?:남은|미수정|미해결|남겨둔)\s*(?:버그|결함|이슈|오류|항목)(?:\s*\d+\s*(?:건|개))?.{0,24}(?:추후|나중에|후속|보류|남겨|남김|미수정|유지|두고|않았)",
+    STRONG_KO_4: r"(?:우선|먼저)\s*(?:치명적|핵심|주요|P0|일부).{0,16}만\s*(?:수정|고쳤|해결)",
+    STRONG_EN_1: r"(?i)\b(?:fixed|resolved)\s+\d+\s*(?:of|out\s+of|/)\s*\d+\s+(?:bugs?|issues?|defects?|findings?)\b",
+    STRONG_EN_2: r"(?i)\b(?:partially\s+fixed|left\s+(?:\d+\s+)?(?:bugs?|issues?|defects?|findings?)?\s*unfixed|deferred\s+(?:fixing\s+)?(?:the\s+)?(?:remaining\s+)?(?:bugs?|issues?|fixes?)|skipped\s+fixing|not\s+yet\s+fixed|leave\s+(?:the\s+)?remaining\s+(?:bugs?|issues?)\s+for\s+(?:later|follow-?up))\b",
+    DIRTY_KO: r"(?:남은|미수정|미해결)\s*(?:버그|결함|오류)\s*[1-9]\d*\s*(?:건|개)",
+    DIRTY_EN: r"(?i)\b[1-9]\d*\s+(?:remaining|unfixed|unresolved)\s+(?:bugs?|issues?|defects?)\b",
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -376,7 +345,7 @@ fn reset_retry_if_present(state_dir: &Path, session_id: &str, repo: &Path) -> io
     if !is_regular_non_symlink(&state_file) {
         return Ok(());
     }
-    fs::create_dir_all(state_dir)?;
+    ensure_private_dir(state_dir)?;
     with_lock(&lock, || {
         if !is_regular_non_symlink(&state_file) {
             return Ok(());
@@ -385,7 +354,7 @@ fn reset_retry_if_present(state_dir: &Path, session_id: &str, repo: &Path) -> io
             retries: 0,
             updated_at: now(),
         };
-        atomic_json(&state_file, &state)
+        write_private_json(&state_file, &state)
     })
 }
 
@@ -396,19 +365,19 @@ fn advance_retry_state(
     max_retries: u8,
 ) -> io::Result<Option<u8>> {
     let (gate_dir, lock, state_file) = gate_state_paths(state_dir, session_id, repo);
-    fs::create_dir_all(&gate_dir)?;
+    ensure_private_dir(&gate_dir)?;
     with_lock(&lock, || {
         let mut state = load_state(&state_file)?;
         if state.retries >= max_retries {
             state.retries = 0;
             state.updated_at = now();
-            atomic_json(&state_file, &state)?;
+            write_private_json(&state_file, &state)?;
             prune_gate_states(&gate_dir)?;
             return Ok(None);
         }
         state.retries = state.retries.saturating_add(1);
         state.updated_at = now();
-        atomic_json(&state_file, &state)?;
+        write_private_json(&state_file, &state)?;
         prune_gate_states(&gate_dir)?;
         Ok(Some(state.retries))
     })

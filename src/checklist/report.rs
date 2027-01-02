@@ -158,14 +158,10 @@ impl Review<'_> {
         let Some(att) = state.attestations.get(&row.id.to_string()) else {
             return;
         };
-        let Some(raw) = att["attested_at"].as_str() else {
-            return;
-        };
-        let Some(at) = crate::ledger::parse_timestamp(raw.trim()).or_else(|| {
-            chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%dT%H:%M:%S%.f")
-                .ok()
-                .map(|v| v.and_utc().timestamp())
-        }) else {
+        let Some(at) = att["attested_at"]
+            .as_str()
+            .and_then(super::parse_attestation_timestamp)
+        else {
             return;
         };
         let ttl = match att.get("ttl_days") {
@@ -312,7 +308,7 @@ impl Review<'_> {
     }
 }
 
-fn compile_patterns(patterns: &[String]) -> io::Result<Vec<Pattern>> {
+pub(super) fn compile_patterns(patterns: &[String]) -> io::Result<Vec<Pattern>> {
     patterns
         .iter()
         .map(|p| Pattern::compile(p))
@@ -378,24 +374,11 @@ pub(super) fn evaluate_with_key<'a>(
         dirty,
         changes: BTreeMap::new(),
     };
-    let mut counts: BTreeMap<String, usize> = [
-        "na",
-        "det_pass",
-        "det_warn",
-        "det_fail",
-        "cached_pass",
-        "attested_pass",
-        "attestation_pending",
-        "unchanged_skip",
-        "ai_needed",
-    ]
-    .into_iter()
-    .map(|k| (k.into(), 0))
-    .collect();
-    let mut tier_counts: BTreeMap<String, usize> = ["lite", "fast", "deep", "security"]
-        .into_iter()
-        .map(|k| (k.into(), 0))
-        .collect();
+    let counters = |keys: &str| -> BTreeMap<String, usize> {
+        keys.split_whitespace().map(|k| (k.into(), 0)).collect()
+    };
+    let mut counts = counters("na det_pass det_warn det_fail cached_pass attested_pass attestation_pending unchanged_skip ai_needed");
+    let mut tier_counts = counters("lite fast deep security");
     let mut items = Vec::new();
     let mut p0_blockers = Vec::new();
     let mut ai_brief = Vec::new();

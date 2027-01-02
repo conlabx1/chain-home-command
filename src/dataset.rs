@@ -21,31 +21,32 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            crate::runner::kill_tree(child.id());
+            // A sandbox can refuse both signals. Reap without extending the caller's deadline.
+            if child.kill().is_err() {
+                let _ = std::thread::Builder::new().spawn(move || child.wait());
+            } else {
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 const MAX_LABEL_CHARS: usize = 64;
 
+#[rustfmt::skip]
 const IGNORED_CONFIG_JSONS: [&str; 22] = [
-    "package.json",
-    "package-lock.json",
-    "tsconfig.json",
-    "tsconfig.app.json",
-    "tsconfig.node.json",
-    "jsconfig.json",
-    "plugin.json",
-    "settings.json",
-    "settings.local.json",
-    "manifest.json",
-    ".eslintrc.json",
-    ".prettierrc.json",
-    ".mcp.json",
-    "composer.json",
-    "biome.json",
-    "deno.json",
-    "turbo.json",
-    "vercel.json",
-    "firebase.json",
-    "launch.json",
-    "tasks.json",
-    "components.json",
+    "package.json", "package-lock.json", "tsconfig.json", "tsconfig.app.json",
+    "tsconfig.node.json", "jsconfig.json", "plugin.json", "settings.json",
+    "settings.local.json", "manifest.json", ".eslintrc.json", ".prettierrc.json",
+    ".mcp.json", "composer.json", "biome.json", "deno.json",
+    "turbo.json", "vercel.json", "firebase.json", "launch.json",
+    "tasks.json", "components.json",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,13 +232,7 @@ pub fn is_ignored_config_json(path: &Path) -> bool {
 }
 
 fn is_sqlite_ext(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("sqlite")
-                || ext.eq_ignore_ascii_case("sqlite3")
-                || ext.eq_ignore_ascii_case("db")
-        })
+    DatasetFormat::from_path(path, &[]) == Some(DatasetFormat::Sqlite)
 }
 
 pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -366,6 +361,23 @@ pub(crate) fn sanitize_label(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn parse_bytes(
+    format: DatasetFormat,
+    b: &[u8],
+    rows: usize,
+    small: bool,
+) -> Result<ParsedTables, String> {
+    use DatasetFormat::*;
+    match format {
+        Csv => text::parse_delimited(b, b',', rows),
+        Tsv => text::parse_delimited(b, b'\t', rows),
+        Jsonl => text::parse_jsonl(b, rows),
+        Json => text::parse_json(b, rows, small),
+        Xlsx => xlsx::parse_xlsx(b, rows),
+        Sqlite => Err("unsupported_format".into()),
+    }
+}
+
 pub fn fingerprint_file(
     path: &Path,
     cfg: &DatasetWatchConfig,
@@ -396,18 +408,12 @@ pub fn fingerprint_file(
     if format == DatasetFormat::Sqlite && sig.wal_untrusted {
         return FingerprintResult::Skipped("sidecar_not_a_file".into());
     }
-    let parsed = match format {
-        DatasetFormat::Sqlite => sqlite::parse_sqlite(path, cfg.max_rows_per_file),
-        DatasetFormat::Csv => read_bounded(path, cfg.max_file_bytes)
-            .and_then(|b| text::parse_delimited(&b, b',', cfg.max_rows_per_file)),
-        DatasetFormat::Tsv => read_bounded(path, cfg.max_file_bytes)
-            .and_then(|b| text::parse_delimited(&b, b'\t', cfg.max_rows_per_file)),
-        DatasetFormat::Jsonl => read_bounded(path, cfg.max_file_bytes)
-            .and_then(|b| text::parse_jsonl(&b, cfg.max_rows_per_file)),
-        DatasetFormat::Json => read_bounded(path, cfg.max_file_bytes)
-            .and_then(|b| text::parse_json(&b, cfg.max_rows_per_file, allow_small_json)),
-        DatasetFormat::Xlsx => read_bounded(path, cfg.max_file_bytes)
-            .and_then(|b| xlsx::parse_xlsx(&b, cfg.max_rows_per_file)),
+    let rows = cfg.max_rows_per_file;
+    let parsed = if format == DatasetFormat::Sqlite {
+        sqlite::parse_sqlite(path, rows)
+    } else {
+        read_bounded(path, cfg.max_file_bytes)
+            .and_then(|b| parse_bytes(format, &b, rows, allow_small_json))
     };
     match parsed {
         Ok(p) => FingerprintResult::Ok(DatasetFingerprint {
@@ -440,83 +446,66 @@ fn compare_columns(
     cfg: &DatasetWatchConfig,
     issues: &mut Vec<DatasetDiffIssue>,
 ) {
-    for (col_name, b_stat) in &b_table.columns {
-        let safe_col = sanitize_label(col_name, MAX_LABEL_CHARS);
-        let Some(a_stat) = a_table.columns.get(col_name) else {
+    for (name, old) in &b_table.columns {
+        let col = sanitize_label(name, MAX_LABEL_CHARS);
+        let mut issue = |kind: &str, before, after, detail| {
             issues.push(DatasetDiffIssue {
-                kind: "dataset_field_dropped".into(),
-                table: safe_table.to_owned(),
-                field: Some(safe_col.clone()),
-                before: b_stat.non_empty,
-                after: 0,
-                detail: format!(
-                    "column '{}' dropped from '{}' (had {} non-empty values)",
-                    safe_col, safe_table, b_stat.non_empty
+                kind: kind.into(),
+                table: safe_table.into(),
+                field: Some(col.clone()),
+                before,
+                after,
+                detail,
+            })
+        };
+        let Some(new) = a_table.columns.get(name) else {
+            issue(
+                "dataset_field_dropped",
+                old.non_empty,
+                0,
+                format!(
+                    "column '{col}' dropped from '{safe_table}' (had {} non-empty values)",
+                    old.non_empty
                 ),
-            });
+            );
             continue;
         };
-        if scan_truncated {
-            if !after_truncated && b_stat.non_empty > 0 && a_stat.non_empty == 0 {
-                issues.push(DatasetDiffIssue {
-                    kind: "dataset_field_emptied".into(),
-                    table: safe_table.to_owned(),
-                    field: Some(safe_col.clone()),
-                    before: b_stat.non_empty,
-                    after: 0,
-                    detail: format!(
-                        "column '{}' in '{}' non-empty values {} -> 0",
-                        safe_col, safe_table, b_stat.non_empty
-                    ),
-                });
-            }
+        if after_truncated {
             continue;
         }
-        let mut emitted_emptied = false;
-        if b_stat.non_empty > 0 && a_stat.non_empty < b_stat.non_empty {
-            let ne_drop = b_stat.non_empty - a_stat.non_empty;
-            let became_empty = a_stat.non_empty == 0;
-            let same_or_more_rows = a_table.rows >= b_table.rows;
-            if became_empty || (same_or_more_rows && ne_drop >= cfg.non_empty_drop_min) {
-                issues.push(DatasetDiffIssue {
-                    kind: "dataset_field_emptied".into(),
-                    table: safe_table.to_owned(),
-                    field: Some(safe_col.clone()),
-                    before: b_stat.non_empty,
-                    after: a_stat.non_empty,
-                    detail: format!(
-                        "column '{}' in '{}' non-empty values {} -> {}",
-                        safe_col, safe_table, b_stat.non_empty, a_stat.non_empty
-                    ),
-                });
-                emitted_emptied = true;
-            }
+        let (before, after) = (old.non_empty, new.non_empty);
+        let rows_kept = a_table.rows >= b_table.rows;
+        if after < before
+            && (after == 0
+                || (!scan_truncated && rows_kept && before - after >= cfg.non_empty_drop_min))
+        {
+            issue(
+                "dataset_field_emptied",
+                before,
+                after,
+                format!("column '{col}' in '{safe_table}' non-empty values {before} -> {after}"),
+            );
+            continue;
         }
-        if !emitted_emptied && a_stat.total_chars < b_stat.total_chars && b_stat.total_chars > 0 {
-            let drop_chars = b_stat.total_chars - a_stat.total_chars;
-            let pct_ok = (drop_chars as u128) * 100
-                >= (b_stat.total_chars as u128) * (cfg.field_shrink_min_percent as u128);
-            let beyond_row_drop = if a_table.rows >= b_table.rows {
-                true
-            } else if b_table.rows > 0 {
-                (a_stat.total_chars as u128) * (b_table.rows as u128)
-                    < (b_stat.total_chars as u128) * (a_table.rows as u128)
-            } else {
-                false
-            };
-            if drop_chars >= cfg.field_shrink_min_chars && pct_ok && beyond_row_drop {
-                issues.push(DatasetDiffIssue {
-                    kind: "dataset_field_shrunk".into(),
-                    table: safe_table.to_owned(),
-                    field: Some(safe_col.clone()),
-                    before: b_stat.total_chars,
-                    after: a_stat.total_chars,
-                    detail: format!(
-                        "column '{}' in '{}' total chars {} -> {} (-{})",
-                        safe_col, safe_table, b_stat.total_chars, a_stat.total_chars, drop_chars
-                    ),
-                });
-            }
+        let (before, after) = (old.total_chars, new.total_chars);
+        if scan_truncated || after >= before {
+            continue;
+        }
+        let drop = before - after;
+        let beyond_rows = rows_kept
+            || (after as u128) * (b_table.rows as u128) < (before as u128) * (a_table.rows as u128);
+        if beyond_rows
+            && drop >= cfg.field_shrink_min_chars
+            && (drop as u128) * 100 >= (before as u128) * u128::from(cfg.field_shrink_min_percent)
+        {
+            issue(
+                "dataset_field_shrunk",
+                before,
+                after,
+                format!(
+                    "column '{col}' in '{safe_table}' total chars {before} -> {after} (-{drop})"
+                ),
+            );
         }
     }
 }
@@ -592,32 +581,16 @@ pub fn compare_fingerprints(
 
 #[cfg(test)]
 pub(crate) fn fuzz_parse_bytes(format: DatasetFormat, bytes: &[u8]) {
-    const MAX_FUZZ_ROWS: usize = 512;
-    match format {
-        DatasetFormat::Csv => {
-            let _ = text::parse_delimited(bytes, b',', MAX_FUZZ_ROWS);
-        }
-        DatasetFormat::Tsv => {
-            let _ = text::parse_delimited(bytes, b'\t', MAX_FUZZ_ROWS);
-        }
-        DatasetFormat::Json => {
-            let _ = text::parse_json(bytes, MAX_FUZZ_ROWS, true);
-        }
-        DatasetFormat::Jsonl => {
-            let _ = text::parse_jsonl(bytes, MAX_FUZZ_ROWS);
-        }
-        DatasetFormat::Xlsx => {
-            let _ = xlsx::parse_xlsx(bytes, MAX_FUZZ_ROWS);
-            let _ = zip::parse_zip_directory(bytes);
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                let _ = xml::decode_xml_entities(text);
-                let mut pos = 0usize;
-                let mut steps = 0usize;
-                while steps < 512 && xml::next_xml_token(text, &mut pos).is_some() {
-                    steps += 1;
-                }
+    let _ = parse_bytes(format, bytes, 512, true);
+    if format == DatasetFormat::Xlsx {
+        let _ = zip::parse_zip_directory(bytes);
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let _ = xml::decode_xml_entities(text);
+            let mut pos = 0usize;
+            let mut steps = 0usize;
+            while steps < 512 && xml::next_xml_token(text, &mut pos).is_some() {
+                steps += 1;
             }
         }
-        DatasetFormat::Sqlite => {}
     }
 }

@@ -1,6 +1,7 @@
 use crate::{
     config::state_dir_path,
-    ledger::{atomic_write, with_lock},
+    fs_util::{atomic_write_bytes, ensure_private_dir},
+    ledger::with_lock,
     paths::resolve_path,
     receipt::{self, default_key_path, ensure_or_load_key, load_key_strict},
     runner::attestation::repo_hash,
@@ -12,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -74,59 +75,38 @@ enum ChecklistFormat {
 
 #[derive(Args)]
 pub struct ChecklistArgs {
-    #[arg(
-        long,
-        default_value = ".",
-        visible_alias = "repo",
-        value_name = "PATH",
-        help = "검사할 저장소 경로"
-    )]
+    /// 검사할 저장소 경로
+    #[arg(long, default_value = ".", visible_alias = "repo", value_name = "PATH")]
     workdir: PathBuf,
-    #[arg(long, value_enum, default_value_t = ChecklistMode::Dev, help = "실행 모드: dev 또는 release")]
+    /// 실행 모드: dev 또는 release
+    #[arg(long, value_enum, default_value_t = ChecklistMode::Dev)]
     mode: ChecklistMode,
-    #[arg(
-        long,
-        value_name = "REF",
-        help = "비교 기준 Git 참조 (예: HEAD~1, origin/main, WORKTREE)"
-    )]
+    /// 비교 기준 Git 참조 (예: HEAD~1, origin/main, WORKTREE)
+    #[arg(long, value_name = "REF")]
     diff: Option<String>,
-    #[arg(long, value_name = "PATH", help = "상태 캐시 JSON 경로")]
+    /// 상태 캐시 JSON 경로
+    #[arg(long, value_name = "PATH")]
     state: Option<PathBuf>,
-    #[arg(long, value_enum, default_value_t = ChecklistFormat::Text, help = "출력 형식")]
+    /// 출력 형식
+    #[arg(long, value_enum, default_value_t = ChecklistFormat::Text)]
     format: ChecklistFormat,
-    #[arg(long, help = "릴리스 모드에서 미검증·만료 P0 항목까지 차단")]
+    /// 릴리스 모드에서 미검증·만료 P0 항목까지 차단
+    #[arg(long)]
     strict_p0: bool,
-    #[arg(
-        long,
-        value_name = "IDS",
-        conflicts_with = "attest",
-        help = "HEAD SHA 통과 기록할 쉼표 구분 항목 ID 목록"
-    )]
+    /// HEAD SHA 통과 기록할 쉼표 구분 항목 ID 목록
+    #[arg(long, value_name = "IDS", conflicts_with = "attest")]
     record_pass: Option<String>,
-    #[arg(
-        long, value_name = "ID", value_parser = clap::value_parser!(u8).range(1..=50),
-        help = "오너 확인을 등록할 항목 ID (1~50)")]
+    /// 오너 확인을 등록할 항목 ID (1~50)
+    #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u8).range(1..=50))]
     attest: Option<u8>,
-    #[arg(
-        long,
-        default_value = "owner",
-        value_name = "NAME",
-        help = "오너 확인자 이름"
-    )]
+    /// 오너 확인자 이름
+    #[arg(long, default_value = "owner", value_name = "NAME")]
     by: String,
-    #[arg(
-        long,
-        default_value = "",
-        value_name = "TEXT",
-        help = "검증 또는 확인 근거 메모"
-    )]
+    /// 검증 또는 확인 근거 메모
+    #[arg(long, default_value = "", value_name = "TEXT")]
     evidence: String,
-    #[arg(
-        long,
-        default_value_t = 90,
-        value_parser = clap::value_parser!(u32).range(1..=365),
-        help = "오너 확인 유효 일수 (1~365)"
-    )]
+    /// 오너 확인 유효 일수 (1~365)
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u32).range(1..=365))]
     ttl_days: u32,
 }
 
@@ -234,6 +214,16 @@ fn validate_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn check_state_size(size: u64) -> io::Result<()> {
+    if size > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
+        ));
+    }
+    Ok(())
+}
+
 fn load(path: &Path) -> io::Result<State> {
     validate_path(path)?;
     let meta = match fs::symlink_metadata(path) {
@@ -241,21 +231,11 @@ fn load(path: &Path) -> io::Result<State> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
         Err(e) => return Err(e),
     };
-    if meta.len() > MAX_STATE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
-        ));
-    }
+    check_state_size(meta.len())?;
     let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
-        ));
-    }
+    check_state_size(bytes.len() as u64)?;
     let state: State = serde_json::from_slice(&bytes)?;
     if state.extra.get("schema_version").is_some_and(|v| v != 1)
         || (!state.extra.is_empty()
@@ -320,12 +300,7 @@ fn attestation_matches_repo_head(
     let Some(item) = items.get(usize::from(id).saturating_sub(1)) else {
         return false;
     };
-    let Ok(patterns) = item
-        .path_patterns
-        .iter()
-        .map(|p| paths::Pattern::compile(p))
-        .collect::<Result<Vec<_>, _>>()
-    else {
+    let Ok(patterns) = report::compile_patterns(&item.path_patterns) else {
         return false;
     };
     let committed: &[String] = if att_sha != head_sha {
@@ -423,7 +398,7 @@ pub(crate) fn write_signed_state_for_test(
 ) -> io::Result<PathBuf> {
     let path = default_state_path_in(state_dir, workdir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let mut state = State {
         items,
@@ -438,6 +413,29 @@ pub(crate) fn write_signed_state_for_test(
 
 fn record(args: &ChecklistArgs, root: &Path, path: &Path) -> io::Result<()> {
     record_with_paths(args, root, path, &state_dir_path(), &default_key_path())
+}
+
+fn record_ids(args: &ChecklistArgs, sha: Option<&str>) -> io::Result<Vec<u8>> {
+    let mut ids = Vec::new();
+    if let Some(raw) = &args.record_pass {
+        if sha.is_none() {
+            return Err(io::Error::other(
+                "--record-pass requires a git repository with HEAD",
+            ));
+        }
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            ids.push(
+                part.parse::<u8>()
+                    .ok()
+                    .filter(|id| (1..=50).contains(id))
+                    .ok_or_else(|| io::Error::other("unknown item id"))?,
+            );
+        }
+        if ids.is_empty() {
+            return Err(io::Error::other("missing item ids"));
+        }
+    }
+    Ok(ids)
 }
 
 fn record_with_paths(
@@ -468,32 +466,14 @@ fn record_with_paths(
             "--attest in a git repository requires a valid HEAD commit SHA",
         ));
     }
-    let mut ids = Vec::new();
-    if let Some(raw) = &args.record_pass {
-        if sha.is_none() {
-            return Err(io::Error::other(
-                "--record-pass requires a git repository with HEAD",
-            ));
-        }
-        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            ids.push(
-                part.parse::<u8>()
-                    .ok()
-                    .filter(|id| (1..=50).contains(id))
-                    .ok_or_else(|| io::Error::other("unknown item id"))?,
-            );
-        }
-        if ids.is_empty() {
-            return Err(io::Error::other("missing item ids"));
-        }
-    }
+    let ids = record_ids(args, sha.as_deref())?;
     validate_path(path)?;
     let mut lock = path.as_os_str().to_owned();
     lock.push(".lock");
     let lock = PathBuf::from(lock);
     validate_path(&lock)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let message = with_lock(&lock, || {
         let mut state = load(path)?;
@@ -532,13 +512,8 @@ fn record_with_paths(
         };
         sign_state(&mut state, root, key_path)?;
         let encoded = serde_json::to_vec(&state)?;
-        if encoded.len() as u64 > MAX_STATE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "체크리스트 상태 파일이 최대 크기(1 MiB)를 초과했습니다",
-            ));
-        }
-        atomic_write(path, |file| file.write_all(&encoded))?;
+        check_state_size(encoded.len() as u64)?;
+        atomic_write_bytes(path, &encoded, Some(0o600))?;
         Ok(message)
     })?;
     println!("{message} -> {}", path.display());

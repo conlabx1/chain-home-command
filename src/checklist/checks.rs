@@ -221,39 +221,44 @@ fn deps_scan(repo: &Repo) -> Outcome {
     }
 }
 
-fn sqli_static(repo: &Repo) -> Outcome {
+fn interpolated_sql(source: &str) -> bool {
     let pair = rx!(
         r"(?is)SELECT\s+.{1,80}\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[A-Za-z_][A-Za-z0-9_]*\s+SET\b|DELETE\s+FROM\b"
     );
     let literal = rx!(r#"(?is)(format!\s*\(\s*|f)?"([^"]*)"|\x60([^\x60]*)\x60"#);
-    let hits: Vec<_> = repo
-        .code()
-        .filter(|f| {
-            literal.captures_iter(&f.text).any(|m| {
-                let Some(literal) = m.get(2).or_else(|| m.get(3)) else {
-                    return false;
-                };
-                let text = literal.as_str();
-                let Some(found) = pair.find(text) else {
-                    return false;
-                };
-                let tail = &text[found.end()..];
-                if m.get(3).is_some() {
-                    return tail.contains("\x24{");
-                }
-                tail.contains(r"\(")
-                    || m.get(1).is_some_and(|prefix| {
-                        tail.contains(if prefix.as_str().len() == 1 {
-                            "{"
-                        } else {
-                            "{}"
-                        })
-                    })
+    literal.captures_iter(source).any(|m| {
+        let Some(literal) = m.get(2).or_else(|| m.get(3)) else {
+            return false;
+        };
+        let text = literal.as_str();
+        let Some(found) = pair.find(text) else {
+            return false;
+        };
+        let tail = &text[found.end()..];
+        if m.get(3).is_some() {
+            return tail.contains("\x24{");
+        }
+        tail.contains(r"\(")
+            || m.get(1).is_some_and(|prefix| {
+                tail.contains(if prefix.as_str().len() == 1 {
+                    "{"
+                } else {
+                    "{}"
+                })
             })
-        })
-        .take(5)
+    })
+}
+
+fn code_hits(repo: &Repo, limit: usize, matches: impl Fn(&str) -> bool) -> Vec<&str> {
+    repo.code()
+        .filter(|f| matches(&f.text))
+        .take(limit)
         .map(|f| f.path.as_str())
-        .collect();
+        .collect()
+}
+
+fn sqli_static(repo: &Repo) -> Outcome {
+    let hits = code_hits(repo, 5, interpolated_sql);
     if hits.is_empty() {
         pass("비테스트 코드에서 문자열 보간 SQL 패턴 미검출")
     } else {
@@ -390,25 +395,10 @@ fn count(repo: &Repo, re: &Regex) -> usize {
     repo.files.iter().filter(|f| re.is_match(&f.path)).count()
 }
 
-fn list(repo: &Repo, re: &Regex, n: usize) -> String {
-    repo.files
-        .iter()
-        .filter(|f| re.is_match(&f.path))
-        .take(n)
-        .map(|f| f.path.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 fn xss_static(repo: &Repo) -> Outcome {
     let risky =
         rx!(r"\.(?:innerHTML|outerHTML)\s*=|dangerouslySetInnerHTML|v-html\s*=|document\.write\(");
-    let hits: Vec<_> = repo
-        .code()
-        .filter(|f| risky.is_match(&f.text))
-        .take(5)
-        .map(|f| f.path.as_str())
-        .collect();
+    let hits = code_hits(repo, 5, |text| risky.is_match(text));
     if hits.is_empty() {
         signal(
             repo,
@@ -452,40 +442,28 @@ fn unit_tests(repo: &Repo) -> Outcome {
     }
 }
 
-fn integration_tests(repo: &Repo) -> Outcome {
-    let n = count(
-        repo,
-        rx!(r"(?i)^tests/|integration|selftest|DebugUXSelfTest|check$"),
-    );
+fn test_count(repo: &Repo, re: &Regex, label: &str, missing: &str) -> Outcome {
+    let n = count(repo, re);
     if n > 0 {
-        pass(format!("통합/CLI/셀프테스트 {n}건 확인"))
+        pass(format!("{label} {n}건 확인"))
     } else {
-        warn("별도 통합 테스트 스위트 미확인")
+        warn(missing)
     }
 }
 
-fn e2e_tests(repo: &Repo) -> Outcome {
-    let hits = list(
-        repo,
-        rx!(r"(?i)e2e|playwright|cypress|tests/cli/ui|uxselftest"),
-        3,
-    );
+fn file_list(repo: &Repo, re: &Regex, limit: usize, label: &str, missing: &str) -> Outcome {
+    let hits = repo
+        .files
+        .iter()
+        .filter(|f| re.is_match(&f.path))
+        .take(limit)
+        .map(|f| f.path.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     if hits.is_empty() {
-        warn("E2E/UI 자동 테스트 미확인")
+        warn(missing)
     } else {
-        pass(format!("UI/E2E 흐름 테스트 존재: {hits}"))
-    }
-}
-
-fn security_tests(repo: &Repo) -> Outcome {
-    let n = count(
-        repo,
-        rx!(r"(?i)static_audit|pii-scan|\.tla$|security|auth.*test|guard"),
-    );
-    if n > 0 {
-        pass(format!("보안 감사/PII/형식명세 파일 {n}건 확인"))
-    } else {
-        warn("전담 보안 테스트 또는 정적 감사 규칙 미확인")
+        pass(format!("{label}: {hits}"))
     }
 }
 
@@ -504,15 +482,10 @@ fn ci_cd(repo: &Repo) -> Outcome {
 }
 
 fn crypto_static(repo: &Repo) -> Outcome {
-    let weak: Vec<_> = repo
-        .code()
-        .filter(|f| {
-            rx!(r"\b(MD5|SHA1|Insecure\.MD5|createCipher\()").is_match(&f.text)
-                && !rx!(r"(?i)ETag|cache|checksum").is_match(&f.text)
-        })
-        .take(4)
-        .map(|f| f.path.as_str())
-        .collect();
+    let weak = code_hits(repo, 4, |text| {
+        rx!(r"\b(MD5|SHA1|Insecure\.MD5|createCipher\()").is_match(text)
+            && !rx!(r"(?i)ETag|cache|checksum").is_match(text)
+    });
     if weak.is_empty() {
         signal(
             repo,
@@ -554,19 +527,6 @@ fn db_index_static(repo: &Repo) -> Outcome {
     }
 }
 
-fn rollback_docs(repo: &Repo) -> Outcome {
-    let hits = list(
-        repo,
-        rx!(r"(^|/)(RELEASING|CHANGELOG|RUNBOOK)\.md$|(?i:rollback)"),
-        4,
-    );
-    if hits.is_empty() {
-        warn("롤백/릴리스 복구 문서 미확인")
-    } else {
-        pass(format!("릴리스/복구 문서 존재: {hits}"))
-    }
-}
-
 pub(super) fn run(id: &str, repo: &Repo) -> Outcome {
     match id {
         "secrets_scan" => secrets_scan(repo),
@@ -588,67 +548,49 @@ pub(super) fn run(id: &str, repo: &Repo) -> Outcome {
             _ => warn("메타데이터 또는 robots/sitemap 미확인"),
         },
         "unit_tests" => unit_tests(repo),
-        "integration_tests" => integration_tests(repo),
-        "e2e_tests" => e2e_tests(repo),
-        "security_tests" => security_tests(repo),
         "ci_cd" => ci_cd(repo),
-        "api_security_static" => signal(
-            repo,
-            rx!(
-                r"(?i)(validate_loopback_host|Host|bearer|authorization|hmac|X-API-Key|clean_with_credentials)"
-            ),
-            "호스트/인증/자격증명 분리 경계 흔적 확인(세부 로직 AI 검토 권장)",
-            "명시적 API 인증/호스트 검증 키워드 미확인",
-        ),
-        "auth_static" => signal(
-            repo,
-            rx!(r"(?i)(keychain|SecItem|secretstore|getSession|verify|jwt|oauth|token)"),
-            "인증/토큰 모듈 존재",
-            "명시적 인증/토큰 가드 미확인",
-        ),
-        "db_perms_static" => signal(
-            repo,
-            rx!(r"(?i)(0o?600|chmod|RLSEnabled|ROW LEVEL SECURITY|GRANT |PosixPermissions)"),
-            "파일 권한(0600) 또는 DB RLS 설정 확인",
-            "DB 최소 권한/파일 0600 제한 코드 미확인",
-        ),
-        "session_static" => signal(
-            repo,
-            rx!(r"(?i)httpOnly.*true|sameSite|Max-Age|expiresIn"),
-            "HttpOnly/SameSite/만료 설정 확인",
-            "세션 쿠키 보안 플래그 미확인",
-        ),
-        "password_hash_static" => signal(
-            repo,
-            rx!(r"(?i)\b(argon2|bcrypt|scrypt|pbkdf2)\b"),
-            "적응형 비밀번호 해시(Argon2/bcrypt/scrypt) 확인",
-            "적응형 비밀번호 해시 라이브러리 미확인",
-        ),
-        "webhook_sig_static" => signal(
-            repo,
-            rx!(r"(?i)(constructEvent|timingSafeEqual|constant_time|hmac|x-hub-signature|svix)"),
-            "웹훅 서명/상수 시간 검증 확인",
-            "웹훅 서명 검증 로직 미확인",
-        ),
-        "caching_static" => signal(
-            repo,
-            rx!(r"(?i)(CACHE_TTL|Cache-Control|max-age|ttl|backoff|expires)"),
-            "캐시 TTL/헤더 설정 확인",
-            "명시적 캐싱 TTL 설정 미확인",
-        ),
-        "error_logging" => signal(
-            repo,
-            rx!(r"(eprintln!|Logger\(|os_log|tracing::|console\.error|redact|pii)"),
-            "오류 로깅 경로 확인",
-            "오류 로깅 구현 미확인",
-        ),
-
         "crypto_static" => crypto_static(repo),
         "error_handling_static" => error_handling_static(repo),
         "code_hygiene_static" => code_hygiene_static(repo),
         "a11y_static" => a11y_static(repo),
         "db_index_static" => db_index_static(repo),
-        "rollback_docs" => rollback_docs(repo),
-        _ => unreachable!("unknown embedded check {id}"),
+        _ => signal_check(id, repo),
+    }
+}
+
+fn signal_check(id: &str, repo: &Repo) -> Outcome {
+    macro_rules! signals {
+        ($($id:literal => $kind:ident($pattern:literal $(, $limit:literal)?), $yes:literal, $no:literal;)*) => {
+            match id {
+                $($id => $kind(repo, rx!($pattern), $($limit,)? $yes, $no),)*
+                _ => unreachable!("unknown embedded check {id}"),
+            }
+        };
+    }
+    signals! {
+        "integration_tests" => test_count(r"(?i)^tests/|integration|selftest|DebugUXSelfTest|check$"),
+            "통합/CLI/셀프테스트", "별도 통합 테스트 스위트 미확인";
+        "security_tests" => test_count(r"(?i)static_audit|pii-scan|\.tla$|security|auth.*test|guard"),
+            "보안 감사/PII/형식명세 파일", "전담 보안 테스트 또는 정적 감사 규칙 미확인";
+        "e2e_tests" => file_list(r"(?i)e2e|playwright|cypress|tests/cli/ui|uxselftest", 3),
+            "UI/E2E 흐름 테스트 존재", "E2E/UI 자동 테스트 미확인";
+        "rollback_docs" => file_list(r"(^|/)(RELEASING|CHANGELOG|RUNBOOK)\.md$|(?i:rollback)", 4),
+            "릴리스/복구 문서 존재", "롤백/릴리스 복구 문서 미확인";
+        "api_security_static" => signal(r"(?i)(validate_loopback_host|Host|bearer|authorization|hmac|X-API-Key|clean_with_credentials)"),
+            "호스트/인증/자격증명 분리 경계 흔적 확인(세부 로직 AI 검토 권장)", "명시적 API 인증/호스트 검증 키워드 미확인";
+        "auth_static" => signal(r"(?i)(keychain|SecItem|secretstore|getSession|verify|jwt|oauth|token)"),
+            "인증/토큰 모듈 존재", "명시적 인증/토큰 가드 미확인";
+        "db_perms_static" => signal(r"(?i)(0o?600|chmod|RLSEnabled|ROW LEVEL SECURITY|GRANT |PosixPermissions)"),
+            "파일 권한(0600) 또는 DB RLS 설정 확인", "DB 최소 권한/파일 0600 제한 코드 미확인";
+        "session_static" => signal(r"(?i)httpOnly.*true|sameSite|Max-Age|expiresIn"),
+            "HttpOnly/SameSite/만료 설정 확인", "세션 쿠키 보안 플래그 미확인";
+        "password_hash_static" => signal(r"(?i)\b(argon2|bcrypt|scrypt|pbkdf2)\b"),
+            "적응형 비밀번호 해시(Argon2/bcrypt/scrypt) 확인", "적응형 비밀번호 해시 라이브러리 미확인";
+        "webhook_sig_static" => signal(r"(?i)(constructEvent|timingSafeEqual|constant_time|hmac|x-hub-signature|svix)"),
+            "웹훅 서명/상수 시간 검증 확인", "웹훅 서명 검증 로직 미확인";
+        "caching_static" => signal(r"(?i)(CACHE_TTL|Cache-Control|max-age|ttl|backoff|expires)"),
+            "캐시 TTL/헤더 설정 확인", "명시적 캐싱 TTL 설정 미확인";
+        "error_logging" => signal(r"(eprintln!|Logger\(|os_log|tracing::|console\.error|redact|pii)"),
+            "오류 로깅 경로 확인", "오류 로깅 구현 미확인";
     }
 }

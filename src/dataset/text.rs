@@ -105,24 +105,24 @@ pub(super) fn unique_headers(raw: Vec<String>) -> Vec<String> {
         } else {
             base.to_owned()
         };
-        if seen.insert(stem.clone()) {
-            headers.push(stem);
-            continue;
-        }
-        let mut suffix = 2usize;
-        loop {
-            let candidate = format!("{stem}_{suffix}");
-            if seen.insert(candidate.clone()) {
-                headers.push(candidate);
-                break;
-            }
-            suffix += 1;
-        }
+        let name = available_header(stem, |k| seen.contains(k));
+        seen.insert(name.clone());
+        headers.push(name);
     }
     headers
 }
 
-fn record_cell(stat: &mut FieldStat, value: &str) {
+pub(super) fn available_header(base: String, taken: impl Fn(&str) -> bool) -> String {
+    let mut candidate = base.clone();
+    let mut n = 2;
+    while taken(&candidate) {
+        candidate = format!("{base}_{n}");
+        n += 1;
+    }
+    candidate
+}
+
+pub(super) fn record_cell(stat: &mut FieldStat, value: &str) {
     if !value.trim().is_empty() {
         stat.non_empty += 1;
     }
@@ -138,14 +138,7 @@ pub(super) fn parse_delimited(
     let raw = text.as_bytes();
     let mut pos = 0usize;
     let mut table = TableFingerprint::default();
-    let mut tables = BTreeMap::new();
-    let Some(header_row) = read_csv_record(raw, &mut pos, delimiter)? else {
-        tables.insert("data".to_owned(), table);
-        return Ok(ParsedTables {
-            tables,
-            truncated_scan: false,
-        });
-    };
+    let header_row = read_csv_record(raw, &mut pos, delimiter)?.unwrap_or_default();
     let mut headers = unique_headers(header_row);
     for h in &headers {
         table.columns.entry(h.clone()).or_default();
@@ -165,23 +158,21 @@ pub(super) fn parse_delimited(
                 break;
             }
             if idx >= headers.len() {
-                let mut name = format!("col_{idx}");
-                let mut n = 2usize;
-                while table.columns.contains_key(&name) {
-                    name = format!("col_{idx}_{n}");
-                    n += 1;
-                }
-                headers.push(name);
+                let base = format!("col_{idx}");
+                headers.push(available_header(base, |k| table.columns.contains_key(k)));
             }
             let stat = table.columns.entry(headers[idx].clone()).or_default();
             record_cell(stat, val);
         }
     }
-    tables.insert("data".to_owned(), table);
-    Ok(ParsedTables {
-        tables,
+    Ok(single_table(table, truncated_scan))
+}
+
+fn single_table(table: TableFingerprint, truncated_scan: bool) -> ParsedTables {
+    ParsedTables {
+        tables: BTreeMap::from([("data".into(), table)]),
         truncated_scan,
-    })
+    }
 }
 
 fn value_to_stat(value: &Value) -> (usize, usize) {
@@ -222,17 +213,18 @@ fn accumulate_json_item(table: &mut TableFingerprint, item: &Value) {
     }
 }
 
-fn parse_json_array(items: &[Value], max_rows: usize) -> (TableFingerprint, bool) {
+fn json_rows<'a>(
+    items: impl IntoIterator<Item = &'a Value>,
+    max: usize,
+) -> (TableFingerprint, bool) {
     let mut table = TableFingerprint::default();
-    let mut truncated = false;
     for item in items {
-        if table.rows >= max_rows {
-            truncated = true;
-            break;
+        if table.rows >= max {
+            return (table, true);
         }
         accumulate_json_item(&mut table, item);
     }
-    (table, truncated)
+    (table, false)
 }
 
 pub(super) fn parse_jsonl(bytes: &[u8], max_rows: usize) -> Result<ParsedTables, String> {
@@ -250,12 +242,7 @@ pub(super) fn parse_jsonl(bytes: &[u8], max_rows: usize) -> Result<ParsedTables,
         let val: Value = serde_json::from_str(line).map_err(|_| "invalid_jsonl".to_owned())?;
         accumulate_json_item(&mut table, &val);
     }
-    let mut tables = BTreeMap::new();
-    tables.insert("data".to_owned(), table);
-    Ok(ParsedTables {
-        tables,
-        truncated_scan,
-    })
+    Ok(single_table(table, truncated_scan))
 }
 
 pub(super) fn parse_json(
@@ -269,7 +256,7 @@ pub(super) fn parse_json(
     let mut truncated_scan = false;
     match val {
         Value::Array(items) => {
-            let (table, trunc) = parse_json_array(&items, max_rows);
+            let (table, trunc) = json_rows(&items, max_rows);
             tables.insert("data".to_owned(), table);
             truncated_scan = trunc;
         }
@@ -281,7 +268,7 @@ pub(super) fn parse_json(
                         truncated_scan = true;
                         break;
                     }
-                    let (table, trunc) = parse_json_array(arr, max_rows);
+                    let (table, trunc) = json_rows(arr, max_rows);
                     tables.insert(k.clone(), table);
                     truncated_scan |= trunc;
                 }
@@ -291,14 +278,8 @@ pub(super) fn parse_json(
                 if obj_vals.len() >= 5
                     || (allow_small_json && !map.is_empty() && obj_vals.len() == map.len())
                 {
-                    let mut table = TableFingerprint::default();
-                    for item in obj_vals {
-                        if table.rows >= max_rows {
-                            truncated_scan = true;
-                            break;
-                        }
-                        accumulate_json_item(&mut table, item);
-                    }
+                    let (table, trunc) = json_rows(obj_vals, max_rows);
+                    truncated_scan |= trunc;
                     tables.insert("data".to_owned(), table);
                 } else if allow_small_json {
                     let mut table = TableFingerprint::default();

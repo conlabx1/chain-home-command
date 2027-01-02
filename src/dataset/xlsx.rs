@@ -1,5 +1,5 @@
 use super::{
-    text::unique_headers,
+    text::{available_header, record_cell, unique_headers},
     xml::{decode_xml_entities, next_xml_token, xml_attr, XmlToken},
     zip::{parse_zip_directory, read_zip_entry, ZipEntry},
     ParsedTables, TableFingerprint,
@@ -26,11 +26,7 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
     let mut current = String::new();
     while let Some(tok) = next_xml_token(xml, &mut pos) {
         match tok {
-            XmlToken::Start {
-                name: "si",
-                self_closing,
-                ..
-            } => {
+            XmlToken::Start("si", _, self_closing) => {
                 current.clear();
                 if self_closing {
                     if strings.len() < MAX_SHARED_STRINGS {
@@ -40,17 +36,9 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
                     in_si = true;
                 }
             }
-            XmlToken::Start {
-                name: "rPh",
-                self_closing: false,
-                ..
-            } if in_si => rph_depth += 1,
+            XmlToken::Start("rPh", _, false) if in_si => rph_depth += 1,
             XmlToken::End("rPh") => rph_depth = rph_depth.saturating_sub(1),
-            XmlToken::Start {
-                name: "t",
-                self_closing: false,
-                ..
-            } if in_si && rph_depth == 0 => in_t = true,
+            XmlToken::Start("t", _, false) if in_si && rph_depth == 0 => in_t = true,
             XmlToken::Text(t) if in_t => current.push_str(&decode_xml_entities(t)),
             XmlToken::End("t") => in_t = false,
             XmlToken::End("si") if in_si => {
@@ -70,12 +58,10 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
 fn normalize_xlsx_target(target: &str) -> String {
     let trimmed = target.trim().trim_start_matches('/');
     let mut parts = Vec::new();
-    let base: Vec<&str> = if trimmed.starts_with("xl/") {
-        vec![]
-    } else {
-        vec!["xl"]
-    };
-    for seg in base.into_iter().chain(trimmed.split('/')) {
+    if !trimmed.starts_with("xl/") {
+        parts.push("xl");
+    }
+    for seg in trimmed.split('/') {
         match seg {
             "" | "." => (),
             ".." => {
@@ -98,12 +84,7 @@ fn resolve_sheets(
         let xml = read_zip_entry(bytes, entry, cd_start, remaining_budget)?;
         let mut pos = 0usize;
         while let Some(tok) = next_xml_token(&xml, &mut pos) {
-            if let XmlToken::Start {
-                name: "Relationship",
-                attrs,
-                ..
-            } = tok
-            {
+            if let XmlToken::Start("Relationship", attrs, _) = tok {
                 if let (Some(id), Some(target)) = (xml_attr(attrs, "Id"), xml_attr(attrs, "Target"))
                 {
                     rels.insert(id, normalize_xlsx_target(&target));
@@ -116,12 +97,7 @@ fn resolve_sheets(
         let xml = read_zip_entry(bytes, entry, cd_start, remaining_budget)?;
         let mut pos = 0usize;
         while let Some(tok) = next_xml_token(&xml, &mut pos) {
-            if let XmlToken::Start {
-                name: "sheet",
-                attrs,
-                ..
-            } = tok
-            {
+            if let XmlToken::Start("sheet", attrs, _) = tok {
                 if sheets.len() >= MAX_SHEETS {
                     break;
                 }
@@ -233,18 +209,12 @@ fn commit_sheet_row(
                 raw[*col] = val.clone();
             }
         }
-        let filled: Vec<String> = raw
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| {
-                if v.trim().is_empty() {
-                    index_to_col_letter(i)
-                } else {
-                    v
-                }
-            })
-            .collect();
-        for (idx, name) in unique_headers(filled).into_iter().enumerate() {
+        for (i, v) in raw.iter_mut().enumerate() {
+            if v.trim().is_empty() {
+                *v = index_to_col_letter(i);
+            }
+        }
+        for (idx, name) in unique_headers(raw).into_iter().enumerate() {
             table.columns.entry(name.clone()).or_default();
             headers.insert(idx, name);
         }
@@ -260,20 +230,11 @@ fn commit_sheet_row(
             continue;
         }
         let col_name = headers.entry(*col).or_insert_with(|| {
-            let base = index_to_col_letter(*col);
-            let mut candidate = base.clone();
-            let mut n = 2usize;
-            while table.columns.contains_key(&candidate) {
-                candidate = format!("{base}_{n}");
-                n += 1;
-            }
-            candidate
+            available_header(index_to_col_letter(*col), |key| {
+                table.columns.contains_key(key)
+            })
         });
-        let stat = table.columns.entry(col_name.clone()).or_default();
-        if !val.trim().is_empty() {
-            stat.non_empty += 1;
-        }
-        stat.total_chars += val.chars().count();
+        record_cell(table.columns.entry(col_name.clone()).or_default(), val);
     }
     false
 }
@@ -336,15 +297,11 @@ fn parse_worksheet(
 
     while let Some(tok) = next_xml_token(xml, &mut pos) {
         match tok {
-            XmlToken::Start { name: "row", .. } => {
+            XmlToken::Start("row", _, _) => {
                 row_cells.clear();
                 next_col = 0;
             }
-            XmlToken::Start {
-                name: "c",
-                attrs,
-                self_closing,
-            } => {
+            XmlToken::Start("c", attrs, self_closing) => {
                 let col = resolve_cell_col(attrs, &mut next_col);
                 let active_col = if self_closing { None } else { col };
                 cell.reset(active_col, xml_attr(attrs, "t").unwrap_or_default());
@@ -354,33 +311,23 @@ fn parse_worksheet(
                     }
                 }
             }
-            XmlToken::Start {
-                name: "v",
-                self_closing: false,
-                ..
-            } if cell.col.is_some() => cell.in_v = true,
+            XmlToken::Start("v", _, false) if cell.col.is_some() => cell.in_v = true,
             XmlToken::End("v") => cell.in_v = false,
-            XmlToken::Start {
-                name: "is",
-                self_closing: false,
-                ..
-            } if cell.col.is_some() => cell.in_is = true,
+            XmlToken::Start("is", _, false) if cell.col.is_some() => cell.in_is = true,
             XmlToken::End("is") => {
                 cell.in_is = false;
                 cell.in_is_t = false;
                 cell.rph_depth = 0;
             }
-            XmlToken::Start {
-                name: "rPh",
-                self_closing: false,
-                ..
-            } if cell.col.is_some() && cell.in_is => cell.rph_depth += 1,
+            XmlToken::Start("rPh", _, false) if cell.col.is_some() && cell.in_is => {
+                cell.rph_depth += 1
+            }
             XmlToken::End("rPh") => cell.rph_depth = cell.rph_depth.saturating_sub(1),
-            XmlToken::Start {
-                name: "t",
-                self_closing: false,
-                ..
-            } if cell.col.is_some() && cell.in_is && cell.rph_depth == 0 => cell.in_is_t = true,
+            XmlToken::Start("t", _, false)
+                if cell.col.is_some() && cell.in_is && cell.rph_depth == 0 =>
+            {
+                cell.in_is_t = true
+            }
             XmlToken::End("t") => cell.in_is_t = false,
             XmlToken::Text(t) if cell.col.is_some() && (cell.in_v || cell.in_is_t) => {
                 cell.val.push_str(&decode_xml_entities(t))

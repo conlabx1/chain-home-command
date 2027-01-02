@@ -1,9 +1,6 @@
 pub(super) enum XmlToken<'a> {
-    Start {
-        name: &'a str,
-        attrs: &'a str,
-        self_closing: bool,
-    },
+    /// Local name, attribute source and whether the element closes itself.
+    Start(&'a str, &'a str, bool),
     End(&'a str),
     Text(&'a str),
 }
@@ -156,11 +153,7 @@ pub(super) fn next_xml_token<'a>(xml: &'a str, pos: &mut usize) -> Option<XmlTok
             .unwrap_or(content.len());
         let name = local_name(&content[..split]);
         let attrs = &content[split..];
-        return Some(XmlToken::Start {
-            name,
-            attrs,
-            self_closing,
-        });
+        return Some(XmlToken::Start(name, attrs, self_closing));
     }
     None
 }

@@ -1,5 +1,5 @@
 use super::{
-    compare_fingerprints, fingerprint_file, sqlite::TempDatasetFile, DatasetDiffReport,
+    compare_fingerprints, fingerprint_file, sqlite::TempDatasetFile, ChildGuard, DatasetDiffReport,
     DatasetFormat, FingerprintResult,
 };
 use crate::{
@@ -12,88 +12,47 @@ use clap::Args;
 use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    process::{Child, Stdio},
+    process::Stdio,
 };
 
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn take(&mut self) -> Option<Child> {
-        self.0.take()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            runner::kill_tree(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-pub(super) enum GitBefore {
-    Ready {
-        temp: TempDatasetFile,
-        after_path: PathBuf,
-        before_label: String,
-        after_label: String,
-    },
-    Skipped {
-        after_path: PathBuf,
-        before_label: String,
-        after_label: String,
-        reason: String,
-    },
+pub(super) struct GitBefore {
+    pub temp: Result<TempDatasetFile, &'static str>,
+    after_path: PathBuf,
+    before_label: String,
+    after_label: String,
 }
 
 #[derive(Args)]
 pub struct DatasetDiffArgs {
-    #[arg(
-        value_name = "BEFORE",
-        conflicts_with = "git",
-        help = "비교 기준(이전) 데이터셋 파일 경로"
-    )]
+    /// 비교 기준(이전) 데이터셋 파일 경로
+    #[arg(value_name = "BEFORE", conflicts_with = "git")]
     pub before: Option<String>,
-    #[arg(
-        value_name = "AFTER",
-        conflicts_with = "git",
-        help = "비교 대상(이후) 데이터셋 파일 경로"
-    )]
+    /// 비교 대상(이후) 데이터셋 파일 경로
+    #[arg(value_name = "AFTER", conflicts_with = "git")]
     pub after: Option<String>,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Git 저장소 내 지정 파일의 이전 리비전과 현재 작업 파일을 비교"
-    )]
+    /// Git 저장소 내 지정 파일의 이전 리비전과 현재 작업 파일을 비교
+    #[arg(long, value_name = "PATH")]
     pub git: Option<String>,
-    #[arg(
-        long,
-        default_value = "HEAD",
-        value_name = "REF",
-        help = "--git 모드에서 비교 기준으로 사용할 Git 리비전 (기본: HEAD)"
-    )]
+    /// --git 모드에서 비교 기준으로 사용할 Git 리비전 (기본: HEAD)
+    #[arg(long, default_value = "HEAD", value_name = "REF")]
     pub base: String,
-    #[arg(long, help = "비교 결과를 JSON으로 출력")]
+    /// 비교 결과를 JSON으로 출력
+    #[arg(long)]
     pub json: bool,
-    #[arg(long, value_name = "N", help = "행 손실 감지 최소 감소 행 수")]
+    /// 행 손실 감지 최소 감소 행 수
+    #[arg(long, value_name = "N")]
     pub min_row_drop: Option<usize>,
-    #[arg(long, value_name = "0..100", help = "행 손실 감지 최소 감소 비율(%)")]
+    /// 행 손실 감지 최소 감소 비율(%)
+    #[arg(long, value_name = "0..100")]
     pub min_row_drop_pct: Option<u8>,
-    #[arg(
-        long,
-        value_name = "0..100",
-        help = "필드 축소 감지 최소 문자 감소 비율(%)"
-    )]
+    /// 필드 축소 감지 최소 문자 감소 비율(%)
+    #[arg(long, value_name = "0..100")]
     pub field_shrink_pct: Option<u8>,
-    #[arg(long, value_name = "N", help = "필드 축소 감지 최소 문자 감소량")]
+    /// 필드 축소 감지 최소 문자 감소량
+    #[arg(long, value_name = "N")]
     pub field_shrink_chars: Option<usize>,
-    #[arg(long, value_name = "N", help = "비어있지 않은 값 감소 최소 건수")]
+    /// 비어있지 않은 값 감소 최소 건수
+    #[arg(long, value_name = "N")]
     pub non_empty_drop: Option<usize>,
 }
 
@@ -108,23 +67,15 @@ fn build_config(args: &DatasetDiffArgs) -> io::Result<DatasetWatchConfig> {
     if args.field_shrink_pct.is_some_and(|p| p > 100) {
         return Err(invalid_arg("--field-shrink-pct must be between 0 and 100"));
     }
-    let mut cfg = DatasetWatchConfig::default();
-    if let Some(v) = args.min_row_drop {
-        cfg.min_row_drop = v;
-    }
-    if let Some(v) = args.min_row_drop_pct {
-        cfg.min_row_drop_percent = v;
-    }
-    if let Some(v) = args.field_shrink_pct {
-        cfg.field_shrink_min_percent = v;
-    }
-    if let Some(v) = args.field_shrink_chars {
-        cfg.field_shrink_min_chars = v;
-    }
-    if let Some(v) = args.non_empty_drop {
-        cfg.non_empty_drop_min = v;
-    }
-    Ok(cfg)
+    let d = DatasetWatchConfig::default();
+    Ok(DatasetWatchConfig {
+        min_row_drop: args.min_row_drop.unwrap_or(d.min_row_drop),
+        min_row_drop_percent: args.min_row_drop_pct.unwrap_or(d.min_row_drop_percent),
+        field_shrink_min_percent: args.field_shrink_pct.unwrap_or(d.field_shrink_min_percent),
+        field_shrink_min_chars: args.field_shrink_chars.unwrap_or(d.field_shrink_min_chars),
+        non_empty_drop_min: args.non_empty_drop.unwrap_or(d.non_empty_drop_min),
+        ..d
+    })
 }
 
 fn posix_rel_path(root: &Path, target: &Path) -> io::Result<String> {
@@ -177,7 +128,7 @@ pub(super) fn prepare_git_before(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let child = cmd.spawn()?;
-    let mut guard = ChildGuard::new(child);
+    let mut guard = ChildGuard(Some(child));
     let Some(stdout) = guard.0.as_mut().and_then(|c| c.stdout.take()) else {
         return Err(io::Error::other("git cat-file stdout unavailable"));
     };
@@ -185,27 +136,22 @@ pub(super) fn prepare_git_before(
     stdout
         .take((max_file_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)?;
-    if buf.len() > max_file_bytes {
-        drop(guard);
-        return Ok(GitBefore::Skipped {
-            after_path,
-            before_label: spec,
-            after_label: rel_posix,
-            reason: "file_too_large".into(),
-        });
-    }
-    let Some(mut child) = guard.take() else {
-        return Err(io::Error::other("git cat-file wait failed"));
+    let temp = if buf.len() > max_file_bytes {
+        Err("file_too_large")
+    } else {
+        let mut child = guard
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("git cat-file wait failed"))?;
+        if !child.wait()?.success() {
+            return Err(io::Error::other(format!(
+                "git cat-file failed for '{spec}'"
+            )));
+        }
+        let ext = after_path.extension().and_then(|e| e.to_str());
+        Ok(TempDatasetFile::write_bytes(ext, &buf)?)
     };
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "git cat-file failed for '{spec}'"
-        )));
-    }
-    let ext = after_path.extension().and_then(|e| e.to_str());
-    let temp = TempDatasetFile::write_bytes(ext, &buf)?;
-    Ok(GitBefore::Ready {
+    Ok(GitBefore {
         temp,
         after_path,
         before_label: spec,
@@ -254,98 +200,52 @@ fn emit_report(report: &DatasetDiffReport, json: bool) -> io::Result<()> {
 
 pub fn run_dataset_diff_cli(args: DatasetDiffArgs) -> io::Result<i32> {
     let cfg = build_config(&args)?;
-    let (_temp_guard, before_path, after_path, before_label, after_label) =
-        if let Some(git_path) = &args.git {
-            match prepare_git_before(git_path, &args.base, cfg.max_file_bytes)? {
-                GitBefore::Ready {
-                    temp,
-                    after_path,
-                    before_label,
-                    after_label,
-                } => {
-                    let b_path = temp.path().to_owned();
-                    (Some(temp), b_path, after_path, before_label, after_label)
-                }
-                GitBefore::Skipped {
-                    after_path,
-                    before_label,
-                    after_label,
-                    reason,
-                } => {
-                    let format_hint = DatasetFormat::from_path(&after_path, &cfg.extensions)
-                        .map_or("unknown", DatasetFormat::as_str)
-                        .to_owned();
-                    let report = DatasetDiffReport {
-                        before_label,
-                        after_label,
-                        format: format_hint,
-                        passed: false,
-                        skipped_reason: Some(format!("before:{reason}")),
-                        issues: vec![],
-                    };
-                    emit_report(&report, args.json)?;
-                    return Ok(2);
-                }
-            }
-        } else {
-            let (Some(b), Some(a)) = (&args.before, &args.after) else {
-                return Err(invalid_arg("provide <BEFORE> <AFTER> or --git <PATH>"));
-            };
-            (
-                None,
-                PathBuf::from(b),
-                PathBuf::from(a),
-                b.clone(),
-                a.clone(),
-            )
+    let git;
+    let (before, after, before_label, after_label) = if let Some(path) = &args.git {
+        git = prepare_git_before(path, &args.base, cfg.max_file_bytes)?;
+        (
+            git.temp.as_ref().map(TempDatasetFile::path),
+            git.after_path.as_path(),
+            git.before_label,
+            git.after_label,
+        )
+    } else {
+        let (Some(b), Some(a)) = (&args.before, &args.after) else {
+            return Err(invalid_arg("provide <BEFORE> <AFTER> or --git <PATH>"));
         };
-
-    let format_hint = DatasetFormat::from_path(&after_path, &cfg.extensions)
-        .or_else(|| DatasetFormat::from_path(&before_path, &cfg.extensions))
-        .map_or("unknown", DatasetFormat::as_str)
-        .to_owned();
-
-    let before_fp = match fingerprint_file(&before_path, &cfg, true, true) {
-        FingerprintResult::Ok(fp) => fp,
-        FingerprintResult::Skipped(reason) => {
-            let report = DatasetDiffReport {
-                before_label,
-                after_label,
-                format: format_hint,
-                passed: false,
-                skipped_reason: Some(format!("before:{reason}")),
-                issues: vec![],
-            };
-            emit_report(&report, args.json)?;
-            return Ok(2);
-        }
+        (Ok(Path::new(b)), Path::new(a), b.clone(), a.clone())
     };
-    let after_fp = match fingerprint_file(&after_path, &cfg, true, true) {
-        FingerprintResult::Ok(fp) => fp,
-        FingerprintResult::Skipped(reason) => {
-            let report = DatasetDiffReport {
-                before_label,
-                after_label,
-                format: before_fp.format.as_str().to_owned(),
-                passed: false,
-                skipped_reason: Some(format!("after:{reason}")),
-                issues: vec![],
-            };
-            emit_report(&report, args.json)?;
-            return Ok(2);
-        }
-    };
-
-    let issues = compare_fingerprints(&before_fp, &after_fp, &cfg);
-    let passed = issues.is_empty();
-    let report = DatasetDiffReport {
+    let format = |p| DatasetFormat::from_path(p, &cfg.extensions);
+    let hint = format(after).or_else(|| before.ok().and_then(format));
+    let mut report = DatasetDiffReport {
         before_label,
         after_label,
-        format: after_fp.format.as_str().to_owned(),
-        passed,
+        format: hint.map_or("unknown", DatasetFormat::as_str).into(),
+        passed: false,
         skipped_reason: None,
-        issues,
+        issues: vec![],
     };
+    let read = |p| match fingerprint_file(p, &cfg, true, true) {
+        FingerprintResult::Ok(fp) => Ok(fp),
+        FingerprintResult::Skipped(reason) => Err(reason),
+    };
+    let result = before
+        .map_err(|s| s.to_string())
+        .and_then(read)
+        .map_err(|e| format!("before:{e}"))
+        .and_then(|b| {
+            report.format = b.format.as_str().into();
+            let a = read(after).map_err(|e| format!("after:{e}"))?;
+            report.format = a.format.as_str().into();
+            report.issues = compare_fingerprints(&b, &a, &cfg);
+            report.passed = report.issues.is_empty();
+            Ok(())
+        });
+    report.skipped_reason = result.err();
     emit_report(&report, args.json)?;
-    Ok(i32::from(!passed))
+    Ok(if report.skipped_reason.is_some() {
+        2
+    } else {
+        i32::from(!report.passed)
+    })
 }

@@ -240,9 +240,9 @@ fn check_encoding_and_concurrency(
     }
 }
 
-fn check_bounds_and_security(ctx: &FileCtx<'_>, i: usize, out: &mut Vec<BugFinding>) {
+fn check_bounds(ctx: &FileCtx<'_>, i: usize, out: &mut Vec<BugFinding>) {
     let (code, masked) = (&ctx.code[i], &ctx.masked[i]);
-    let call_win = window_text(ctx.masked, i, 0, 3);
+    let call_win = std::cell::LazyCell::new(|| window_text(ctx.masked, i, 0, 3));
     let http_hit = match ctx.lang {
         Language::Python => {
             rules::RE_PY_REQUESTS.is_match(masked) && !call_win.contains("timeout=")
@@ -287,6 +287,10 @@ fn check_bounds_and_security(ctx: &FileCtx<'_>, i: usize, out: &mut Vec<BugFindi
             emit(ctx, "bound_infinite_loop_no_exit", i, out);
         }
     }
+}
+
+fn check_security(ctx: &FileCtx<'_>, i: usize, out: &mut Vec<BugFinding>) {
+    let (code, masked) = (&ctx.code[i], &ctx.masked[i]);
     if rules::RE_SQL_KEYWORDS.is_match(code) {
         static SQL_INTERP: LazyLock<Regex> = LazyLock::new(|| {
             rules::compile(r#"\bformat!\s*\(|f["']|\.format\s*\(|\$\{|\\\(|["'`]\s*\+|\+\s*["'`]"#)
@@ -321,6 +325,7 @@ fn check_bounds_and_security(ctx: &FileCtx<'_>, i: usize, out: &mut Vec<BugFindi
         emit(ctx, "sec_tls_verify_disabled", i, out);
     }
     if ctx.lang == Language::Python && rules::RE_PY_UNSAFE_DESER.is_match(code) {
+        let call_win = std::cell::LazyCell::new(|| window_text(ctx.masked, i, 0, 3));
         let safe_yaml = code.contains("yaml.load(")
             && ["SafeLoader", "BaseLoader", "CSafeLoader"]
                 .iter()
@@ -758,7 +763,8 @@ pub(super) fn check_line(
 ) {
     check_error_and_crash(ctx, i, out);
     check_encoding_and_concurrency(ctx, i, async_lines, out);
-    check_bounds_and_security(ctx, i, out);
+    check_bounds(ctx, i, out);
+    check_security(ctx, i, out);
     check_fs_and_ffi(ctx, i, out);
     check_logic_and_debug(ctx, i, out);
 }

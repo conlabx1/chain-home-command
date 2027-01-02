@@ -16,14 +16,20 @@ pub(super) struct ZipDirectory {
     pub cd_start: usize,
 }
 
-fn u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
-    Some(u16::from_le_bytes(slice))
+fn u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
+    let slice: [u8; 2] = bytes
+        .get(off..off + 2)
+        .and_then(|b| b.try_into().ok())
+        .ok_or("invalid_zip")?;
+    Ok(u16::from_le_bytes(slice))
 }
 
-fn u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(slice))
+fn u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let slice: [u8; 4] = bytes
+        .get(off..off + 4)
+        .and_then(|b| b.try_into().ok())
+        .ok_or("invalid_zip")?;
+    Ok(u32::from_le_bytes(slice))
 }
 
 fn validate_zip_path(name: &str) -> bool {
@@ -38,30 +44,22 @@ fn find_eocd(bytes: &[u8]) -> Result<(usize, u16, usize, usize), String> {
         return Err("invalid_zip".to_owned());
     }
     let min_pos = bytes.len().saturating_sub(65_557);
-    let mut eocd_pos = None;
-    let mut pos = bytes.len() - 22;
-    loop {
-        if bytes.get(pos..pos + 4) == Some(b"PK\x05\x06") {
-            let comment_len = u16_le(bytes, pos + 20).unwrap_or(u16::MAX) as usize;
-            if pos + 22 + comment_len == bytes.len() {
-                eocd_pos = Some(pos);
-                break;
-            }
-        }
-        if pos == min_pos {
-            break;
-        }
-        pos -= 1;
-    }
-    let eocd = eocd_pos.ok_or_else(|| "invalid_zip".to_owned())?;
+    let eocd = (min_pos..=bytes.len() - 22)
+        .rev()
+        .find(|&pos| {
+            bytes.get(pos..pos + 4) == Some(b"PK\x05\x06")
+                && u16_le(bytes, pos + 20)
+                    .is_ok_and(|len| pos + 22 + usize::from(len) == bytes.len())
+        })
+        .ok_or("invalid_zip")?;
     if eocd >= 20 && bytes.get(eocd - 20..eocd - 16) == Some(b"PK\x06\x07") {
         return Err("zip64_unsupported".to_owned());
     }
-    let disk_num = u16_le(bytes, eocd + 4).ok_or_else(|| "invalid_zip".to_owned())?;
-    let cd_disk = u16_le(bytes, eocd + 6).ok_or_else(|| "invalid_zip".to_owned())?;
-    let total = u16_le(bytes, eocd + 10).ok_or_else(|| "invalid_zip".to_owned())?;
-    let cd_size = u32_le(bytes, eocd + 12).ok_or_else(|| "invalid_zip".to_owned())?;
-    let cd_off = u32_le(bytes, eocd + 16).ok_or_else(|| "invalid_zip".to_owned())?;
+    let disk_num = u16_le(bytes, eocd + 4)?;
+    let cd_disk = u16_le(bytes, eocd + 6)?;
+    let total = u16_le(bytes, eocd + 10)?;
+    let cd_size = u32_le(bytes, eocd + 12)?;
+    let cd_off = u32_le(bytes, eocd + 16)?;
     if disk_num == 0xFFFF
         || cd_disk == 0xFFFF
         || total == 0xFFFF
@@ -76,11 +74,11 @@ fn find_eocd(bytes: &[u8]) -> Result<(usize, u16, usize, usize), String> {
     if usize::from(total) > MAX_ZIP_ENTRIES {
         return Err("too_many_zip_entries".to_owned());
     }
-    let cd_start = usize::try_from(cd_off).map_err(|_| "invalid_zip".to_owned())?;
+    let cd_start = usize::try_from(cd_off).map_err(|_| "invalid_zip")?;
     let cd_end = cd_start
-        .checked_add(usize::try_from(cd_size).map_err(|_| "invalid_zip".to_owned())?)
+        .checked_add(usize::try_from(cd_size).map_err(|_| "invalid_zip")?)
         .filter(|&end| end <= eocd)
-        .ok_or_else(|| "invalid_zip".to_owned())?;
+        .ok_or("invalid_zip")?;
     Ok((eocd, total, cd_start, cd_end))
 }
 
@@ -92,34 +90,29 @@ pub(super) fn parse_zip_directory(bytes: &[u8]) -> Result<ZipDirectory, String> 
         if cursor + 46 > cd_end || bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
             return Err("invalid_zip".to_owned());
         }
-        let flags = u16_le(bytes, cursor + 8).ok_or_else(|| "invalid_zip".to_owned())?;
+        let flags = u16_le(bytes, cursor + 8)?;
         if flags & 0x0001 != 0 {
             return Err("encrypted_zip".to_owned());
         }
-        let method = u16_le(bytes, cursor + 10).ok_or_else(|| "invalid_zip".to_owned())?;
-        let comp_size = u32_le(bytes, cursor + 20).ok_or_else(|| "invalid_zip".to_owned())?;
-        let uncomp_size = u32_le(bytes, cursor + 24).ok_or_else(|| "invalid_zip".to_owned())?;
-        let name_len =
-            usize::from(u16_le(bytes, cursor + 28).ok_or_else(|| "invalid_zip".to_owned())?);
-        let extra_len =
-            usize::from(u16_le(bytes, cursor + 30).ok_or_else(|| "invalid_zip".to_owned())?);
-        let comment_len =
-            usize::from(u16_le(bytes, cursor + 32).ok_or_else(|| "invalid_zip".to_owned())?);
-        let local_offset = u32_le(bytes, cursor + 42).ok_or_else(|| "invalid_zip".to_owned())?;
+        let method = u16_le(bytes, cursor + 10)?;
+        let comp_size = u32_le(bytes, cursor + 20)?;
+        let uncomp_size = u32_le(bytes, cursor + 24)?;
+        let name_len = usize::from(u16_le(bytes, cursor + 28)?);
+        let extra_len = usize::from(u16_le(bytes, cursor + 30)?);
+        let comment_len = usize::from(u16_le(bytes, cursor + 32)?);
+        let local_offset = u32_le(bytes, cursor + 42)?;
         if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
             return Err("zip64_unsupported".to_owned());
         }
         let name_start = cursor + 46;
-        let name_end = name_start
-            .checked_add(name_len)
-            .ok_or_else(|| "invalid_zip".to_owned())?;
+        let name_end = name_start.checked_add(name_len).ok_or("invalid_zip")?;
         let next = name_end
             .checked_add(extra_len)
             .and_then(|v| v.checked_add(comment_len))
             .filter(|&v| v <= cd_end)
-            .ok_or_else(|| "invalid_zip".to_owned())?;
+            .ok_or("invalid_zip")?;
         let name = std::str::from_utf8(&bytes[name_start..name_end])
-            .map_err(|_| "invalid_zip".to_owned())?
+            .map_err(|_| "invalid_zip")?
             .to_owned();
         if !validate_zip_path(&name) {
             return Err("invalid_zip_path".to_owned());
@@ -152,31 +145,29 @@ pub(super) fn read_zip_entry(
     if declared > *remaining_budget {
         return Err("zip_workbook_too_large".to_owned());
     }
-    let lo = usize::try_from(entry.local_offset).map_err(|_| "invalid_zip".to_owned())?;
+    let lo = usize::try_from(entry.local_offset).map_err(|_| "invalid_zip")?;
     if bytes.get(lo..lo + 4) != Some(b"PK\x03\x04") {
         return Err("invalid_zip".to_owned());
     }
-    let l_flags = u16_le(bytes, lo + 6).ok_or_else(|| "invalid_zip".to_owned())?;
+    let l_flags = u16_le(bytes, lo + 6)?;
     if l_flags & 0x0001 != 0 {
         return Err("encrypted_zip".to_owned());
     }
-    let l_name = usize::from(u16_le(bytes, lo + 26).ok_or_else(|| "invalid_zip".to_owned())?);
-    let l_extra = usize::from(u16_le(bytes, lo + 28).ok_or_else(|| "invalid_zip".to_owned())?);
-    let l_name_start = lo.checked_add(30).ok_or_else(|| "invalid_zip".to_owned())?;
+    let l_name = usize::from(u16_le(bytes, lo + 26)?);
+    let l_extra = usize::from(u16_le(bytes, lo + 28)?);
+    let l_name_start = lo.checked_add(30).ok_or("invalid_zip")?;
     let l_name_end = l_name_start
         .checked_add(l_name)
         .filter(|&e| e <= cd_start)
-        .ok_or_else(|| "invalid_zip".to_owned())?;
+        .ok_or("invalid_zip")?;
     if bytes.get(l_name_start..l_name_end) != Some(entry.name.as_bytes()) {
         return Err("invalid_zip".to_owned());
     }
-    let start = l_name_end
-        .checked_add(l_extra)
-        .ok_or_else(|| "invalid_zip".to_owned())?;
+    let start = l_name_end.checked_add(l_extra).ok_or("invalid_zip")?;
     let end = start
-        .checked_add(usize::try_from(entry.comp_size).map_err(|_| "invalid_zip".to_owned())?)
+        .checked_add(usize::try_from(entry.comp_size).map_err(|_| "invalid_zip")?)
         .filter(|&e| e <= cd_start)
-        .ok_or_else(|| "invalid_zip".to_owned())?;
+        .ok_or("invalid_zip")?;
     let slice = &bytes[start..end];
     let entry_limit = MAX_XML_ENTRY_BYTES.min(*remaining_budget);
     let raw = match entry.method {

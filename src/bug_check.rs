@@ -78,49 +78,41 @@ impl ToolStatus {
 
 #[derive(Args)]
 pub struct BugCheckArgs {
-    #[arg(default_value = ".", help = "검사할 저장소 또는 디렉터리(리포트 전용)")]
+    /// 검사할 저장소 또는 디렉터리(리포트 전용)
+    #[arg(default_value = ".")]
     pub path: PathBuf,
-    #[arg(
-        long,
-        help = "Git 변경분이 아닌 저장소 전체를 스캔(--max-files 상한 적용)"
-    )]
+    /// Git 변경분이 아닌 저장소 전체를 스캔(--max-files 상한 적용)
+    #[arg(long)]
     pub full: bool,
-    #[arg(
-        long,
-        value_name = "REF",
-        help = "diff 모드 비교 기준 커밋 또는 브랜치"
-    )]
+    /// diff 모드 비교 기준 커밋 또는 브랜치
+    #[arg(long, value_name = "REF")]
     pub base: Option<String>,
-    #[arg(long, help = "스테이징된 변경분만 스캔")]
+    /// 스테이징된 변경분만 스캔
+    #[arg(long)]
     pub cached: bool,
-    #[arg(
-        long,
-        help = "설치된 언어별 컴파일러 및 린터 실행(build.rs, Package.swift 등 저장소 빌드 스크립트를 실행할 수 있으므로 신뢰된 저장소에서만 사용)"
-    )]
+    /// 설치된 언어별 컴파일러 및 린터 실행(build.rs, Package.swift 등 저장소 빌드 스크립트를 실행할 수 있으므로 신뢰된 저장소에서만 사용)
+    #[arg(long)]
     pub tools: bool,
-    #[arg(long, value_enum, default_value_t = FailOn::None, help = "지정 심각도 이상 발견 시 비정상 종료")]
+    /// 지정 심각도 이상 발견 시 비정상 종료
+    #[arg(long, value_enum, default_value_t = FailOn::None)]
     pub fail_on: FailOn,
-    #[arg(
-        long,
-        help = "쉼표로 구분한 카테고리 필터(예: security_web,crash_unwrap)"
-    )]
+    /// 쉼표로 구분한 카테고리 필터(예: security_web,crash_unwrap)
+    #[arg(long)]
     pub category: Option<String>,
-    #[arg(long, value_enum, default_value_t = Severity::P2, help = "출력할 최소 심각도(p0, p1, p2)")]
+    /// 출력할 최소 심각도(p0, p1, p2)
+    #[arg(long, value_enum, default_value_t = Severity::P2)]
     pub min_severity: Severity,
-    #[arg(long, default_value_t = 500, help = "전체 스캔 시 최대 파일 수")]
+    /// 전체 스캔 시 최대 파일 수
+    #[arg(long, default_value_t = 500)]
     pub max_files: usize,
-    #[arg(
-        long,
-        default_value_t = 90,
-        help = "언어별 도구 1회 실행 최대 시간(초)"
-    )]
+    /// 언어별 도구 1회 실행 최대 시간(초)
+    #[arg(long, default_value_t = 90)]
     pub timeout_sec: u64,
-    #[arg(
-        long,
-        help = "버그 수정 커밋 제목 여부와 무관하게 테스트 누락 검사 강제"
-    )]
+    /// 버그 수정 커밋 제목 여부와 무관하게 테스트 누락 검사 강제
+    #[arg(long)]
     pub require_tests: bool,
-    #[arg(long, help = "JSON으로 출력")]
+    /// JSON으로 출력
+    #[arg(long)]
     pub json: bool,
 }
 
