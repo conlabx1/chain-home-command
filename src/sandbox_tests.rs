@@ -356,6 +356,72 @@ fn bwrap_rejects_nonexistent_masked_path_inside_writable_root() {
 }
 
 #[test]
+fn bwrap_rejects_workdir_inside_denied_read_path() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let mut spec = test_spec(&tmp.0, "readonly", false);
+    fs::create_dir_all(&spec.workdir).unwrap();
+    for denied in [spec.workdir.clone(), tmp.0.clone()] {
+        spec.deny_read_paths = vec![denied];
+        let err = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            err.to_string(),
+            "sandbox workdir must not reside inside denied read path"
+        );
+    }
+}
+
+#[test]
+fn bwrap_missing_denied_read_ancestor_does_not_cover_writable_ipc_child() {
+    let temp = TempDir::new();
+    let mut spec = test_spec(&temp.0, "write", false);
+    let missing = temp.0.join("missing");
+    let writable = canonicalize_existing_ancestor(&missing.join("writable"));
+    spec.deny_read_paths = vec![missing];
+    spec.deny_ipc_dirs = vec![writable.join("socket")];
+
+    let err = bwrap_mount_restrictions(
+        &mut Vec::new(),
+        &spec,
+        &temp.0.join("home"),
+        &spec.workdir,
+        &[writable],
+        vec![],
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("cannot mask a non-existent path"));
+}
+
+#[test]
+fn bwrap_skips_ipc_child_masks_below_a_masked_ancestor() {
+    let temp = TempDir::new();
+    let mut spec = test_spec(&temp.0, "readonly", false);
+    let ancestor = canonicalize_existing_ancestor(&temp.0.join("private"));
+    let parent = ancestor.join("nested");
+    let run = parent.join("run");
+    let socket = ancestor.join("socket");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(&socket, "").unwrap();
+    spec.deny_read_paths = vec![ancestor.clone()];
+    spec.deny_ipc_dirs = vec![run.clone(), socket.clone()];
+
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &temp.0.join("home")).unwrap();
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--tmpfs", ancestor.to_str().unwrap()]));
+    for path in [&parent, &run, &socket] {
+        assert!(
+            !args.iter().any(|arg| arg == path.to_str().unwrap()),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn bwrap_tmp_ro_bind_only_strict_tmp_descendants() {
     let temp = TempDir::new();
     let readonly_spec = test_spec(&temp.0, "readonly", false);
@@ -904,6 +970,309 @@ fn sandbox_check_default_deny_read_paths_covers_sensitive_home_and_provider_cred
 }
 
 #[test]
+fn prepare_masked_dirs_in_only_creates_directories_never_regular_files() {
+    use crate::runner::process::prepare_masked_dirs_in;
+
+    for workspace_tx in [false, true] {
+        let tmp = TempDir::new();
+        let state = tmp.0.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let state = canonicalize_existing_ancestor(&state);
+        let home = tmp.0.join("home");
+        let mut spec = test_spec(&tmp.0, "write", false);
+        if workspace_tx {
+            spec.workdir = state.join("tx/tx-1/workspace");
+        }
+        fs::create_dir_all(&spec.workdir).unwrap();
+        let staging = state.join("codex-staging");
+        spec.codex_staging_root = Some(staging.clone());
+        spec.deny_read_paths =
+            default_deny_read_paths_with_env(&home, &state, &spec.workdir, None, None, |_| None);
+        spec.deny_ipc_dirs = vec![state.join("worker.sock")];
+
+        #[cfg(unix)]
+        let raw_state = {
+            let alias = tmp.0.join("state-link");
+            std::os::unix::fs::symlink(&state, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let raw_state = state.clone();
+        prepare_masked_dirs_in(&spec, &raw_state);
+
+        assert!(staging.is_dir());
+        for dir in ["run", "leaf-tokens"] {
+            assert!(state.join(dir).is_dir(), "{dir}");
+        }
+        if workspace_tx {
+            for dir in STATE_DENY_DIRS {
+                assert!(state.join(dir).is_dir(), "{dir}");
+            }
+        }
+        for file in [
+            "ui.token",
+            "ledger.jsonl",
+            "deletion-audit.jsonl",
+            "boosts.json",
+            "engine-health.json",
+            "allocations.json",
+            "quota.json",
+            "watchdog.json",
+            "modes.json",
+            "worker.sock",
+        ] {
+            assert!(!state.join(file).exists(), "{file}");
+        }
+    }
+}
+
+#[test]
+fn state_read_denies_cover_writable_workdir_and_preserve_workspace_tx() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let mut spec = test_spec(&tmp.0, "write", false);
+    let state = spec.workdir.join("state");
+    let tx_run = state.join("tx/tx-run1");
+    let tx_workdir = tx_run.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&tx_workdir).unwrap();
+    fs::create_dir_all(state.join("tx/tx-other")).unwrap();
+    fs::write(state.join("ledger.jsonl"), "").unwrap();
+
+    spec.deny_read_paths =
+        default_deny_read_paths_with_env(&home, &state, &spec.workdir, None, None, |_| None);
+    for entry in [".", "leaf-tokens", "run", "ui.token"] {
+        assert!(spec
+            .deny_read_paths
+            .contains(&resolve_path(entry, Some(&state))));
+    }
+    spec.deny_ipc_dirs = default_deny_ipc_paths_with_env(&home, &state, |_| None);
+    let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
+    let state = canonicalize_existing_ancestor(&state);
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--tmpfs", state.to_str().unwrap()]));
+
+    for entry in ["leaf-tokens", "run"] {
+        let inside = state.join(entry);
+        let denied = default_deny_read_paths_with_env(&home, &state, &inside, None, None, |_| None);
+        assert!(denied.contains(&inside), "{entry}");
+    }
+
+    let denied = default_deny_read_paths_with_env(&home, &state, &tx_workdir, None, None, |_| None);
+    let tx_workdir = canonicalize_existing_ancestor(&tx_workdir);
+    assert!(!denied.iter().any(|path| tx_workdir.starts_with(path)));
+    assert!(!denied.contains(&canonicalize_existing_ancestor(&tx_run)));
+    for entry in [
+        "leaf-tokens",
+        "run",
+        "ui.token",
+        "ledger.jsonl",
+        "receipts",
+        "handoffs",
+        "deletion-audit.jsonl",
+        "deletion-watch",
+        "attestations",
+        "scope-patches",
+        "checklist",
+        "bug-fix-gate",
+        "boosts.json",
+        "engine-health.json",
+        "allocations.json",
+        "quota.json",
+        "watchdog.json",
+        "repo-locks",
+        "sessions",
+        "active-runs",
+        "active_workers",
+        "modes.json",
+        "tx/tx-other",
+    ] {
+        assert!(denied.contains(&state.join(entry)), "{entry}");
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&spec.workdir, state.join("attestations")).unwrap();
+        let denied =
+            default_deny_read_paths_with_env(&home, &state, &tx_workdir, None, None, |_| None);
+        assert!(denied.contains(&canonicalize_existing_ancestor(&spec.workdir)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn denied_state_dir_also_denies_escaping_sibling_symlinks() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let state = tmp.0.join("state");
+    let work = tmp.0.join("work");
+    let attestations = work.join("private-attestations");
+    let quota = work.join("private-quota.json");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&attestations).unwrap();
+    fs::write(&quota, "{}").unwrap();
+    std::os::unix::fs::symlink(&attestations, state.join("attestations")).unwrap();
+    std::os::unix::fs::symlink(&quota, state.join("quota.json")).unwrap();
+
+    let denied = default_deny_read_paths_with_env(&home, &state, &work, None, None, |_| None);
+    for path in [&state, &attestations, &quota] {
+        assert!(
+            denied.contains(&canonicalize_existing_ancestor(path)),
+            "{path:?}"
+        );
+    }
+    assert!(!denied.contains(&canonicalize_existing_ancestor(&state.join("handoffs"))));
+}
+
+#[test]
+fn active_providers_keep_auth_accessible_and_deny_session_history() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let state = tmp.0.join("state");
+    let work = tmp.0.join("work");
+    for (dir, file) in [
+        ("home/.codex", "thread_history_2.sqlite-wal"),
+        ("CODEX_HOME", "state_6.sqlite"),
+        ("CODEX_HOME", "logs_1.sqlite"),
+        ("CHAIN_HOME_CODEX_HOME", "logs_2.sqlite-shm"),
+    ] {
+        let dir = tmp.0.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file), "").unwrap();
+    }
+    let overrides = [
+        "CLAUDE_CONFIG_DIR",
+        "CHAIN_HOME_CLAUDE_HOME",
+        "CODEX_HOME",
+        "CHAIN_HOME_CODEX_HOME",
+        "XDG_CONFIG_HOME",
+    ];
+    for (engine, auth, history) in [
+        (
+            "claude",
+            "home/.claude/.credentials.json",
+            &[
+                "home/.claude/projects",
+                "home/.claude/history.jsonl",
+                "home/.claude/todos",
+                "home/.claude/session-env",
+                "home/.claude/debug",
+                "CLAUDE_CONFIG_DIR/sessions",
+                "CHAIN_HOME_CLAUDE_HOME/file-history",
+            ][..],
+        ),
+        (
+            "codex",
+            "home/.codex/auth.json",
+            &[
+                "home/.codex/sessions",
+                "home/.codex/history.jsonl",
+                "home/.codex/session_index.jsonl",
+                "home/.codex/log",
+                "home/.codex/state_5.sqlite",
+                "home/.codex/state_5.sqlite-wal",
+                "home/.codex/state_5.sqlite-shm",
+                "home/.codex/state_5.sqlite-journal",
+                "home/.codex/thread_history_1.sqlite",
+                "home/.codex/thread_history_1.sqlite-wal",
+                "home/.codex/thread_history_1.sqlite-shm",
+                "home/.codex/thread_history_1.sqlite-journal",
+                "home/.codex/thread_history_2.sqlite-wal",
+                "CODEX_HOME/archived_sessions",
+                "CODEX_HOME/state_6.sqlite",
+                "CODEX_HOME/logs_1.sqlite",
+                "CHAIN_HOME_CODEX_HOME/shell_snapshots",
+                "CHAIN_HOME_CODEX_HOME/logs_2.sqlite-shm",
+            ][..],
+        ),
+        (
+            "gemini",
+            "home/.gemini/oauth_creds.json",
+            &[
+                "home/.gemini/antigravity-cli/conversations",
+                "home/.gemini/antigravity-cli/brain",
+                "home/.gemini/tmp",
+                "home/.gemini/sessions",
+                "home/.gemini/history",
+                "home/.config/antigravity/sessions",
+                "home/.config/agy/sessions",
+                "XDG_CONFIG_HOME/antigravity/sessions",
+                "XDG_CONFIG_HOME/agy/sessions",
+            ][..],
+        ),
+    ] {
+        let auth = resolve_path(auth, Some(&tmp.0));
+        fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        fs::write(&auth, "{}").unwrap();
+        let allowed = default_home_read_allows(&home, &work, None, Some(engine), None);
+        let denied =
+            default_deny_read_paths_with_env(&home, &state, &work, Some(engine), None, |key| {
+                overrides
+                    .contains(&key)
+                    .then(|| tmp.0.join(key).into_os_string())
+            });
+        assert!(
+            allowed.iter().any(|path| auth.starts_with(path)),
+            "{engine}"
+        );
+        assert!(
+            !denied.iter().any(|path| auth.starts_with(path)),
+            "{engine}"
+        );
+        for rel in history {
+            assert!(denied.contains(&resolve_path(rel, Some(&tmp.0))), "{rel}");
+        }
+    }
+}
+
+#[test]
+fn active_provider_history_is_denied_when_it_contains_the_workdir() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let sessions = home.join(".claude/sessions");
+    let nested = sessions.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    for work in [&sessions, &nested] {
+        let denied = default_deny_read_paths_with_env(
+            &home,
+            &tmp.0.join("state"),
+            work,
+            Some("claude"),
+            None,
+            |_| None,
+        );
+        assert!(
+            denied.contains(&canonicalize_existing_ancestor(&sessions)),
+            "{work:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn active_provider_history_denies_symlink_target() {
+    let tmp = TempDir::new();
+    let home = tmp.0.join("home");
+    let config = tmp.0.join("claude-config");
+    let sessions = tmp.0.join("private-sessions");
+    let work = sessions.join("work");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    std::os::unix::fs::symlink(&sessions, config.join("sessions")).unwrap();
+    let denied = default_deny_read_paths_with_env(
+        &home,
+        &tmp.0.join("state"),
+        &work,
+        Some("claude"),
+        None,
+        |key| (key == "CLAUDE_CONFIG_DIR").then(|| config.clone().into_os_string()),
+    );
+    assert!(denied.contains(&canonicalize_existing_ancestor(&sessions)));
+    assert!(!denied.contains(&canonicalize_existing_ancestor(&config)));
+}
+
+#[test]
 fn default_home_read_allows_includes_claude_share_dir_only_for_claude() {
     let tmp = TempDir::new();
     let (home, work) = (tmp.0.join("home"), tmp.0.join("work"));
@@ -1290,6 +1659,7 @@ fn bwrap_masks_missing_ipc_run_dir_via_parent_tmpfs_before_allow_read_files() {
 
     let mut spec = test_spec(&base.0, "readonly", false);
     spec.workdir = workdir;
+    spec.deny_read_paths = vec![missing_run.clone()];
     spec.deny_ipc_dirs = vec![missing_run.clone(), missing_run];
     spec.allow_read_files = vec![own_token.clone()];
 
@@ -1617,6 +1987,10 @@ fn relocated_credentials_are_masked_for_gates_and_other_providers() {
         let args = build_bwrap_args(Path::new("/bin/true"), &[], &spec, &home).unwrap();
         for (dir, file, owner) in providers {
             let denied = engine != Some(owner);
+            let canon_dir = canonicalize_existing_ancestor(dir);
+            let dir_masked = args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", canon_dir.to_str().unwrap()]);
             for path in [dir.clone(), dir.join(file)] {
                 let quoted = seatbelt_quote(&path).unwrap();
                 assert_eq!(
@@ -1626,10 +2000,12 @@ fn relocated_credentials_are_masked_for_gates_and_other_providers() {
                 let canon = canonicalize_existing_ancestor(&path);
                 let dest = canon.to_str().unwrap();
                 let masked = if path.is_dir() {
-                    args.windows(2).any(|w| w == ["--tmpfs", dest])
+                    dir_masked
                 } else {
-                    args.windows(3)
-                        .any(|w| w == ["--ro-bind", "/dev/null", dest])
+                    dir_masked
+                        || args
+                            .windows(3)
+                            .any(|w| w == ["--ro-bind", "/dev/null", dest])
                 };
                 assert_eq!(masked, denied, "{path:?} {engine:?}");
             }
@@ -1853,9 +2229,10 @@ fn custom_ipc_sockets_are_denied_after_private_temp_allow() {
             assert!(args.windows(2).any(|w| w == ["--tmpfs", dest]));
             "subpath"
         } else {
-            assert!(args
+            let has_direct_mask = args
                 .windows(3)
-                .any(|w| w == ["--ro-bind", "/dev/null", dest]));
+                .any(|w| w == ["--ro-bind", "/dev/null", dest]);
+            assert_eq!(has_direct_mask, rel != "custom/docker/run/docker.sock");
             "literal"
         };
         assert!(profile[allow..].contains(&format!(

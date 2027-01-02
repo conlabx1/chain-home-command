@@ -336,8 +336,36 @@ fn has_mutating_verb(raw_name: &str) -> bool {
     };
     let tokens = split_tool_tokens(target);
     const SINGLE_VERBS: &[&str] = &[
-        "write", "edit", "patch", "delete", "remove", "unlink", "move", "rename", "create", "save",
-        "append", "truncate", "exec", "shell", "eval", "rm", "put", "run", "cmd",
+        "write",
+        "edit",
+        "patch",
+        "delete",
+        "remove",
+        "unlink",
+        "move",
+        "rename",
+        "create",
+        "save",
+        "append",
+        "truncate",
+        "exec",
+        "shell",
+        "eval",
+        "rm",
+        "put",
+        "run",
+        "cmd",
+        "modify",
+        "upsert",
+        "replace",
+        "overwrite",
+        "insert",
+        "mutate",
+        "touch",
+        "mkdir",
+        "rmdir",
+        "chmod",
+        "chown",
     ];
     if tokens.iter().any(|t| SINGLE_VERBS.contains(&t.as_str())) {
         return true;
@@ -345,7 +373,7 @@ fn has_mutating_verb(raw_name: &str) -> bool {
     tokens.windows(2).any(|pair| {
         matches!(
             (pair[0].as_str(), pair[1].as_str()),
-            ("set", "content") | ("update", "file")
+            ("set", "content") | ("update", "file") | ("set", "file") | ("update", "content")
         )
     })
 }

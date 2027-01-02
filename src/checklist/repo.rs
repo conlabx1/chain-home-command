@@ -1,5 +1,5 @@
 use regex::Regex;
-use std::{collections::BTreeSet, fs, io, path::Path, process::Command};
+use std::{collections::BTreeSet, fs, io, path::Path};
 
 pub(super) fn forbidden(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -37,17 +37,9 @@ pub(super) fn example(name: &str) -> bool {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
-    let out = cmd
+    let out = crate::paths::git_command()
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
         .args(args)
         .output()
         .ok()?;

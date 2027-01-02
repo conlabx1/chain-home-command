@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 4.2.0
+# Chain Home Command 4.2.1
 
 3파일 이하 국소 변경은 직접 처리하고 정적 감사와 프로젝트 테스트를 실행한다. 4파일 이상이거나 고위험 쓰기 작업은 목표·경계·완료 기준을 3줄로 재진술하고 계약을 고정한 뒤 진행한다.
 

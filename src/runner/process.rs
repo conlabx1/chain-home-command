@@ -355,19 +355,35 @@ fn record_session_modes(invocation: &Invocation<'_>, run: &Run, applied: &[Strin
 }
 
 fn prepare_masked_dirs(spec: &crate::sandbox::SandboxSpec) {
-    let state_dir = crate::config::state_dir_path();
-    let staging = crate::sandbox::effective_codex_staging_root(spec);
-    let run = state_dir.join("run");
-    for dir in spec
-        .deny_read_paths
-        .iter()
-        .chain(&spec.deny_ipc_dirs)
-        .chain([&staging, &run])
-    {
-        if !crate::paths::is_path_equal_or_inside(dir, &state_dir) {
+    prepare_masked_dirs_in(spec, &crate::config::state_dir_path());
+}
+
+pub(crate) fn prepare_masked_dirs_in(spec: &crate::sandbox::SandboxSpec, raw_state_dir: &Path) {
+    let state_dir = crate::paths::resolve_path(&raw_state_dir.to_string_lossy(), None);
+    let canon_wd = crate::paths::resolve_path(&spec.workdir.to_string_lossy(), None);
+    let staging = crate::paths::resolve_path(
+        &crate::sandbox::effective_codex_staging_root(spec).to_string_lossy(),
+        None,
+    );
+    let mut dirs = vec![
+        staging,
+        state_dir.join("run"),
+        state_dir.join("leaf-tokens"),
+    ];
+    for entry in crate::sandbox::STATE_DENY_DIRS {
+        let dir = state_dir.join(entry);
+        if spec.deny_read_paths.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
+        if !crate::paths::is_path_equal_or_inside(&dir, &state_dir)
+            || crate::paths::is_path_equal_or_inside(&canon_wd, &dir)
+            || crate::paths::is_path_equal_or_inside(&dir, &canon_wd)
+        {
             continue;
         }
-        if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
             #[cfg(unix)]

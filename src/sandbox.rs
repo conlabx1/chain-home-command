@@ -284,6 +284,176 @@ pub(crate) fn default_deny_read_paths(
     })
 }
 
+fn push_denied_always(list: &mut Vec<PathBuf>, candidate: PathBuf) -> PathBuf {
+    let resolved = resolve_path(&candidate.to_string_lossy(), None);
+    if !list.contains(&resolved) {
+        list.push(resolved.clone());
+    }
+    resolved
+}
+
+fn push_denied_if_outside(
+    list: &mut Vec<PathBuf>,
+    canon_exec_dir: &Path,
+    candidate: PathBuf,
+) -> (PathBuf, bool) {
+    let resolved = resolve_path(&candidate.to_string_lossy(), None);
+    let outside = !is_path_equal_or_inside(canon_exec_dir, &resolved);
+    if outside && !list.contains(&resolved) {
+        list.push(resolved.clone());
+    }
+    (resolved, outside)
+}
+
+pub(crate) const STATE_DENY_DIRS: &[&str] = &[
+    "receipts",
+    "handoffs",
+    "deletion-watch",
+    "attestations",
+    "scope-patches",
+    "checklist",
+    "bug-fix-gate",
+    "repo-locks",
+    "sessions",
+    "active-runs",
+    "active_workers",
+];
+const STATE_DENY_FILES: &[&str] = &[
+    "ledger.jsonl",
+    "deletion-audit.jsonl",
+    "boosts.json",
+    "engine-health.json",
+    "allocations.json",
+    "quota.json",
+    "watchdog.json",
+    "modes.json",
+];
+
+fn deny_state_dir_paths(
+    deny_read_paths: &mut Vec<PathBuf>,
+    state_dir: &Path,
+    canon_exec_dir: &Path,
+) {
+    let (state_resolved, state_outside) =
+        push_denied_if_outside(deny_read_paths, canon_exec_dir, state_dir.to_path_buf());
+    for entry in STATE_DENY_DIRS.iter().chain(STATE_DENY_FILES) {
+        let path = state_resolved.join(entry);
+        let entry_resolved = resolve_path(&path.to_string_lossy(), None);
+        if !is_path_equal_or_inside(&entry_resolved, &state_resolved) {
+            push_denied_always(deny_read_paths, path);
+        } else if !state_outside {
+            push_denied_if_outside(deny_read_paths, canon_exec_dir, path);
+        }
+    }
+    if state_outside {
+        return;
+    }
+    let tx_root = state_resolved.join("tx");
+    if !is_path_equal_or_inside(canon_exec_dir, &tx_root) {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&tx_root) {
+        for entry in entries.flatten() {
+            push_denied_if_outside(deny_read_paths, canon_exec_dir, entry.path());
+        }
+    }
+}
+
+const CLAUDE_DIR_KEYS: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CHAIN_HOME_CLAUDE_HOME"];
+const CODEX_DIR_KEYS: [&str; 2] = ["CODEX_HOME", "CHAIN_HOME_CODEX_HOME"];
+const CODEX_HISTORY_ENTRIES: &[&str] = &[
+    "history.jsonl",
+    "session_index.jsonl",
+    "sessions",
+    "archived_sessions",
+    "log",
+    "shell_snapshots",
+    "state_5.sqlite",
+    "state_5.sqlite-wal",
+    "state_5.sqlite-shm",
+    "state_5.sqlite-journal",
+    "thread_history_1.sqlite",
+    "thread_history_1.sqlite-wal",
+    "thread_history_1.sqlite-shm",
+    "thread_history_1.sqlite-journal",
+];
+
+fn deny_provider_subpaths(deny_read_paths: &mut Vec<PathBuf>, dir: &Path, entries: &[&str]) {
+    let resolved = resolve_path(&dir.to_string_lossy(), None);
+    for entry in entries {
+        push_denied_always(deny_read_paths, resolved.join(entry));
+    }
+}
+
+fn deny_codex_sqlite_files(deny_read_paths: &mut Vec<PathBuf>, dir: &Path) {
+    let resolved = resolve_path(&dir.to_string_lossy(), None);
+    if let Ok(entries) = fs::read_dir(&resolved) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name.starts_with("state_")
+                || name.starts_with("thread_history_")
+                || name.starts_with("logs_"))
+                && name.contains(".sqlite")
+            {
+                push_denied_always(deny_read_paths, entry.path());
+            }
+        }
+    }
+}
+
+fn deny_active_provider_history(
+    deny_read_paths: &mut Vec<PathBuf>,
+    home: &Path,
+    active_providers: (bool, bool, bool),
+    env_path: impl Fn(&str) -> Option<PathBuf>,
+    xdg_config: Option<&Path>,
+) {
+    let (allow_claude, allow_codex, allow_gemini) = active_providers;
+    if allow_claude {
+        let entries = &[
+            "projects",
+            "sessions",
+            "history.jsonl",
+            "file-history",
+            "todos",
+            "session-env",
+            "debug",
+        ];
+        for dir in std::iter::once(home.join(".claude"))
+            .chain(CLAUDE_DIR_KEYS.into_iter().filter_map(&env_path))
+        {
+            deny_provider_subpaths(deny_read_paths, &dir, entries);
+        }
+    }
+    if allow_codex {
+        for dir in std::iter::once(home.join(".codex"))
+            .chain(CODEX_DIR_KEYS.into_iter().filter_map(env_path))
+        {
+            deny_provider_subpaths(deny_read_paths, &dir, CODEX_HISTORY_ENTRIES);
+            deny_codex_sqlite_files(deny_read_paths, &dir);
+        }
+    }
+    if allow_gemini {
+        deny_provider_subpaths(
+            deny_read_paths,
+            &home.join(".gemini"),
+            &[
+                "antigravity-cli/conversations",
+                "antigravity-cli/brain",
+                "tmp",
+                "sessions",
+                "history",
+            ],
+        );
+        for config in std::iter::once(home.join(".config")).chain(xdg_config.map(Path::to_path_buf))
+        {
+            deny_provider_subpaths(deny_read_paths, &config.join("antigravity"), &["sessions"]);
+            deny_provider_subpaths(deny_read_paths, &config.join("agy"), &["sessions"]);
+        }
+    }
+}
+
 pub(crate) fn default_deny_read_paths_with_env(
     home: &Path,
     state_dir: &Path,
@@ -294,13 +464,8 @@ pub(crate) fn default_deny_read_paths_with_env(
 ) -> Vec<PathBuf> {
     let canon_exec_dir = resolve_path(&exec_dir.to_string_lossy(), None);
     let mut deny_read_paths = Vec::new();
-    let mut push_if_outside = |candidate: PathBuf| {
-        let resolved = resolve_path(&candidate.to_string_lossy(), None);
-        let outside = !is_path_equal_or_inside(&canon_exec_dir, &resolved);
-        if outside && !deny_read_paths.contains(&resolved) {
-            deny_read_paths.push(resolved.clone());
-        }
-        (resolved, outside)
+    let push_if_outside = |list: &mut Vec<PathBuf>, candidate| {
+        push_denied_if_outside(list, &canon_exec_dir, candidate)
     };
     const SENSITIVE_HOME_PATHS: &[&str] = &[
         ".ssh",
@@ -325,24 +490,24 @@ pub(crate) fn default_deny_read_paths_with_env(
         "Library/LaunchAgents",
     ];
     for rel in SENSITIVE_HOME_PATHS {
-        push_if_outside(home.join(rel));
+        push_if_outside(&mut deny_read_paths, home.join(rel));
     }
-    push_if_outside(state_dir.join("leaf-tokens"));
-    push_if_outside(state_dir.join("run"));
-    let (allow_claude, allow_codex, allow_gemini) = classify_provider(engine_name, pool);
+    deny_state_dir_paths(&mut deny_read_paths, state_dir, &canon_exec_dir);
+    let active_providers = classify_provider(engine_name, pool);
+    let (allow_claude, allow_codex, allow_gemini) = active_providers;
     let env_path = |key: &str| get_env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     if !allow_claude {
-        push_if_outside(home.join(".claude.json"));
+        push_if_outside(&mut deny_read_paths, home.join(".claude.json"));
     }
     let mut push_provider_dir = |dir: PathBuf, files: &[&str]| {
-        let (resolved, outside) = push_if_outside(dir);
+        let (resolved, outside) = push_if_outside(&mut deny_read_paths, dir);
         for (idx, file) in files.iter().enumerate() {
             let entry = resolved.join(file);
             let entry_resolved = resolve_path(&entry.to_string_lossy(), None);
             // When the directory is denied, keep the primary credential and escaping
             // symlink targets explicit. Other entries need no extra bwrap tmpfs stubs.
             if !outside || idx == 0 || !is_path_equal_or_inside(&entry_resolved, &resolved) {
-                push_if_outside(entry);
+                push_if_outside(&mut deny_read_paths, entry);
             }
         }
     };
@@ -354,7 +519,7 @@ pub(crate) fn default_deny_read_paths_with_env(
     };
     if !allow_claude {
         deny_provider(
-            ["CLAUDE_CONFIG_DIR", "CHAIN_HOME_CLAUDE_HOME"],
+            CLAUDE_DIR_KEYS,
             ".claude",
             &[
                 ".credentials.json",
@@ -367,19 +532,8 @@ pub(crate) fn default_deny_read_paths_with_env(
         );
     }
     if !allow_codex {
-        deny_provider(
-            ["CODEX_HOME", "CHAIN_HOME_CODEX_HOME"],
-            ".codex",
-            &[
-                "auth.json",
-                "config.toml",
-                "history.jsonl",
-                "sessions",
-                "archived_sessions",
-                "log",
-                "shell_snapshots",
-            ],
-        );
+        let entries = [&["auth.json", "config.toml"][..], CODEX_HISTORY_ENTRIES].concat();
+        deny_provider(CODEX_DIR_KEYS, ".codex", &entries);
     }
     const GEMINI_SENSITIVE_ENTRIES: &[&str] = &[
         "oauth_creds.json",
@@ -399,23 +553,31 @@ pub(crate) fn default_deny_read_paths_with_env(
         "auth.json",
         "sessions",
     ];
+    let xdg_config = env_path("XDG_CONFIG_HOME");
     if !allow_gemini {
         push_provider_dir(home.join(".gemini"), GEMINI_SENSITIVE_ENTRIES);
         push_provider_dir(home.join(".config/antigravity"), AGY_SENSITIVE_ENTRIES);
         push_provider_dir(home.join(".config/agy"), AGY_SENSITIVE_ENTRIES);
-    }
-    if let Some(dir) = env_path("XDG_CONFIG_HOME") {
-        if !allow_gemini {
+        if let Some(dir) = &xdg_config {
             push_provider_dir(dir.join("antigravity"), AGY_SENSITIVE_ENTRIES);
             push_provider_dir(dir.join("agy"), AGY_SENSITIVE_ENTRIES);
         }
+    }
+    deny_active_provider_history(
+        &mut deny_read_paths,
+        home,
+        active_providers,
+        env_path,
+        xdg_config.as_deref(),
+    );
+    if let Some(dir) = xdg_config {
         for rel in ["gh", "gcloud", "stripe", "git/credentials"] {
-            push_if_outside(dir.join(rel));
+            push_if_outside(&mut deny_read_paths, dir.join(rel));
         }
     }
     if let Some(dir) = env_path("CARGO_HOME") {
-        push_if_outside(dir.join("credentials"));
-        push_if_outside(dir.join("credentials.toml"));
+        push_if_outside(&mut deny_read_paths, dir.join("credentials"));
+        push_if_outside(&mut deny_read_paths, dir.join("credentials.toml"));
     }
     for key in [
         "DOCKER_CONFIG",
@@ -425,13 +587,16 @@ pub(crate) fn default_deny_read_paths_with_env(
         "NPM_CONFIG_USERCONFIG",
     ] {
         if let Some(path) = env_path(key) {
-            push_if_outside(path);
+            push_if_outside(&mut deny_read_paths, path);
         }
     }
     if let Some(val) = get_env("KUBECONFIG") {
         for path in std::env::split_paths(&val).filter(|p| !p.as_os_str().is_empty()) {
-            push_if_outside(path);
+            push_if_outside(&mut deny_read_paths, path);
         }
+    }
+    for entry in ["leaf-tokens", "run", "ui.token"] {
+        push_denied_always(&mut deny_read_paths, state_dir.join(entry));
     }
     deny_read_paths
 }

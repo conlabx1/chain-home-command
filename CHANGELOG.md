@@ -1,5 +1,19 @@
 # Changelog
 
+## [4.2.1] - 2027-01-02
+
+### 변경 사항
+
+- 샌드박스에서 상태 디렉터리의 토큰과 IPC 파일 및 활성 프로바이더의 세션 이력을 읽지 못하도록 차단합니다. Linux `bwrap`은 이미 차단된 디렉터리의 하위 경로에 중복 마스크를 적용하지 않습니다.
+- 직접 편집 가드가 더 많은 변경 도구 이름을 감지합니다. Git 실행 환경을 정화하고 pre-commit 설치 시 저장소의 `core.hooksPath` 설정을 따릅니다.
+- 단일 OS 사용자 보안 경계와 더 강한 호스트 격리 요건을 문서화했습니다.
+
+### English
+
+- Sandbox read restrictions cover state tokens and IPC files plus active-provider session history. Linux `bwrap` skips redundant masks under masked directories.
+- The direct-edit guard recognizes more mutating tool names. Git calls use a sanitized environment, and pre-commit installation honors the repository's `core.hooksPath`.
+- Documented the single-OS-user security boundary and the requirements for stronger host isolation.
+
 ## [4.2.0] - 2027-01-02
 
 ### 변경 사항

@@ -6,7 +6,7 @@ use super::{
     ChecklistFormat, ChecklistMode, Item, State,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, io, path::Path, process::Command};
+use std::{collections::BTreeMap, io, path::Path};
 
 #[derive(Serialize, Clone)]
 pub(super) struct Row {
@@ -90,21 +90,10 @@ pub(super) fn parse_porcelain_paths(data: &[u8]) -> io::Result<Vec<String>> {
 }
 
 pub(super) fn dirty_worktree_paths(root: &Path) -> io::Result<Option<Vec<String>>> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
-    let Ok(out) = cmd
+    let Ok(out) = crate::paths::git_command()
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-        ])
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
     else {
         return Ok(None);

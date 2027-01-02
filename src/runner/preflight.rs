@@ -568,16 +568,9 @@ fn sanitize_snapshot_text(raw: &str) -> String {
 }
 
 fn git_output(root: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    let mut cmd = Command::new("git");
-    crate::child_env::scrub_git_env(&mut cmd);
-    cmd.arg("-C")
+    crate::paths::git_command()
+        .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
         .args(args)
         .output()
 }

@@ -216,6 +216,10 @@ pub(super) fn bwrap_protect_path(
     Ok(())
 }
 
+fn is_already_masked(seen_masks: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    seen_masks.iter().any(|m| path == *m || path.starts_with(m))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bwrap_mount_restrictions(
     args: &mut Vec<String>,
@@ -272,17 +276,25 @@ pub(super) fn bwrap_mount_restrictions(
     let mut seen_masks = BTreeSet::new();
     for denied_read in &spec.deny_read_paths {
         let canon = canonicalize_existing_ancestor(denied_read);
+        if canon_wd.starts_with(&canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sandbox workdir must not reside inside denied read path",
+            ));
+        }
         if !writable_roots.iter().any(|root| canon.starts_with(root))
             && is_hidden_in_home(&canon, hidden_home, mounted_home_allows)
         {
             continue;
         }
-        if !seen_masks.insert(canon.clone()) {
+        if is_already_masked(&seen_masks, &canon) {
             continue;
         }
         if canon.is_dir() {
+            seen_masks.insert(canon.clone());
             args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
         } else if canon.exists() {
+            seen_masks.insert(canon.clone());
             args.extend([
                 "--ro-bind".into(),
                 "/dev/null".into(),
@@ -318,6 +330,9 @@ pub(super) fn bwrap_mount_restrictions(
         if needs_parent_mask {
             if let Some(parent) = canon.parent() {
                 let parent_canon = canonicalize_existing_ancestor(parent);
+                if is_already_masked(&seen_masks, &parent_canon) {
+                    continue;
+                }
                 let overlaps_writable = writable_roots
                     .iter()
                     .any(|root| parent_canon.starts_with(root) || root.starts_with(&parent_canon));
@@ -339,12 +354,14 @@ pub(super) fn bwrap_mount_restrictions(
                 }
             }
         }
-        if !seen_masks.insert(canon.clone()) {
+        if is_already_masked(&seen_masks, &canon) {
             continue;
         }
         if canon.is_dir() {
+            seen_masks.insert(canon.clone());
             args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
         } else if canon.exists() {
+            seen_masks.insert(canon.clone());
             args.extend([
                 "--ro-bind".into(),
                 "/dev/null".into(),
@@ -369,9 +386,7 @@ pub(super) fn bwrap_mount_restrictions(
         .any(|root| staging_root.starts_with(root))
         && (hidden_home.is_some_and(|h| staging_root == h)
             || is_hidden_in_home(&staging_root, hidden_home, mounted_home_allows));
-    let staging_already_masked = seen_masks
-        .iter()
-        .any(|m| staging_root == *m || staging_root.starts_with(m));
+    let staging_already_masked = is_already_masked(&seen_masks, &staging_root);
     if staging_root.is_dir()
         && !staging_hidden_by_home
         && !staging_already_masked

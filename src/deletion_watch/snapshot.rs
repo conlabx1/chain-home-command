@@ -11,7 +11,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub use super::disclosure::check_unreported_deletions;
@@ -94,15 +93,9 @@ fn load_watch_state(path: &Path) -> io::Result<Option<WatchSessionState>> {
 }
 
 fn run_git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
+    let output = crate::paths::git_command()
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
         .args(args)
         .output()
         .ok()?;

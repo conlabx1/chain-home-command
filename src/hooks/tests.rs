@@ -5,6 +5,56 @@ use crate::{
     test_support::TempDir,
 };
 
+#[test]
+fn direct_edit_guard_denies_unrecognized_mutating_tools() {
+    let f = Fixture::new();
+    let check = |tool| {
+        handle_hook(
+            HookEvent::PreToolUse,
+            Host::Claude,
+            &json!({
+                "cwd": f.tmp.0,
+                "session_id": "unknown-tools",
+                "tool_name": tool,
+                "tool_input": { "path": f.tmp.0.join("document.txt") }
+            }),
+            &f.cfg,
+            &f.state.0,
+        )
+        .unwrap()
+    };
+    for tool in [
+        "modify_file",
+        "upsert_record",
+        "replace_lines",
+        "overwrite_doc",
+        "insert_row",
+        "mutate_record",
+        "touch_file",
+        "mkdir",
+        "rmdir",
+        "chmod",
+        "chown",
+        "mcp__fs__modify_config",
+        "set_file",
+        "update_content",
+    ] {
+        assert_eq!(
+            check(tool)["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "{tool}"
+        );
+    }
+    for tool in [
+        "Read",
+        "list_files",
+        "mcp__fs__read_config",
+        "mcp__eval__evaluate_output",
+    ] {
+        assert_eq!(check(tool), json!({}), "{tool}");
+    }
+}
+
 struct Fixture {
     tmp: TempDir,
     state: TempDir,

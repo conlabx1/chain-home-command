@@ -298,10 +298,19 @@ fn install_pre_commit(target: &Path, executable: &Path, force: bool, dry: bool) 
     const MARKER: &str = "# CHAIN-HOME-PRE-COMMIT";
     let root = find_git_root(target)
         .ok_or_else(|| io::Error::other("Git 저장소에서만 pre-commit 훅을 설치할 수 있습니다."))?;
-    let result = std::process::Command::new("git")
+    let mut git_cmd = std::process::Command::new("git");
+    crate::child_env::sanitize_path_env(&mut git_cmd);
+    crate::child_env::scrub_git_env(&mut git_cmd);
+    let result = git_cmd
         .arg("-C")
         .arg(&root)
-        .args(["rev-parse", "--git-path", "hooks"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--git-path",
+            "hooks",
+        ])
         .output()?;
     let dir = std::str::from_utf8(&result.stdout)
         .map_err(io::Error::other)?
