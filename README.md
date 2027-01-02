@@ -66,7 +66,7 @@ chain-home static-audit .
 
 ### 셸 함수와 반복문으로 전달한 경로
 
-`PreToolUse`는 함수를 정의할 때 본문을 저장하고 호출 시 `$1`, `$2`, `"$@"` 등을 인자에 연결합니다. `local`, `declare`, `typeset`, `readonly`, `export`와 단순 `dirname`, `mktemp` 결과를 추적합니다. 함수는 최대 4단계와 전체 32회, `for … in …`은 최대 4단계와 반복문당 32개 항목까지 검사합니다. 이 범위를 넘는 동작이나 동적으로 생성한 명령에는 탐지 한계가 있습니다.
+`PreToolUse`는 함수를 정의할 때 본문을 저장하고 호출 시 `$1`, `$2`, `"$@"` 등을 인자에 연결합니다. `local`, `declare`, `typeset`, `readonly`, `export`, `set`, `shift`, `bash/sh -c` 위치 인자, 단순 `dirname`과 `mktemp` 결과를 추적하며 명시적 `for ... in ...`과 암묵적 `for p;` 반복문을 모두 검사합니다. 함수는 최대 4단계와 전체 32회, 반복문은 최대 4단계와 반복문당 32개 항목까지 검사합니다. 이 범위를 넘거나 `shift` 범위 초과·추가 인자, 바인딩되지 않은 암묵적 `for`, `cd -`의 `OLDPWD` 누락, 비정상 `set` 옵션, 동적 명령명이 나타나면 `analysis_incomplete`로 판정해 fail-closed 차단합니다.
 
 macOS `open -a`로 지정한 앱과 위치 인자, `launchctl bootout` 등 변경 명령의 경로가 `protected_paths`에 해당하면 쓰기로 판정합니다. 보호 범위 밖의 `open README.md`와 조회 명령인 `launchctl print`, `launchctl list`는 쓰기로 기록하지 않습니다.
 
@@ -88,7 +88,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 `chain-home --help`에 표시되는 공개 최상위 명령은 도움말, 별칭, 내부 훅을 제외하고 25개입니다. v5.0.0에서 통합 감사 명령 `audit`, 선택형 리포트 전용 하위 명령 5개(`all`, `history`, `slop`, `tests`, `skills` 및 `all`의 별칭 `garden`), 기존 숨김 감사 별칭, Web UI의 워크플로 및 마일스톤 수집기를 제거했습니다. `deletion-audit`와 `dataset-diff`는 공개 최상위 명령으로 승격했습니다. 워커는 CLI 엔진으로 실행합니다.
 
-v5.0.0에서는 `shell_parser`를 테이블 기반 가드로 통합하고 핵심 Web UI를 `dashboard-core.js`와 `dashboard-controls.js`로 나눴습니다. `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, `dataset`을 정리하고 공통 파일시스템 처리를 `fs_util`로 모았으며 `LazyLock`으로 정적 정규식을 캐시합니다. 이전 릴리스 대비 `src/`는 88,285줄에서 66,289줄(-24.9%)로, `src/`와 `tests/` 전체 Rust 코드는 100,201줄에서 73,776줄(-26.4%)로 줄었습니다.
+v5.0.0에서는 `shell_parser`를 테이블 기반 가드로 통합하고 핵심 Web UI를 `dashboard-core.js`와 `dashboard-controls.js`로 나눴습니다. `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, `dataset`을 정리하고 공통 파일시스템 처리를 `fs_util`로 모았으며 `LazyLock`으로 정적 정규식을 캐시합니다. 이전 릴리스 대비 `src/`는 88,285줄에서 66,378줄(-24.8%)로, `src/`와 `tests/` 전체 Rust 코드는 100,201줄에서 73,865줄(-26.3%)로 줄었습니다.
 
 ### 실행, 배정, 관제
 
@@ -118,7 +118,7 @@ v5.0.0에서는 `shell_parser`를 테이블 기반 가드로 통합하고 핵심
 | `chain-home pipeline check` | 장부 기반 이종 벤더 실행 검증(`--impl-run-id`, `--audit-run-id`), 자동 merge-base 및 클린 트리 fail-closed, 서명 증명, 형식 검증, 실행 재현(`--require-live-repro`), 서명된 휴먼 게이트를 판정하고 `MergeReceipt`를 발급합니다. |
 | `chain-home pipeline approve` | 워커 외부에서 휴먼 게이트(`delete`, `billing`, `auth`, `migrations`, `close`)에 대한 HMAC 서명 승인 영수증을 발급합니다. |
 
-### 정적 감사, 데이터셋 감시, 리포트 전용 감사
+### 정적 감사, 버그 검사, 삭제 및 데이터셋 감시
 
 | 명령 | 용도 |
 | --- | --- |

@@ -61,7 +61,7 @@ chain-home pipeline approve --gate auth
 4. `pipeline check`는 장부 기반 이종 벤더 실행, 클린 트리 `--base` fail-closed, 서명 휴먼 승인(`pipeline approve`), `max_empty_rounds = 2` 정지를 판정한다.
 5. `watch --wake --daemon`은 `nudge -> interrupt -> escalate`로 공회전을 복구하고, `quota --no-orca`, `ui --no-orca`로 Orca 프로브를 제어한다.
 
-## 정적·실증·리포트 전용 감사
+## 정적·버그·삭제·데이터셋 검증
 
 ```sh
 chain-home static-audit .

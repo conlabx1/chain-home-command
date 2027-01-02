@@ -66,7 +66,7 @@ If port 7420 is occupied, pass `--port 0`. On multi-user Unix hosts, pass `chain
 
 ### Paths passed through shell functions and loops
 
-`PreToolUse` stores function bodies at definition time and binds `$1`, `$2`, `"$@"` and other arguments at each call. It tracks `local`, `declare`, `typeset`, `readonly`, `export` and simple `dirname` and `mktemp` substitutions. Inspection covers up to four levels and 32 total function calls, and up to four levels and 32 items per explicit `for … in …` loop. Dynamically generated commands and operations beyond those bounds can escape detection.
+`PreToolUse` stores function bodies at definition time and binds `$1`, `$2`, `"$@"` and other arguments at each call. It tracks `local`, `declare`, `typeset`, `readonly`, `export`, `set`, `shift`, `bash/sh -c` positional arguments, simple `dirname` and `mktemp` substitutions, explicit `for ... in ...`, and implicit `for p;` loops. Inspection covers up to four levels and 32 total function calls, and up to four levels and 32 items per loop. When bounds are exceeded, or on `shift` overflow or extra arguments, unbound implicit `for` loops, missing `OLDPWD` in `cd -`, malformed `set` options, or dynamically generated commands, it marks `analysis_incomplete` and fails closed.
 
 The guard records a write when an app selected by `open -a`, a positional path passed to `open`, or a path passed to a mutating `launchctl` command such as `bootout` matches `protected_paths`. Opening an unprotected `README.md` and running `launchctl print` or `launchctl list` leave the write list empty.
 
@@ -88,7 +88,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 `chain-home --help` lists 25 public top-level commands, excluding help, aliases, and hidden hooks. v5.0.0 removed the `audit` umbrella, its five optional report-only subcommands (`all`, `history`, `slop`, `tests`, and `skills`, with `garden` as an alias for `all`), the hidden audit aliases, and the Web UI workflow and milestone scrapers. `deletion-audit` and `dataset-diff` are now public top-level commands. Workers run through CLI engines.
 
-v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI split into `dashboard-core.js` and `dashboard-controls.js`, and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Common filesystem helpers moved into `fs_util`, and `LazyLock` caches static regexes. Compared with the previous release, `src/` fell from 88,285 to 66,289 lines (-24.9%), and all Rust under `src/` and `tests/` fell from 100,201 to 73,776 lines (-26.4%).
+v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI split into `dashboard-core.js` and `dashboard-controls.js`, and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Common filesystem helpers moved into `fs_util`, and `LazyLock` caches static regexes. Compared with the previous release, `src/` fell from 88,285 to 66,378 lines (-24.8%), and all Rust under `src/` and `tests/` fell from 100,201 to 73,865 lines (-26.3%).
 
 ### Execution, allocation, and observability
 
@@ -118,7 +118,7 @@ v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI
 | `chain-home pipeline check` | Evaluate ledger-backed cross-vendor runs (`--impl-run-id`, `--audit-run-id`), automatic merge-base / clean-tree fail-closed checks, signed attestations, formal verification, live reproduction (`--require-live-repro`), and signed human gates, emitting a signed `MergeReceipt` when ready. |
 | `chain-home pipeline approve` | Issue an HMAC-signed human gate approval receipt (`delete`, `billing`, `auth`, `migrations`, `close`) outside a worker. |
 
-### Static, dataset, and report-only audits
+### Static audit, bug check, and deletion/dataset watch
 
 | Command | Purpose |
 | --- | --- |
