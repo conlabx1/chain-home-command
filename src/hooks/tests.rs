@@ -146,6 +146,21 @@ fn verified_leaf_skips_ultracode() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn hook_panic_recovery_respects_active_stop() {
+    let pre = recover_hook_panic(HookEvent::PreToolUse, Host::Claude, &json!({}));
+    assert_eq!(pre["hookSpecificOutput"]["permissionDecision"], "deny");
+    let stop = |active| {
+        recover_hook_panic(
+            HookEvent::Stop,
+            Host::Claude,
+            &json!({"stop_hook_active":active}),
+        )
+    };
+    assert_eq!(stop(false)["decision"], "block");
+    assert_eq!(stop(true), json!({}));
+}
+
 hook_cases! {
 pre_tool_use_denies_truncated_removal_loop(f) {
     let dirs = (1..=32).map(|i| format!(" /tmp/d{i}")).collect::<String>();
@@ -159,6 +174,12 @@ pre_tool_use_denies_protected_changes_in_implicit_loops(mut f) {
     }));
     f.deny(&f.cfg, "loop-remove", "Bash", json!({
         "command": r#"set -- ~/.gemini/settings.json; for p; do rm -f "$p"; done"#
+    }));
+    f.deny(&f.cfg, "shift-overflow", "Bash", json!({
+        "command": r#"set -- ~/.gemini/settings.json; shift 2; for p; do rm -f "$p"; done"#
+    }));
+    f.deny(&f.cfg, "bash-positional", "Bash", json!({
+        "command": r#"set -- a; bash -c 'rm -f "$1"' _ ~/.gemini/settings.json"#
     }));
 }
 corrupt_modes_do_not_block_hook_decisions(mut f) {

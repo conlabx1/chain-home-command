@@ -212,31 +212,6 @@ pub(super) struct Inspector<'a> {
     loop_iterations: usize,
     local_scopes: Vec<HashSet<String>>,
 }
-fn apply_set_builtin(ctx: &mut Context, args: &[String]) {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--" => {
-                expand::set_positional_args(ctx, &args[i + 1..]);
-                break;
-            }
-            "-" => {
-                if i + 1 < args.len() {
-                    expand::set_positional_args(ctx, &args[i + 1..]);
-                }
-                break;
-            }
-            arg if arg.len() > 1 && arg.starts_with(['-', '+']) => {
-                let o_count = arg[1..].bytes().filter(|&b| b == b'o').count();
-                i += 1 + o_count;
-            }
-            _ => {
-                expand::set_positional_args(ctx, &args[i..]);
-                break;
-            }
-        }
-    }
-}
 
 impl Inspector<'_> {
     fn check(&mut self, kind: CheckKind, dir: PathBuf) {
@@ -423,18 +398,60 @@ impl Inspector<'_> {
         }
         produced
     }
+    fn apply_set_builtin(&mut self, ctx: &mut Context, args: &[String]) {
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--" => {
+                    expand::set_positional_args(ctx, &args[i + 1..]);
+                    break;
+                }
+                "-" => {
+                    if i + 1 < args.len() {
+                        expand::set_positional_args(ctx, &args[i + 1..]);
+                    }
+                    break;
+                }
+                arg if arg.starts_with("--") => {
+                    self.limit();
+                    break;
+                }
+                arg if arg.len() > 1 && arg.starts_with(['-', '+']) => {
+                    let o_count = arg[1..].bytes().filter(|&b| b == b'o').count();
+                    if arg.as_bytes()[1..]
+                        .iter()
+                        .any(|b| !b"abefhkmnoptuvxBCEHPT".contains(b))
+                        || i + 1 + o_count > args.len()
+                    {
+                        self.limit();
+                        break;
+                    }
+                    i += 1 + o_count;
+                }
+                _ => {
+                    expand::set_positional_args(ctx, &args[i..]);
+                    break;
+                }
+            }
+        }
+    }
     fn apply_shift_builtin(&mut self, ctx: &mut Context, args: &[String]) {
+        if args.len() > 1 {
+            self.limit();
+            return;
+        }
         let count = args.first().map_or(Ok(1usize), |s| s.parse::<usize>());
         match count {
             Ok(n) if ctx.vars.contains_key("@") => {
                 let pos = expand::positional_args(ctx);
-                expand::set_positional_args(ctx, &pos[n.min(pos.len())..]);
+                if n <= pos.len() {
+                    expand::set_positional_args(ctx, &pos[n..]);
+                } else {
+                    self.limit();
+                }
             }
-            Ok(_) => (),
-            Err(_) => {
-                self.limit();
-                expand::clear_positional_args(ctx);
-            }
+            Ok(0) => (),
+            Ok(_) | Err(_) => self.limit(),
         }
     }
     fn dispatch(
@@ -450,7 +467,7 @@ impl Inspector<'_> {
         let input = names(bodies);
         let a = names(args);
         match cmd {
-            "set" => apply_set_builtin(ctx, args),
+            "set" => self.apply_set_builtin(ctx, args),
             "shift" => self.apply_shift_builtin(ctx, args),
             "cd" => {
                 let p = a.into_iter().find(|s| *s != "--").unwrap_or("~");

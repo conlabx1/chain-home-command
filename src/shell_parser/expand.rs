@@ -208,7 +208,14 @@ impl Inspector<'_> {
                 _ if !s.starts_with('-') => break Some(s),
                 _ if s.contains('c') => {
                     if let Some(code) = it.next() {
-                        self.shell_body(cmd, code, ctx, depth);
+                        let mut sub = ctx.clone();
+                        let rest: Vec<String> = it.map(str::to_owned).collect();
+                        if rest.len() > 1 {
+                            set_positional_args(&mut sub, &rest[1..]);
+                        } else {
+                            clear_positional_args(&mut sub);
+                        }
+                        self.shell_body(cmd, code, &mut sub, depth);
                     }
                     return;
                 }
@@ -232,8 +239,10 @@ impl Inspector<'_> {
                 }
             }
             None if is_shell(cmd) => {
+                let mut sub = ctx.clone();
+                clear_positional_args(&mut sub);
                 for s in bodies {
-                    self.shell_body(cmd, s, ctx, depth);
+                    self.shell_body(cmd, s, &mut sub, depth);
                 }
             }
             None => (),

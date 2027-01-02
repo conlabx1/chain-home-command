@@ -370,6 +370,43 @@ fn implicit_loops_use_shell_positional_args() {
     let options = inspect("set -euo pipefail; ls", base);
     assert!(!options.analysis_incomplete);
     assert!(options.shell_write_targets.is_empty());
+    assert!(inspect("set -opipefail; ls", base).analysis_incomplete);
+}
+
+#[test]
+fn invalid_shifts_preserve_positional_args() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    let settings = resolve_path("~/.gemini/settings.json", Some(base));
+    let overflow = inspect(
+        r#"set -- ~/.gemini/settings.json; shift 2; for p; do rm -f "$p"; done"#,
+        base,
+    );
+    assert!(overflow.analysis_incomplete);
+    assert!(overflow.shell_write_targets.contains(&settings));
+    assert!(!overflow.deletion_signals.is_empty());
+
+    for script in [
+        r#"f() { shift 3; for p; do rm -f "$p"; done; }; f ~/.gemini/settings.json"#,
+        r#"set -- a ~/.gemini/settings.json; shift 1 extra; for p; do rm -f "$p"; done"#,
+    ] {
+        let result = inspect(script, base);
+        assert!(result.analysis_incomplete, "{script}");
+        assert!(result.shell_write_targets.contains(&settings), "{script}");
+    }
+}
+
+#[test]
+fn bash_command_uses_its_own_positional_args() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    let settings = resolve_path("~/.gemini/settings.json", Some(base));
+    let result = inspect(
+        r#"set -- a; bash -c 'rm -f "$1"' _ ~/.gemini/settings.json"#,
+        base,
+    );
+    assert!(result.shell_write_targets.contains(&settings));
+    assert!(!result.deletion_signals.is_empty());
 }
 
 #[test]

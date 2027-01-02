@@ -925,6 +925,18 @@ fn handle_hook_with_modes(
     handle_post_or_stop(event, host, &ctx, managed)
 }
 
+fn recover_hook_panic(event: HookEvent, host: Host, payload: &Value) -> Value {
+    let detected = host.detect(payload);
+    if event == HookEvent::Stop && payload["stop_hook_active"].as_bool() == Some(true) {
+        eprintln!(
+            "chain-home: warning: stop hook panicked while stop_hook_active=true; allowing stop"
+        );
+        return detected.decision(event, None);
+    }
+    eprintln!("chain-home: warning: hook panicked; failing closed");
+    detected.decision(event, Some("Chain Home 내부 오류로 안전 측 차단했습니다."))
+}
+
 pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Value> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let global = load_config(None)?;
@@ -938,14 +950,7 @@ pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Val
         })
     })) {
         Ok(result) => result,
-        Err(_) => {
-            eprintln!("chain-home: warning: hook panicked; failing closed");
-            let detected = host.detect(payload);
-            if event == HookEvent::Stop && payload["stop_hook_active"].as_bool() == Some(true) {
-                return Ok(detected.decision(event, None));
-            }
-            Ok(detected.decision(event, Some("Chain Home 내부 오류로 안전 측 차단했습니다.")))
-        }
+        Err(_) => Ok(recover_hook_panic(event, host, payload)),
     }
 }
 
