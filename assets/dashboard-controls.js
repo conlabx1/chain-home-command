@@ -22,12 +22,12 @@ function syncDuration() {
 }
 syncDuration();
 for (const b of durationButtons) {
-  b.addEventListener('click', () => {
+  b.onclick = () => {
     boostDuration = Number(b.dataset.duration);
     writeStore(boostDurationKey, String(boostDuration));
     syncDuration();
     if (data) { quotas(); tick(); }
-  }, listenOpts);
+  };
 }
 const boosting = new Set();
 const togglingModes = new Set();
@@ -45,21 +45,21 @@ function promptToken(reason) {
   unlockPanel.hidden = false;
   unlockTokenInput.focus();
 }
-unlockBtn.addEventListener('click', () => {
+unlockBtn.onclick = () => {
   const challenge = generateUnlockChallenge();
   if (!challenge) return promptToken('브라우저 난수 API를 사용할 수 없습니다.');
   submitUnlock({method: 'macos_approval', challenge});
-}, listenOpts);
-byId('unlockForm').addEventListener('submit', event => {
+};
+byId('unlockForm').onsubmit = event => {
   event.preventDefault();
   const token = unlockTokenInput.value.trim();
   if (!token) return showNotice('토큰을 입력하세요.', '', 4);
   submitUnlock({method: 'token', token});
-}, listenOpts);
-byId('unlockCancel').addEventListener('click', () => {
+};
+byId('unlockCancel').onclick = () => {
   unlockPanel.hidden = true;
   unlockTokenInput.value = '';
-}, listenOpts);
+};
 function setRefreshing(busy) {
   const button = byId('refresh');
   button.disabled = busy;
@@ -116,8 +116,8 @@ async function toggleMode(key) {
     renderSessionModes();
   }
 }
-if (toggleUltracode) toggleUltracode.addEventListener('click', () => toggleMode('claudeUltracode'), listenOpts);
-if (togglePersistent) togglePersistent.addEventListener('click', () => toggleMode('gptAstraPersistent'), listenOpts);
+if (toggleUltracode) toggleUltracode.onclick = () => toggleMode('claudeUltracode');
+if (togglePersistent) togglePersistent.onclick = () => toggleMode('gptAstraPersistent');
 
 let controlsBusy = false, controlsRefreshLocked = false, renderedControls;
 function renderOpsControls() {
@@ -264,16 +264,16 @@ function boostButton(parent, cls, label, scope, target, active, blocked = false)
   button.disabled = blocked || boosting.has('all') || boosting.has(scope + ':' + target);
   button.setAttribute('aria-pressed', String(active));
   button.title = target + (active ? ' 부스트 해제' : ' 집중 투입 (+80점, 최대 8슬롯)');
-  button.addEventListener('click', () => postBoost(active
+  button.onclick = () => postBoost(active
     ? {action:'clear', scope, target}
-    : {action:'set', scope, target, scoreBonus:80, maxSlots:8, durationSec:boostDuration}));
+    : {action:'set', scope, target, scoreBonus:80, maxSlots:8, durationSec:boostDuration});
 }
 function extendButton(parent, cls, label, scope, target) {
   const button = add(parent, 'button', cls, label);
   button.type = 'button';
   button.disabled = boosting.has('all') || boosting.has(scope + ':' + target);
   button.title = target + ' 부스트 ' + durationLabel() + ' 연장';
-  button.addEventListener('click', () => postBoost({action:'extend', scope, target, durationSec:boostDuration}));
+  button.onclick = () => postBoost({action:'extend', scope, target, durationSec:boostDuration});
 }
 function boostBadge(parent, boost) {
   const engine = boost.scope === 'engine';
@@ -311,7 +311,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   byId('theme').setAttribute('aria-pressed', String(dark));
 }
-theme.addEventListener('change', applyTheme, listenOpts);
+theme.onchange = applyTheme;
 byId('theme').onclick = () => {
   choice = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   writeStore('chain-home-theme', choice);
@@ -416,7 +416,7 @@ function projects() {
     ...data.orca.items.map(i => i.botName)
   ].filter(Boolean));
   const saved = project.value;
-  const options = ['', ...Array.from(names).sort()];
+  const options = ['', ...Array.from(names).sort((a, b) => a.localeCompare(b))];
   if (saved && !names.has(saved)) options.push(saved);
   if (JSON.stringify(options) === project.dataset.options) return;
   project.dataset.options = JSON.stringify(options);

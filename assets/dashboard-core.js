@@ -117,7 +117,11 @@ function paint(parent, value, tone) {
   return gauge;
 }
 const current = () => embedded ? data.generatedAt : Math.floor(Date.now() / 1000);
-const timestamp = sec => new Date(sec * 1000).toLocaleString('ko-KR', {hour12:false});
+const pad2 = n => String(n).padStart(2, '0');
+const timestamp = sec => {
+  const d = new Date(sec * 1000);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+};
 const percent = n => n == null ? '미확인' : Math.round(n) + '%';
 function duration(sec) {
   const n = Math.max(0, Math.floor(sec));

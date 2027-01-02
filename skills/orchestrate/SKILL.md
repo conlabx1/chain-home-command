@@ -3,7 +3,7 @@ name: orchestrate
 description: Select a worker within a tier by quota and burn rate, verify changes, and inspect the local run ledger with Chain Home Command.
 ---
 
-# Chain Home Command 4.2.1
+# Chain Home Command 5.0.0
 
 3파일 이하 국소 변경은 직접 처리하고 정적 감사와 프로젝트 테스트를 실행한다. 4파일 이상이거나 고위험 쓰기 작업은 목표·경계·완료 기준을 3줄로 재진술하고 계약을 고정한 뒤 진행한다.
 
@@ -67,14 +67,12 @@ chain-home bug-check . --tools --fail-on p1
 chain-home check-automerge . --base main
 chain-home checklist --mode dev --diff WORKTREE
 chain-home verify . --json
-chain-home audit all . --days 7 --json
-chain-home audit skills .
-chain-home audit deletions --blocked-only --json
-chain-home audit dataset --git data/items.csv --base HEAD --json
+chain-home deletion-audit --blocked-only --json
+chain-home dataset-diff --git data/items.csv --base HEAD --json
 chain-home scaffold --judgment-skills
 ```
 
 1. `[WORKER-CHANGE-VERDICT]`를 `git status --short`·`git diff`와 대조하고, `[ORCH-NO-CHANGE-HINT]`가 있으면 무변경 원인을 확인한다. 실제 실행한 워커의 `ORCH-...` ID만 보고한다.
 2. 정적 감사는 건너뛴 파일·바이너리가 있으면 기본 fail-closed(`--allow-skipped` 명시 허용)이며, `bug-check --tools`는 로컬 빌드·린터를 호출하므로 신뢰 저장소에서만 쓴다.
 3. 인식된 테스트 러너가 0건 통과하면 `[ORCH-GATE-ZERO-WORK]`로 실패 처리한다(의도적 허용은 `--allow-zero-work`).
-4. `audit all|history|slop|tests|skills`와 `bug-check`는 리포트 전용이다. 기존 단독 감사 명령명은 숨김 호환 별칭으로 유지된다.
+4. bug-check는 리포트 전용이다.

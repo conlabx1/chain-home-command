@@ -1,6 +1,6 @@
-# Chain Home Command 4.2.1
+# Chain Home Command 5.0.0
 
-Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 리포트 전용 감사 엔진을 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 워커를 실행하기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
+Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 오케스트레이션 제어 및 검증 계층입니다. 신뢰 설정 전용 선언적 정책(`[policy]`), OS 커널 샌드박스(macOS Seatbelt, Linux `bwrap`), APFS CoW 워크스페이스 트랜잭션, HMAC-SHA256 서명 영수증, Unix 도메인 소켓(`ch.sock`) 제어 채널, 3계층 삭제 및 데이터셋 무결성 감시, 쿼터 및 페이스 기반 워커 배정, 멀티벤더 교차 감사 파이프라인, 0토큰 정적 감사와 `bug-check`를 하나로 묶었습니다. 한 번 연결한 뒤 로컬 Web UI(`chain-home ui --open --watch`)를 켜두면 대부분 백그라운드에서 동작하며, 워커를 실행하기 전에 `chain-home policy show`로 실제 유효 권한부터 확인하는 것이 기본 사용 흐름입니다.
 
 [English documentation](README.en.md)
 
@@ -17,7 +17,7 @@ Chain Home Command는 단일 Rust 실행 파일로 동작하는 멀티 모델 �
 - 엄격한 TOML 설정 파싱과 기본 TTL: 주요 설정 구조체에 `deny_unknown_fields`를 적용해 오타나 미지원 키가 있으면 fail-closed로 거부합니다. `leaf-token`은 기본 4시간 TTL을, `quota set` 수동 한도는 `--until` 생략 시 기본 24시간 TTL을 적용합니다.
 - HMAC-SHA256 서명 영수증과 신뢰 검증 증명: 외부 암호 크레이트 추가 없이 `sha2`와 `subtle`로 영수증(`receipt.key` `0o600`, `combined_protected_paths` 무조건 차단, `CHAIN_HOME_RECEIPT_KEY` 환경 제거)을 서명합니다. 신뢰 설정의 `verify_cmd` 실행만 공식 증명(`OFFICIAL`)으로 기록하고 임의 `--gate`는 참고(`ADVISORY`)로 구분하며, 하위 `.gitignore`/`.gitattributes` 규칙과 `160000` 서브모듈 상태 검증, `--clean-verify` 격리 체크아웃 검증을 지원합니다.
 - 경로 소유권과 비신뢰 인계 격리: `allocate --reserve --path <dir>`로 상하위 디렉터리 중복 예약을 사전 거부하고, `run --allowed-path <dir>` 위반은 게이트 실행 전에 막고 패치를 `scope-patches/`에 보존한 채 `SCOPE_VIOLATION`으로 중단합니다. `run --untrusted`는 `--isolated` 또는 `CHAIN_HOME_ISOLATED=1` 없이 쓰기와 게이트 실행을 차단하며 인계 번들에서 비신뢰 원문과 경로명을 불투명 해시 라벨로 대체합니다.
-- 한도 및 페이스 기반 라우팅과 워크플로 하네스: 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, 공회전 감시(`watch` 및 Claude `subagents/workflows/` 추적)가 함께 동작합니다.
+- 한도 및 페이스 기반 라우팅은 4개 풀(`openai`, `agy-gemini`, `agy-3p`, `anthropic`)과 별도 풀(`anthropic-mythos`, 화면 표기 Fable/Mythos)의 잔여량, 소진 페이스, 가동 워커와 예약을 반영해 엔진을 고릅니다. `preflight`, Turn-0 스냅샷, `--gate`/`--gate-retries`/`--escalate`, 증거 중심 `handoff`, Claude 메인 세션과 Codex rollout 강등 감지, `watch`를 통한 공회전 감시가 함께 동작합니다.
 - 멀티벤더 파이프라인과 0토큰 감사: `pipeline plan|check|approve`가 HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 교차 감사(`--impl-run-id`, `--audit-run-id`), 서명된 휴먼 게이트 승인(`pipeline approve`), 자동 merge-base 추적 및 클린 트리 `--base` 누락 fail-closed, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 기본 서명 공식 증명 요구(명시 해제는 `--allow-unattested`), 서명된 `MergeReceipt` 발급을 처리합니다. `static-audit`은 건너뛴 파일이나 바이너리가 있으면 기본으로 실패(fail-closed, 명시 해제는 `--allow-skipped`)하고 `--cached` 실행 시 부분 스테이징 커밋을 위해 `GIT_INDEX_FILE`을 보존하며, `checklist` 상태 파일은 저장소 외부에 HMAC 서명되어 저장됩니다. `--pre-commit` 훅은 커밋마다 `static-audit --cached .`를 모델 호출 없이 실행합니다. `cargo test`에는 시드 재현 결정론적 속성 및 변이 퍼징 테스트(`CHAIN_HOME_PROP_SEED`, `CHAIN_HOME_PROP_CASES`)가 포함됩니다.
 - `POST /api/controls`는 macOS 승인 창에서 확인한 모델 프리셋과 쿼터 조회 설정만 저장합니다. 보안 정책과 보호 경로는 수정할 수 없습니다. 심볼릭 링크를 거부하고 변경 전 백업과 실패 시 롤백을 지원합니다. 다른 OS에서는 승인 요청에 `501`을 반환합니다.
 - `prompt_guard`는 원문과 NFKC 정규화 후 ASCII 제어 문자(`\0`, `\x1b` 등)·보이지 않는 문자·확장 Unicode `Cf` 서식 문자를 제거한 텍스트를 모두 대상으로 JSON 키와 값을 검사하고 탐지 결과를 합칩니다. 검사 대상 합계가 1 MiB(`1,048,576`바이트)를 넘으면 fail-closed로 차단합니다. `policy.repo_model_rules`는 `deny_unknown_fields`를 적용하고 `git remote get-url --all`(`insteadOf`/`pushInsteadOf` 확장 포함)로 얻은 원격 주소의 `owner/repo`를 함께 대조하며, 유효하지 않은 규칙이나 실제 원격 조회 오류가 있으면 설정/실행을 거부합니다. Cursor 초기화는 lite와 full 모두 잠금을 사용합니다.
@@ -39,8 +39,8 @@ Git을 준비한 뒤 아래 방법 중 하나로 `chain-home` 단일 실행 파�
 
 | 환경 | 설치 방법 |
 | --- | --- |
-| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. `gh`가 있으면 `gh attestation verify`로 출처 증명을 자동 검증합니다(`--require-attestation`으로 필수 강제). 버전 지정: `bash install.sh --version 4.2.1 --prefix "$HOME/bin"` |
-| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. `gh`가 있으면 `gh attestation verify`를 자동 검증합니다(`-RequireAttestation`으로 필수 강제). 버전 지정: `.\install.ps1 -Version 4.2.1` |
+| macOS, GNU/Linux | `bash install.sh`를 실행하고 `$HOME/.local/bin`을 `PATH`에 추가합니다. `gh`가 있으면 `gh attestation verify`로 출처 증명을 자동 검증합니다(`--require-attestation`으로 필수 강제). 버전을 고정하려면 `bash install.sh --version 5.0.0 --prefix "$HOME/bin"`을 실행합니다. |
+| Windows x64 | PowerShell에서 `.\install.ps1`을 실행합니다. `gh`가 있으면 `gh attestation verify`를 자동 검증합니다(`-RequireAttestation`으로 필수 강제). 버전을 고정하려면 `.\install.ps1 -Version 5.0.0`을 실행합니다. |
 | Rust 1.89+ | `cargo install --locked --git https://github.com/conlabx1/chain-home-command` |
 | 직접 설치 | [GitHub Releases](https://github.com/conlabx1/chain-home-command/releases)에서 OS와 CPU에 맞는 압축 파일을 받아 `SHA256SUMS.txt`로 SHA-256을 확인한 뒤 `PATH`에 둡니다. |
 
@@ -86,7 +86,9 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 ## CLI 명령 지도
 
-`chain-home --help`에 표시되는 공개 최상위 명령은 24개입니다. 도움말과 별칭, 내부 훅은 집계에서 제외했습니다. v4.2.0에서는 선택형 리포트 전용·삭제·데이터셋 감사 명령 7개를 기능 손실 없이 `chain-home audit <all|history|slop|tests|skills|deletions|dataset>` 아래로 통합하고 기존 명령명(`garden`, `audit-history`, `slop-audit`, `test-audit`, `skill-audit`, `deletion-audit`, `dataset-diff`)은 숨김 호환 별칭으로 유지했습니다. v4.0.0에서는 미사용 독립 모듈 9개(공개 명령 8개와 `http_api`/`ureq`, `run --apply-patch`)를 제거해 직접 Rust 의존성 13개, 번들 규칙·스킬 `audit skills .` 지적 0건(`findings=0`)으로 경량화했습니다. 워커는 CLI 엔진으로 실행합니다.
+`chain-home --help`에 표시되는 공개 최상위 명령은 도움말, 별칭, 내부 훅을 제외하고 25개입니다. v5.0.0에서 통합 감사 명령 `audit`, 선택형 리포트 전용 하위 명령 5개(`all`, `history`, `slop`, `tests`, `skills` 및 `all`의 별칭 `garden`), 기존 숨김 감사 별칭, Web UI의 워크플로 및 마일스톤 수집기를 제거했습니다. `deletion-audit`와 `dataset-diff`는 공개 최상위 명령으로 승격했습니다. 워커는 CLI 엔진으로 실행합니다.
+
+v5.0.0에서는 `shell_parser`를 테이블 기반 가드로 통합하고 핵심 Web UI를 `dashboard-core.js`와 `dashboard-controls.js`로 나눴습니다. `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, `dataset`을 정리하고 공통 파일시스템 처리를 `fs_util`로 모았으며 `LazyLock`으로 정적 정규식을 캐시합니다. 이전 릴리스 대비 `src/`는 88,285줄에서 66,061줄(-25.2%)로, `src/`와 `tests/` 전체 Rust 코드는 100,201줄에서 73,548줄(-26.6%)로 줄었습니다.
 
 ### 실행, 배정, 관제
 
@@ -125,7 +127,8 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 | `chain-home checklist` | 50개 출시 체크리스트 항목 중 해당 항목과 28개 정적 검사를 실행하며 저장소 외부에 HMAC 서명된 상태를 보관합니다. |
 | `chain-home verify [PATH]` | 저장소의 TLA+, Kani, Lean 4 명세를 탐색해 설치된 형식 검증 도구를 실행합니다. |
 | `chain-home bug-check [PATH]` | 10개 카테고리 42개 실측 버그 패턴과 언어별 네이티브 도구(`--tools`, 빌드 스크립트나 린터가 실행되므로 신뢰 저장소에서만 사용)를 실행해 비개발자 친화 한국어 이유와 조치를 출력합니다(리포트 전용). |
-| `chain-home audit <all\|history\|slop\|tests\|skills\|deletions\|dataset>` | 선택형 리포트 전용·삭제·데이터셋 감사 7종을 기능 손실 없이 통합 실행합니다(`all` 별칭 `garden`, `history`, `slop`, `tests`, `skills`, `deletions`, `dataset`). `all`/`history`/`slop`/`tests`/`skills`는 리포트 전용이며 `dataset`은 종료 코드 0/1/2를 그대로 반환합니다. 기존 단독 명령명은 숨김 호환 별칭으로 유지됩니다. |
+| `chain-home deletion-audit` | 삭제 감시 기록을 조회합니다. 성공 시 0, 오류 시 2를 반환합니다. |
+| `chain-home dataset-diff` | 데이터셋 파일끼리 또는 Git 기준선과 비교합니다. 통과 시 0, 손실 또는 축소 시 1, 오류 또는 건너뜀 시 2를 반환합니다. |
 
 ### 설치 및 진단
 
@@ -146,7 +149,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 - `bug_fix_gate`의 `plan` 모드 읽기 전용 감사 예외: `Stop` 페이로드의 `permission_mode`/`permissionMode`가 `plan`(대소문자 무시)이면 `claude --permission-mode plan`이나 `claude-mythos --mode readonly` 같은 읽기 전용 감사 워커의 최종 감사 보고서가 덮어쓰이지 않도록 `bug_fix_gate` 검사를 건너뜁니다.
 - 정적 셸 가드의 경계: `PreToolUse` 보호 경로 셸 가드는 `node`/`ruby`/`php`/`lua`/`awk` 인라인 스크립트, 동적 명령명, 중괄호 및 글롭 상위 경로, 8단계 초과 중첩 셸까지 정적으로 fail-closed 검사하지만 OS 샌드박스를 대체하지는 않습니다. 강한 격리가 필요하면 macOS/Linux에서 `--sandbox enforce`(강화된 Seatbelt/`bwrap`, 정화된 환경 및 PATH)와 OS 권한 분리를 함께 사용하세요.
 - `bug-check --tools` 실행 범위: `--tools` 옵션은 저장소 언어에 따라 `cargo clippy`, `swift build`, `tsc`, `eslint` 등 로컬 컴파일러와 린터를 호출하므로, 빌드 스크립트나 플러그인 코드를 실행할 수 있는 비신뢰 저장소에서는 `--tools` 없이 0토큰 정적 패턴만 실행하세요.
-- 0토큰 및 리포트 전용 감사 범위: `static-audit`은 전체 AST 파싱이 아닌 정규식 및 문자열 기반 1차 검사이며 바이너리, 512 KiB 초과 파일, 서브모듈, 병합 충돌, 읽기 불가 파일은 건너뛰고 `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`로 노출하며, 건너뛴 파일이 있으면 기본으로 fail-closed 처리합니다(`--allow-skipped`로 명시 허용). `audit history`, `audit slop`, `audit tests`는 대상 파일을 수정하거나 삭제하지 않는 리포트 전용이며, `audit history`는 `ledger.jsonl`과 `deletion-audit.jsonl`만 조회해 Claude 세션 이력과 프로젝트 메모리를 제외합니다(기존 `audit-history`, `slop-audit`, `test-audit` 명령명은 숨김 호환 별칭으로 유지).
+- `static-audit`은 정규식과 문자열을 사용하는 0토큰 1차 검사입니다. 바이너리, 512 KiB 초과 파일, 서브모듈, 병합 충돌, 읽기 불가 파일은 건너뜁니다. `scanned_files`, `skipped_files`, `skip_reasons`, `coverage_complete`로 검사 범위를 보고하며, 건너뛴 파일이 있으면 기본으로 fail-closed 처리합니다(`--allow-skipped`로 명시 허용).
 - 형식 검증 범위: TLA+ 모델(`RunnerGuard`, `TxPipelineGuard`)은 프로토콜 상태 머신을, Kani는 `src/contracts.rs`의 순수 결정 함수를 검증합니다. 임의의 운영체제 런타임이나 하위 프로세스 동작 전체를 자동 증명하지는 않습니다.
 - 휴리스틱 추정치와 비안전 증명: `checklist`의 토큰 절감 수치는 고정 기준선 `22,500`토큰 대비 휴리스틱 추정치이며 실측 절감값이 아닙니다. `check-automerge`의 `ELIGIBLE`도 정적 규모 및 위험 규칙 통과만 뜻하며 테스트 통과나 안전 증명이 아닙니다.
 - 의도적으로 채택하지 않은 패턴: Cursor 생태계 패턴 중 `continual-learning`은 Chain Home의 Claude 세션 이력 및 프로젝트 메모리 비활성 규칙(`autoMemoryEnabled: false`, `--no-session-persistence`)과 충돌해 제외했고, 무한 반복형 `ralph-loop` 대신 상한이 고정된 유계 재시도(`--gate-retries`, `max_retries`, `max_empty_rounds = 2`)를 유지합니다.
@@ -286,7 +289,7 @@ chain-home receipt verify path/to/receipt.json --json
 </details>
 
 <details>
-<summary>3. 멀티벤더 파이프라인(pipeline)과 리포트 전용 감사 엔진 5종</summary>
+<summary>3. 멀티벤더 파이프라인과 bug-check</summary>
 
 `pipeline plan`은 제외 풀(`--exclude-pool`, 전역/프로젝트/저장소 `excluded_pools`)을 반영해 서로 다른 프로바이더 계열(별칭 및 접두어 정규화 포함)의 구현/감사 페어를 계산합니다. `pipeline check`는 `static-audit`, HMAC 서명된 `ledger.jsonl` 완료 이벤트(`record-worker` 미서명 이벤트 거부)와 `tree_hash`/`mode`/`model-family` 바인딩 기반 이종 벤더 다양성, 연속 무진전 라운드 정지(`max_empty_rounds = 2`), 서명된 최신 공식 증명(`--require-attestation`), 엄격 형식 검증(`--require-verify`, `verify --strict`, JSON stdout 무오염), porcelain `-z` 이름 변경 및 `--base` 커밋 diff 기반 휴먼 게이트를 판정하고 통과 시 서명된 `MergeReceipt`를 발급합니다.
 
@@ -304,23 +307,13 @@ chain-home pipeline check --workdir . --tier deep --base origin/main \
 
 `--emit-receipt` 경로는 인증 대상 저장소 밖을 지정해야 합니다. `pipeline approve`로 발급한 서명 승인 영수증을 통과하면 `humanApprovalMode: "signed_approval"`로 기록되고, 게이트가 없으면 `"none"`으로 기록됩니다. 레거시 `--approve-gate` 플래그 단독으로는 서명된 승인 영수증 없이 휴먼 게이트를 통과할 수 없습니다.
 
-리포트 전용 감사 엔진 5종은 대상 저장소 파일을 수정하거나 삭제하지 않습니다(기존 단독 명령명 `audit-history`, `slop-audit`, `test-audit`, `skill-audit`, `garden`은 숨김 호환 별칭으로 유지).
+`bug-check`는 대상 저장소 파일을 수정하거나 삭제하지 않고 검사 결과를 보고합니다.
 
 ```sh
-chain-home audit history --days 30 --limit 15 --json
-chain-home audit slop . --max-files 500 --min-dup-lines 8 --json
-chain-home audit tests . --days 30 --cmd "cargo test --lib" --runs 3 --timeout-sec 120 --json
 chain-home bug-check . --full --tools --fail-on p0
-chain-home audit skills .
-chain-home audit all . --days 7 --json
 ```
 
-- `audit history`: Chain Home의 `ledger.jsonl`과 `deletion-audit.jsonl`(비심볼릭, 16 MiB 상한, 손상 줄 수 보고)만 분석해 엔진 및 작업트리 병목, `write_runs` 기준 무변경률, p95 지연을 순위화합니다. Claude 세션 이력과 프로젝트 메모리는 조회하지 않습니다.
-- `audit slop`: 항진 테스트(중첩 괄호 및 3인자 `assert_eq!` 포함), 무동작 래퍼, 비중첩 3중 중복 블록(`truncated` 플래그 노출), 코드 재진술 주석, 경고 억제 및 마커, boolean 필드 4개 이상 `implicit_state_machine` 타입을 0토큰으로 찾고 내장 Defender로 단어 경계 기반 진입점 및 교차 참조를 확인합니다.
-- `audit tests`: 최근 N일 회귀 방지 커밋에 등장한 테스트를 `Keep`으로 보호하고 `--cmd`/`--runs`(1~10회, 격리 환경변수 및 프로세스 그룹 타임아웃 종료) 실측으로 플래키 테스트와 중앙값을 측정해 인간 승인 필수 권고안을 출력합니다.
 - `bug-check`: Rust, Swift, Kotlin, JS/TS, HTML, Python, Go, Shell에서 10개 카테고리(`error_handling`, `crash_unwrap`, `encoding_locale`, `concurrency`, `bounds_timeout`, `security_web`, `filesystem_integrity`, `memory_ffi_leak`, `logic_numeric`, `debug_hygiene`) 42개 버그 패턴을 기본 `diff` 모드(또는 `--full`)로 0토큰 검사하고, 비개발자도 이해할 수 있는 한국어 `이유:`와 `조치:`를 출력합니다. `--tools`를 붙이면 설치된 언어별 읽기 전용 컴파일러 및 린터를 타임아웃 보호(`--timeout-sec`) 안에서 함께 실행하며, 기본 `--fail-on none`은 항상 종료 코드 0으로 리포트만 출력하고 `--fail-on p0|p1|p2` 지정 시 해당 심각도 이상이나 도구 실패가 있을 때 0이 아닌 코드로 종료합니다.
-- `audit skills`는 스킬·규칙의 분량, 산문에 섞인 기계적 검사, 중복 지침을 확인합니다. 4.2.1 기본 규칙과 스킬에서 `chain-home audit skills .` 결과는 지적 0건(`findings=0`)입니다.
-- `audit all`(하위 별칭 `audit garden`)은 다섯 감사 결과를 함께 요약하며 `bug-check`의 외부 도구 실행은 끕니다.
 
 </details>
 
@@ -354,12 +347,12 @@ non_empty_drop_min = 1
 - 3계층 `Stop`: 미보고 삭제나 데이터셋 누락(`누락`, `줄였`, `빠졌`, `omitted` 등 공개 키워드 확인)이 있으면 종료를 차단하고 `deletion-audit` JSONL(`0o600`, 세션 ID SHA-256 해시, 비밀 마스킹)에 남깁니다.
 
 ```sh
-chain-home audit deletions --limit 50 --blocked-only --json
-chain-home audit dataset before.xlsx after.xlsx --json
-chain-home audit dataset --git data/items.csv --base HEAD --json
+chain-home deletion-audit --limit 50 --blocked-only --json
+chain-home dataset-diff before.xlsx after.xlsx --json
+chain-home dataset-diff --git data/items.csv --base HEAD --json
 ```
 
-`audit dataset`은 통과 0, 손실/축소 1, 오류/건너뜀 2를 반환합니다(기존 `deletion-audit`, `dataset-diff` 명령명은 숨김 호환 별칭으로 유지).
+`dataset-diff`는 통과 시 0, 손실 또는 축소 시 1, 오류 또는 건너뜀 시 2를 반환합니다.
 
 정적 감사(`static-audit`)는 기본으로 HEAD와 작업트리(미추적 포함)를 비교하며, `--cached`는 `GIT_INDEX_FILE`을 보존한 채 스테이징 내용과 Git 인덱스의 `.chain-home.toml`만 읽습니다. `--base origin/main` 또는 `--base A...B`는 공통 조상(merge-base) 이후 변경분을 검사합니다.
 
@@ -505,7 +498,6 @@ Claude `stream-json`에서는 메인 세션 `assistant` 프레임만 요청 모�
 - `chain-home ui --open`은 URL 프래그먼트 `/#bootstrap=<nonce>`에 60초간 유효한 일회용 nonce를 담습니다. `GET /`의 `<meta name="chain-home-token">` 값은 비어 있습니다. 대시보드는 `POST /api/unlock`으로 nonce를 교환해 세션 쿠키를 설정하고, 응답의 토큰을 해당 출처의 `sessionStorage`에 저장합니다. 직접 접속하면 상단의 `제어 잠금 해제` 버튼으로 인증할 수 있습니다. TCP 제어 요청에는 `HttpOnly; SameSite=Strict` 세션 쿠키(`chain_home_session`)와 실행별 256비트 토큰이 필요합니다. 대시보드는 `/api/controls`, `/api/modes`, `/api/boost`, `/api/wake`에 POST할 때 세션 쿠키, `X-Chain-Home-Action`, `X-Chain-Home-Token`을 함께 전송합니다. 쿠키나 토큰이 없거나 다르거나 중복되면 JSON으로 `403 Forbidden`을 반환합니다. 서버 재시작 후에는 페이지를 다시 열거나 잠금을 해제하세요. `--snapshot`의 토큰 값은 비어 있습니다.
 - `ch.sock`은 소켓 권한으로 접근을 제어하므로 토큰 없이 액션 헤더만 사용합니다. 두 전송 방식 모두 브라우저 출처를 검사하며 TCP는 포트도 대조합니다.
 - `/api/controls`는 승인 후 10초, 거부 또는 시간 초과 후 30초 동안 `429 Too Many Requests`를 반환합니다. 승인 중 `local.toml`이나 동기화 대상 `settings.json`이 바뀌면 두 파일 모두 저장하지 않고 `409 Conflict`를 반환합니다. 새로고침한 뒤 변경 내용을 다시 확인하세요.
-- 선택 사항인 `.chain-home-milestones.json`을 저장소 루트나 작업 디렉터리에 두면 대시보드에 마일스톤 진행도가 표시됩니다.
 
 </details>
 

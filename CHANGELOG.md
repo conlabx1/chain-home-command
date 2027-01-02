@@ -1,5 +1,29 @@
 # Changelog
 
+## [5.0.0] - 2027-01-02
+
+### 변경 사항
+
+- 통합 감사 명령 `chain-home audit <all|history|slop|tests|skills>`와 `all`의 별칭 `garden`을 제거했습니다. 기존 숨김 최상위 감사 별칭 7개 중 `garden`, `audit-history`, `slop-audit`, `test-audit`, `skill-audit`는 폐지했고 `deletion-audit`와 `dataset-diff`는 공개 최상위 명령으로 승격했습니다. Web UI의 워크플로 및 마일스톤 수집기(`src/ui/workflows.rs`, `src/ui/milestones.rs`)를 제거했습니다.
+- `deletion-audit`의 종료 코드 0/2와 `dataset-diff`의 종료 코드 0/1/2를 유지했습니다. `chain-home --help`의 공개 최상위 명령은 도움말, 별칭, 내부 훅을 제외하고 25개입니다. `deletion_watch`의 3계층 감시, `dataset`, `bug_check` 42개 규칙, `checklist` 50개 항목, `local.toml` 호환성을 유지했습니다. 핵심 Web UI는 `/health`, `/api/snapshot`, `/api/policy`, `/api/unlock`, `/api/modes`, `/api/boost`, `/api/wake`, `/api/controls`, Unix 도메인 소켓 `ch.sock`, `orca.rs` 연동을 유지했습니다.
+- `shell_parser`를 테이블 기반 가드로 통합하고 `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, `dataset`을 정리했습니다. 공통 파일시스템 처리를 `src/fs_util.rs`로 모으고 `LazyLock`으로 정적 정규식을 캐시합니다. `src/ipc.rs`의 테스트에서 고유한 임시 소켓 디렉터리를 사용해 간헐 실패를 수정했으며, `src/fs_util.rs`는 임시 파일 정리에 실패하면 경고를 출력합니다.
+- `assets/dashboard.js`(1,175줄)를 `assets/dashboard-core.js`(488줄)와 `assets/dashboard-controls.js`(480줄)로 나눠 207줄을 줄였습니다. JS `bug-check` P2 지적 3종을 수정해 컨트롤에 직접 이벤트 핸들러를 할당하고, 프로젝트 목록을 `localeCompare`로 정렬하며, 타임스탬프를 로캘에 의존하지 않는 `YYYY-MM-DD HH:MM:SS` 형식으로 표시합니다. 포매터 추가 후 대시보드 코드는 492줄과 480줄, 합계 972줄입니다.
+- v4.2.1(`ac27dc9`) 대비 `src/`는 88,285줄(153개 파일)에서 66,061줄(138개 파일)로 22,224줄(-25.2%) 줄었습니다. `src/`의 프로덕션 코드는 46,875줄, 테스트 코드는 19,186줄입니다. `tests/`는 11,916줄(20개 파일)에서 7,487줄(19개 파일)로 4,429줄(-37.2%) 줄었으며, 전체 Rust 코드는 100,201줄에서 73,548줄로 26,653줄(-26.6%) 줄었습니다.
+- `src/shell_parser`는 8,211줄(14개 파일)에서 3,799줄(6개 파일, -53.7%)로 줄었습니다. `src/ui`는 8,897줄에서 4,413줄(-50.4%), `src/quota`는 5,598줄에서 3,202줄(-43%), `src/runner`는 12,942줄에서 11,715줄, `src/selftest.rs`는 965줄에서 545줄로 줄었습니다.
+- 1,000줄 이상인 프로덕션 Rust 파일은 0개입니다. 100줄을 넘는 프로덕션 함수는 30개에서 1개로 줄었으며, `src/policy/repo_rules.rs`의 `repo_rule_denies_engine`이 102줄입니다. 프로덕션의 `#[allow(clippy::too_many_arguments)]`는 2개에서 0개로 줄었습니다.
+- 검증 결과 테스트 739/739개(라이브러리 555개, 바이너리 1개, CLI 183개), proptest 6/6개(1,024 케이스), 자체 점검 38/38개가 통과했습니다.
+
+### English
+
+- Removed the optional report-only umbrella `chain-home audit <all|history|slop|tests|skills>` and its `garden` alias for `all`. Of the seven hidden legacy top-level audit aliases, `garden`, `audit-history`, `slop-audit`, `test-audit`, and `skill-audit` were retired, while `deletion-audit` and `dataset-diff` became public commands. Removed the Web UI workflow and milestone scrapers (`src/ui/workflows.rs` and `src/ui/milestones.rs`).
+- `deletion-audit` still returns 0/2 and `dataset-diff` still returns 0/1/2. `chain-home --help` lists 25 public top-level commands, excluding help, aliases, and hidden hooks. The release preserves 3-layer `deletion_watch`, `dataset`, all 42 `bug_check` rules, all 50 `checklist` items, and `local.toml` compatibility. The core Web UI retains `/health`, `/api/snapshot`, `/api/policy`, `/api/unlock`, `/api/modes`, `/api/boost`, `/api/wake`, `/api/controls`, the `ch.sock` Unix domain socket, and the `orca.rs` integration.
+- Consolidated `shell_parser` into a table-driven guard and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Moved shared filesystem operations into `src/fs_util.rs` and cached static regexes with `LazyLock`. Tests in `src/ipc.rs` now use unique temporary socket directories to fix an intermittent failure. `src/fs_util.rs` warns when temporary file cleanup fails.
+- Split `assets/dashboard.js` (1,175 lines) into `assets/dashboard-core.js` (488 lines) and `assets/dashboard-controls.js` (480 lines), reducing the total by 207 lines. Fixed three JS `bug-check` P2 findings by assigning event handlers directly, sorting project names with `localeCompare`, and formatting timestamps as `YYYY-MM-DD HH:MM:SS` independently of locale. With the formatter, the files finish at 492 and 480 lines, totaling 972 lines.
+- Compared with v4.2.1 (`ac27dc9`), `src/` fell from 88,285 lines in 153 files to 66,061 lines in 138 files, down 22,224 lines (-25.2%). The new total comprises 46,875 production lines and 19,186 test lines. `tests/` fell from 11,916 lines in 20 files to 7,487 lines in 19 files, down 4,429 lines (-37.2%). All Rust under `src/` and `tests/` fell from 100,201 to 73,548 lines, down 26,653 lines (-26.6%).
+- `src/shell_parser` fell from 8,211 lines in 14 files to 3,799 lines in 6 files (-53.7%). `src/ui` fell from 8,897 to 4,413 lines (-50.4%), `src/quota` from 5,598 to 3,202 lines (-43%), `src/runner` from 12,942 to 11,715 lines, and `src/selftest.rs` from 965 to 545 lines.
+- There are zero production Rust files of 1,000 lines or more. Production functions over 100 lines fell from 30 to one, the 102-line `repo_rule_denies_engine` in `src/policy/repo_rules.rs`. Production uses of `#[allow(clippy::too_many_arguments)]` fell from two to zero.
+- Verification passed 739/739 tests (555 library, 1 binary, and 183 CLI), 6/6 proptests (1,024 cases), and 38/38 self-tests.
+
 ## [4.2.1] - 2027-01-02
 
 ### 변경 사항
