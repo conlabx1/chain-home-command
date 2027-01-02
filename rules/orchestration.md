@@ -18,3 +18,4 @@ chain-home verify .
 chain-home check-automerge . --base main
 ```
 8. `pipeline check`에서 이종 벤더 검토, 서명 증명, 휴먼 승인을 확인한다. 실제 실행 ID와 명령·종료 코드·마스킹한 로그·diff로 결과를 보고하고 미검증 범위를 밝힌다. 공유용 요약은 `chain-home report --format markdown --coarse-time`으로 생성한다.
+9. 우회책으로 증상을 덮지 말고 근본 원인을 고친다. 보안·안정성 경계용 타임아웃과 상한은 유지하면서 느린 코드를 캐시나 타임아웃 연장으로 가리지 않는다. 핫패스 최적화는 실측 이득만 남기고 일반 버그 수정은 단순하게 유지한다.
