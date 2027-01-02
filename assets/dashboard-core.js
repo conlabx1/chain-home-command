@@ -400,6 +400,7 @@ function display(snapshot) {
   statusLabel();
 }
 let snapshotGen = 0, latestAppliedGen = 0;
+let controlsLockMinGen = 0;
 let pendingOrcaRefresh = false, orcaLoading = null;
 function loadOrca() {
   if (embedded) return null;
@@ -445,7 +446,10 @@ async function fetchSnapshot(force) {
     if (gen < latestAppliedGen) return;
     if (!pendingRefresh) {
       latestAppliedGen = gen;
-      controlsRefreshLocked = false;
+      if (!fast && gen >= controlsLockMinGen) {
+        controlsRefreshLocked = false;
+        controlsLockMinGen = 0;
+      }
       display(next);
     }
     if (!fast && !noticeUntil && !controlsBusy) showNotice('');

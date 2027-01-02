@@ -28,8 +28,29 @@ pub(crate) fn atomic_write_bytes(
     bytes: &[u8],
     unix_mode: Option<u32>,
 ) -> io::Result<()> {
+    atomic_write_inner(path, bytes, unix_mode, true)
+}
+
+pub(crate) fn atomic_write_repo_bytes(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> io::Result<()> {
+    atomic_write_inner(path, bytes, unix_mode, false)
+}
+
+fn atomic_write_inner(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+    private_parent: bool,
+) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_private_dir(parent)?;
+        if private_parent {
+            ensure_private_dir(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -116,6 +137,27 @@ mod tests {
         }
         assert!(atomic_write_bytes(&tmp.0.join("nested"), b"blocked", None).is_err());
         assert_eq!(fs::read_dir(&tmp.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn repo_write_uses_default_parent_permissions_and_replaces_contents() -> io::Result<()> {
+        let tmp = TempDir::new();
+        let parent = tmp.0.join("repo/nested");
+        let path = parent.join("script");
+        atomic_write_repo_bytes(&path, b"before", Some(0o640))?;
+        assert_eq!(fs::read(&path)?, b"before");
+        atomic_write_repo_bytes(&path, b"after", Some(0o750))?;
+        assert_eq!(fs::read(&path)?, b"after");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let probe = tmp.0.join("probe/nested");
+            fs::create_dir_all(&probe)?;
+            let mode = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+            assert_eq!(mode(&parent)?, mode(&probe)?);
+            assert_eq!(mode(&path)?, 0o750);
+        }
         Ok(())
     }
 

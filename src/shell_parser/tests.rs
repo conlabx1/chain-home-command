@@ -335,11 +335,39 @@ fn functions_and_loops() {
         format!("f() {{ cp src $1; }}; {calls}"),
         format!("for p in{words}; do touch \"$p\"; done"),
     ] {
-        assert_eq!(inspect(&s, base).shell_write_targets.len(), 32);
+        let r = inspect(&s, base);
+        assert_eq!(r.shell_write_targets.len(), 32);
+        assert!(r.analysis_incomplete);
     }
     let noop = "noop; ".repeat(40);
     let s = format!("noop() {{ :; }}; git status; {noop}");
     assert!(inspect(&s, base).checks.is_empty());
+}
+
+#[test]
+fn loop_limit_and_missing_oldpwd_fail_closed() {
+    let tmp = TempDir::new();
+    let dirs = (1..=32).map(|i| format!(" /tmp/d{i}")).collect::<String>();
+    let settings = "~/.gemini/settings.json";
+    let run = |extra: &str| {
+        let cmd = format!(r#"for p in{dirs}{extra}; do touch "$p"; done"#);
+        inspect(&cmd, &tmp.0)
+    };
+    assert!(!run("").analysis_incomplete);
+    assert!(run(&format!(" {settings}")).analysis_incomplete);
+
+    let args = (1..=33).map(|i| format!(" {i}")).collect::<String>();
+    let implicit = format!(r#"f() {{ for p; do touch "${{p:-fallback}}"; done; }}; f{args}"#);
+    let r = inspect(&implicit, &tmp.0);
+    let fallback = resolve_path("fallback", Some(&tmp.0));
+    assert!(r.analysis_incomplete && r.shell_write_targets.contains(&fallback));
+
+    let cmd = format!(r#"f() {{ for OLDPWD in "$@"; do cd -; done; }}; f{args}; rm -f {settings}"#);
+    let r = inspect(&cmd, &tmp.0);
+    assert!(r.analysis_incomplete);
+    let target = resolve_path(settings, None);
+    assert!(r.shell_write_targets.contains(&target));
+    assert!(inspect("OLDPWD=; cd -", &tmp.0).analysis_incomplete);
 }
 
 #[test]

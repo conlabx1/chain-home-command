@@ -257,15 +257,17 @@ fn credentials_are_private_single_use_and_server_specific() {
             "abc"
         ));
     }
-    let wrong = r#"{"method":"token","token":"wrong"}"#;
-    for status in [403, 429] {
-        post(&s, "unlock", "", wrong, status);
-    }
-    let token = json!({"method":"token","token":s.bootstrap_token});
+    let token = json!({"method":"token","token":s.bootstrap_token}).to_string();
     assert_eq!(
-        body(&post(&s, "unlock", "", &token.to_string(), 200))["token"],
+        body(&post(&s, "unlock", "", &token, 200))["token"],
         s.ui_token
     );
+    let wrong = r#"{"method":"token","token":"wrong"}"#;
+    post(&s, "unlock", "", wrong, 403);
+    for attempt in [token.as_str(), wrong] {
+        let reply = post(&s, "unlock", "", attempt, 429);
+        assert_eq!(body(&reply)["error"], "unlock cooldown active");
+    }
 }
 
 #[test]

@@ -97,6 +97,7 @@ pub(super) const MAX_SHELL_DEPTH: u8 = 8;
 pub(super) struct Context {
     pub(super) cwd: PathBuf,
     pub(super) vars: HashMap<String, String>,
+    loop_placeholder: Option<String>,
 }
 
 impl Context {
@@ -411,7 +412,17 @@ impl Inspector<'_> {
         match cmd {
             "cd" => {
                 let p = a.into_iter().find(|s| *s != "--").unwrap_or("~");
-                let path = if p == "-" { &ctx.vars["OLDPWD"] } else { p };
+                let path = if p == "-" {
+                    match ctx.vars.get("OLDPWD") {
+                        Some(old) if !old.is_empty() => old.as_str(),
+                        _ => {
+                            self.limit();
+                            return vec![];
+                        }
+                    }
+                } else {
+                    p
+                };
                 let next = resolve_path(path, Some(&ctx.cwd));
                 ctx.vars
                     .insert("OLDPWD".into(), ctx.cwd.to_string_lossy().into_owned());
@@ -590,7 +601,12 @@ fn inspect_shell_command_inner(
         loop_iterations: 0,
         local_scopes: Vec::new(),
     };
-    inspector.inspect(script, &mut Context { cwd, vars }, 0, powershell_mode);
+    let mut ctx = Context {
+        cwd,
+        vars,
+        loop_placeholder: None,
+    };
+    inspector.inspect(script, &mut ctx, 0, powershell_mode);
     inspector.result
 }
 

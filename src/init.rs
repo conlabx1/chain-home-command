@@ -183,15 +183,15 @@ fn install(
         return Ok(true);
     }
     let parent = path.parent().unwrap_or(Path::new("."));
-    crate::fs_util::ensure_private_dir(parent)?;
+    fs::create_dir_all(parent)?;
     // Preserve Unix permissions on upgrade. New executables still respect the
     // process umask, and first-install hard links must never replace a file.
     #[cfg(unix)]
     if replace {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::metadata(path) {
-            let mode = meta.permissions().mode() | if executable { 0o100 } else { 0 };
-            crate::fs_util::atomic_write_bytes(path, content, Some(mode))?;
+            let mode = (meta.permissions().mode() & 0o777) | if executable { 0o100 } else { 0 };
+            crate::fs_util::atomic_write_repo_bytes(path, content, Some(mode))?;
             return Ok(true);
         }
     }
@@ -211,11 +211,10 @@ fn install(
         if let Ok(meta) = fs::metadata(path) {
             let permissions = meta.permissions();
             #[cfg(unix)]
-            let permissions = if executable {
+            let permissions = {
                 use std::os::unix::fs::PermissionsExt;
-                fs::Permissions::from_mode(permissions.mode() | 0o100)
-            } else {
-                permissions
+                let mode = (permissions.mode() & 0o777) | if executable { 0o100 } else { 0 };
+                fs::Permissions::from_mode(mode)
             };
             out.set_permissions(permissions)?;
         }
@@ -329,7 +328,14 @@ fn install_pre_commit(target: &Path, executable: &Path, force: bool, dry: bool) 
     if !result.status.success() || dir.is_empty() {
         return Err(io::Error::other("Git 훅 디렉터리를 찾을 수 없습니다."));
     }
-    let path = root.join(dir).join("pre-commit");
+    let hooks_dir = root.join(dir);
+    let path = hooks_dir.join("pre-commit");
+    let hook_root = if path.starts_with(&root) {
+        &root
+    } else {
+        &hooks_dir
+    };
+    reject_symlink_ancestors(hook_root, &path)?;
     let existing = read(&path)?;
     if !force
         && existing
@@ -353,7 +359,14 @@ fi
 exec {fallback} {audit}
 "
     );
-    install(&path, script.as_bytes(), existing.is_some(), dry, true)?;
+    install_under(
+        hook_root,
+        &path,
+        script.as_bytes(),
+        existing.is_some(),
+        dry,
+        true,
+    )?;
     Ok(())
 }
 

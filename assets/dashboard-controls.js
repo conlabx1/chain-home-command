@@ -221,16 +221,21 @@ async function postControls(request) {
     if (res.controls) {
       data.controls = res.controls;
       controlsRefreshLocked = false;
+      controlsLockMinGen = 0;
       renderedControls = null;
       renderOpsControls();
     } else {
       controlsRefreshLocked = true;
+      controlsLockMinGen = snapshotGen + 1;
     }
     showNotice(res.summary || '설정이 적용되었습니다.', 'ok', 5);
     pendingRefresh = true;
     await load(true);
   } catch {
-    if (gotOk) controlsRefreshLocked = true;
+    if (gotOk) {
+      controlsRefreshLocked = true;
+      controlsLockMinGen = snapshotGen + 1;
+    }
     showNotice(failure, '', 5);
   } finally {
     setControlsBusy(false);
@@ -246,7 +251,8 @@ async function postBoost(request) {
   quotas();
   tick();
   try {
-    data.boosts = (await postUpdate('boost', request)).boosts;
+    const updated = await postUpdate('boost', request);
+    if (data) data.boosts = updated.boosts;
     pendingRefresh = true;
     showNotice('부스트 반영 완료', 'ok');
     await load(false);

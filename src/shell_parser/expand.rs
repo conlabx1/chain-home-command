@@ -375,7 +375,7 @@ fn positional_args(ctx: &Context) -> Vec<String> {
 }
 
 impl Inspector<'_> {
-    fn limit(&mut self) {
+    pub(super) fn limit(&mut self) {
         self.result.checks.clear();
         self.result.analysis_incomplete = true;
     }
@@ -410,19 +410,23 @@ impl Inspector<'_> {
         let body = start + 1;
         let done = block_end(&tokens[body..], 0, "for")? + body;
         let mut items = vec![];
+        let mut truncated = false;
         if explicit {
             for t in &tokens[3..end] {
                 if let Token::Word(w) = t {
                     items.extend(self.expand_fields(w, ctx, depth));
                 }
-                if items.len() >= MAX_LOOP_ITEMS {
+                if items.len() > MAX_LOOP_ITEMS {
+                    truncated = true;
                     break;
                 }
             }
         } else if ctx.vars.contains_key("@") {
             items = positional_args(ctx);
+            if items.len() > MAX_LOOP_ITEMS {
+                truncated = true;
+            }
         }
-        let mut truncated = items.len() > MAX_LOOP_ITEMS;
         items.truncate(MAX_LOOP_ITEMS);
         let prior = self.attest;
         self.attest = false;
@@ -445,6 +449,7 @@ impl Inspector<'_> {
                 self.limit();
                 let mut fallback = ctx.clone();
                 fallback.vars.remove(name);
+                fallback.loop_placeholder = Some(format!("${name}"));
                 self.inspect_tokens(&tokens[body..done], &mut fallback, depth + 1);
             }
         }
@@ -678,7 +683,10 @@ impl Inspector<'_> {
                 WriteTree => &mut r.shell_recursive_write_targets,
                 Link => &mut r.shell_link_sources,
             };
-            insert(list, &p, ctx);
+            // Keep the dynamic ancestor without counting the fallback variable as a file.
+            if !matches!(kind, Write) || ctx.loop_placeholder.as_deref() != Some(p.as_str()) {
+                insert(list, &p, ctx);
+            }
             if overflow || dynamic {
                 let ancestor = if overflow { p } else { parent(&p) };
                 if matches!(kind, Write) {

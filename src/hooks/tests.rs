@@ -147,6 +147,11 @@ fn verified_leaf_skips_ultracode() -> io::Result<()> {
 }
 
 hook_cases! {
+pre_tool_use_denies_truncated_removal_loop(f) {
+    let dirs = (1..=32).map(|i| format!(" /tmp/d{i}")).collect::<String>();
+    let command = format!(r#"for p in{dirs} ~/.gemini/settings.json; do rm -f "$p"; done"#);
+    f.deny(&f.cfg, "loop-limit", "Bash", json!({"command":command}));
+}
 corrupt_modes_do_not_block_hook_decisions(mut f) {
     fs::write(f.state.0.join("modes.json"), "{").unwrap();
     f.cfg.direct_edit_guard = false;

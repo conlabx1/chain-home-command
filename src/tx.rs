@@ -456,10 +456,10 @@ fn restore_journal(journal: Vec<BackupEntry>) {
                 mode,
             } => {
                 #[cfg(unix)]
-                let mode = Some(mode);
+                let mode = Some(mode & 0o777);
                 #[cfg(not(unix))]
                 let mode = None;
-                crate::fs_util::atomic_write_bytes(&dst, &bytes, mode)
+                crate::fs_util::atomic_write_repo_bytes(&dst, &bytes, mode)
             }
         };
         if let Err(e) = res {
@@ -495,11 +495,11 @@ fn atomic_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        Some(meta.permissions().mode())
+        Some(meta.permissions().mode() & 0o777)
     };
     #[cfg(not(unix))]
     let mode = None;
-    crate::fs_util::atomic_write_bytes(dst, &fs::read(src)?, mode)
+    crate::fs_util::atomic_write_repo_bytes(dst, &fs::read(src)?, mode)
 }
 
 impl WorkspaceTx {

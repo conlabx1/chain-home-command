@@ -390,6 +390,17 @@ impl OpenNonce {
 pub(super) struct UnlockCooldown(Mutex<Option<Instant>>);
 
 impl UnlockCooldown {
+    fn check(&self) -> Result<(), ApiError> {
+        let until = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if until.is_some_and(|deadline| Instant::now() < deadline) {
+            return Err(json_error(
+                "429 Too Many Requests",
+                "unlock cooldown active",
+            ));
+        }
+        Ok(())
+    }
+
     fn rejection(&self) -> ApiError {
         let mut until = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -549,6 +560,7 @@ pub(super) fn handle_unlock_request(
 ) -> Result<Vec<u8>, ApiError> {
     match req {
         UnlockRequest::Token { token } => {
+            cooldown.check()?;
             if !ct_eq_str(bootstrap_token, token) {
                 return Err(cooldown.rejection());
             }

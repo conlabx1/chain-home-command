@@ -926,15 +926,25 @@ fn handle_hook_with_modes(
 }
 
 pub fn run_hook(event: HookEvent, host: Host, payload: &Value) -> io::Result<Value> {
-    let global = load_config(None)?;
-    let config = match find_git_root(&workspace(payload)) {
-        Some(repo) => load_config(Some(&repo))?,
-        None => global.clone(),
-    };
-    let state_dir = state_dir_path();
-    handle_hook_with_modes(event, host, payload, &config, &global, &state_dir, || {
-        SessionModes::load_persistent(&config_dir_path(), &state_dir)
-    })
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let global = load_config(None)?;
+        let config = match find_git_root(&workspace(payload)) {
+            Some(repo) => load_config(Some(&repo))?,
+            None => global.clone(),
+        };
+        let state_dir = state_dir_path();
+        handle_hook_with_modes(event, host, payload, &config, &global, &state_dir, || {
+            SessionModes::load_persistent(&config_dir_path(), &state_dir)
+        })
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("chain-home: warning: hook panicked; failing closed");
+            Ok(host
+                .detect(payload)
+                .decision(event, Some("Chain Home 내부 오류로 안전 측 차단했습니다.")))
+        }
+    }
 }
 
 #[cfg(test)]
