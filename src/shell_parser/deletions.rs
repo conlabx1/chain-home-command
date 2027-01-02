@@ -1,11 +1,6 @@
-use super::{
-    command_name, commands::is_remote_rsync_dest, powershell::powershell_delete_targets, Context,
-    Inspector,
-};
-use crate::paths::resolve_path;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, sync::LazyLock};
+use super::*;
+use serde::Deserialize;
+use DeletionCategory::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,102 +25,38 @@ pub struct DeletionSignal {
     pub allow_if_all_temp: bool,
 }
 
-static SQL_DELETE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)\b(?:drop\s+(?:table|database|schema|index|view)",
-        r"|truncate\s+(?:table\s+)?\w+",
-        r"|delete\s+from\b",
-        r"|alter\s+table\s+(?:if\s+exists\s+)?\S+\s+drop(?:\s+(?:column|constraint|index|partition))?\b)",
-    ))
-    .ok()
-});
-static PY_DELETE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\b(?:os\.(?:remove|unlink|rmdir|removedirs|truncate)|shutil\.rmtree|send2trash)\b",
-        r"|\.(?:unlink|rmdir)\s*\(",
-        r"|(?:^|[^.\w])(?:remove|rmtree|unlink|rmdir)\s*\(",
-        r"|\bfrom\s+(?:os|shutil|pathlib|send2trash)\s+import\s+[^;\n]*\b(?:remove|unlink|rmdir|removedirs|truncate|rmtree|send2trash)\b",
-        r"|\bopen\s*\([^)]*['\x22]w[bt+]?['\x22][^)]*\)\s*(?:\.\s*(?:close\s*\(\s*\)|write\s*\(\s*[rbu]*['\x22]{2}\s*\))|:\s*pass\b)",
-        r"|\.write_(?:text|bytes)\s*\(\s*[rbu]*['\x22]{2}\s*\)",
-        r"|\b(?:subprocess\.(?:run|call|Popen|check_call|check_output)|os\.system)\s*\([^)]*\b(?:rm|unlink|rmdir|trash|git\b[^)\n]*\b(?:rm|clean|reset|checkout|restore|push|stash|branch|worktree|tag))\b",
-    ))
-    .ok()
-});
-static JS_DELETE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\b(?:rmSync|unlinkSync|rmdirSync|truncateSync|rmtree|rimraf|Deno\.(?:remove|removeSync|truncate))\b",
-        r"|\bfs\.(?:promises\.)?(?:rm|unlink|rmdir|truncate)\s*\(",
-        r"|\bBun\.write\s*\([^,]+,\s*(?:''|\x22\x22|``)\s*\)",
-    ))
-    .ok()
-});
-static PERL_RUBY_DELETE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\b(?:unlink|rmtree)\b",
-        r"|\b(?:File\.(?:delete|unlink|truncate)|FileUtils\.rm(?:_r|_rf)?|Dir\.(?:delete|rmdir))\b",
-    ))
-    .ok()
-});
-static OSASCRIPT_DELETE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:delete|to\s+trash|do\s+shell\s+script)\b").ok());
-static OSASCRIPT_SHELL_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bdo\s+shell\s+script\s+"((?:[^"\\]|\\.)*)""#).ok());
-static REDIS_DELETE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(flushall|flushdb|del|unlink)\b").ok());
-static MONGO_DELETE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)\.(drop|dropDatabase|deleteOne|deleteMany|remove)\s*\(").ok()
-});
-
-fn matches_re(re: &LazyLock<Option<Regex>>, text: &str) -> bool {
-    re.as_ref().is_some_and(|r| r.is_match(text))
+patterns! {
+    GIT_ALIAS = r"(?is)^alias\.[^=]+=\s*!(.*)";
+    SQL_DELETE_RE = r"(?i)\b(?:drop\s+(?:table|database|schema|index|view)"
+        r"|truncate\s+(?:table\s+)?\w+"
+        r"|delete\s+from\b"
+        r"|alter\s+table\s+(?:if\s+exists\s+)?\S+\s+drop(?:\s+(?:column|constraint|index|partition))?\b)";
+    PY_DELETE_RE = r"\b(?:os\.(?:remove|unlink|rmdir|removedirs|truncate)|shutil\.rmtree|send2trash)\b"
+        r"|\.(?:unlink|rmdir)\s*\("
+        r"|(?:^|[^.\w])(?:remove|rmtree|unlink|rmdir)\s*\("
+        r"|\bfrom\s+(?:os|shutil|pathlib|send2trash)\s+import\s+[^;\n]*\b(?:remove|unlink|rmdir|removedirs|truncate|rmtree|send2trash)\b"
+        r"|\bopen\s*\([^)]*['\x22]w[bt+]?['\x22][^)]*\)\s*(?:\.\s*(?:close\s*\(\s*\)|write\s*\(\s*[rbu]*['\x22]{2}\s*\))|:\s*pass\b)"
+        r"|\.write_(?:text|bytes)\s*\(\s*[rbu]*['\x22]{2}\s*\)"
+        r"|\b(?:subprocess\.(?:run|call|Popen|check_call|check_output)|os\.system)\s*\([^)]*\b(?:rm|unlink|rmdir|trash|git\b[^)\n]*\b(?:rm|clean|reset|checkout|restore|push|stash|branch|worktree|tag))\b";
+    JS_DELETE_RE = r"\b(?:rmSync|unlinkSync|rmdirSync|truncateSync|rmtree|rimraf|Deno\.(?:remove|removeSync|truncate))\b"
+        r"|\bfs\.(?:promises\.)?(?:rm|unlink|rmdir|truncate)\s*\("
+        r"|\bBun\.write\s*\([^,]+,\s*(?:''|\x22\x22|``)\s*\)";
+    PERL_RUBY_DELETE_RE = r"\b(?:unlink|rmtree)\b"
+        r"|\b(?:File\.(?:delete|unlink|truncate)|FileUtils\.rm(?:_r|_rf)?|Dir\.(?:delete|rmdir))\b";
+    OSASCRIPT_DELETE_RE = r"(?i)\b(?:delete|to\s+trash|do\s+shell\s+script)\b";
+    OSASCRIPT_SHELL_RE = r#"(?i)\bdo\s+shell\s+script\s+"((?:[^"\\]|\\.)*)""#;
+    REDIS_DELETE_RE = r"(?i)\b(flushall|flushdb|del|unlink)\b";
+    MONGO_DELETE_RE = r"(?i)\.(drop|dropDatabase|deleteOne|deleteMany|remove)\s*\(";
 }
-
 pub(crate) fn has_dynamic_pattern(raw: &str) -> bool {
     raw.contains(['$', '`', '*', '?', '[', '{', '}'])
 }
-
 pub(super) fn is_help_or_version(args: &[&str]) -> bool {
     args.iter()
         .take_while(|a| **a != "--")
         .any(|a| matches!(*a, "--help" | "--version"))
 }
-
-fn join_labels(paths: &[&str], fallback: &str) -> String {
-    if paths.is_empty() {
-        return fallback.to_owned();
-    }
-    let joined: Vec<&str> = paths.iter().copied().take(5).collect();
-    if paths.len() > 5 {
-        format!("{} (+{} more)", joined.join(", "), paths.len() - 5)
-    } else {
-        joined.join(", ")
-    }
-}
-
-fn build_path_signal(
-    category: DeletionCategory,
-    tool: &str,
-    raw_paths: &[&str],
-    ctx: &Context,
-    force_fail_closed: bool,
-) -> DeletionSignal {
-    let any_dynamic = raw_paths.iter().any(|p| has_dynamic_pattern(p));
-    let targets: Vec<PathBuf> = raw_paths
-        .iter()
-        .filter(|p| !p.is_empty() && **p != "/dev/null")
-        .map(|p| resolve_path(p, Some(&ctx.cwd)))
-        .collect();
-    let allow_if_all_temp = !force_fail_closed && !targets.is_empty() && !any_dynamic;
-    DeletionSignal {
-        category,
-        tool: tool.to_owned(),
-        targets,
-        target_label: join_labels(raw_paths, "<dynamic>"),
-        allow_if_all_temp,
-    }
-}
-
-fn is_trash_or_null_dest(dest: &str, ctx: &Context) -> bool {
+pub(super) fn is_trash_or_null_dest(dest: &str, ctx: &Context) -> bool {
     if dest == "/dev/null" || (cfg!(windows) && dest.eq_ignore_ascii_case("NUL")) {
         return true;
     }
@@ -136,720 +67,593 @@ fn is_trash_or_null_dest(dest: &str, ctx: &Context) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(".trash") || s.eq_ignore_ascii_case("trash"))
     })
 }
-
-fn parse_fs_delete_paths<'a>(cmd: &str, args: &[&'a str]) -> Vec<&'a str> {
-    let mut paths = Vec::new();
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            paths.extend(iter);
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            paths.push(arg);
-            continue;
-        }
-        if cmd == "shred"
-            && matches!(
-                arg,
-                "-n" | "-s" | "--iterations" | "--size" | "--random-source"
-            )
-        {
-            iter.next();
-        }
-    }
-    paths
-}
-
-fn parse_cp_mv<'a>(args: &[&'a str]) -> (Vec<&'a str>, Option<&'a str>) {
-    let mut paths = Vec::new();
-    let mut target = None;
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            paths.extend(iter);
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            paths.push(arg);
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--target-directory=") {
-            target = Some(val);
-        } else if arg == "--target-directory" {
-            target = iter.next();
-        } else if matches!(arg, "-S" | "--suffix") {
-            iter.next();
-        } else if !arg.starts_with("--") {
-            for (idx, ch) in arg[1..].char_indices() {
-                let rest = &arg[1 + idx + ch.len_utf8()..];
-                if ch == 't' {
-                    target = if rest.is_empty() {
-                        iter.next()
-                    } else {
-                        Some(rest)
-                    };
-                    break;
-                }
-                if ch == 'S' {
-                    if rest.is_empty() {
-                        iter.next();
-                    }
-                    break;
-                }
+pub(super) fn positional<'a>(a: &[&'a str], flags: &str) -> Vec<&'a str> {
+    let mut it = a.iter().copied();
+    let mut pos = vec![];
+    while let Some(s) = it.next() {
+        match s {
+            "--" => {
+                pos.extend(it);
+                break;
             }
-        }
-    }
-    (paths, target)
-}
-
-fn parse_truncate_paths<'a>(args: &[&'a str]) -> Vec<&'a str> {
-    let mut paths = Vec::new();
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            paths.extend(iter);
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            paths.push(arg);
-            continue;
-        }
-        if matches!(arg, "--size" | "--reference") {
-            iter.next();
-            continue;
-        }
-        if !arg.starts_with("--") {
-            for (idx, ch) in arg[1..].char_indices() {
-                if matches!(ch, 's' | 'r') {
-                    if idx + ch.len_utf8() == arg.len() - 1 {
-                        iter.next();
-                    }
-                    break;
-                }
+            _ if listed(flags, s) => {
+                it.next();
             }
-        }
-    }
-    paths
-}
-
-fn is_empty_truncation_cmd(unwrapped: &[String]) -> bool {
-    let Some((first, args)) = unwrapped.split_first() else {
-        return true;
-    };
-    let cmd = command_name(first).to_ascii_lowercase();
-    let names: Vec<&str> = args.iter().map(String::as_str).collect();
-    match cmd.as_str() {
-        ":" | "true" => true,
-        "cat" => names.as_slice() == ["/dev/null"],
-        "printf" => matches!(names.as_slice(), [] | [""] | ["%s", ""]),
-        "echo" => matches!(names.as_slice(), ["-n"] | ["-n", ""]),
-        _ => false,
-    }
-}
-
-fn extract_short_eval<'a>(
-    arg: &'a str,
-    prefix_flags: &str,
-    eval_chars: &[char],
-) -> Option<Option<&'a str>> {
-    let flags = arg.strip_prefix('-')?;
-    if flags.is_empty() || flags.starts_with('-') {
-        return None;
-    }
-    for (idx, ch) in flags.char_indices() {
-        if eval_chars.contains(&ch) {
-            let rest = &flags[idx + ch.len_utf8()..];
-            return Some((!rest.is_empty()).then_some(rest));
-        }
-        if !prefix_flags.contains(ch) {
-            return None;
-        }
-    }
-    None
-}
-
-fn collect_inline_scripts<'a>(cmd: &str, args: &[&'a str], bodies: &[&'a str]) -> Vec<&'a str> {
-    let mut scripts = bodies.to_vec();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i];
-        i += 1;
-        if a == "--" {
-            break;
-        }
-        match cmd {
-            "python" | "python3" => {
-                if let Some(attached) = extract_short_eval(a, "IOBEsSuvqbd", &['c']) {
-                    if let Some(code) = attached {
-                        scripts.push(code);
-                    } else if let Some(&code) = args.get(i) {
-                        scripts.push(code);
-                        i += 1;
-                    }
-                } else if matches!(a, "-m" | "-W" | "-X") {
-                    i = (i + 1).min(args.len());
-                }
-            }
-            "node" | "bun" | "deno" => {
-                if matches!(a, "--eval" | "--print" | "-p" | "-ep" | "-pe")
-                    || (cmd == "deno" && a == "eval")
-                {
-                    if let Some(&code) = args.get(i) {
-                        scripts.push(code);
-                        i += 1;
-                    }
-                } else if let Some(code) = a
-                    .strip_prefix("--eval=")
-                    .or_else(|| a.strip_prefix("--print="))
-                {
-                    scripts.push(code);
-                } else if let Some(attached) = extract_short_eval(a, "ni", &['e', 'p']) {
-                    if let Some(code) = attached {
-                        scripts.push(code);
-                    } else if let Some(&code) = args.get(i) {
-                        scripts.push(code);
-                        i += 1;
-                    }
-                }
-            }
-            "perl" | "ruby" => {
-                if let Some(attached) = extract_short_eval(a, "pnilaws0", &['e', 'E']) {
-                    if let Some(code) = attached {
-                        scripts.push(code);
-                    } else if let Some(&code) = args.get(i) {
-                        scripts.push(code);
-                        i += 1;
-                    }
-                }
-            }
-            "osascript" => {
-                if let Some(attached) = extract_short_eval(a, "i", &['e']) {
-                    if let Some(code) = attached {
-                        scripts.push(code);
-                    } else if let Some(&code) = args.get(i) {
-                        scripts.push(code);
-                        i += 1;
-                    }
-                }
-            }
+            _ if !s.starts_with('-') => pos.push(s),
             _ => (),
         }
     }
-    scripts
+    pos
 }
-
-fn has_http_delete_method(cmd: &str, args: &[&str]) -> bool {
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
+fn method(cmd: &str, args: &[&str]) -> bool {
+    let mut it = args.iter().copied();
+    while let Some(s) = it.next() {
+        if s == "--" {
             break;
         }
-        if matches!(arg, "-X" | "--request" | "--method") {
-            if iter
-                .next()
-                .is_some_and(|v| v.eq_ignore_ascii_case("delete"))
-            {
-                return true;
-            }
-            continue;
-        }
-        if let Some(val) = arg
-            .strip_prefix("--request=")
-            .or_else(|| arg.strip_prefix("--method="))
-        {
-            if val.eq_ignore_ascii_case("delete") {
-                return true;
-            }
-            continue;
-        }
-        if cmd == "curl" && arg.starts_with('-') && !arg.starts_with("--") {
-            for (idx, ch) in arg[1..].char_indices() {
-                if ch == 'X' {
-                    let rest = &arg[1 + idx + ch.len_utf8()..];
-                    let val = if rest.is_empty() {
-                        iter.next()
-                    } else {
-                        Some(rest)
-                    };
-                    if val.is_some_and(|v| v.eq_ignore_ascii_case("delete")) {
-                        return true;
-                    }
-                    break;
-                }
-            }
+        let v = match s {
+            "-X" | "--method" | "--request" => it.next(),
+            _ if cmd != "wget" && s.starts_with('-') && !s.starts_with("--") => s
+                .split_once('X')
+                .and_then(|(_, v)| if v.is_empty() { it.next() } else { Some(v) }),
+            _ => s
+                .strip_prefix("--method=")
+                .or_else(|| s.strip_prefix("--request=")),
+        };
+        if v.is_some_and(|s| s.eq_ignore_ascii_case("delete")) {
+            return true;
         }
     }
     false
 }
-
-fn positional_args<'a>(args: &[&'a str], valued_flags: &[&str]) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            out.extend(iter);
+fn external(cmd: &str, a: &[&str]) -> Option<String> {
+    let flags = match cmd {
+        "aws" => "--profile --region --endpoint-url --output",
+        "gcloud" => "--project --zone --region --format --account --configuration",
+        "az" => "--subscription --resource-group -g --name -n --output -o",
+        "kubectl" => "-n --namespace --context --kubeconfig --cluster --user",
+        "helm" => "-n --namespace --kube-context --kubeconfig",
+        "docker" => "-H --host --context --config -l --log-level",
+        "prisma" => "--schema",
+        "supabase" => "--workdir --project-ref",
+        "http" | "xh" => "-a --auth -A --auth-type --session",
+        "gh" => "-R --repo --hostname",
+        "curl" | "wget" | "terraform" => "",
+        _ => return None,
+    };
+    let pos = positional(a, flags);
+    let p = pos.first().copied().unwrap_or("");
+    let q = pos.get(1).copied().unwrap_or("");
+    let action = match cmd {
+        "http" | "xh" if p.eq_ignore_ascii_case("delete") => "DELETE",
+        "curl" | "wget" | "xh" if method(cmd, a) => "DELETE",
+        "gh" if p == "api" && method(cmd, a) => "api DELETE",
+        "gh" if q == "delete" && listed("repo release issue gist secret variable ssh-key", p) => {
+            return Some(format!("gh {p} delete"))
+        }
+        "aws" if p == "s3" && listed("rm rb", q) => return Some(format!("aws s3 {q}")),
+        "aws" => *pos.iter().find(|s| s.starts_with("delete-"))?,
+        "gcloud" | "az" if pos.contains(&"delete") => "delete",
+        "kubectl" if p == "delete" => p,
+        "helm" if listed("delete uninstall", p) => "uninstall",
+        "terraform" if p == "destroy" => p,
+        "docker" if listed("rm rmi", p) => p,
+        "docker" if (p, q) == ("volume", "rm") => "volume rm",
+        "docker" if (p, q) == ("system", "prune") => "system prune",
+        "supabase" if (p, q) == ("db", "reset") => "db reset",
+        "prisma" if (p, q) == ("migrate", "reset") => "migrate reset",
+        _ => return None,
+    };
+    Some(format!("{cmd} {action}"))
+}
+fn database(cmd: &str, a: &[&str], bodies: &[&str]) -> Option<String> {
+    let hit = |re: &Regex, words: &[&str]| {
+        re.is_match(&words.join(" ")) || bodies.iter().any(|s| re.is_match(s))
+    };
+    let action = match cmd {
+        "sqlite3" | "duckdb" | "psql" | "mysql" | "mariadb" if hit(&SQL_DELETE_RE, a) => {
+            "SQL delete"
+        }
+        "mongo" | "mongosh" if hit(&MONGO_DELETE_RE, a) => "delete",
+        "redis-cli"
+            if hit(
+                &REDIS_DELETE_RE,
+                &positional(a, "-h -p -s -a -u -n --user --pass -r -i"),
+            ) =>
+        {
+            "delete"
+        }
+        "defaults" if positional(a, "").first() == Some(&"delete") => "delete",
+        "security" => {
+            let key = *positional(a, "").first()?;
+            listed(
+                "delete-generic-password delete-internet-password delete-keychain",
+                key,
+            )
+            .then_some(key)?
+        }
+        _ => return None,
+    };
+    Some(format!("{cmd} {action}"))
+}
+pub(super) fn scripts<'a>(cmd: &str, a: &[&'a str], bodies: &[&'a str]) -> Vec<&'a str> {
+    let mut out = bodies.to_vec();
+    let (prefix, eval) = match cmd {
+        "python" | "python3" => ("IOBEsSuvqbd", "c"),
+        "ruby" | "perl" => ("pnilaws0", "eE"),
+        "osascript" => ("i", "e"),
+        "lua" => ("", "e"),
+        "php" => ("n", "rRE"),
+        _ => ("ni", "ep"),
+    };
+    let mut it = a.iter().copied();
+    while let Some(s) = it.next() {
+        if s == "--" {
             break;
         }
-        if arg.starts_with('-') {
-            if !arg.contains('=') && valued_flags.contains(&arg) {
-                iter.next();
-            }
+        if eval == "c" && listed("-m -W -X", s) || cmd == "lua" && s == "-l" {
+            it.next();
             continue;
         }
-        out.push(arg);
+        let code = match s {
+            "eval" if cmd == "deno" => Some(""),
+            "--eval" | "--print" | "-ep" | "-pe" if eval == "ep" => Some(""),
+            "--run" | "-B" | "-F" if cmd == "php" => Some(""),
+            _ if s.starts_with("--") && eval == "ep" => s
+                .strip_prefix("--eval=")
+                .or_else(|| s.strip_prefix("--print=")),
+            _ if s.starts_with("--") && cmd == "php" => s.strip_prefix("--run="),
+            _ => s.strip_prefix('-').and_then(|f| {
+                let flags = f.trim_start_matches(|c| prefix.contains(c));
+                flags.strip_prefix(|c| eval.contains(c))
+            }),
+        };
+        if let Some(v) = code {
+            if v.is_empty() {
+                out.extend(it.next());
+            } else {
+                out.push(v);
+            }
+        }
     }
     out
 }
-
-fn inspect_external_delete(cmd: &str, args: &[&str]) -> Option<String> {
-    match cmd {
-        "curl" | "wget" => has_http_delete_method(cmd, args).then(|| format!("{cmd} DELETE")),
-        "xh" => {
-            let pos = positional_args(args, &["-a", "--auth", "-A", "--auth-type", "--session"]);
-            (has_http_delete_method("curl", args)
-                || pos
-                    .first()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("delete")))
-            .then(|| "xh DELETE".into())
-        }
-        "http" => {
-            let pos = positional_args(args, &["-a", "--auth", "-A", "--auth-type", "--session"]);
-            pos.first()
-                .is_some_and(|s| s.eq_ignore_ascii_case("delete"))
-                .then(|| "http DELETE".into())
-        }
-        "gh" => {
-            let pos = positional_args(args, &["-R", "--repo", "--hostname"]);
-            match pos.as_slice() {
-                [res, "delete", ..]
-                    if matches!(
-                        *res,
-                        "repo" | "release" | "issue" | "gist" | "secret" | "variable" | "ssh-key"
-                    ) =>
-                {
-                    Some(format!("gh {res} delete"))
-                }
-                ["api", ..] if has_http_delete_method("curl", args) => Some("gh api DELETE".into()),
-                _ => None,
-            }
-        }
-        _ => inspect_cloud_infra_delete(cmd, args),
-    }
-}
-
-fn inspect_cloud_infra_delete(cmd: &str, args: &[&str]) -> Option<String> {
-    match cmd {
-        "aws" => {
-            let pos = positional_args(
-                args,
-                &["--profile", "--region", "--endpoint-url", "--output"],
-            );
-            if matches!(pos.as_slice(), ["s3", "rm" | "rb", ..]) {
-                Some(format!("aws s3 {}", pos[1]))
-            } else {
-                pos.iter()
-                    .find(|w| w.starts_with("delete-"))
-                    .map(|w| format!("aws {w}"))
-            }
-        }
-        "gcloud" => {
-            let pos = positional_args(
-                args,
-                &[
-                    "--project",
-                    "--zone",
-                    "--region",
-                    "--format",
-                    "--account",
-                    "--configuration",
-                ],
-            );
-            pos.contains(&"delete").then(|| "gcloud delete".into())
-        }
-        "az" => {
-            let pos = positional_args(
-                args,
-                &[
-                    "--subscription",
-                    "--resource-group",
-                    "-g",
-                    "--name",
-                    "-n",
-                    "--output",
-                    "-o",
-                ],
-            );
-            pos.contains(&"delete").then(|| "az delete".into())
-        }
-        "kubectl" => {
-            let pos = positional_args(
-                args,
-                &[
-                    "-n",
-                    "--namespace",
-                    "--context",
-                    "--kubeconfig",
-                    "--cluster",
-                    "--user",
-                ],
-            );
-            (pos.first().copied() == Some("delete")).then(|| "kubectl delete".into())
-        }
-        "helm" => {
-            let pos = positional_args(
-                args,
-                &["-n", "--namespace", "--kube-context", "--kubeconfig"],
-            );
-            matches!(pos.first().copied(), Some("uninstall" | "delete"))
-                .then(|| "helm uninstall".into())
-        }
-        "terraform" => {
-            let pos = positional_args(args, &[]);
-            (pos.first().copied() == Some("destroy")).then(|| "terraform destroy".into())
-        }
-        "docker" => {
-            let pos = positional_args(
-                args,
-                &["-H", "--host", "--context", "--config", "-l", "--log-level"],
-            );
-            match pos.as_slice() {
-                ["rm", ..] => Some("docker rm".into()),
-                ["rmi", ..] => Some("docker rmi".into()),
-                ["volume", "rm", ..] => Some("docker volume rm".into()),
-                ["system", "prune", ..] => Some("docker system prune".into()),
-                _ => None,
-            }
-        }
-        "supabase" => {
-            let pos = positional_args(args, &["--workdir", "--project-ref"]);
-            matches!(pos.as_slice(), ["db", "reset", ..]).then(|| "supabase db reset".into())
-        }
-        "prisma" => {
-            let pos = positional_args(args, &["--schema"]);
-            matches!(pos.as_slice(), ["migrate", "reset", ..])
-                .then(|| "prisma migrate reset".into())
-        }
-        _ => None,
-    }
-}
-
 impl Inspector<'_> {
-    pub(super) fn push_deletion_signal(&mut self, signal: DeletionSignal) {
+    fn signal(
+        &mut self,
+        category: DeletionCategory,
+        tool: &str,
+        label: &str,
+        targets: Vec<PathBuf>,
+        allow: bool,
+    ) {
+        let signal = DeletionSignal {
+            category,
+            tool: tool.into(),
+            target_label: label.into(),
+            targets,
+            allow_if_all_temp: allow,
+        };
         if !self.result.deletion_signals.contains(&signal) {
             self.result.deletion_signals.push(signal);
         }
     }
-
-    pub(super) fn record_find_delete(&mut self, roots: &[&str], ctx: &Context) {
-        self.push_deletion_signal(build_path_signal(
-            DeletionCategory::FsDelete,
-            "find -delete",
-            roots,
-            ctx,
-            false,
-        ));
+    pub(super) fn paths(
+        &mut self,
+        cat: DeletionCategory,
+        tool: &str,
+        p: &[&str],
+        ctx: &Context,
+        force: bool,
+    ) {
+        let targets: Vec<_> = p
+            .iter()
+            .filter(|s| !s.is_empty() && **s != "/dev/null")
+            .map(|s| resolve_path(s, Some(&ctx.cwd)))
+            .collect();
+        let allow = !force && !targets.is_empty() && !p.iter().any(|s| has_dynamic_pattern(s));
+        let label = match p.len() {
+            0 => "<dynamic>".to_owned(),
+            n if n > 5 => format!("{} (+{} more)", p[..5].join(", "), n - 5),
+            _ => p.join(", "),
+        };
+        self.signal(cat, tool, &label, targets, allow);
     }
-
-    pub(super) fn record_rsync_delete(&mut self, paths: &[&str], ctx: &Context) {
-        if paths.len() < 2 {
-            self.push_deletion_signal(DeletionSignal {
-                category: DeletionCategory::FsDelete,
-                tool: "rsync".into(),
-                targets: vec![],
-                target_label: "<dynamic>".into(),
-                allow_if_all_temp: false,
-            });
+    pub(super) fn redirects(&mut self, targets: &[String], words: &[String], ctx: &Context) {
+        if targets.is_empty() {
             return;
         }
-        let dest = paths[paths.len() - 1];
-        let remote = is_remote_rsync_dest(dest);
-        self.push_deletion_signal(build_path_signal(
-            DeletionCategory::FsDelete,
-            "rsync",
-            &[dest],
-            ctx,
-            remote,
-        ));
-    }
-
-    pub(super) fn inspect_redirect_truncations(
-        &mut self,
-        targets: &[String],
-        unwrapped: &[String],
-        ctx: &Context,
-    ) {
-        let empty_cmd = is_empty_truncation_cmd(unwrapped);
+        let empty = words.split_first().is_none_or(|(cmd, a)| {
+            match command_name(cmd).to_ascii_lowercase().as_str() {
+                ":" | "true" => true,
+                "cat" => a == ["/dev/null"],
+                "printf" => matches!(names(a).as_slice(), [] | [""] | ["%s", ""]),
+                "echo" => matches!(names(a).as_slice(), ["-n"] | ["-n", ""]),
+                _ => false,
+            }
+        });
         for raw in targets {
-            let dynamic = has_dynamic_pattern(raw);
-            let resolved = resolve_path(raw, Some(&ctx.cwd));
-            let existing_non_empty = !dynamic
-                && fs::metadata(&resolved)
-                    .ok()
-                    .is_some_and(|m| m.is_file() && m.len() >= 1);
-            if empty_cmd || existing_non_empty {
-                self.push_deletion_signal(DeletionSignal {
-                    category: DeletionCategory::FileTruncate,
-                    tool: "redirect".into(),
-                    targets: vec![resolved],
-                    target_label: raw.clone(),
-                    allow_if_all_temp: !dynamic,
-                });
+            let path = resolve_path(raw, Some(&ctx.cwd));
+            let known = !has_dynamic_pattern(raw);
+            if empty || known && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                self.signal(FileTruncate, "redirect", raw, vec![path], known);
             }
         }
     }
-
-    pub(super) fn inspect_command_deletions(
+    pub(super) fn deletions(
         &mut self,
         cmd: &str,
-        raw_args: &[String],
-        args: &[&str],
+        a: &[&str],
         ctx: &Context,
         bodies: &[&str],
         depth: u8,
     ) {
-        if matches!(cmd, "npx" | "pnpx" | "bunx") {
-            let pos = positional_args(args, &["-p", "--package", "-c", "--call"]);
-            if let Some((&inner, rest)) = pos.split_first() {
-                let inner_cmd = command_name(inner).to_ascii_lowercase();
-                if inner_cmd == "rimraf" {
-                    self.push_deletion_signal(build_path_signal(
-                        DeletionCategory::ScriptDelete,
-                        "rimraf",
-                        rest,
-                        ctx,
-                        true,
-                    ));
-                } else if let Some(label) = inspect_external_delete(&inner_cmd, rest) {
-                    self.push_deletion_signal(DeletionSignal {
-                        category: DeletionCategory::ExternalDelete,
-                        tool: label.clone(),
-                        targets: vec![],
-                        target_label: label,
-                        allow_if_all_temp: false,
-                    });
-                }
-            }
-            return;
-        }
+        let cmd = cmd.strip_prefix("python3.").map_or(cmd, |_| "python3");
         match cmd {
             "rm" | "unlink" | "rmdir" | "trash" | "shred" | "srm" | "wipe" => {
-                let paths = parse_fs_delete_paths(cmd, args);
-                if paths.is_empty() && is_help_or_version(args) {
-                    return;
-                }
-                self.push_deletion_signal(build_path_signal(
-                    DeletionCategory::FsDelete,
-                    cmd,
-                    &paths,
-                    ctx,
-                    false,
-                ));
-            }
-            "remove-item" | "ri" | "del" | "erase" | "rd" => {
-                let paths = powershell_delete_targets(cmd, raw_args).unwrap_or_default();
-                self.push_deletion_signal(build_path_signal(
-                    DeletionCategory::FsDelete,
-                    cmd,
-                    &paths,
-                    ctx,
-                    false,
-                ));
-            }
-            "mv" => self.inspect_mv_trash(args, ctx),
-            "truncate" => {
-                if !is_help_or_version(args) {
-                    let paths = parse_truncate_paths(args);
-                    self.push_deletion_signal(build_path_signal(
-                        DeletionCategory::FileTruncate,
-                        "truncate",
-                        &paths,
-                        ctx,
-                        false,
-                    ));
+                let shred = "-n -s --iterations --size --random-source";
+                let o = lexer::Options::parse(a, "", if cmd == "shred" { shred } else { "" });
+                if !o.paths.is_empty() || !is_help_or_version(a) {
+                    self.paths(FsDelete, cmd, &o.paths, ctx, false);
                 }
             }
-            "cp" => self.inspect_cp_dev_null(args, ctx),
-            "dd" => self.inspect_dd_dev_null(args, ctx),
-            "git" => self.inspect_git_deletion(args, ctx, depth),
-            "sqlite3" | "duckdb" | "psql" | "mysql" | "mariadb" | "redis-cli" | "mongosh"
-            | "mongo" | "defaults" | "security" => self.inspect_db_deletion(cmd, args, bodies),
-            "python" | "python3" | "node" | "bun" | "deno" | "perl" | "ruby" | "osascript" => {
-                self.inspect_script_deletion(cmd, args, ctx, bodies, depth);
-            }
-            _ if cmd.starts_with("python3.") => {
-                self.inspect_script_deletion("python3", args, ctx, bodies, depth);
-            }
-            _ => {
-                if let Some(label) = inspect_external_delete(cmd, args) {
-                    self.push_deletion_signal(DeletionSignal {
-                        category: DeletionCategory::ExternalDelete,
-                        tool: label.clone(),
-                        targets: vec![],
-                        target_label: label,
-                        allow_if_all_temp: false,
-                    });
-                }
-            }
-        }
-    }
-
-    fn inspect_db_deletion(&mut self, cmd: &str, args: &[&str], bodies: &[&str]) {
-        let hit_label: Option<String> = match cmd {
-            "sqlite3" | "duckdb" | "psql" | "mysql" | "mariadb" => {
-                let combined = args.join(" ");
-                (matches_re(&SQL_DELETE_RE, &combined)
-                    || bodies.iter().any(|b| matches_re(&SQL_DELETE_RE, b)))
-                .then(|| format!("{cmd} SQL delete"))
-            }
-            "redis-cli" => {
-                let pos = positional_args(
-                    args,
-                    &[
-                        "-h", "-p", "-s", "-a", "-u", "-n", "--user", "--pass", "-r", "-i",
-                    ],
-                );
-                let combined = pos.join(" ");
-                (matches_re(&REDIS_DELETE_RE, &combined)
-                    || bodies.iter().any(|b| matches_re(&REDIS_DELETE_RE, b)))
-                .then(|| "redis-cli delete".into())
-            }
-            "mongosh" | "mongo" => {
-                let combined = args.join(" ");
-                (matches_re(&MONGO_DELETE_RE, &combined)
-                    || bodies.iter().any(|b| matches_re(&MONGO_DELETE_RE, b)))
-                .then(|| format!("{cmd} delete"))
-            }
-            "defaults" => {
-                let pos = positional_args(args, &[]);
-                (pos.first().copied() == Some("delete")).then(|| "defaults delete".into())
-            }
-            "security" => {
-                let pos = positional_args(args, &[]);
-                pos.first().copied().and_then(|sub| {
-                    matches!(
-                        sub,
-                        "delete-generic-password" | "delete-internet-password" | "delete-keychain"
-                    )
-                    .then(|| format!("security {sub}"))
-                })
-            }
-            _ => None,
-        };
-        if let Some(label) = hit_label {
-            self.push_deletion_signal(DeletionSignal {
-                category: DeletionCategory::DbDelete,
-                tool: cmd.into(),
-                targets: vec![],
-                target_label: label,
-                allow_if_all_temp: false,
-            });
-        }
-    }
-
-    fn inspect_mv_trash(&mut self, args: &[&str], ctx: &Context) {
-        let (mut paths, target) = parse_cp_mv(args);
-        let dest = if let Some(t) = target {
-            Some(t)
-        } else if paths.len() >= 2 {
-            paths.pop()
-        } else {
-            None
-        };
-        if let Some(d) = dest {
-            if is_trash_or_null_dest(d, ctx) {
-                self.push_deletion_signal(build_path_signal(
-                    DeletionCategory::FsDelete,
-                    "mv",
-                    &paths,
-                    ctx,
-                    false,
-                ));
-            }
-        }
-    }
-
-    fn inspect_cp_dev_null(&mut self, args: &[&str], ctx: &Context) {
-        let (mut paths, target) = parse_cp_mv(args);
-        let dest = if let Some(t) = target {
-            Some(t)
-        } else if paths.len() >= 2 {
-            paths.pop()
-        } else {
-            None
-        };
-        if paths.contains(&"/dev/null") {
-            let dst_slice: Vec<&str> = dest.into_iter().collect();
-            self.push_deletion_signal(build_path_signal(
-                DeletionCategory::FileTruncate,
-                "cp",
-                &dst_slice,
-                ctx,
-                false,
-            ));
-        }
-    }
-
-    fn inspect_dd_dev_null(&mut self, args: &[&str], ctx: &Context) {
-        if !args
-            .iter()
-            .any(|a| matches!(*a, "if=/dev/null" | "if=/dev/zero"))
-        {
-            return;
-        }
-        let outputs: Vec<&str> = args
-            .iter()
-            .filter_map(|s| s.strip_prefix("of="))
-            .filter(|s| !s.is_empty() && *s != "/dev/null")
-            .collect();
-        if !outputs.is_empty() {
-            self.push_deletion_signal(build_path_signal(
-                DeletionCategory::FileTruncate,
-                "dd",
-                &outputs,
-                ctx,
-                false,
-            ));
-        }
-    }
-
-    fn inspect_script_deletion(
-        &mut self,
-        cmd: &str,
-        args: &[&str],
-        ctx: &Context,
-        bodies: &[&str],
-        depth: u8,
-    ) {
-        let scripts = collect_inline_scripts(cmd, args, bodies);
-        if cmd == "osascript" {
-            if let Some(re) = OSASCRIPT_SHELL_RE.as_ref() {
-                for script in &scripts {
-                    for cap in re.captures_iter(script) {
-                        if let Some(inner) = cap.get(1) {
-                            let unescaped =
-                                inner.as_str().replace("\\\"", "\"").replace("\\\\", "\\");
-                            self.inspect_nested(&unescaped, ctx, depth);
-                        }
+            "npx" | "pnpx" | "bunx" => {
+                let pos = positional(a, "-p --package -c --call");
+                if let Some((inner, rest)) = pos.split_first() {
+                    let key = command_name(inner).to_ascii_lowercase();
+                    if key == "rimraf" {
+                        self.paths(ScriptDelete, "rimraf", rest, ctx, true);
+                    } else if let Some(s) = external(&key, rest) {
+                        self.signal(ExternalDelete, &s, &s, vec![], false);
                     }
                 }
             }
+            "python" | "python3" | "node" | "bun" | "deno" | "perl" | "ruby" | "osascript" => {
+                let mut hit = false;
+                for s in scripts(cmd, a, bodies) {
+                    hit |= match cmd {
+                        "python" | "python3" => {
+                            PY_DELETE_RE.is_match(s) || SQL_DELETE_RE.is_match(s)
+                        }
+                        "perl" | "ruby" => PERL_RUBY_DELETE_RE.is_match(s),
+                        "osascript" => {
+                            for cap in OSASCRIPT_SHELL_RE.captures_iter(s) {
+                                let script = cap[1].replace("\\\"", "\"").replace("\\\\", "\\");
+                                self.inspect_nested(&script, ctx, depth);
+                            }
+                            OSASCRIPT_DELETE_RE.is_match(s)
+                        }
+                        _ => JS_DELETE_RE.is_match(s),
+                    };
+                }
+                if hit {
+                    let label = format!("{cmd} inline script");
+                    self.signal(ScriptDelete, cmd, &label, vec![], false);
+                }
+            }
+            _ => {
+                if let Some(s) = database(cmd, a, bodies) {
+                    self.signal(DbDelete, cmd, &s, vec![], false);
+                } else if let Some(s) = external(cmd, a) {
+                    self.signal(ExternalDelete, &s, &s, vec![], false);
+                }
+            }
         }
-        let hit = scripts.iter().any(|s| match cmd {
-            "python" | "python3" => matches_re(&PY_DELETE_RE, s) || matches_re(&SQL_DELETE_RE, s),
-            "node" | "bun" | "deno" => matches_re(&JS_DELETE_RE, s),
-            "perl" | "ruby" => matches_re(&PERL_RUBY_DELETE_RE, s),
-            "osascript" => matches_re(&OSASCRIPT_DELETE_RE, s),
+    }
+}
+
+patterns! {
+    ESCAPE = r"\\(.)";
+    PRINTF = r"\\(.)|%([sqb%])";
+}
+fn render(fmt: &str, mut args: &[&str], printf: bool) -> String {
+    let re = if printf { &PRINTF } else { &ESCAPE };
+    let mut out = re
+        .replace_all(fmt, |cap: &regex::Captures| {
+            if let Some(c) = cap.get(1) {
+                return match c.as_str() {
+                    "n" => "\n",
+                    "r" => "\r",
+                    "t" => "\t",
+                    "\\" => "\\",
+                    _ => &cap[0],
+                }
+                .to_owned();
+            }
+            if &cap[2] == "%" {
+                return "%".to_owned();
+            }
+            let Some((arg, rest)) = args.split_first() else {
+                return String::new();
+            };
+            args = rest;
+            if &cap[2] == "b" {
+                render(arg, &[], false)
+            } else {
+                arg.to_string()
+            }
+        })
+        .into_owned();
+    for s in args {
+        if !fmt.contains('%') || !out.is_empty() && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        out.push_str(s);
+    }
+    out
+}
+pub(super) fn extract_pipe_payload(cmd: &str, args: &[String], bodies: &[String]) -> Vec<String> {
+    let a = names(args);
+    let s = match cmd.to_ascii_lowercase().as_str() {
+        "cat" | "tee" => return bodies.to_vec(),
+        "echo" => {
+            let mut escapes = false;
+            let mut it = a.iter().copied().peekable();
+            while let Some(s) = it.next_if(|s| {
+                s.strip_prefix('-')
+                    .is_some_and(|f| !f.is_empty() && f.chars().all(|c| "neE".contains(c)))
+            }) {
+                escapes = (escapes || s.contains('e')) && !s.contains('E');
+            }
+            let s = it.collect::<Vec<_>>().join(" ");
+            if escapes {
+                render(&s, &[], false)
+            } else {
+                s
+            }
+        }
+        "printf" => match a.strip_prefix(&["--"]).unwrap_or(&a) {
+            [] | ["-v", ..] => return vec![],
+            [fmt, rest @ ..] => render(fmt, rest, !rest.is_empty()),
+        },
+        _ => return vec![],
+    };
+    if s.is_empty() {
+        vec![]
+    } else {
+        vec![s]
+    }
+}
+
+impl Inspector<'_> {
+    pub(super) fn git_command(&mut self, a: &[&str], ctx: &Context, depth: u8) {
+        let mut local = ctx.clone();
+        let mut args = a.iter();
+        let mut work = None;
+        let mut aliases = vec![];
+        let action = loop {
+            let Some(&s) = args.next() else { break None };
+            match s {
+                "--work-tree" => work = args.next().copied(),
+                "--git-dir" | "--namespace" | "--config-env" => {
+                    args.next();
+                }
+                _ if s.starts_with("--work-tree=") => work = s.split_once('=').map(|p| p.1),
+                _ if s.starts_with("-C") || s.starts_with("-c") => {
+                    let Some(v) = s
+                        .get(2..)
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| args.next().copied())
+                    else {
+                        break None;
+                    };
+                    if s.starts_with("-C") {
+                        local.cwd = resolve_path(v, Some(&local.cwd));
+                        continue;
+                    }
+                    if let Some(cap) = GIT_ALIAS.captures(v) {
+                        aliases.push(cap[1].trim().to_owned());
+                    }
+                }
+                _ if s.starts_with('-') => (),
+                _ => break Some(s),
+            }
+        };
+        if let Some(p) = work {
+            local.cwd = resolve_path(p, Some(&local.cwd));
+        }
+        for s in aliases {
+            self.inspect_nested(&s, &local, depth);
+        }
+        let Some(cmd) = action else { return };
+        let ctx = &local;
+        let a = args.as_slice();
+        let i = a.iter().position(|s| *s == "--").unwrap_or(a.len());
+        let opts = &a[..i];
+        let explicit = a.get(i + 1..);
+        let mut read_only = true;
+        if listed("diff log show", cmd) {
+            let mut it = opts.iter().copied();
+            while let Some(s) = it.next() {
+                let path = match s {
+                    "--output" | "-o" => it.next(),
+                    "--ext-diff" | "--textconv" => None,
+                    _ if s.starts_with("-o") => s.strip_prefix("-o"),
+                    _ if s.starts_with("--output=") => s.strip_prefix("--output="),
+                    _ => continue,
+                };
+                read_only = false;
+                match path {
+                    Some(p) => self.write(p, ctx),
+                    None => self.incomplete(ctx),
+                }
+            }
+        }
+        if read_only && listed("status diff", cmd) {
+            self.result.has_git_diff_or_status = true;
+            self.check(CheckKind::Git, ctx.cwd.clone());
+        }
+        if listed("diff log show status", cmd) {
+            return;
+        }
+        self.git_action(cmd, opts, explicit, ctx);
+    }
+    fn git_action(&mut self, cmd: &str, a: &[&str], explicit: Option<&[&str]>, ctx: &Context) {
+        let short = match cmd {
+            "checkout" => "bB",
+            "restore" => "s",
+            "clean" => "e",
+            "tag" => "muF",
+            _ => "",
+        };
+        let o = lexer::Options::parse(
+            a,
+            short,
+            "--source --exclude --orphan --conflict --pathspec-from-file",
+        );
+        let force = o.has("f --force");
+        let dry = o.has("n --dry-run");
+        let checkout =
+            force || explicit.is_some() || a.iter().any(|s| s.starts_with("--pathspec-from-file"));
+        let mut paths = o.paths.clone();
+        let sub = paths.first().copied().unwrap_or("");
+        let branch = o.has("b B --orphan") || paths.is_empty();
+        let looks_like_path = || {
+            paths.len() > 1
+                || listed(". ..", sub)
+                || sub.starts_with("./")
+                || sub.starts_with("../")
+                || sub.contains(['*', '?', '['])
+                || resolve_path(sub, Some(&ctx.cwd)).exists()
+        };
+        let destructive = match cmd {
+            "checkout" => checkout || !branch && looks_like_path(),
+            "rm" => !dry,
+            "clean" => force && !dry,
+            "reset" => a.contains(&"--hard"),
+            "restore" => !o.has("S --staged") || o.has("W --worktree"),
+            "switch" => force || a.contains(&"--discard-changes"),
+            "stash" => listed("drop clear", sub),
+            "branch" => o.has("D") || force && o.has("d --delete"),
+            "push" => {
+                force
+                    || o.has("d --delete --force-with-lease --force-if-includes --mirror")
+                    || paths
+                        .iter()
+                        .any(|s| s.len() > 1 && s.starts_with([':', '+']))
+            }
+            "worktree" => sub == "remove",
+            "tag" => o.has("d --delete"),
+            "filter-branch" | "filter-repo" => true,
+            "update-ref" => o.has("d"),
+            "reflog" => sub == "expire",
+            "gc" => a.contains(&"--prune=now") || a.windows(2).any(|p| p == ["--prune", "now"]),
             _ => false,
-        });
-        if hit {
-            self.push_deletion_signal(DeletionSignal {
-                category: DeletionCategory::ScriptDelete,
-                tool: cmd.into(),
-                targets: vec![],
-                target_label: format!("{cmd} inline script"),
-                allow_if_all_temp: false,
-            });
+        };
+        if destructive && !is_help_or_version(a) {
+            let label = format!("git {cmd}");
+            self.signal(GitDestructive, &label, &label, vec![], false);
+        }
+        if listed("checkout restore clean rm mv", cmd) {
+            match cmd {
+                "checkout" if checkout => paths.clear(),
+                "checkout" if !branch => (),
+                "mv" if !dry => (),
+                _ if !destructive => return,
+                _ => (),
+            }
+            paths.extend_from_slice(explicit.unwrap_or_default());
+            if paths.is_empty() {
+                paths.push(".");
+            }
+            for p in paths {
+                self.write(p, ctx);
+            }
+            return;
+        }
+        if a.contains(&"--help") || a.contains(&"-h") {
+            return;
+        }
+        match cmd {
+            "apply" if !o.has("--check --stat --summary --numstat") => (),
+            "reset" if destructive => (),
+            "switch" | "pull" | "merge" | "rebase" | "cherry-pick" | "am" | "revert" => (),
+            "stash" if sub.is_empty() || listed("push save pop apply drop clear branch", sub) => (),
+            "worktree" if listed("add remove move", sub) => {
+                self.write(".", ctx);
+                for p in paths[1..].iter().chain(explicit.unwrap_or_default()) {
+                    if sub == "add" || !p.starts_with('-') {
+                        self.write(p, ctx);
+                    }
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.write(".", ctx);
+    }
+}
+fn readonly_git(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str).take_while(|s| *s != "--");
+    while let Some(s) = args.next() {
+        if s.starts_with("-c") || s == "--config-env" || s.starts_with("--config-env=") {
+            return false;
+        }
+        if listed("-C --git-dir --work-tree --namespace", s) {
+            args.next();
+        } else if !s.starts_with('-') {
+            return listed("status diff log show", s)
+                && !args.any(|s| {
+                    s.starts_with("-o")
+                        || s.starts_with("--output=")
+                        || listed("--output --ext-diff --textconv", s)
+                });
+        }
+    }
+    false
+}
+impl Inspector<'_> {
+    pub(super) fn fail_closed_max_depth(&mut self, tool: &str, ctx: &Context) {
+        self.incomplete(ctx);
+        let targets = vec![ctx.cwd.clone()];
+        self.signal(ScriptDelete, tool, "<max-depth>", targets, false);
+    }
+    pub(super) fn dynamic(&mut self, cmd: &str, args: &[String], ctx: &Context) {
+        self.result.analysis_incomplete = true;
+        let mut paths = lexer::Options::parse(&names(args), "", "").paths;
+        if paths.is_empty() {
+            paths.push(".");
+        }
+        let targets = paths
+            .iter()
+            .map(|p| {
+                self.write(p, ctx);
+                resolve_path(p, Some(&ctx.cwd))
+            })
+            .collect();
+        self.signal(FsDelete, "<dynamic>", cmd, targets, false);
+    }
+    pub(super) fn fail_closed_xargs(
+        &mut self,
+        cmd: &str,
+        a: &[String],
+        ctx: &Context,
+        before: (usize, usize),
+        pipe: bool,
+    ) {
+        let lower = cmd.to_ascii_lowercase();
+        if is_test_builtin(&lower) || lower == "git" && readonly_git(a) {
+            return;
+        }
+        const MUTATING: &str = "sh bash zsh dash ksh fish powershell pwsh eval python python3 node deno bun ruby perl php lua awk gawk mawk
+                osascript sed rm unlink rmdir trash shred srm wipe mv cp touch tee truncate patch dd rsync curl wget install ln
+                chmod chown chgrp tar unzip find git remove-item ri del erase rd set-content out-file add-content clear-content";
+        let mutating = listed(MUTATING, &lower)
+            || lower.starts_with("python3.")
+            || has_dynamic_pattern(&lower);
+        let unknown = pipe
+            || self.result.shell_write_targets.len() == before.0
+            || a.iter().any(|s| has_dynamic_pattern(s));
+        if mutating && unknown {
+            self.incomplete(ctx);
+            if self.result.deletion_signals[before.1..]
+                .iter()
+                .all(|s| s.allow_if_all_temp)
+            {
+                let tool = format!("xargs {cmd}");
+                let paths = vec![ctx.cwd.clone()];
+                self.signal(FsDelete, &tool, "<xargs-dynamic>", paths, false);
+            }
         }
     }
 }
