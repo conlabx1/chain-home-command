@@ -88,7 +88,7 @@ macOS와 GNU/Linux의 arm64 및 x86_64에서 [업데이터](scripts/chain-home-u
 
 `chain-home --help`에 표시되는 공개 최상위 명령은 도움말, 별칭, 내부 훅을 제외하고 25개입니다. v5.0.0에서 통합 감사 명령 `audit`, 선택형 리포트 전용 하위 명령 5개(`all`, `history`, `slop`, `tests`, `skills` 및 `all`의 별칭 `garden`), 기존 숨김 감사 별칭, Web UI의 워크플로 및 마일스톤 수집기를 제거했습니다. `deletion-audit`와 `dataset-diff`는 공개 최상위 명령으로 승격했습니다. 워커는 CLI 엔진으로 실행합니다.
 
-v5.0.0에서는 `shell_parser`를 테이블 기반 가드로 통합하고 핵심 Web UI를 `dashboard-core.js`와 `dashboard-controls.js`로 나눴습니다. `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, `dataset`을 정리하고 공통 파일시스템 처리를 `fs_util`로 모았으며 `LazyLock`으로 정적 정규식을 캐시합니다. 이전 릴리스 대비 `src/`는 88,285줄에서 66,197줄(-25.0%)로, `src/`와 `tests/` 전체 Rust 코드는 100,201줄에서 73,684줄(-26.5%)로 줄었습니다.
+v5.0.0에서는 `shell_parser`를 테이블 기반 가드로 통합하고 핵심 Web UI를 `dashboard-core.js`와 `dashboard-controls.js`로 나눴습니다. `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, `dataset`을 정리하고 공통 파일시스템 처리를 `fs_util`로 모았으며 `LazyLock`으로 정적 정규식을 캐시합니다. 이전 릴리스 대비 `src/`는 88,285줄에서 66,289줄(-24.9%)로, `src/`와 `tests/` 전체 Rust 코드는 100,201줄에서 73,776줄(-26.4%)로 줄었습니다.
 
 ### 실행, 배정, 관제
 

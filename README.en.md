@@ -88,7 +88,7 @@ After installation, the updater validates the plugin with `agy` when available. 
 
 `chain-home --help` lists 25 public top-level commands, excluding help, aliases, and hidden hooks. v5.0.0 removed the `audit` umbrella, its five optional report-only subcommands (`all`, `history`, `slop`, `tests`, and `skills`, with `garden` as an alias for `all`), the hidden audit aliases, and the Web UI workflow and milestone scrapers. `deletion-audit` and `dataset-diff` are now public top-level commands. Workers run through CLI engines.
 
-v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI split into `dashboard-core.js` and `dashboard-controls.js`, and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Common filesystem helpers moved into `fs_util`, and `LazyLock` caches static regexes. Compared with the previous release, `src/` fell from 88,285 to 66,197 lines (-25.0%), and all Rust under `src/` and `tests/` fell from 100,201 to 73,684 lines (-26.5%).
+v5.0.0 consolidated `shell_parser` into a table-driven guard, kept a core Web UI split into `dashboard-core.js` and `dashboard-controls.js`, and simplified `runner`, `quota`, `bug_check`, `checklist`, `deletion_watch`, and `dataset`. Common filesystem helpers moved into `fs_util`, and `LazyLock` caches static regexes. Compared with the previous release, `src/` fell from 88,285 to 66,289 lines (-24.9%), and all Rust under `src/` and `tests/` fell from 100,201 to 73,776 lines (-26.4%).
 
 ### Execution, allocation, and observability
 
