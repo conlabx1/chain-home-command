@@ -374,6 +374,26 @@ fn implicit_loops_use_shell_positional_args() {
 }
 
 #[test]
+fn invalid_set_options_preserve_positional_args() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    let settings = resolve_path("~/.gemini/settings.json", Some(base));
+    each!(base, result, result.analysis_incomplete && result.shell_write_targets.contains(&settings);
+        r#"set -- ~/.gemini/settings.json; set -o bogus safe; for p; do rm -f "$p"; done"#,
+        r#"set -- ~/.gemini/settings.json; set +; for p; do rm -f "$p"; done"#,
+        r#"set -- ~/.gemini/settings.json; set + safe; for p; do rm -f "$p"; done"#,
+    );
+}
+
+#[test]
+fn set_option_listing_and_invalid_flags() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    each!(base, result, !result.analysis_incomplete; "set -o; ls", "set +o; ls");
+    each!(base, result, result.analysis_incomplete; "set --posix; ls", "set -z; ls");
+}
+
+#[test]
 fn invalid_shifts_preserve_positional_args() {
     let tmp = TempDir::new();
     let base = &tmp.0;
@@ -397,6 +417,14 @@ fn invalid_shifts_preserve_positional_args() {
 }
 
 #[test]
+fn shifts_without_positional_args() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    each!(base, result, result.analysis_incomplete; "shift; ls", "shift abc; ls", "shift -1; ls");
+    assert!(!inspect("shift 0; ls", base).analysis_incomplete);
+}
+
+#[test]
 fn bash_command_uses_its_own_positional_args() {
     let tmp = TempDir::new();
     let base = &tmp.0;
@@ -407,6 +435,17 @@ fn bash_command_uses_its_own_positional_args() {
     );
     assert!(result.shell_write_targets.contains(&settings));
     assert!(!result.deletion_signals.is_empty());
+}
+
+#[test]
+fn shells_reading_stdin_do_not_inherit_positional_args() {
+    let tmp = TempDir::new();
+    let base = &tmp.0;
+    let safe = resolve_path("safe", Some(base));
+    each!(base, result, !result.shell_write_targets.contains(&safe);
+        r#"set -- safe; echo 'rm -f "$1"' | sh"#,
+        "set -- safe; sh <<'EOF'\nrm -f \"$1\"\nEOF",
+    );
 }
 
 #[test]

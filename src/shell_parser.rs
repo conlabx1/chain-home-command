@@ -93,6 +93,36 @@ fn ignored(path: &str) -> bool {
 
 pub(super) const MAX_SHELL_DEPTH: u8 = 8;
 
+const SET_NAMED_OPTIONS: &[&str] = &[
+    "allexport",
+    "braceexpand",
+    "emacs",
+    "errexit",
+    "errtrace",
+    "functrace",
+    "hashall",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "interactive-comments",
+    "keyword",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "nolog",
+    "notify",
+    "nounset",
+    "onecmd",
+    "physical",
+    "pipefail",
+    "posix",
+    "privileged",
+    "verbose",
+    "vi",
+    "xtrace",
+];
+
 #[derive(Clone)]
 pub(super) struct Context {
     pub(super) cwd: PathBuf,
@@ -412,17 +442,25 @@ impl Inspector<'_> {
                     }
                     break;
                 }
+                "+" => {
+                    self.limit();
+                    break;
+                }
+                "-o" | "+o" if i + 1 == args.len() => break,
                 arg if arg.starts_with("--") => {
                     self.limit();
                     break;
                 }
                 arg if arg.len() > 1 && arg.starts_with(['-', '+']) => {
                     let o_count = arg[1..].bytes().filter(|&b| b == b'o').count();
-                    if arg.as_bytes()[1..]
+                    let invalid_flag = arg.as_bytes()[1..]
                         .iter()
-                        .any(|b| !b"abefhkmnoptuvxBCEHPT".contains(b))
-                        || i + 1 + o_count > args.len()
-                    {
+                        .any(|b| !b"abefhkmnoptuvxBCEHPT".contains(b));
+                    let invalid_named = i + 1 + o_count > args.len()
+                        || args[i + 1..i + 1 + o_count]
+                            .iter()
+                            .any(|name| !SET_NAMED_OPTIONS.contains(&name.as_str()));
+                    if invalid_flag || invalid_named {
                         self.limit();
                         break;
                     }
