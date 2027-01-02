@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn scaffold_judgment_skills_and_skill_audit_cli() {
+fn scaffold_judgment_skills_cli() {
     let f = Sandbox::new();
     let scaf = f.run(&["scaffold", ".", "--judgment-skills"]);
     stdout(&scaf, 0);
@@ -13,24 +13,6 @@ fn scaffold_judgment_skills_and_skill_audit_cli() {
             .join("SKILL.md")
             .is_file());
     }
-
-    let clean_audit: Value = json_output(f.run(&["skill-audit", ".", "--json"]));
-    assert_eq!(clean_audit["reportOnly"], true);
-    assert_eq!(clean_audit["filesScanned"], 3);
-    assert_eq!(clean_audit["findings"].as_array().unwrap().len(), 0);
-
-    fs::create_dir_all(f.repo().join("rules")).unwrap();
-    fs::write(
-        f.repo().join("rules/noisy.md"),
-        "# Noisy\n- Run cargo fmt and clippy on every file.\n",
-    )
-    .unwrap();
-    let dirty_audit: Value = json_output(f.run(&["skill-audit", ".", "--json"]));
-    assert!(dirty_audit["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["kind"] == "mechanical_rule_in_prose"));
 }
 
 #[test]

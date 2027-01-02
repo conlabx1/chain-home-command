@@ -392,6 +392,8 @@ fn help_lists_everyday_commands_and_internal_commands_still_run() {
         ("verify", "형식 검증 명세"),
         ("run", "워커 실행 및 변경 판정·장부 기록"),
         ("status", "차단 건수와 최근 장부 조회"),
+        ("deletion-audit", "삭제 감시 및 차단 감사 로그 조회"),
+        ("dataset-diff", "데이터셋의 행·컬럼·필드 축소 비교"),
     ] {
         assert!(
             help.lines().any(|line| {
@@ -858,8 +860,6 @@ mod v211_guards;
 mod v34_guards;
 #[path = "cli/v3_guards.rs"]
 mod v3_guards;
-#[path = "cli/v42_audit.rs"]
-mod v42_audit;
 #[cfg(unix)]
 #[path = "cli/watchdog.rs"]
 mod watchdog;

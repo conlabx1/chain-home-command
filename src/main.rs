@@ -1,9 +1,9 @@
 use chain_home_command::{
-    allocate, audit,
+    allocate,
     automerge::evaluate_automerge,
     boost, bug_check, checklist,
     config::{load_config, load_config_with_repo_toml},
-    dataset, garden, history_audit,
+    dataset, deletion_watch,
     hooks::{run_hook, HookEvent, Host},
     init::{self, Layout, Mode, TargetHost},
     ledger::WorkerRunSummary,
@@ -11,9 +11,9 @@ use chain_home_command::{
     paths::{find_git_root, resolve_path},
     pipeline, policy, quota, receipt, report,
     runner::{self, RunArgs},
-    sandbox, selftest, skill_audit, slop,
+    sandbox, selftest,
     static_audit::{evaluate_static_audit, repo_toml_at, DiffOptions},
-    status, test_audit, ui, verify, watchdog,
+    status, ui, verify, watchdog,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -39,7 +39,7 @@ use std::{
   chain-home run --tier fast --mode readonly --workdir . --prompt "변경 검토"
   chain-home checklist --mode dev --diff HEAD~1
   chain-home static-audit .
-  chain-home audit all ."#
+  chain-home deletion-audit"#
 )]
 struct Cli {
     #[arg(
@@ -94,25 +94,10 @@ enum Commands {
     )]
     Pipeline(pipeline::PipelineArgs),
     #[command(
-        about = "리포트 전용·삭제·데이터셋 선택형 감사 통합 실행(all|history|slop|tests|skills|deletions|dataset)",
-        after_help = "예시:\n  chain-home audit all . --days 7 --json\n  chain-home audit history --days 30 --json\n  chain-home audit slop . --json\n  chain-home audit tests . --days 30 --json\n  chain-home audit skills .\n  chain-home audit deletions --blocked-only --json\n  chain-home audit dataset --git data/items.csv --base HEAD --json"
-    )]
-    Audit(audit::AuditArgs),
-    #[command(hide = true)]
-    AuditHistory(history_audit::HistoryAuditArgs),
-    #[command(hide = true)]
-    SlopAudit(slop::SlopAuditArgs),
-    #[command(hide = true)]
-    TestAudit(test_audit::TestAuditArgs),
-    #[command(
         about = "다국어 실측 버그 패턴(42종) 및 언어별 읽기 전용 도구 검사(리포트 전용)",
         after_help = "예시:\n  chain-home bug-check . --fail-on p1\n  chain-home bug-check . --full --json"
     )]
     BugCheck(bug_check::BugCheckArgs),
-    #[command(hide = true)]
-    SkillAudit(skill_audit::SkillAuditArgs),
-    #[command(hide = true)]
-    Garden(garden::GardenArgs),
     #[command(
         about = "세션별 자동 모드(Claude UltraCode, GPT Astra Persistent) 조회 및 ON/OFF 전환"
     )]
@@ -195,9 +180,9 @@ enum Commands {
         #[arg(long, help = "통계와 최근 장부를 JSON으로 출력")]
         json: bool,
     },
-    #[command(hide = true)]
-    DeletionAudit(audit::DeletionAuditArgs),
-    #[command(hide = true)]
+    #[command(about = "삭제 감시 및 차단 감사 로그 조회")]
+    DeletionAudit(deletion_watch::DeletionAuditArgs),
+    #[command(about = "데이터셋의 행·컬럼·필드 축소 비교")]
     DatasetDiff(dataset::DatasetDiffArgs),
     #[command(about = "지정한 경로의 가드 강제 여부와 판정 이유 확인")]
     Check {
@@ -532,30 +517,23 @@ fn optional<T: std::str::FromStr>(s: &str, name: &str) -> io::Result<Option<T>> 
 }
 
 fn dispatch_audits(command: Commands) -> io::Result<i32> {
-    use audit::{AuditArgs, AuditCommand};
-    let audit_cmd = match command {
-        Commands::Audit(args) => return audit::run(args),
-        Commands::AuditHistory(a) => AuditCommand::History(a),
-        Commands::SlopAudit(a) => AuditCommand::Slop(a),
-        Commands::TestAudit(a) => AuditCommand::Tests(a),
-        Commands::SkillAudit(a) => AuditCommand::Skills(a),
-        Commands::Garden(a) => AuditCommand::All(a),
-        Commands::DeletionAudit(a) => AuditCommand::Deletions(a),
-        Commands::DatasetDiff(a) => AuditCommand::Dataset(a),
-        Commands::Checklist(args) => return Ok(if checklist::run(args)? { 2 } else { 0 }),
-        Commands::BugCheck(args) => return bug_check::run(args),
-        Commands::Verify(args) => return Ok(i32::from(!verify::run(args)?)),
+    match command {
+        Commands::DeletionAudit(a) => {
+            deletion_watch::run_deletion_audit(a.limit, a.blocked_only, a.json)?;
+            Ok(0)
+        }
+        Commands::DatasetDiff(a) => dataset::run_dataset_diff_cli(a),
+        Commands::Checklist(args) => Ok(if checklist::run(args)? { 2 } else { 0 }),
+        Commands::BugCheck(args) => bug_check::run(args),
+        Commands::Verify(args) => Ok(i32::from(!verify::run(args)?)),
         Commands::Report(args) => {
             report::run(args)?;
-            return Ok(0);
+            Ok(0)
         }
-        Commands::StaticAudit(args) => {
-            return Ok(i32::from(!args.audit.run(false, args.allow_skipped)?))
-        }
-        Commands::CheckAutomerge(args) => return Ok(i32::from(!args.run(true, false)?)),
-        other => return dispatch_setup(other),
-    };
-    audit::run(AuditArgs { command: audit_cmd })
+        Commands::StaticAudit(args) => Ok(i32::from(!args.audit.run(false, args.allow_skipped)?)),
+        Commands::CheckAutomerge(args) => Ok(i32::from(!args.run(true, false)?)),
+        other => dispatch_setup(other),
+    }
 }
 
 fn dispatch_setup(command: Commands) -> io::Result<i32> {

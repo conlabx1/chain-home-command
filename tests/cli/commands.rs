@@ -975,16 +975,69 @@ deny_pools = ["openai"]
 }
 
 #[test]
-fn garden_cli_json_reports_retained_audits() {
+fn deletion_audit_filters_and_prints_json() {
+    use chain_home_command::deletion_watch::DeletionAuditEntry;
+
     let f = Sandbox::new();
-    fs::write(f.repo().join("README.md"), "# Demo\n").unwrap();
-    let out = f.run(&["garden", ".", "--days", "7", "--json"]);
-    let body: Value = serde_json::from_str(&stdout(&out, 0)).unwrap();
-    assert_eq!(body["reportOnly"], true);
-    assert_eq!(body["claudeHistoryExcluded"], true);
-    assert!(body.get("bugCheck").is_some());
-    assert!(body.get("skillAudit").is_some());
-    assert!(body.get("readiness").is_none());
+    let state_dir = f.0.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let entry = DeletionAuditEntry {
+        timestamp: 1,
+        session_id: "audit-fixture".into(),
+        action: "blocked".into(),
+        category: "fs_delete".into(),
+        ..Default::default()
+    };
+    fs::write(
+        state_dir.join("deletion-audit.jsonl"),
+        format!("{}\n", serde_json::to_string(&entry).unwrap()),
+    )
+    .unwrap();
+    let report = json_output(f.run(&[
+        "deletion-audit",
+        "--limit",
+        "10",
+        "--blocked-only",
+        "--json",
+    ]));
+    assert_eq!(report, json!([entry]));
+}
+
+#[test]
+fn dataset_diff_propagates_exit_codes_and_accepts_hyphen_paths() {
+    let f = Sandbox::new();
+    let before = f.repo().join("before.csv");
+    let after = f.repo().join("after.csv");
+    fs::write(&before, "id,name\n1,a\n2,b\n").unwrap();
+    fs::write(&after, "id,name\n1,a\n").unwrap();
+
+    let equal = json_output(f.run(&["dataset-diff", "before.csv", "before.csv", "--json"]));
+    assert_eq!(equal["passed"], true);
+
+    let dropped: Value = serde_json::from_str(&stdout(
+        &f.run(&["dataset-diff", "before.csv", "after.csv", "--json"]),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(dropped["passed"], false);
+
+    let missing = f.run(&[
+        "dataset-diff",
+        "missing_before.csv",
+        "missing_after.csv",
+        "--json",
+    ]);
+    assert_eq!(missing.status.code(), Some(2));
+
+    fs::copy(&before, f.repo().join("-before.csv")).unwrap();
+    fs::copy(&after, f.repo().join("-after.csv")).unwrap();
+    let hyphen: Value = serde_json::from_str(&stdout(
+        &f.run(&["dataset-diff", "--json", "--", "-before.csv", "-after.csv"]),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(hyphen["passed"], false);
+    assert_eq!(hyphen["issues"][0]["kind"], "dataset_row_loss");
 }
 
 fn split_cli_example(line: &str) -> Vec<String> {
@@ -1020,7 +1073,6 @@ fn help_examples_use_valid_flags_and_pipeline_uses_impl_pool() {
         &["run", "--help"],
         &["allocate", "--help"],
         &["pipeline", "--help"],
-        &["audit", "--help"],
         &["bug-check", "--help"],
         &["verify", "--help"],
         &["static-audit", "--help"],

@@ -2,6 +2,7 @@ use crate::{
     automerge::evaluate_automerge,
     classifier::classify_path,
     config::{ChainHomeConfig, EngineConfig},
+    fs_util::{atomic_write_bytes, ensure_private_dir, is_safe_rel_path},
     hooks::{handle_hook, HookEvent, Host},
     init::{InitOptions, Layout, Mode, TargetHost},
     ledger::{append_event, now, write_active_run, ActiveRunRecord, LedgerEvent, WorkerRunSummary},
@@ -84,6 +85,7 @@ fn suite(tmp: &Path) -> io::Result<()> {
         "static audit",
         evaluate_static_audit(&repo, &Default::default(), &cfg.static_audit)?.passed,
     )?;
+    check_deletion_and_dataset_cli(tmp)?;
     verify(
         "automerge",
         evaluate_automerge(&repo, &Default::default(), &cfg)?.eligible,
@@ -406,7 +408,7 @@ fn check_ui_and_checklist(repo: PathBuf, dir: PathBuf) -> io::Result<()> {
         ],
     )?;
     verify("checklist", tracked && crate::checklist::self_check(&repo)?)?;
-    verify_v3(dir.parent().unwrap_or(&dir), &repo, &dir)?;
+    verify_v3(dir.parent().unwrap_or(&dir), &repo)?;
     Ok(())
 }
 
@@ -434,7 +436,7 @@ fn pipe_input(
     }
 }
 
-fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
+fn verify_v3(tmp: &Path, repo: &Path) -> io::Result<()> {
     let pol = crate::policy::PolicyConfig::default();
     let eff = crate::policy::resolve_capabilities(&pol, Some("fast"), "write", true);
     verify("v3 policy ceiling", !eff.capabilities.fs_write)?;
@@ -493,37 +495,12 @@ fn verify_v3(tmp: &Path, repo: &Path, state_dir: &Path) -> io::Result<()> {
         pipe_verdict.stage == crate::pipeline::PipelineStage::Halted,
     )?;
 
-    let hist = crate::history_audit::analyze_history(state_dir, 30, 5, now())?;
-    let slop = crate::slop::scan_repo(repo, 20, 8);
-    let tests = crate::test_audit::audit_tests(repo, 30, None, 1, 10)?;
-    let garden = crate::garden::build_report(
-        repo,
-        state_dir,
-        &crate::garden::GardenOptions {
-            limit: 5,
-            max_files: 20,
-            timeout_sec: 10,
-            ..Default::default()
-        },
-        now(),
-    )?;
-    verify(
-        "v3 report-only audits",
-        hist.claude_history_excluded
-            && slop.report_only
-            && tests.report_only
-            && garden.report_only
-            && garden.claude_history_excluded
-            && garden.bug_check.report_only
-            && garden.skill_audit.report_only,
-    )?;
     check_v3_bug_check(tmp)?;
     check_v34(tmp)?;
     check_v35(tmp)?;
     check_v36(tmp)?;
     check_v40(tmp)?;
     check_v41(tmp)?;
-    check_v42(tmp)?;
     Ok(())
 }
 
@@ -585,10 +562,17 @@ fn check_v34_skills(tmp: &Path) -> io::Result<()> {
     let sk_dir = tmp.join("v34-skills");
     fs::create_dir_all(&sk_dir)?;
     crate::init::scaffold_judgment_skills(&sk_dir, false, false)?;
-    let sa_clean = crate::skill_audit::scan_repo(&sk_dir, 50, 120, 1500);
     verify(
-        "v34 skill-audit",
-        sa_clean.report_only && sa_clean.files_scanned == 3 && sa_clean.findings.is_empty(),
+        "v34 judgment skills",
+        ["design-principles", "project-goals", "empirical-research"]
+            .iter()
+            .all(|name| {
+                sk_dir
+                    .join(".agents/skills")
+                    .join(name)
+                    .join("SKILL.md")
+                    .is_file()
+            }),
     )
 }
 
@@ -920,20 +904,20 @@ fn check_v41(tmp: &Path) -> io::Result<()> {
     )
 }
 
-fn check_v42(tmp: &Path) -> io::Result<()> {
-    let path_ok = crate::audit::is_safe_rel_path("src/lib.rs")
-        && !crate::audit::is_safe_rel_path("../x")
-        && !crate::audit::is_safe_rel_path("/abs")
-        && !crate::audit::is_safe_rel_path("a\0b");
-    let v42 = tmp.join("v42");
-    let isolated = v42.join("isolated");
-    fs::create_dir_all(&isolated)?;
-    fs::write(v42.join("before.csv"), "id,name\n1,a\n2,b\n")?;
-    fs::write(v42.join("after.csv"), "id,name\n1,a\n")?;
+fn check_deletion_and_dataset_cli(tmp: &Path) -> io::Result<()> {
+    let path_ok = is_safe_rel_path("src/lib.rs")
+        && !is_safe_rel_path("../x")
+        && !is_safe_rel_path("/abs")
+        && !is_safe_rel_path("a\0b");
+    let dir = tmp.join("deletion-and-dataset");
+    let isolated = dir.join("isolated");
+    ensure_private_dir(&isolated)?;
+    atomic_write_bytes(&dir.join("before.csv"), b"id,name\n1,a\n2,b\n", None)?;
+    atomic_write_bytes(&dir.join("after.csv"), b"id,name\n1,a\n", None)?;
     let exe = env::current_exe()?;
     let run_cli = |args: &[&str]| -> io::Result<std::process::Output> {
         let mut cmd = Command::new(&exe);
-        cmd.current_dir(&v42)
+        cmd.current_dir(&dir)
             .args(args)
             .env("CHAIN_HOME_DISABLE_AGY_PROBE", "1")
             .env("CHAIN_HOME_DISABLE_CODEX_QUOTA_PROBE", "1");
@@ -944,13 +928,9 @@ fn check_v42(tmp: &Path) -> io::Result<()> {
         }
         cmd.output()
     };
-    let help = run_cli(&["audit", "--help"])?;
-    let help_out = String::from_utf8_lossy(&help.stdout);
-    let subs = "all history slop tests skills deletions dataset";
-    let help_ok = help.status.success() && subs.split_whitespace().all(|s| help_out.contains(s));
-    let same = run_cli(&["audit", "dataset", "before.csv", "before.csv", "--json"])?;
-    let shrunk = run_cli(&["audit", "dataset", "before.csv", "after.csv", "--json"])?;
-    let missing = run_cli(&["audit", "dataset", "missing.csv", "after.csv", "--json"])?;
+    let same = run_cli(&["dataset-diff", "before.csv", "before.csv", "--json"])?;
+    let shrunk = run_cli(&["dataset-diff", "before.csv", "after.csv", "--json"])?;
+    let missing = run_cli(&["dataset-diff", "missing.csv", "after.csv", "--json"])?;
     let ds_ok = same.status.code() == Some(0)
         && shrunk.status.code() == Some(1)
         && missing.status.code() == Some(2)
@@ -958,13 +938,16 @@ fn check_v42(tmp: &Path) -> io::Result<()> {
             .is_ok_and(|report| report["passed"] == true)
         && serde_json::from_slice::<serde_json::Value>(&shrunk.stdout)
             .is_ok_and(|report| report["passed"] == false);
-    let del = run_cli(&["audit", "deletions", "--json"])?;
+    let del = run_cli(&["deletion-audit", "--json"])?;
     let del_out = String::from_utf8_lossy(&del.stdout);
-    let del_ok = del.status.code() == Some(0) && del_out.trim() == "[]";
-    let legacy = run_cli(&["garden", "--help"])?;
+    fs::create_dir(isolated.join("deletion-audit.jsonl"))?;
+    let del_error = run_cli(&["deletion-audit", "--json"])?;
+    let del_ok = del.status.code() == Some(0)
+        && del_out.trim() == "[]"
+        && del_error.status.code() == Some(2);
     verify(
-        "v42 audit consolidation and exit code propagation",
-        path_ok && help_ok && ds_ok && del_ok && legacy.status.code() == Some(0),
+        "deletion-audit and dataset-diff exit codes",
+        path_ok && ds_ok && del_ok,
     )
 }
 

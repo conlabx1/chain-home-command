@@ -1,5 +1,4 @@
 pub mod allocate;
-pub mod audit;
 pub mod automerge;
 pub mod boost;
 pub mod bug_check;
@@ -10,8 +9,7 @@ pub mod config;
 pub(crate) mod contracts;
 pub mod dataset;
 pub mod deletion_watch;
-pub mod garden;
-pub mod history_audit;
+pub(crate) mod fs_util;
 pub mod hooks;
 #[cfg(unix)]
 pub(crate) mod ipc;
@@ -25,11 +23,8 @@ pub mod receipt;
 pub mod report;
 pub mod sandbox;
 pub mod shell_parser;
-pub mod skill_audit;
-pub mod slop;
 pub mod static_audit;
 pub mod status;
-pub mod test_audit;
 pub mod tx;
 
 pub mod init;

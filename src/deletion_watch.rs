@@ -602,6 +602,16 @@ pub fn read_deletion_audit(
     })
 }
 
+#[derive(clap::Args)]
+pub struct DeletionAuditArgs {
+    #[arg(long, default_value_t = 50, help = "표시할 최근 감사 항목 수")]
+    pub limit: usize,
+    #[arg(long, help = "차단·승인요청·은밀감지·미보고차단 항목만 표시")]
+    pub blocked_only: bool,
+    #[arg(long, help = "JSON으로 출력")]
+    pub json: bool,
+}
+
 pub fn run_deletion_audit(limit: usize, blocked_only: bool, json_out: bool) -> io::Result<()> {
     let entries = read_deletion_audit(&state_dir_path(), limit, blocked_only)?;
     if json_out {
