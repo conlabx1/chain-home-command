@@ -1,4 +1,5 @@
-use super::*;
+#[cfg(unix)]
+use super::load_from;
 use crate::{policy::SandboxMode, test_support::TempDir};
 use std::{fs, io};
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## [5.0.1] - 2027-01-02
+
+### 변경 사항
+
+- Windows CI(`check (windows-latest)`, `-D warnings`)에서 발생한 `#[cfg(unix)]` 전용 미사용 import 경고 3건을 정리했습니다(`src/deletion_watch/audit.rs`, `src/config/policy_tests.rs`, `src/quota/tests.rs`).
+
+### Changes
+
+- Gated or qualified three Unix-only imports to resolve `-D warnings` failures in `check (windows-latest)` CI (`src/deletion_watch/audit.rs`, `src/config/policy_tests.rs`, `src/quota/tests.rs`).
+
 ## [5.0.0] - 2027-01-02
 
 ### 변경 사항

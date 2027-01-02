@@ -1,10 +1,9 @@
+#[cfg(unix)]
+use super::codex_probe::query_codex_rpc_with_exe as query_rpc;
 use super::select_tier_candidates_with_boosts as rank;
 use super::*;
 use super::{
-    codex_probe::{
-        apply_codex_rpc_usage as rpc, probe_codex_app_server_usage_with as codex,
-        query_codex_rpc_with_exe as query_rpc,
-    },
+    codex_probe::{apply_codex_rpc_usage as rpc, probe_codex_app_server_usage_with as codex},
     probes::{ProbeOutcome::*, *},
     sessions::{probe_claude_sessions, probe_codex_sessions, session_readings},
 };

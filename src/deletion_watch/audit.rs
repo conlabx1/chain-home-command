@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
 };
@@ -76,7 +76,7 @@ pub fn append_deletion_audit(state_dir: &Path, entry: &DeletionAuditEntry) -> io
             use std::os::unix::fs::PermissionsExt;
             let mode = file.metadata()?.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
-                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
                     eprintln!("chain-home: could not tighten deletion-audit permissions: {e}");
                 }
             }
