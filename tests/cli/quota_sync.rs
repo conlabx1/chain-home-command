@@ -1,8 +1,7 @@
 use super::*;
 use chain_home_command::ledger::now;
-
 fn quota_store(f: &Sandbox) -> Value {
-    serde_json::from_slice(&fs::read(f.0.join("state/quota.json")).unwrap()).unwrap()
+    read_json(f.0.join("state/quota.json"))
 }
 
 #[test]
@@ -26,41 +25,22 @@ fn orca_syncs_codex_refreshes_limit_fallback_strips_pii_and_skips_backoff_on_unc
             }
         }
     }});
-    fs::write(f.repo().join("response.json"), response.to_string()).unwrap();
-    let binary = mock(
-        &f,
-        "orca-sync",
-        "echo call >> orca-calls\ncat response.json",
-        "echo call >> orca-calls\r\ntype response.json",
-    );
-    fs::create_dir_all(f.0.join("state")).unwrap();
-    fs::write(
-        f.0.join("state/quota.json"),
-        json!({"pools":{
+    f.write("response.json", response.to_string());
+    let binary = mock!(f, "orca-sync"; "echo call >> orca-calls\ncat response.json",
+        "echo call >> orca-calls\r\ntype response.json");
+    f.dir("state");
+    files!(f.0.join("state/quota.json") => json!({"pools":{
             "anthropic":{"source":"limit-fallback","updatedAt":time - 120,"remainingPercent":0.0,
                 "weeklyRemaining":25.0,"resetsAt":time + 300_000,"cooldownUntil":time + 300_000},
             "openai":{"source":"codex-session","updatedAt":time - 5_000,"remainingPercent":50.0}
         }})
-        .to_string(),
-    )
-    .unwrap();
-    let run = || {
-        json_output(
-            f.command()
-                .env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
-                .env("ORCA_CLI_COMMAND", &binary)
-                .args(["quota", "--json"])
-                .output()
-                .unwrap(),
-        )
-    };
+        .to_string());
+    let run = || f.orca(&binary).args(["quota", "--json"]).json(0);
     let out = run();
-    assert_eq!(out["anthropic"]["source"], "orca-claude");
-    assert_eq!(out["anthropic"]["weeklyRemaining"], 60.0);
-    assert_eq!(out["anthropic"]["inCooldown"], false);
-    assert_eq!(out["openai"]["source"], "orca-codex");
-    assert_eq!(out["openai"]["remainingPercent"], 80.0);
-    let raw = fs::read_to_string(f.0.join("state/quota.json")).unwrap();
+    fields!(out["anthropic"]; "source" => "orca-claude", "weeklyRemaining" => 60.0,
+        "inCooldown" => false);
+    fields!(out["openai"]; "source" => "orca-codex", "remainingPercent" => 80.0);
+    let raw = read(f.0.join("state/quota.json"));
     for pii in [
         "user@example.com",
         "/Users/example",
@@ -74,17 +54,11 @@ fn orca_syncs_codex_refreshes_limit_fallback_strips_pii_and_skips_backoff_on_unc
     }
     let mut store = quota_store(&f);
     store["pools"]["anthropic"] = json!({"source":"claude-stream","updatedAt":time,"remainingPercent":70.0,"resetsAt":time + 9_000});
-    fs::write(f.0.join("state/quota.json"), store.to_string()).unwrap();
+    write_file(f.0.join("state/quota.json"), store.to_string());
     run();
     let saved = quota_store(&f);
     assert!(saved.get("probeBackoffUntil").is_none());
     assert!(saved["probeCheckedAt"]["orca-claude"].as_i64().is_some());
     run();
-    assert_eq!(
-        fs::read_to_string(f.repo().join("orca-calls"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(read(f.repo().join("orca-calls")).lines().count(), 2);
 }

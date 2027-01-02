@@ -20,32 +20,14 @@ impl Drop for Process {
 #[test]
 fn worker_visible_during_execution_and_removed_on_exit() {
     let f = Sandbox::new();
-    let tool = mock(
-        &f,
-        "actor",
+    let tool = mock!(f, "actor";
         "for i in 1 2 3 4 5 6 7 8; do test ! -f ../finish || exit 0; sleep 1; done; exit 1",
-        "for /L %%i in (1,1,8) do (\r\nif exist ..\\finish exit /b 0\r\nping -n 2 127.0.0.1 >nul\r\n)\r\nexit /b 1",
-    );
-    fs::write(
-        f.0.join("settings/config.toml"),
-        format!("[engines.actor]\ncommand={tool:?}\ntier='fast'\nprovider_pool='demo'\n[policy]\nsandbox_mode = \"off\"\n"),
-    )
-    .unwrap();
+        "for /L %%i in (1,1,8) do (\r\nif exist ..\\finish exit /b 0\r\nping -n 2 127.0.0.1 >nul\r\n)\r\nexit /b 1");
+    f.worker_config(format!(
+        "[engines.actor]\ncommand={tool:?}\ntier='fast'\nprovider_pool='demo'\n"
+    ));
     let mut worker = Process(
-        f.command()
-            .args([
-                "run",
-                "--engine",
-                "actor",
-                "--mode",
-                "readonly",
-                "--model",
-                "sample",
-                "--workdir",
-                ".",
-                "--prompt",
-                "review",
-            ])
+        f.cli("run --engine actor --mode readonly --model sample --workdir . --prompt review")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -66,9 +48,9 @@ fn worker_visible_during_execution_and_removed_on_exit() {
     assert_eq!(record.model, "sample");
     assert_eq!(record.provider_pool, "demo");
     assert_eq!(record.tier, "fast");
-    let data = json_output(f.run(&["ui", "--json"]));
+    let data = f.json(0, "ui --json");
     assert_eq!(data["activeRuns"][0], json!(record));
-    fs::write(f.0.join("finish"), "").unwrap();
+    write_file(f.0.join("finish"), "");
     assert!(worker.0.wait().unwrap().success());
     assert_eq!(fs::read_dir(state.join("active-runs")).unwrap().count(), 0);
 }
@@ -77,44 +59,27 @@ fn worker_visible_during_execution_and_removed_on_exit() {
 fn snapshot_displays_pace_and_clears_advice_when_fast_pools_change() {
     let f = Sandbox::new();
     let time = chain_home_command::ledger::now();
-    let sessions = f.0.join("codex/sessions");
-    fs::create_dir_all(&sessions).unwrap();
+    let sessions = f.dir("codex/sessions");
     let limits = json!({"rate_limits":{
         "primary":{"used_percent":40,"window_minutes":300,"resets_at":time+2700},
         "secondary":{"used_percent":40,"window_minutes":10080,"resets_at":time+483840}
     }});
-    fs::write(sessions.join("rollout-pace.jsonl"), limits.to_string()).unwrap();
-    fs::write(
-        f.0.join("codex/models_cache.json"),
-        json!({"models":[{"slug":"gpt-6.4-astra","supported_reasoning_levels":[{"effort":"persistent"}]}]}).to_string(),
-    )
-    .unwrap();
-    let data = json_output(f.run(&["ui", "--json"]));
+    write_file(sessions.join("rollout-pace.jsonl"), limits.to_string());
+    write_file(f.0.join("codex/models_cache.json"), json!({"models":[{"slug":"gpt-6.4-astra","supported_reasoning_levels":[{"effort":"persistent"}]}]}).to_string());
+    let data = f.json(0, "ui --json");
     assert_eq!(data["persistentModels"], json!(["gpt-6.4-astra"]));
-    let pool = data["pools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["pool"] == "openai")
-        .unwrap();
-    assert_eq!(pool["fiveHourResetsAt"], time + 2700);
-    assert_eq!(pool["weeklyResetsAt"], time + 483840);
-    assert_eq!(pool["pace"]["status"], "fast");
-    assert_eq!(pool["pace"]["weeklyProtected"], true);
-    assert_eq!(pool["pace"]["routingAdjustment"], -9.0);
-    stdout(&f.run(&["ui", "--snapshot", "pace.html"]), 0);
-    let html = fs::read_to_string(f.repo().join("pace.html")).unwrap();
+    let pool = pool_named(&data, "openai");
+    fields!(pool; "fiveHourResetsAt" => time + 2700, "weeklyResetsAt" => time + 483840);
+    fields!(pool["pace"]; "status" => "fast", "weeklyProtected" => true,
+        "routingAdjustment" => -9.0);
+    f.text(0, "ui --snapshot pace.html");
+    let html = read(f.repo().join("pace.html"));
     assert!(html.contains(r#"<span id="paceAdvice"></span>"#));
-    assert!(!html.contains("innerHTML") && !html.contains("setTimeout("));
-
-    assert!(html.contains("~/.claude/settings.json") && html.contains("~/.codex/config.toml"));
+    assert_text!(html; !"innerHTML", !"setTimeout(");
+    assert_text!(html; "~/.claude/settings.json", "~/.codex/config.toml");
     // Exercise the exported script with a minimal DOM when Node is available.
     match f.isolated("node").args(["-e", DASHBOARD_CHECK]).output() {
-        Ok(out) => assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
+        Ok(out) => assert!(out.status.success(), "{}", stderr(&out)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!("Node unavailable"),
         Err(err) => panic!("{err}"),
     }
@@ -273,11 +238,20 @@ async function checkLiveRefresh() {
   assert.equal(requests.length, 0);
   const pool = () => ids.get('pools').children.find(c => c.children[0].children[0].textContent === 'agy-gemini');
   const poolActions = () => pool().children[0].children[1];
-  const engineItems = () => ids.get('engines').children
-    .flatMap(row => row.children.flatMap(col => col.children || []))
-    .filter(e => e.className === 'engine-btn' || e.className === 'engine-item');
-  const footerButton = cls => pool().children.find(el => el.className === 'load')
-    .children.flatMap(el => el.children).find(el => el.className === cls);
+  const engineItems = () => ids.get('engines').children.flatMap(row => row.children.flatMap(col => col.children || [])).filter(e => e.className === 'engine-btn' || e.className === 'engine-item');
+  const footerButton = cls => pool().children.find(el => el.className === 'load').children.flatMap(el => el.children).find(el => el.className === cls);
+  const checkAllHidden = expected => [extendAll,clearAll].forEach(b => assert.equal(b.hidden,expected));
+  const takePost = (action, expected) => {
+    assert.equal(requests.length, 1);
+    const {url,opts,resolve} = requests.shift();
+    assert.equal(url, '/api/' + action);
+    assert.equal(opts.method, 'POST');
+    assert.equal(opts.headers['X-Chain-Home-Token'], 'live-token');
+    assert.equal(opts.headers['X-Chain-Home-Action'], action);
+    assert.equal(opts.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(opts.body), expected);
+    return resolve;
+  };
   const post = async (button, expected, next) => {
     assert.equal(button.disabled, false);
     const done = button.onclick();
@@ -288,14 +262,7 @@ async function checkLiveRefresh() {
       assert(poolActions().children.every(b => b.disabled));
       assert.equal(engineItems()[0].disabled, true);
     }
-    assert.equal(requests.length, 1);
-    const {url,opts,resolve} = requests.shift();
-    assert.equal(url, '/api/boost');
-    assert.equal(opts.method, 'POST');
-    assert.equal(opts.headers['X-Chain-Home-Token'], 'live-token');
-    assert.equal(opts.headers['X-Chain-Home-Action'], 'boost');
-    assert.equal(opts.headers['Content-Type'], 'application/json');
-    assert.deepEqual(JSON.parse(opts.body), expected);
+    const resolve = takePost("boost", expected);
     data.boosts = next;
     resolve({ok:true, json:async () => ({ok:true,boosts:next})});
     await new Promise(resolve => setImmediate(resolve));
@@ -305,8 +272,7 @@ async function checkLiveRefresh() {
     assert.equal(clearAll.disabled, false);
   };
   assert.equal(ids.get('boostControls').hidden, false);
-  assert.equal(extendAll.hidden, true);
-  assert.equal(clearAll.hidden, true);
+  checkAllHidden(true);
   assert.equal(engineItems().length, 1);
   const preset = {action:'set', scoreBonus:80, maxSlots:8, durationSec:14400};
   const p = {scope:'pool',target:'agy-gemini'};
@@ -328,8 +294,7 @@ async function checkLiveRefresh() {
   assert.equal(poolActions().children[0].title, 'agy-gemini 부스트 2시간 연장');
   await post(extendAll, {action:'extendAll',durationSec:7200}, active(p,36000));
   await post(poolActions().children[1], {action:'clear',...p}, []);
-  assert.equal(extendAll.hidden, true);
-  assert.equal(clearAll.hidden, true);
+  checkAllHidden(true);
   await post(engineItems()[0], {...preset,...e,durationSec:7200}, active(e,7200));
   const group = engineItems()[0];
   assert.equal(group.className, 'engine-item');
@@ -341,28 +306,18 @@ async function checkLiveRefresh() {
   assert.equal(footerButton('mini-extend').textContent, '+2시간');
   await post(footerButton('mini-extend'), extendEngine, active(e,21600));
   await post(footerButton('mini-clear'), {action:'clear',...e}, []);
-  assert.equal(extendAll.hidden, true);
-  assert.equal(clearAll.hidden, true);
+  checkAllHidden(true);
   await post(engineItems()[0], {...preset,...e,durationSec:7200}, active(e,7200));
-  assert.equal(extendAll.hidden, false);
-  assert.equal(clearAll.hidden, false);
+  checkAllHidden(false);
   await post(clearAll, {action:'clearAll'}, []);
-  assert.equal(extendAll.hidden, true);
-  assert.equal(clearAll.hidden, true);
+  checkAllHidden(true);
   assert.equal(ids.get('toggleUltracode').disabled, false);
   assert.equal(ids.get('togglePersistent').disabled, false);
   const togglePost = async (id, expected, next) => {
     const btn = ids.get(id);
     const done = btn.onclick();
     btn.onclick();
-    assert.equal(requests.length, 1);
-    const {url,opts,resolve} = requests.shift();
-    assert.equal(url, '/api/modes');
-    assert.equal(opts.method, 'POST');
-    assert.equal(opts.headers['X-Chain-Home-Token'], 'live-token');
-    assert.equal(opts.headers['X-Chain-Home-Action'], 'modes');
-    assert.equal(opts.headers['Content-Type'], 'application/json');
-    assert.deepEqual(JSON.parse(opts.body), expected);
+    const resolve = takePost("modes", expected);
     data.sessionModes = next;
     resolve({ok:true, json:async () => ({ok:true,sessionModes:next})});
     await new Promise(resolve => setImmediate(resolve));
@@ -411,9 +366,8 @@ checkLiveRefresh().catch(err => { console.error(err); process.exitCode = 1; });
 #[test]
 fn snapshot_exports_and_command_guards() {
     let f = Sandbox::new();
-    let json = json_output(f.run(&["dashboard", "--json", "--limit", "0"]));
-    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json["mode"], "snapshot");
+    let json = f.json(0, "dashboard --json --limit 0");
+    fields!(json; "version" => env!("CARGO_PKG_VERSION"), "mode" => "snapshot");
     assert!(json["generatedAt"].is_i64());
     assert!(json["summary"]["completedWorkers"].is_u64());
     assert_eq!(json["orca"]["available"], false);
@@ -430,22 +384,22 @@ fn snapshot_exports_and_command_guards() {
     )
     .unwrap();
     let out = f.repo().join("out.html");
-    stdout(&f.run(&["ui", "--snapshot", "out.html"]), 0);
-    let html = fs::read_to_string(&out).unwrap();
-    assert!(html.contains(r#"<script id="chain-home-snapshot" type="application/json">"#));
+    f.text(0, "ui --snapshot out.html");
+    let html = read(&out);
+    contains(
+        &html,
+        r#"<script id="chain-home-snapshot" type="application/json">"#,
+    );
     assert!(html.contains(r"\u003c/script\u003e"));
     assert!(!html.contains("<!-- CHAIN_HOME_SNAPSHOT_JSON -->"));
-    assert!(html.contains(r#"<meta name="chain-home-token" content="">"#));
+    contains(&html, r#"<meta name="chain-home-token" content="">"#);
     assert!(!html.contains("__CHAIN_HOME_UI_TOKEN__"));
-    let audit = json_output(f.run(&["static-audit", ".", "--json"]));
+    let audit = f.json(0, "static-audit . --json");
     assert_eq!(audit["passed"], true);
-    stdout(&f.run(&["ui", "--json", "--snapshot", "out.html"]), 2);
-    assert_eq!(fs::read_to_string(out).unwrap(), html);
-    let error = f.run(&["ui", "--host", "0.0.0.0"]);
-    stdout(&error, 2);
-    assert!(String::from_utf8_lossy(&error.stderr).contains("only binds to loopback"));
+    f.text(2, "ui --json --snapshot out.html");
+    assert_eq!(read(out), html);
+    contains(&f.error(2, "ui --host 0.0.0.0"), "only binds to loopback");
 }
-
 fn orca_command(f: &Sandbox, path: &Path) -> Command {
     let mut cmd = f.command();
     cmd.env_remove("CHAIN_HOME_DISABLE_ORCA_PROBE")
@@ -462,24 +416,16 @@ fn ui_no_orca_skips_worktree_and_quota_queries_even_on_refresh() {
     let result = json!({"result":{"rateLimits":{"claude":{
         "status":"ok","session":{"usedPercent":12}
     }}}});
-    let binary = mock(
-        &f,
-        "orca-ui",
+    let binary = mock!(f, "orca-ui";
         &format!("echo call >> calls\ntest \"$1\" = account\necho '{result}'"),
-        &format!("echo call >> calls\r\nif not \"%~1\"==\"account\" exit /b 1\r\necho {result}"),
-    );
-    let off = json_output(
-        orca_command(&f, &binary)
-            .args(["--no-orca", "--refresh"])
-            .output()
-            .unwrap(),
-    );
+        &format!("echo call >> calls\r\nif not \"%~1\"==\"account\" exit /b 1\r\necho {result}"));
+    let off = orca_command(&f, &binary)
+        .args(["--no-orca", "--refresh"])
+        .json(0);
     assert_eq!(off["orca"]["available"], false);
     assert!(!f.repo().join("calls").exists());
-    let on = json_output(orca_command(&f, &binary).output().unwrap());
-    assert!(on["pools"]
-        .as_array()
-        .unwrap()
+    let on = orca_command(&f, &binary).json(0);
+    assert!(array(&on["pools"])
         .iter()
         .any(|p| p["pool"] == "anthropic" && p["source"] == "orca-claude"));
 }
@@ -513,22 +459,18 @@ if "%1"=="worktree" echo {trees}
 if "%2"=="item" echo {items}"#
     );
     let binary = mock(&f, "orca-test", &unix, &windows);
-    let data = json_output(orca_command(&f, &binary).output().unwrap());
+    let data = orca_command(&f, &binary).json(0);
     let orca = &data["orca"];
     assert_eq!(orca["available"], true);
     let tree = &orca["worktrees"][0];
-    assert_eq!(tree["project"], "demo-repo");
-    assert_eq!(tree["branch"], "main");
+    fields!(tree; "project" => "demo-repo", "branch" => "main");
     assert_eq!(tree["linkedPR"]["number"], 42);
-    assert_eq!(tree["agents"][0]["summary"], "one two");
-    assert_eq!(tree["agents"][0]["startedAt"], 1699999000);
-    assert_eq!(tree["agents"][0]["updatedAt"], 1700000000);
+    fields!(tree["agents"][0]; "summary" => "one two", "startedAt" => 1699999000,
+        "updatedAt" => 1700000000);
     let item = &orca["items"][0];
-    assert_eq!(item["botName"], "desk");
-    assert_eq!(item["dispatchCount"], 1);
-    assert_eq!(item["wait"], "review");
-    assert_eq!(item["question"], "Ready?");
-    let off = json_output(orca_command(&f, &binary).arg("--no-orca").output().unwrap());
+    fields!(item; "botName" => "desk", "dispatchCount" => 1, "wait" => "review",
+        "question" => "Ready?");
+    let off = orca_command(&f, &binary).arg("--no-orca").json(0);
     assert_eq!(off["orca"]["available"], false);
 }
 
@@ -547,9 +489,9 @@ fn bot_discovery_deduplicates_skips_paused_and_caps_queries() {
   *) exit 1 ;;
 esac"#;
     let tool = shell_tool(f.0.join("bots"), script);
-    let data = json_output(orca_command(&f, &tool).output().unwrap());
+    let data = orca_command(&f, &tool).json(0);
     assert_eq!(data["orca"]["available"], true);
-    let calls = fs::read_to_string(f.repo().join("calls")).unwrap();
+    let calls = read(f.repo().join("calls"));
     assert_eq!(calls, "a\nb\nc\nd\ne\nf\n");
 }
 
@@ -557,26 +499,23 @@ esac"#;
 fn unavailable_or_slow_orca_does_not_prevent_export() {
     let f = Sandbox::new();
     let unavailable = |path: &Path| {
-        let json = json_output(orca_command(&f, path).output().unwrap());
-        assert_eq!(json["orca"]["available"], false);
-        assert_eq!(json["orca"]["items"], json!([]));
+        let json = orca_command(&f, path).json(0);
+        fields!(json["orca"]; "available" => false, "items" => json!([]));
     };
     unavailable(&f.0.join("missing"));
     unavailable(&mock(&f, "fail", "exit 7", "exit /b 7"));
-    unavailable(&mock(&f, "invalid", "echo bad", "echo bad"));
+    unavailable(&f.mock("invalid", "echo bad"));
     let slow = mock(&f, "slow", "sleep 20", "ping -n 21 127.0.0.1 >nul");
     let start = Instant::now();
     unavailable(&slow);
     assert!(start.elapsed() < Duration::from_secs(12));
 }
-
 fn request(addr: &str, method: &str, path: &str, host: &str) -> (String, String) {
     exchange(
         addr,
         &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
     )
 }
-
 fn exchange(addr: &str, wire: &str) -> (String, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
@@ -593,8 +532,7 @@ fn exchange(addr: &str, wire: &str) -> (String, String) {
 fn live_server_routes_security_headers_and_shutdown() {
     let f = Sandbox::new();
     let mut server = Process(
-        f.command()
-            .args(["ui", "--host", "127.0.0.1", "--port", "0", "--no-orca"])
+        f.cli("ui --host 127.0.0.1 --port 0 --no-orca")
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -605,140 +543,11 @@ fn live_server_routes_security_headers_and_shutdown() {
         .unwrap();
     let addr = line.trim().strip_prefix("Chain Home UI: http://").unwrap();
     assert!(addr.starts_with("127.0.0.1:"));
-    let (headers, html) = request(addr, "GET", "/", addr);
-    assert!(headers.starts_with("HTTP/1.1 200 OK"));
-    for header in [
-        "Content-Security-Policy: default-src 'none'",
-        "frame-ancestors 'none'",
-        "X-Content-Type-Options: nosniff",
-        "Cache-Control: no-store",
-    ] {
-        assert!(headers.contains(header));
-    }
-    assert!(html.contains("Chain Home Control"));
-    let unauth_token = html
-        .split_once(r#"<meta name="chain-home-token" content=""#)
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0;
-    assert_eq!(unauth_token, "");
-    assert!(!html.contains("__CHAIN_HOME_UI_TOKEN__"));
-
-    #[cfg(unix)]
-    let bootstrap_path = f.0.join("state/run/ui.token");
-    #[cfg(not(unix))]
-    let bootstrap_path = f.0.join("state/ui.token");
-    let bootstrap = fs::read_to_string(&bootstrap_path).unwrap();
-    let bootstrap = bootstrap.trim();
-    assert_eq!(bootstrap.len(), 64);
-
-    for bad_bootstrap in ["deadbeef", bootstrap] {
-        let (query_headers, query_html) =
-            request(addr, "GET", &format!("/?bootstrap={bad_bootstrap}"), addr);
-        assert!(
-            query_headers.starts_with("HTTP/1.1 200 OK"),
-            "{query_headers}"
-        );
-        assert!(!query_headers.to_ascii_lowercase().contains("set-cookie:"));
-        assert!(query_html.contains(r#"<meta name="chain-home-token" content="">"#));
-
-        let boot_body = json!({"method":"bootstrap","nonce":bad_bootstrap}).to_string();
-        let boot_wire = format!(
-            "POST /api/unlock HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{boot_body}",
-            boot_body.len()
-        );
-        let (boot_headers, _) = exchange(addr, &boot_wire);
-        assert!(boot_headers.starts_with("HTTP/1.1 403"), "{boot_headers}");
-        assert!(!boot_headers.to_ascii_lowercase().contains("set-cookie:"));
-    }
-
-    let missing_challenge = r#"{"method":"macos_approval"}"#;
-    let missing_wire = format!(
-        "POST /api/unlock HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{missing_challenge}",
-        missing_challenge.len()
-    );
-    let (missing_headers, _) = exchange(addr, &missing_wire);
-    assert!(
-        missing_headers.starts_with("HTTP/1.1 400"),
-        "{missing_headers}"
-    );
-
-    let unlock_body = json!({"method":"token","token":bootstrap}).to_string();
-    let unlock_wire = format!(
-        "POST /api/unlock HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: unlock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{unlock_body}",
-        unlock_body.len()
-    );
-    let (unlock_headers, unlock_resp) = exchange(addr, &unlock_wire);
-    assert!(
-        unlock_headers.starts_with("HTTP/1.1 200 OK"),
-        "{unlock_headers}"
-    );
-    let unlock_json: Value = serde_json::from_str(&unlock_resp).unwrap();
-    assert_eq!(unlock_json["ok"], true);
-    let token = unlock_json["token"].as_str().unwrap().to_owned();
-    assert_eq!(token.len(), 64);
-    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-    let cookie = unlock_headers
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
-        .unwrap()
-        .split_once(':')
-        .unwrap()
-        .1
-        .trim()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    assert!(cookie.starts_with("chain_home_session="));
-
-    let (auth_headers, auth_html) = exchange(
-        addr,
-        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"),
-    );
-    assert!(auth_headers.starts_with("HTTP/1.1 200 OK"));
-    let home_meta_token = auth_html
-        .split_once(r#"<meta name="chain-home-token" content=""#)
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0;
-    assert_eq!(home_meta_token, "");
-    assert!(!auth_html.contains(&token));
-    assert!(!auth_html.contains("__CHAIN_HOME_UI_TOKEN__"));
-    let payload = r#"{"action":"clearAll"}"#;
-    for (auth, expected) in [
-        (String::new(), 403),
-        ("X-Chain-Home-Token: wrong\r\n".into(), 403),
-        (format!("X-Chain-Home-Token: {token}\r\n"), 403),
-        (format!("Cookie: {cookie}\r\n"), 403),
-        (
-            format!("Cookie: {cookie}\r\nX-Chain-Home-Token: {token}\r\n"),
-            200,
-        ),
-    ] {
-        let wire = format!(
-            "POST /api/boost HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: boost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-            payload.len()
-        );
-        let (headers, body) = exchange(addr, &wire);
-        assert!(headers.starts_with(&format!("HTTP/1.1 {expected} ")));
-        assert!(headers.contains("application/json"));
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["ok"],
-            expected == 200
-        );
-    }
+    let token = check_access(&f, addr);
     let (headers, body) = request(addr, "GET", "/api/snapshot", addr);
     assert!(headers.contains("application/json"));
     assert!(!body.contains(&token));
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["mode"],
-        "live"
-    );
+    fields!(serde_json::from_str::<Value>(&body).unwrap(); "mode" => "live");
     assert_eq!(request(addr, "GET", "/health", addr).1, r#"{"ok":true}"#);
     assert!(request(addr, "HEAD", "/", addr).1.is_empty());
     for (method, path, host, status) in [
@@ -763,4 +572,90 @@ fn live_server_routes_security_headers_and_shutdown() {
         }
         assert!(server.0.wait().unwrap().success());
     }
+}
+fn check_access(f: &Sandbox, addr: &str) -> String {
+    let (headers, html) = request(addr, "GET", "/", addr);
+    assert!(headers.starts_with("HTTP/1.1 200 OK"));
+    assert_text!(headers; "Content-Security-Policy: default-src 'none'", "frame-ancestors 'none'",
+        "X-Content-Type-Options: nosniff", "Cache-Control: no-store");
+    assert!(html.contains("Chain Home Control"));
+    let no_token = |page: &str| {
+        let meta = r#"<meta name="chain-home-token" content=""#;
+        let value = page.split_once(meta).unwrap().1.split_once('"').unwrap().0;
+        assert_eq!(value, "");
+        assert!(!page.contains("__CHAIN_HOME_UI_TOKEN__"));
+    };
+    no_token(&html);
+    #[cfg(unix)]
+    let bootstrap_path = f.0.join("state/run/ui.token");
+    #[cfg(not(unix))]
+    let bootstrap_path = f.0.join("state/ui.token");
+    let bootstrap = read(&bootstrap_path);
+    let bootstrap = bootstrap.trim();
+    assert_eq!(bootstrap.len(), 64);
+    let post = |action: &str, auth: &str, body: Value| {
+        let body = body.to_string();
+        let wire=format!("POST /api/{action} HTTP/1.1\r\nHost: {addr}\r\nX-Chain-Home-Action: {action}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+        exchange(addr, &wire)
+    };
+    for bad_bootstrap in ["deadbeef", bootstrap] {
+        let (query_headers, query_html) =
+            request(addr, "GET", &format!("/?bootstrap={bad_bootstrap}"), addr);
+        assert!(query_headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(!query_headers.to_ascii_lowercase().contains("set-cookie:"));
+        contains(&query_html, r#"<meta name="chain-home-token" content="">"#);
+        let (boot_headers, _) = post(
+            "unlock",
+            "",
+            json!({"method":"bootstrap","nonce":bad_bootstrap}),
+        );
+        assert!(boot_headers.starts_with("HTTP/1.1 403"), "{boot_headers}");
+        assert!(!boot_headers.to_ascii_lowercase().contains("set-cookie:"));
+    }
+    let missing = post("unlock", "", json!({"method":"macos_approval"})).0;
+    assert!(missing.starts_with("HTTP/1.1 400"), "{missing}");
+    let unlock = json!({"method":"token","token":bootstrap});
+    let (unlock_headers, unlock_resp) = post("unlock", "", unlock);
+    assert!(unlock_headers.starts_with("HTTP/1.1 200 OK"));
+    let unlock_json: Value = serde_json::from_str(&unlock_resp).unwrap();
+    assert_eq!(unlock_json["ok"], true);
+    let token = string(&unlock_json["token"]).to_owned();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    let header = unlock_headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap();
+    let cookie = header
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap();
+    assert!(cookie.starts_with("chain_home_session="));
+    let (auth_headers, auth_html) = exchange(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    assert!(auth_headers.starts_with("HTTP/1.1 200 OK"));
+    no_token(&auth_html);
+    assert!(!auth_html.contains(&token));
+    for (auth, expected) in [
+        (String::new(), 403),
+        ("X-Chain-Home-Token: wrong\r\n".into(), 403),
+        (format!("X-Chain-Home-Token: {token}\r\n"), 403),
+        (format!("Cookie: {cookie}\r\n"), 403),
+        (
+            format!("Cookie: {cookie}\r\nX-Chain-Home-Token: {token}\r\n"),
+            200,
+        ),
+    ] {
+        let (headers, body) = post("boost", &auth, json!({"action":"clearAll"}));
+        assert!(headers.starts_with(&format!("HTTP/1.1 {expected} ")));
+        assert!(headers.contains("application/json"));
+        fields!(serde_json::from_str::<Value>(&body).unwrap(); "ok" => expected == 200);
+    }
+    token
 }

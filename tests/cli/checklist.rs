@@ -1,40 +1,22 @@
 use super::*;
-
 fn commit_fixture(f: &Sandbox) {
-    for args in [
-        &["add", "-f", "."][..],
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-    ] {
-        stdout(&f.isolated("git").args(args).output().unwrap(), 0);
-    }
+    f.git(&["add", "-f", "."]);
+    f.isolated("git")
+        .words("-c user.name=Test -c user.email=test@example.com commit -qm fixture")
+        .text(0);
 }
 #[test]
 fn tracked_env_blocks_release_only_and_state_is_read_only_by_default() {
     let f = Sandbox::new();
-    fs::write(f.repo().join(".env"), "hidden-fixture-value").unwrap();
-    fs::write(f.repo().join("tests.rs"), "").unwrap();
+    f.write(".env", "hidden-fixture-value");
+    f.write("tests.rs", "");
     commit_fixture(&f);
     for (mode, code) in [("release", 2), ("dev", 0)] {
-        let text = stdout(
-            &f.run(&[
-                "checklist",
-                "--repo",
-                ".",
-                "--mode",
-                mode,
-                "--format",
-                "json",
-            ]),
-            code,
-        );
+        let text = f
+            .cli("checklist --repo . --mode")
+            .arg(mode)
+            .words("--format json")
+            .text(code);
         assert!(!text.contains("hidden-fixture-value"));
         let report: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(report["items"][10]["status"], "DET_FAIL");
@@ -48,80 +30,45 @@ fn tracked_env_blocks_release_only_and_state_is_read_only_by_default() {
             .status
             .success());
     }
-    assert_eq!(
-        fs::read_to_string(f.repo().join(".env")).unwrap(),
-        "hidden-fixture-value"
-    );
+    assert_eq!(read(f.repo().join(".env")), "hidden-fixture-value");
 }
 
 #[test]
 fn checklist_records_only_requested_ids_and_routes_brief() {
     let f = Sandbox::new();
-    fs::write(f.repo().join("schema.sql"), "").unwrap();
-    fs::write(f.repo().join("tests.rs"), "").unwrap();
+    f.write("schema.sql", "");
+    f.write("tests.rs", "");
     commit_fixture(&f);
     let state = f.0.join("state/checklist").join(format!(
         "{}.json",
         chain_home_command::runner::attestation::repo_hash(&f.repo())
     ));
-    let brief = stdout(
-        &f.run(&["checklist", "--mode", "release", "--format", "ai-brief"]),
-        0,
-    );
-    assert!(brief.contains("[AI-BRIEF]"));
-    assert!(brief.contains("#06 [P0][security]"));
+    let brief = f.text(0, "checklist --mode release --format ai-brief");
+    assert_text!(brief; "[AI-BRIEF]", "#06 [P0][security]");
     assert!(!state.exists());
-    assert!(stdout(
-        &f.run(&["checklist", "--mode", "release", "--strict-p0"]),
-        2
-    )
-    .contains("릴리스 차단"));
-    assert!(!f
-        .run(&["checklist", "--record-pass", "6,51"])
-        .status
-        .success());
+    assert!(f
+        .text(2, "checklist --mode release --strict-p0")
+        .contains("릴리스 차단"));
+    f.fails("checklist --record-pass 6,51");
     assert!(!state.exists());
-    stdout(
-        &f.run(&[
-            "checklist",
-            "--record-pass",
-            "6,13",
-            "--evidence",
-            "checked",
-        ]),
-        0,
-    );
-    stdout(
-        &f.run(&[
-            "checklist",
-            "--attest",
-            "39",
-            "--by",
-            "reviewer",
-            "--ttl-days",
-            "30",
-        ]),
-        0,
-    );
-    let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    f.text(0, "checklist --record-pass 6,13 --evidence checked");
+    f.text(0, "checklist --attest 39 --by reviewer --ttl-days 30");
+    let saved = read_json(&state);
     assert_eq!(saved["items"]["6"]["evidence"], "checked");
     assert_eq!(saved["attestations"]["39"]["ttl_days"], 30);
     assert!(saved["state_sig"].is_string());
     assert!(saved["state_key_id"].is_string());
     assert!(!f.repo().join("docs").exists());
-    let r = json_output(f.run(&["checklist", "--mode", "release", "--format", "json"]));
+    let r = f.json(0, "checklist --mode release --format json");
     assert_eq!(r["items"][5]["status"], "CACHED_PASS");
     assert_eq!(r["items"][12]["status"], "CACHED_PASS");
     assert_eq!(r["items"][38]["status"], "ATTESTED_PASS");
     assert_eq!(r["head_sha"], saved["items"]["6"]["verified_sha"]);
-    let snapshot = json_output(f.run(&["ui", "--json", "--no-orca"]));
-    assert_eq!(
-        snapshot["checklist"],
-        json!({"recorded":2,"attestations":1})
-    );
+    let snapshot = f.json(0, "ui --json --no-orca");
+    fields!(snapshot; "checklist" => json!({"recorded":2,"attestations":1}));
     assert!(!snapshot.to_string().contains("reviewer"));
-    fs::write(f.repo().join("db.sql"), "").unwrap();
-    let r = json_output(f.run(&["checklist", "--diff", "WORKTREE", "--format", "json"]));
+    f.write("db.sql", "");
+    let r = f.json(0, "checklist --diff WORKTREE --format json");
     assert_eq!(r["items"][5]["status"], "AI_NEEDED");
 }
 
@@ -129,7 +76,7 @@ fn checklist_records_only_requested_ids_and_routes_brief() {
 #[test]
 fn state_links_are_never_followed() {
     let f = Sandbox::new();
-    fs::write(f.repo().join(".env"), "{}").unwrap();
+    f.write(".env", "{}");
     std::os::unix::fs::symlink(".env", f.repo().join("cache.json")).unwrap();
     for args in [
         &["checklist", "--state", "cache.json"][..],
@@ -149,11 +96,10 @@ fn separate_state_path_is_atomic_and_preserves_concurrent_records() {
         .args(["checklist", "--state"])
         .arg(&state)
         .args(["--attest", "37"])
-        .output()
-        .unwrap()
+        .exec()
         .status
         .success());
-    fs::write(f.repo().join("README.md"), "# demo\n").unwrap();
+    f.write("README.md", "# demo\n");
     commit_fixture(&f);
     let mut children: Vec<_> = ["37", "39", "41", "42"]
         .into_iter()
@@ -178,8 +124,7 @@ fn separate_state_path_is_atomic_and_preserves_concurrent_records() {
         .command()
         .args(["checklist", "--state"])
         .arg(&state)
-        .output()
-        .unwrap();
+        .exec();
     assert!(stdout(&read, 0).contains("[LAUNCH-CHECKLIST]"));
     assert_eq!(fs::read(state).unwrap(), before);
 }
@@ -187,16 +132,14 @@ fn separate_state_path_is_atomic_and_preserves_concurrent_records() {
 #[test]
 fn checklist_blocks_worker_attest_out_of_range_ttl_and_tampered_state() {
     let f = Sandbox::new();
-    fs::write(f.repo().join("schema.sql"), "").unwrap();
-    fs::write(f.repo().join("tests.rs"), "").unwrap();
+    f.write("schema.sql", "");
+    f.write("tests.rs", "");
     commit_fixture(&f);
-
     // 1. Out-of-range ttl-days rejected by CLI
     for bad_ttl in ["0", "366", "999999"] {
         let res = f.run(&["checklist", "--attest", "39", "--ttl-days", bad_ttl]);
         assert!(!res.status.success(), "expected failure for ttl={bad_ttl}");
     }
-
     // 2. Worker cannot invoke --attest OR --record-pass
     let token = chain_home_command::ledger::issue_leaf_token_for(
         &f.0.join("state"),
@@ -214,30 +157,23 @@ fn checklist_blocks_worker_attest_out_of_range_ttl_and_tampered_state() {
             .env("CHAIN_HOME_RUN_ID", "ORCH-LEAF-1")
             .env("CHAIN_HOME_LEAF_TOKEN", &token)
             .args(worker_args)
-            .output()
-            .unwrap();
+            .exec();
         assert!(
             !blocked.status.success(),
             "worker should be blocked for {worker_args:?}"
         );
     }
-
     // 3. Valid record + attest, then tamper JSON on disk -> rejected
-    stdout(&f.run(&["checklist", "--record-pass", "6"]), 0);
-    stdout(
-        &f.run(&["checklist", "--attest", "39", "--ttl-days", "30"]),
-        0,
-    );
+    f.text(0, "checklist --record-pass 6");
+    f.text(0, "checklist --attest 39 --ttl-days 30");
     let state_path = f.0.join("state/checklist").join(format!(
         "{}.json",
         chain_home_command::runner::attestation::repo_hash(&f.repo())
     ));
-    let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let mut tampered: Value = read_json(&state_path);
     tampered["attestations"]["39"]["ttl_days"] = json!(90);
-    fs::write(&state_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-
-    let r = json_output(f.run(&["checklist", "--mode", "release", "--format", "json"]));
+    write_file(&state_path, serde_json::to_vec(&tampered).unwrap());
+    let r = f.json(0, "checklist --mode release --format json");
     assert_eq!(r["items"][5]["status"], "AI_NEEDED");
-    assert_eq!(r["items"][38]["status"], "ATTESTATION_PENDING");
-    assert_eq!(r["items"][38]["reason"], "상태 파일 서명 검증 실패");
+    fields!(r["items"][38]; "status" => "ATTESTATION_PENDING", "reason" => "상태 파일 서명 검증 실패");
 }
