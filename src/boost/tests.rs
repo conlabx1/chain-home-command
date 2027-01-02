@@ -3,56 +3,6 @@ use crate::test_support::TempDir;
 use BoostScope::{Engine, Pool};
 
 #[test]
-fn atomic_roundtrip_replaces_prunes_sorts_and_preserves_quota() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let dir = &tmp.0;
-    fs::write(dir.join("quota.json"), b"unchanged")?;
-    assert!(BoostStore::load(dir, 10)?.boosts.is_empty());
-    let add = |target, until| {
-        set_boost(
-            dir,
-            Some(Pool),
-            target,
-            None,
-            None,
-            until,
-            None,
-            Some(" note "),
-            10,
-        )
-    };
-    let first = add(" OpenAI ", None)?;
-    assert_eq!(first[0].target, "openai");
-    assert_eq!(first[0].pool.as_deref(), Some("openai"));
-    assert_eq!(first[0].note, "note");
-    assert_eq!(first[0].expires_at, 14410);
-    assert_eq!(first[0].score_bonus, 80.0);
-    assert_eq!(first[0].max_slots, Some(8));
-    add("anthropic", Some("2h"))?;
-    let saved = add("OPENAI", Some("1m"))?;
-    assert_eq!(saved.len(), 2);
-    assert_eq!(saved[0].target, "anthropic");
-    assert_eq!(BoostStore::load(dir, 69)?.boosts, saved);
-    assert_eq!(BoostStore::load(dir, 70)?.boosts, saved[..1]);
-    assert!(clear_boost(dir, None, "ANTHROPIC", 70)?.is_empty());
-    add("openai", None)?;
-    assert!(clear_all_boosts(dir, 80)?.is_empty());
-    for target in ["", "../bad", "missing-boost-test-target"] {
-        assert_eq!(
-            clear_boost(dir, None, target, 80)
-                .expect_err("invalid target")
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-    assert_eq!(fs::read(dir.join("quota.json"))?, b"unchanged");
-    fs::write(dir.join("boosts.json"), b"{")?;
-    assert!(add("openai", None).is_err());
-    assert_eq!(fs::read(dir.join("boosts.json"))?, b"{");
-    Ok(())
-}
-
-#[test]
 fn resolution_prefers_exact_aliases_and_shared_pools() -> io::Result<()> {
     let entry = |pool: &str, alias: &str| EngineConfig {
         provider_pool: pool.into(),
@@ -144,15 +94,14 @@ fn preset_note_and_time_boundaries() -> io::Result<()> {
 
 #[test]
 fn extension_checks_both_the_increment_and_remaining_duration() -> io::Result<()> {
-    assert_eq!(extended_expiration(100, 90, Some(" 1M "), None)?, 160);
-    assert_eq!(
-        extended_expiration(100, 200, None, None)?,
-        200 + DEFAULT_BOOST_DURATION_SEC
-    );
-    assert_eq!(
-        extended_expiration(100, 200, Some(" 1970-01-01T00:03:21Z "), None)?,
-        201
-    );
+    let extend = |expiry, until| extended_expiration(100, expiry, until, None);
+    for (expiry, until, expected) in [
+        (90, Some(" 1M "), 160),
+        (200, None, 200 + DEFAULT_BOOST_DURATION_SEC),
+        (200, Some(" 1970-01-01T00:03:21Z "), 201),
+    ] {
+        assert_eq!(extend(expiry, until)?, expected);
+    }
     for bad in [
         "0m",
         "m",
@@ -164,101 +113,15 @@ fn extension_checks_both_the_increment_and_remaining_duration() -> io::Result<()
     ] {
         assert!(parse_relative_duration(bad).is_err(), "{bad}");
     }
-    assert!(extended_expiration(100, 200, None, Some(59)).is_err());
-    assert!(extended_expiration(100, 200, Some("2592101"), None).is_err());
-    assert!(extended_expiration(100, i64::MAX, Some("1h"), None).is_err());
-    assert!(extended_expiration(i64::MIN, 200, Some("201"), None).is_err());
-    assert!(extended_expiration(i64::MIN, 200, None, Some(60)).is_err());
-    Ok(())
-}
-
-#[test]
-fn extend_boost_preserves_settings_and_never_shortens_expiry() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let dir = &tmp.0;
-    let mut expected = set_boost(
-        dir,
-        Some(Pool),
-        "openai",
-        Some(41.5),
-        Some(6),
-        Some("1h"),
-        None,
-        Some("custom"),
-        100,
-    )?;
-    let extend =
-        |target, until, duration| extend_boost(dir, Some(Pool), target, until, duration, 200);
-    expected[0].expires_at += 7200;
-    assert_eq!(extend(" OpenAI ", Some(" 2H "), None)?, expected);
-    assert_eq!(expected[0].expires_at, 10900);
-    for (target, until, duration) in [
-        ("openai", "10899", None),
-        ("openai", "10900", None),
-        ("openai", "1h", Some(3600)),
-        ("missing-boost-test-pool", "1h", None),
+    for (now, expiry, until, duration) in [
+        (100, 200, None, Some(59)),
+        (100, 200, Some("2592101"), None),
+        (100, i64::MAX, Some("1h"), None),
+        (i64::MIN, 200, Some("201"), None),
+        (i64::MIN, 200, None, Some(60)),
     ] {
-        let error = extend(target, Some(until), duration).expect_err("invalid extension");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(extended_expiration(now, expiry, until, duration).is_err());
     }
-    assert_eq!(BoostStore::load(dir, 200)?.boosts, expected);
-    expected[0].expires_at += 1;
-    assert_eq!(extend("openai", Some("10901"), None)?, expected);
-    Ok(())
-}
-
-#[test]
-fn extend_boost_refreshes_creation_time_only_when_lifetime_exceeds_limit() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let dir = &tmp.0;
-    let extend = |at| extend_boost(dir, Some(Pool), "openai", None, Some(60), at);
-    let initial = set_boost(
-        dir,
-        Some(Pool),
-        "openai",
-        None,
-        None,
-        Some("30D"),
-        None,
-        Some("keep"),
-        100,
-    )?;
-    assert_eq!(
-        extend(159).expect_err("over 30d").kind(),
-        io::ErrorKind::InvalidInput
-    );
-    assert_eq!(BoostStore::load(dir, 159)?.boosts, initial);
-    let saved = extend(160)?;
-    assert_eq!(saved[0].created_at, 160);
-    assert_eq!(saved[0].expires_at, 160 + MAX_BOOST_DURATION_SEC);
-    assert_eq!(saved[0].note, "keep");
-    assert_eq!(BoostStore::load(dir, 160)?.boosts, saved);
-    Ok(())
-}
-
-#[test]
-fn extend_boost_restarts_a_just_expired_target_with_defaults() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let dir = &tmp.0;
-    set_boost(
-        dir,
-        Some(Engine),
-        "claude",
-        Some(31.0),
-        Some(5),
-        Some("1m"),
-        None,
-        Some("old"),
-        100,
-    )?;
-    let saved = extend_boost(dir, Some(Engine), "claude", None, Some(7200), 160)?;
-    assert_eq!(saved.len(), 1);
-    let boost = &saved[0];
-    assert_eq!((boost.scope, boost.target.as_str()), (Engine, "claude"));
-    assert_eq!((boost.created_at, boost.expires_at), (160, 7360));
-    assert_eq!(boost.score_bonus, DEFAULT_BOOST_SCORE);
-    assert_eq!(boost.max_slots, Some(DEFAULT_BOOST_MAX_SLOTS));
-    assert!(boost.note.is_empty());
     Ok(())
 }
 
@@ -315,151 +178,170 @@ fn stored_engine() -> RuntimeBoost {
     }
 }
 
-#[test]
-fn extend_all_filters_by_scope_and_aborts_before_any_write_on_overflow() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let dir = &tmp.0;
+macro_rules! boost_cases {
+    ($($name:ident($dir:ident) $body:block)*) => {$(
+        #[test]
+        fn $name()->io::Result<()> {
+            let tmp=TempDir::new();
+            let $dir=&tmp.0;
+            $body
+            Ok(())
+        }
+    )*};
+}
+
+boost_cases! {
+atomic_roundtrip_replaces_prunes_sorts_and_preserves_quota(dir) {
+    fs::write(dir.join("quota.json"), b"unchanged")?;
+    assert!(BoostStore::load(dir, 10)?.boosts.is_empty());
+    let add = |target, until| set_boost(dir, Some(Pool), target, None, None, until, None, Some(" note "), 10);
+    let first = add(" OpenAI ", None)?;
+    assert_eq!(first[0].target, "openai");
+    assert_eq!(first[0].pool.as_deref(), Some("openai"));
+    assert_eq!(first[0].note, "note");
+    assert_eq!(first[0].expires_at, 14410);
+    assert_eq!(first[0].score_bonus, 80.0);
+    assert_eq!(first[0].max_slots, Some(8));
+    add("anthropic", Some("2h"))?;
+    let saved = add("OPENAI", Some("1m"))?;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].target, "anthropic");
+    assert_eq!(BoostStore::load(dir, 69)?.boosts, saved);
+    assert_eq!(BoostStore::load(dir, 70)?.boosts, saved[..1]);
+    assert!(clear_boost(dir, None, "ANTHROPIC", 70)?.is_empty());
+    add("openai", None)?;
+    assert!(clear_all_boosts(dir, 80)?.is_empty());
+    for target in ["", "../bad", "missing-boost-test-target"] {
+        assert_eq!(
+            clear_boost(dir, None, target, 80).expect_err("invalid target").kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(fs::read(dir.join("quota.json"))?, b"unchanged");
+    fs::write(dir.join("boosts.json"), b"{")?;
+    assert!(add("openai", None).is_err());
+    assert_eq!(fs::read(dir.join("boosts.json"))?, b"{");
+}
+
+extend_boost_preserves_settings_and_never_shortens_expiry(dir) {
+    let mut expected = set_boost(dir, Some(Pool), "openai", Some(41.5), Some(6), Some("1h"), None, Some("custom"), 100)?;
+    let extend = |target, until, duration| extend_boost(dir, Some(Pool), target, until, duration, 200);
+    expected[0].expires_at += 7200;
+    assert_eq!(extend(" OpenAI ", Some(" 2H "), None)?, expected);
+    assert_eq!(expected[0].expires_at, 10900);
+    for (target, until, duration) in [
+        ("openai", "10899", None), ("openai", "10900", None), ("openai", "1h", Some(3600)),
+        ("missing-boost-test-pool", "1h", None),
+    ] {
+        let error = extend(target, Some(until), duration).expect_err("invalid extension");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(BoostStore::load(dir, 200)?.boosts, expected);
+    expected[0].expires_at += 1;
+    assert_eq!(extend("openai", Some("10901"), None)?, expected);
+}
+
+extend_boost_refreshes_creation_time_only_when_lifetime_exceeds_limit(dir) {
+    let extend = |at| extend_boost(dir, Some(Pool), "openai", None, Some(60), at);
+    let initial = set_boost(dir, Some(Pool), "openai", None, None, Some("30D"), None, Some("keep"), 100)?;
+    assert_eq!(extend(159).expect_err("over 30d").kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(BoostStore::load(dir, 159)?.boosts, initial);
+    let saved = extend(160)?;
+    assert_eq!(saved[0].created_at, 160);
+    assert_eq!(saved[0].expires_at, 160 + MAX_BOOST_DURATION_SEC);
+    assert_eq!(saved[0].note, "keep");
+    assert_eq!(BoostStore::load(dir, 160)?.boosts, saved);
+}
+
+extend_boost_restarts_a_just_expired_target_with_defaults(dir) {
+    set_boost(dir, Some(Engine), "claude", Some(31.0), Some(5), Some("1m"), None, Some("old"), 100)?;
+    let saved = extend_boost(dir, Some(Engine), "claude", None, Some(7200), 160)?;
+    assert_eq!(saved.len(), 1);
+    let boost = &saved[0];
+    assert_eq!((boost.scope, boost.target.as_str()), (Engine, "claude"));
+    assert_eq!((boost.created_at, boost.expires_at), (160, 7360));
+    assert_eq!(boost.score_bonus, DEFAULT_BOOST_SCORE);
+    assert_eq!(boost.max_slots, Some(DEFAULT_BOOST_MAX_SLOTS));
+    assert!(boost.note.is_empty());
+}
+
+extend_all_filters_by_scope_and_aborts_before_any_write_on_overflow(dir) {
     let path = dir.join("boosts.json");
     fs::write(dir.join("quota.json"), b"unchanged")?;
-    let engine = RuntimeBoost {
-        expires_at: 1 + MAX_BOOST_DURATION_SEC,
-        note: "keep".into(),
-        ..stored_engine()
-    };
-    ledger::atomic_json(
-        &path,
-        &BoostStore {
-            boosts: vec![engine],
-        },
-    )?;
-    let mut expected = set_boost(
-        dir,
-        Some(Pool),
-        "openai",
-        Some(17.0),
-        None,
-        Some("1h"),
-        None,
-        None,
-        10,
-    )?;
+    let engine = RuntimeBoost { expires_at: 1 + MAX_BOOST_DURATION_SEC, note: "keep".into(), ..stored_engine() };
+    ledger::atomic_json(&path, &BoostStore { boosts: vec![engine] })?;
+    let mut expected = set_boost(dir, Some(Pool), "openai", Some(17.0), None, Some("1h"), None, None, 10)?;
     assert_eq!(expected[0].scope, Pool);
     assert_eq!(expected[1].scope, Engine);
     let before = fs::read(&path)?;
-    let error =
-        extend_all_boosts(dir, None, Some("1m"), None, 10).expect_err("second entry exceeds limit");
+    let error = extend_all_boosts(dir, None, Some("1m"), None, 10).expect_err("second entry exceeds limit");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(fs::read(&path)?, before);
-
     expected[0].expires_at += 7200;
-    assert_eq!(
-        extend_all_boosts(dir, Some(Pool), Some("2h"), None, 10)?,
-        expected
-    );
+    assert_eq!(extend_all_boosts(dir, Some(Pool), Some("2h"), None, 10)?, expected);
     expected[1].expires_at += 60;
     expected[1].created_at = 61;
-    assert_eq!(
-        extend_all_boosts(dir, Some(Engine), None, Some(60), 61)?,
-        expected
-    );
+    assert_eq!(extend_all_boosts(dir, Some(Engine), None, Some(60), 61)?, expected);
     assert_eq!(BoostStore::load(dir, 61)?.boosts, expected);
     assert_eq!(fs::read(dir.join("quota.json"))?, b"unchanged");
-    Ok(())
 }
 
-#[test]
-fn extend_all_validates_empty_requests_and_preserves_corrupt_files() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let path = tmp.0.join("boosts.json");
+extend_all_validates_empty_requests_and_preserves_corrupt_files(dir) {
+    let path = dir.join("boosts.json");
     for (until, duration) in [
-        (None, Some(59)),
-        (Some("31d"), None),
-        (Some("1h"), Some(60)),
+        (None, Some(59)), (Some("31d"), None), (Some("1h"), Some(60)),
     ] {
-        let err = extend_all_boosts(&tmp.0, None, until, duration, 10).expect_err("invalid input");
+        let err = extend_all_boosts(dir, None, until, duration, 10).expect_err("invalid input");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
     assert!(!path.exists());
-    assert!(extend_all_boosts(&tmp.0, None, None, None, 10)?.is_empty());
+    assert!(extend_all_boosts(dir, None, None, None, 10)?.is_empty());
     fs::write(&path, b"{")?;
-    let err = extend_all_boosts(&tmp.0, None, None, None, 10).expect_err("corrupt store");
+    let err = extend_all_boosts(dir, None, None, None, 10).expect_err("corrupt store");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(path)?, b"{");
-    assert!(!tmp.0.join("quota.json").exists());
-    Ok(())
+    assert!(!dir.join("quota.json").exists());
 }
 
-#[test]
-fn stored_engine_slots_follow_only_the_live_pool() -> io::Result<()> {
-    let tmp = TempDir::new();
-    let store = BoostStore {
-        boosts: vec![stored_engine()],
-    };
-    ledger::atomic_json(&tmp.0.join("boosts.json"), &store)?;
-    let loaded = BoostStore::load(&tmp.0, 10)?;
+stored_engine_slots_follow_only_the_live_pool(dir) {
+    let store = BoostStore { boosts: vec![stored_engine()] };
+    ledger::atomic_json(&dir.join("boosts.json"), &store)?;
+    let loaded = BoostStore::load(dir, 10)?;
     let active = [("ALPHA", "New-Pool"), ("beta", "old-pool")];
     assert_eq!(loaded.pool_slot_boost("new-pool", &active), Some(8));
     assert_eq!(loaded.pool_slot_boost("old-pool", &active), None);
     assert_eq!(loaded.pool_slot_boost("old-pool", &[]), None);
-    Ok(())
 }
 
-#[test]
-fn invalid_records_fail_before_pruning_and_are_never_overwritten() -> io::Result<()> {
+invalid_records_fail_before_pruning_and_are_never_overwritten(dir) {
     use serde_json::json;
-    let tmp = TempDir::new();
-    let path = tmp.0.join("boosts.json");
+    let path = dir.join("boosts.json");
     for (field, value) in [
-        ("scoreBonus", json!(-1)),
-        ("scoreBonus", json!(201)),
-        ("maxSlots", json!(0)),
-        ("maxSlots", json!(17)),
-        ("maxSlots", json!(null)),
-        ("target", json!("../bad")),
-        ("pool", json!("bad pool")),
-        ("note", json!("bad\nnote")),
-        ("createdAt", json!(0)),
-        ("expiresAt", json!(1)),
-        ("expiresAt", json!(60)),
-        ("expiresAt", json!(MAX_BOOST_DURATION_SEC + 2)),
-        ("expiresAt", json!(i64::MIN)),
+        ("scoreBonus", json!(-1)), ("scoreBonus", json!(201)), ("maxSlots", json!(0)), ("maxSlots", json!(17)),
+        ("maxSlots", json!(null)), ("target", json!("../bad")), ("pool", json!("bad pool")),
+        ("note", json!("bad\nnote")), ("createdAt", json!(0)), ("expiresAt", json!(1)), ("expiresAt", json!(60)),
+        ("expiresAt", json!(MAX_BOOST_DURATION_SEC + 2)), ("expiresAt", json!(i64::MIN)),
     ] {
         let mut record = json!(stored_engine());
         record[field] = value;
         let bytes = serde_json::to_vec(&json!({"boosts":[record]}))?;
         fs::write(&path, &bytes)?;
         for now in [10, i64::MAX] {
-            let err = BoostStore::load(&tmp.0, now).expect_err(field);
+            let err = BoostStore::load(dir, now).expect_err(field);
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
-        assert_eq!(
-            clear_all_boosts(&tmp.0, 10).expect_err(field).kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert_eq!(clear_all_boosts(dir, 10).expect_err(field).kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&path)?, bytes);
     }
-    Ok(())
 }
 
-#[test]
-fn entry_limit_counts_only_active_records() -> io::Result<()> {
-    let tmp = TempDir::new();
+entry_limit_counts_only_active_records(dir) {
     let mut boosts: Vec<_> = (0..=MAX_BOOST_ENTRIES)
-        .map(|i| RuntimeBoost {
-            target: format!("engine{i}"),
-            expires_at: 120,
-            ..stored_engine()
-        })
+        .map(|i| RuntimeBoost { target: format!("engine{i}"), expires_at: 120, ..stored_engine() })
         .collect();
     boosts[0].expires_at = 61;
-    ledger::atomic_json(&tmp.0.join("boosts.json"), &BoostStore { boosts })?;
-    assert_eq!(
-        BoostStore::load(&tmp.0, 60).expect_err("limit").kind(),
-        io::ErrorKind::InvalidData
-    );
-    assert_eq!(
-        BoostStore::load(&tmp.0, 61)?.boosts.len(),
-        MAX_BOOST_ENTRIES
-    );
-    Ok(())
+    ledger::atomic_json(&dir.join("boosts.json"), &BoostStore { boosts })?;
+    assert_eq!(BoostStore::load(dir, 60).expect_err("limit").kind(), io::ErrorKind::InvalidData);
+    assert_eq!(BoostStore::load(dir, 61)?.boosts.len(), MAX_BOOST_ENTRIES);
+}
 }

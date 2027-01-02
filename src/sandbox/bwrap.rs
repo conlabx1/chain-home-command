@@ -10,18 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut b = fs::DirBuilder::new();
-        b.mode(0o700);
-        b
-    };
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    builder.create(path)
-}
+use crate::fs_util::create_private_dir;
 
 pub(super) fn create_private_temp_dir() -> io::Result<PathBuf> {
     let dir =
@@ -49,7 +38,7 @@ fn ensure_private_dir(staging_root: &Path) -> io::Result<()> {
     if !check_dir(staging_root)? {
         if let Some(parent) = staging_root.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent)?;
+                crate::fs_util::ensure_private_dir(parent)?;
             }
         }
         match create_private_dir(staging_root) {
@@ -220,12 +209,99 @@ fn is_already_masked(seen_masks: &BTreeSet<PathBuf>, path: &Path) -> bool {
     seen_masks.iter().any(|m| path == *m || path.starts_with(m))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+pub(super) struct HomeMounts<'a> {
+    pub(super) hidden: Option<&'a Path>,
+    pub(super) allows: &'a [PathBuf],
+}
+
 pub(super) fn bwrap_mount_restrictions(
     args: &mut Vec<String>,
     spec: &SandboxSpec,
     home: &Path,
     canon_wd: &Path,
+    writable_roots: &[PathBuf],
+    post_denies: Vec<&PathBuf>,
+    mounts: HomeMounts<'_>,
+) -> io::Result<()> {
+    let HomeMounts {
+        hidden: hidden_home,
+        allows: mounted_home_allows,
+    } = mounts;
+    protect_mounts(
+        args,
+        spec,
+        home,
+        writable_roots,
+        post_denies,
+        hidden_home,
+        mounted_home_allows,
+    )?;
+    let mut seen_masks = BTreeSet::new();
+    for denied_read in &spec.deny_read_paths {
+        let canon = canonicalize_existing_ancestor(denied_read);
+        if canon_wd.starts_with(&canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sandbox workdir must not reside inside denied read path",
+            ));
+        }
+        if !writable_roots.iter().any(|root| canon.starts_with(root))
+            && is_hidden_in_home(&canon, hidden_home, mounted_home_allows)
+        {
+            continue;
+        }
+        mask_path(args, &mut seen_masks, canon, writable_roots)?;
+    }
+    mask_ipc(
+        args,
+        spec,
+        canon_wd,
+        writable_roots,
+        &mut seen_masks,
+        hidden_home,
+        mounted_home_allows,
+    )?;
+    let staging_root = canonicalize_existing_ancestor(&effective_codex_staging_root(spec));
+    if canon_wd.starts_with(&staging_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sandbox workdir must not reside inside codex staging root",
+        ));
+    }
+    let staging_hidden_by_home = !writable_roots
+        .iter()
+        .any(|root| staging_root.starts_with(root))
+        && (hidden_home.is_some_and(|h| staging_root == h)
+            || is_hidden_in_home(&staging_root, hidden_home, mounted_home_allows));
+    let staging_already_masked = is_already_masked(&seen_masks, &staging_root);
+    if staging_root.is_dir()
+        && !staging_hidden_by_home
+        && !staging_already_masked
+        && seen_masks.insert(staging_root.clone())
+    {
+        args.extend([
+            "--tmpfs".into(),
+            staging_root.to_string_lossy().into_owned(),
+        ]);
+    }
+    for allowed_read in &spec.allow_read_files {
+        let canon = canonicalize_existing_ancestor(allowed_read);
+        if canon.is_file() {
+            let s = canon.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
+    }
+    if !spec.capabilities.capabilities.network {
+        args.push("--unshare-net".into());
+    }
+    Ok(())
+}
+
+fn protect_mounts(
+    args: &mut Vec<String>,
+    spec: &SandboxSpec,
+    home: &Path,
     writable_roots: &[PathBuf],
     post_denies: Vec<&PathBuf>,
     hidden_home: Option<&Path>,
@@ -273,40 +349,46 @@ pub(super) fn bwrap_mount_restrictions(
             "receipt key path must not reside inside a writable sandbox root",
         ));
     }
-    let mut seen_masks = BTreeSet::new();
-    for denied_read in &spec.deny_read_paths {
-        let canon = canonicalize_existing_ancestor(denied_read);
-        if canon_wd.starts_with(&canon) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "sandbox workdir must not reside inside denied read path",
-            ));
-        }
-        if !writable_roots.iter().any(|root| canon.starts_with(root))
-            && is_hidden_in_home(&canon, hidden_home, mounted_home_allows)
-        {
-            continue;
-        }
-        if is_already_masked(&seen_masks, &canon) {
-            continue;
-        }
-        if canon.is_dir() {
-            seen_masks.insert(canon.clone());
-            args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
-        } else if canon.exists() {
-            seen_masks.insert(canon.clone());
-            args.extend([
-                "--ro-bind".into(),
-                "/dev/null".into(),
-                canon.to_string_lossy().into_owned(),
-            ]);
-        } else if writable_roots.iter().any(|root| canon.starts_with(root)) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "bwrap cannot mask a non-existent path inside a writable mount",
-            ));
-        }
+    Ok(())
+}
+
+fn mask_path(
+    args: &mut Vec<String>,
+    seen_masks: &mut BTreeSet<PathBuf>,
+    canon: PathBuf,
+    writable_roots: &[PathBuf],
+) -> io::Result<()> {
+    if is_already_masked(seen_masks, &canon) {
+        return Ok(());
     }
+    if canon.is_dir() {
+        seen_masks.insert(canon.clone());
+        args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
+    } else if canon.exists() {
+        seen_masks.insert(canon.clone());
+        args.extend([
+            "--ro-bind".into(),
+            "/dev/null".into(),
+            canon.to_string_lossy().into_owned(),
+        ]);
+    } else if writable_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "bwrap cannot mask a non-existent path inside a writable mount",
+        ));
+    }
+    Ok(())
+}
+
+fn mask_ipc(
+    args: &mut Vec<String>,
+    spec: &SandboxSpec,
+    canon_wd: &Path,
+    writable_roots: &[PathBuf],
+    seen_masks: &mut BTreeSet<PathBuf>,
+    hidden_home: Option<&Path>,
+    mounted_home_allows: &[PathBuf],
+) -> io::Result<()> {
     for denied_ipc in &spec.deny_ipc_dirs {
         let canon = canonicalize_existing_ancestor(denied_ipc);
         if canon_wd.starts_with(&canon) {
@@ -330,7 +412,7 @@ pub(super) fn bwrap_mount_restrictions(
         if needs_parent_mask {
             if let Some(parent) = canon.parent() {
                 let parent_canon = canonicalize_existing_ancestor(parent);
-                if is_already_masked(&seen_masks, &parent_canon) {
+                if is_already_masked(seen_masks, &parent_canon) {
                     continue;
                 }
                 let overlaps_writable = writable_roots
@@ -354,58 +436,7 @@ pub(super) fn bwrap_mount_restrictions(
                 }
             }
         }
-        if is_already_masked(&seen_masks, &canon) {
-            continue;
-        }
-        if canon.is_dir() {
-            seen_masks.insert(canon.clone());
-            args.extend(["--tmpfs".into(), canon.to_string_lossy().into_owned()]);
-        } else if canon.exists() {
-            seen_masks.insert(canon.clone());
-            args.extend([
-                "--ro-bind".into(),
-                "/dev/null".into(),
-                canon.to_string_lossy().into_owned(),
-            ]);
-        } else if writable_roots.iter().any(|root| canon.starts_with(root)) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "bwrap cannot mask a non-existent path inside a writable mount",
-            ));
-        }
-    }
-    let staging_root = canonicalize_existing_ancestor(&effective_codex_staging_root(spec));
-    if canon_wd.starts_with(&staging_root) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "sandbox workdir must not reside inside codex staging root",
-        ));
-    }
-    let staging_hidden_by_home = !writable_roots
-        .iter()
-        .any(|root| staging_root.starts_with(root))
-        && (hidden_home.is_some_and(|h| staging_root == h)
-            || is_hidden_in_home(&staging_root, hidden_home, mounted_home_allows));
-    let staging_already_masked = is_already_masked(&seen_masks, &staging_root);
-    if staging_root.is_dir()
-        && !staging_hidden_by_home
-        && !staging_already_masked
-        && seen_masks.insert(staging_root.clone())
-    {
-        args.extend([
-            "--tmpfs".into(),
-            staging_root.to_string_lossy().into_owned(),
-        ]);
-    }
-    for allowed_read in &spec.allow_read_files {
-        let canon = canonicalize_existing_ancestor(allowed_read);
-        if canon.is_file() {
-            let s = canon.to_string_lossy().into_owned();
-            args.extend(["--ro-bind".into(), s.clone(), s]);
-        }
-    }
-    if !spec.capabilities.capabilities.network {
-        args.push("--unshare-net".into());
+        mask_path(args, seen_masks, canon, writable_roots)?;
     }
     Ok(())
 }
@@ -458,20 +489,7 @@ pub(super) fn bwrap_workdir_binds(
     Ok(writable_roots)
 }
 
-pub(super) fn build_bwrap_args_with_codex_home(
-    cmd_path: &Path,
-    argv: &[String],
-    spec: &SandboxSpec,
-    home: &Path,
-    ephemeral_codex_dir: Option<&Path>,
-) -> io::Result<Vec<String>> {
-    let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
-    if is_forbidden_bwrap_root(&canon_wd) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "bwrap cannot use a shared root as its workdir",
-        ));
-    }
+fn base_bwrap_args(spec: &SandboxSpec) -> Vec<String> {
     let mut args = vec![
         "--die-with-parent".into(),
         "--new-session".into(),
@@ -496,6 +514,24 @@ pub(super) fn build_bwrap_args_with_codex_home(
             "/run/systemd/resolve".into(),
         ]);
     }
+    args
+}
+
+pub(super) fn build_bwrap_args_with_codex_home(
+    cmd_path: &Path,
+    argv: &[String],
+    spec: &SandboxSpec,
+    home: &Path,
+    ephemeral_codex_dir: Option<&Path>,
+) -> io::Result<Vec<String>> {
+    let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
+    if is_forbidden_bwrap_root(&canon_wd) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "bwrap cannot use a shared root as its workdir",
+        ));
+    }
+    let mut args = base_bwrap_args(spec);
     let canon_home = canonicalize_existing_ancestor(home);
     super::validate_home_workdir(&canon_home, &canon_wd)?;
     let mut hidden_home: Option<PathBuf> = None;
@@ -537,8 +573,10 @@ pub(super) fn build_bwrap_args_with_codex_home(
         &canon_wd,
         &writable_roots,
         post_denies,
-        hidden_home.as_deref(),
-        &mounted_home_allows,
+        HomeMounts {
+            hidden: hidden_home.as_deref(),
+            allows: &mounted_home_allows,
+        },
     )?;
     if let Some(codex_dir) = ephemeral_codex_dir {
         let canon = canonicalize_existing_ancestor(codex_dir);

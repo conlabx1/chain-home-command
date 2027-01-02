@@ -175,7 +175,7 @@ fn update_modes(
     codex: Option<bool>,
     now: Option<i64>,
 ) -> io::Result<SessionModes> {
-    fs::create_dir_all(&paths.config_dir)?;
+    crate::fs_util::ensure_private_dir(&paths.config_dir)?;
     ledger::with_lock(&paths.config_dir.join("modes.lock"), || {
         let current = SessionModes::load_persistent(&paths.config_dir, &paths.legacy_state_dir)?;
         let mut modes = current.clone();

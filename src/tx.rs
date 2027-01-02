@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
 };
 
@@ -455,34 +455,11 @@ fn restore_journal(journal: Vec<BackupEntry>) {
                 #[cfg(unix)]
                 mode,
             } => {
-                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-                let tmp = parent.join(format!(
-                    ".chain-home-tx-rb-{:016x}.tmp",
-                    rand::random::<u64>()
-                ));
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let wr = opts.open(&tmp).and_then(|mut f| {
-                    f.write_all(&bytes)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        f.set_permissions(fs::Permissions::from_mode(mode))?;
-                    }
-                    f.sync_all()
-                });
-                match wr.and_then(|()| fs::rename(&tmp, &dst)) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        drop(fs::remove_file(&tmp));
-                        Err(e)
-                    }
-                }
+                let mode = Some(mode);
+                #[cfg(not(unix))]
+                let mode = None;
+                crate::fs_util::atomic_write_bytes(&dst, &bytes, mode)
             }
         };
         if let Err(e) = res {
@@ -512,34 +489,17 @@ fn atomic_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
             "transaction commit only supports regular files up to 64 MiB and safe symlinks",
         ));
     }
-    let parent = dst.parent().ok_or_else(|| {
+    dst.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "destination needs parent dir")
     })?;
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".chain-home-tx-{:016x}.tmp", rand::random::<u64>()));
-    let data = fs::read(src)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = opts.open(&tmp).and_then(|mut file| {
-        file.write_all(&data)?;
-        #[cfg(unix)]
-        file.set_permissions(meta.permissions())?;
-        file.sync_all()
-    });
-    if let Err(e) = write_res {
-        drop(fs::remove_file(&tmp));
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, dst) {
-        drop(fs::remove_file(&tmp));
-        return Err(e);
-    }
-    Ok(())
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode())
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    crate::fs_util::atomic_write_bytes(dst, &fs::read(src)?, mode)
 }
 
 impl WorkspaceTx {
@@ -555,30 +515,12 @@ impl WorkspaceTx {
         let before_watch = deletion_watch::capture_baseline(repo_root, cfg);
         let safe_id = sanitize_tx_id(tx_id);
         let parent = state_dir.join("tx");
-        if !parent.exists() {
-            let mut pbuilder = fs::DirBuilder::new();
-            pbuilder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                pbuilder.mode(0o700);
-            }
-            pbuilder.create(&parent)?;
-        }
+        crate::fs_util::ensure_private_dir(&parent)?;
         let tx_root = parent.join(format!(
             "tx-{safe_id}-{:012x}",
             rand::random::<u64>() & 0xffff_ffff_ffff
         ));
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut b = fs::DirBuilder::new();
-            b.mode(0o700);
-            b
-        };
-        #[cfg(not(unix))]
-        let builder = fs::DirBuilder::new();
-        builder.create(&tx_root)?;
+        crate::fs_util::create_private_dir(&tx_root)?;
         let workspace = tx_root.join("workspace");
         let strategy = match clone_repo_dir(repo_root, &workspace) {
             Ok(s) => s,

@@ -12,8 +12,9 @@ use regex::Regex;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -375,12 +376,14 @@ fn collect(
     let mut events = ledger::read_events(dir)?;
     events.sort_by_key(|e| e.worker.timestamp);
     let mut rows = BTreeMap::new();
-    let models = Regex::new(concat!(
-        r"^(?:(?:claude-)?(?:haiku|sonnet|opus|mythos|fable)|gpt|gemini|qwen)",
-        r"(?:-?[0-9]{1,2}(?:[.-][0-9]{1,2})?)?(?:-(?:mini|flash|lite|pro|codex|coder)){0,2}",
-        r"(?:[-@][0-9]{8}|:[0-9]{1,3}b)?$"
-    ))
-    .map_err(io::Error::other)?;
+    static MODELS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:claude-)?(?:haiku|sonnet|opus|mythos|fable)|gpt|gemini|qwen)",
+            r"(?:-?[0-9]{1,2}(?:[.-][0-9]{1,2})?)?(?:-(?:mini|flash|lite|pro|codex|coder)){0,2}",
+            r"(?:[-@][0-9]{8}|:[0-9]{1,3}b)?$"
+        ))
+        .unwrap_or_else(|e| panic!("invalid built-in pattern: {e}"))
+    });
     for e in events.into_iter().rev() {
         let w = &e.worker;
         let age = now.saturating_sub(w.timestamp);
@@ -412,7 +415,7 @@ fn collect(
             engine: label(&key, "engine", index),
             ..Default::default()
         });
-        report.record(&e, row, &models, args.coarse_time);
+        report.record(&e, row, &MODELS, args.coarse_time);
     }
     report.by_engine = rows.into_values().collect();
     report.by_engine.sort_by(|a, b| a.engine.cmp(&b.engine));
@@ -553,7 +556,7 @@ fn save(path: &Path, data: &str) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => (),
     }
-    ledger::atomic_write(&resolved, |file| file.write_all(data.as_bytes()))
+    crate::fs_util::atomic_write_bytes(&resolved, data.as_bytes(), Some(0o600))
 }
 
 pub(crate) fn render(

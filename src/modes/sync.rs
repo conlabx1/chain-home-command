@@ -1,11 +1,10 @@
 use super::{
     entry_exists, invalid_data, valid_effort, ClaudePreviousUltracode, ModePaths, SessionModes,
 };
-use crate::ledger;
 use serde_json::Value;
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -88,21 +87,18 @@ impl Config {
 
 fn atomic_write(path: &Path, contents: &str) -> io::Result<()> {
     #[cfg(unix)]
-    let permissions = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Some(meta.permissions()),
-        Ok(_) => return Err(invalid_data("expected a regular sync target")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    ledger::atomic_write(path, |file| {
-        file.write_all(contents.as_bytes())?;
-        file.flush()?;
-        #[cfg(unix)]
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Some(meta.permissions().mode()),
+            Ok(_) => return Err(invalid_data("expected a regular sync target")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(0o600),
+            Err(e) => return Err(e),
         }
-        Ok(())
-    })
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    crate::fs_util::atomic_write_bytes(path, contents.as_bytes(), mode)
 }
 
 pub(super) struct AppliedEdits(Vec<Config>);

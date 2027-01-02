@@ -786,7 +786,12 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
             ))
         })?;
     }
-    let cfg: ChainHomeConfig = serde_json::from_value(settings)?;
+    let cfg = serde_json::from_value(settings)?;
+    validate_config(&cfg)?;
+    Ok(cfg)
+}
+
+fn validate_config(cfg: &ChainHomeConfig) -> io::Result<()> {
     let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
     if !matches!(cfg.stop_gate_mode.as_str(), "off" | "once") {
         return Err(invalid("stop_gate_mode must be 'off' or 'once'"));
@@ -869,7 +874,7 @@ fn load_layers(files: Vec<(PathBuf, bool)>) -> io::Result<ChainHomeConfig> {
             "workflow.gate_log_max_chars must be between 400 and 20000",
         ));
     }
-    Ok(cfg)
+    Ok(())
 }
 
 pub fn load_config(repo: Option<&Path>) -> io::Result<ChainHomeConfig> {

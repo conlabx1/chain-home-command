@@ -1,11 +1,11 @@
 use regex::Regex;
-use std::io;
+use std::{io, sync::LazyLock};
 
 pub(crate) struct ProofRules {
-    lean: Regex,
-    kani: Regex,
-    tla: Regex,
-    cfg: Regex,
+    lean: &'static Regex,
+    kani: &'static Regex,
+    tla: &'static Regex,
+    cfg: &'static Regex,
 }
 
 fn strip_line_comment(line: &str, marker: &str) -> String {
@@ -62,14 +62,23 @@ fn skip_char_literal(rest: &str) -> Option<usize> {
 
 impl ProofRules {
     pub(crate) fn new() -> io::Result<Self> {
-        let pattern = |s: &str| Regex::new(s).map_err(io::Error::other);
+        static LEAN: LazyLock<Regex> = LazyLock::new(|| {
+            super::built_in_regex(concat!(
+                r"\b(sorry|admit|native_decide)\b|",
+                r"^\s*(?:(?:private|protected|noncomputable|unsafe)\s+)*(axiom)\b"
+            ))
+        });
+        static KANI: LazyLock<Regex> =
+            LazyLock::new(|| super::built_in_regex(r"\bkani::assume\s*\(\s*false\s*\)"));
+        static TLA: LazyLock<Regex> =
+            LazyLock::new(|| super::built_in_regex(r"\bASSUME\s+FALSE\b"));
+        static CFG: LazyLock<Regex> =
+            LazyLock::new(|| super::built_in_regex(r"^\s*\\\*\s*INVARIANTS?\b"));
         Ok(Self {
-            lean: pattern(
-                r"\b(sorry|admit|native_decide)\b|^\s*(?:(?:private|protected|noncomputable|unsafe)\s+)*(axiom)\b",
-            )?,
-            kani: pattern(r"\bkani::assume\s*\(\s*false\s*\)")?,
-            tla: pattern(r"\bASSUME\s+FALSE\b")?,
-            cfg: pattern(r"^\s*\\\*\s*INVARIANTS?\b")?,
+            lean: &LEAN,
+            kani: &KANI,
+            tla: &TLA,
+            cfg: &CFG,
         })
     }
 

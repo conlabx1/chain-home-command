@@ -568,6 +568,80 @@ pub(super) struct Call {
     pub(super) tool_id: String,
 }
 
+fn inspect_scripts(
+    payload: &Value,
+    input: &Value,
+    norm: &str,
+    cursor_command: bool,
+    cwd: &Path,
+    cfg: &ChainHomeConfig,
+) -> (ShellCommandInspection, bool) {
+    let base_norm = strip_mcp_prefix(norm);
+    let shell_like = is_shell_like_tool(base_norm);
+    let is_patch_tool = matches!(base_norm, "apply_patch" | "applypatch");
+    let mut analysis_incomplete = false;
+    let mut posix_scripts = Vec::new();
+    let mut powershell_scripts = Vec::new();
+    let tool_is_powershell = matches!(base_norm, "powershell" | "pwsh");
+    if cursor_command {
+        match payload.get("command") {
+            Some(Value::String(text)) => posix_scripts.push(text.clone()),
+            Some(val) if !val.is_null() => analysis_incomplete = true,
+            _ => {}
+        }
+    } else if !norm.is_empty() && !is_read_only_tool(norm) && !is_patch_tool {
+        let language = field(input, &["language", "lang"]).map(|s| s.trim().to_ascii_lowercase());
+        let lang_inspectable = language.as_deref().is_none_or(is_inspectable_language);
+        let lang_is_powershell = language
+            .as_deref()
+            .is_some_and(|l| matches!(l, "powershell" | "pwsh"));
+        if let Some(map) = input.as_object() {
+            for key in [
+                "CommandLine",
+                "command",
+                "cmd",
+                "code",
+                "script",
+                "commands",
+            ] {
+                let Some(val) = map.get(key) else {
+                    continue;
+                };
+                if let Some(text) = val.as_str() {
+                    if shell_like || lang_inspectable {
+                        let use_lang = matches!(key, "code" | "script")
+                            .then_some(language.as_deref())
+                            .flatten();
+                        let wrapped = wrap_for_shell_inspection(text, use_lang);
+                        if tool_is_powershell
+                            || (matches!(key, "code" | "script") && lang_is_powershell)
+                        {
+                            powershell_scripts.push(wrapped);
+                        } else {
+                            posix_scripts.push(wrapped);
+                        }
+                    }
+                } else if !val.is_null() && shell_like {
+                    analysis_incomplete = true;
+                }
+            }
+        }
+    }
+    let mut shell = ShellCommandInspection::default();
+    if !posix_scripts.is_empty() {
+        shell.merge(inspect_shell_command(&posix_scripts.join("\n"), cwd, cfg));
+    }
+    if !powershell_scripts.is_empty() {
+        shell.merge(inspect_powershell_command(
+            &powershell_scripts.join("\n"),
+            cwd,
+            cfg,
+        ));
+    }
+
+    (shell, analysis_incomplete)
+}
+
 impl Call {
     pub(super) fn parse(payload: &Value, base: &Path, cfg: &ChainHomeConfig) -> Self {
         let tool = &payload["toolCall"];
@@ -604,69 +678,8 @@ impl Call {
             Some(base),
         );
         let shell_tool = is_shell_tool(base_norm);
-        let shell_like = is_shell_like_tool(base_norm);
-        let is_patch_tool = matches!(base_norm, "apply_patch" | "applypatch");
-        let mut analysis_incomplete = false;
-        let mut posix_scripts = Vec::new();
-        let mut powershell_scripts = Vec::new();
-        let tool_is_powershell = matches!(base_norm, "powershell" | "pwsh");
-        if cursor_command {
-            match payload.get("command") {
-                Some(Value::String(text)) => posix_scripts.push(text.clone()),
-                Some(val) if !val.is_null() => analysis_incomplete = true,
-                _ => {}
-            }
-        } else if !norm.is_empty() && !is_read_only_tool(&norm) && !is_patch_tool {
-            let language =
-                field(input, &["language", "lang"]).map(|s| s.trim().to_ascii_lowercase());
-            let lang_inspectable = language.as_deref().is_none_or(is_inspectable_language);
-            let lang_is_powershell = language
-                .as_deref()
-                .is_some_and(|l| matches!(l, "powershell" | "pwsh"));
-            if let Some(map) = input.as_object() {
-                for key in [
-                    "CommandLine",
-                    "command",
-                    "cmd",
-                    "code",
-                    "script",
-                    "commands",
-                ] {
-                    let Some(val) = map.get(key) else {
-                        continue;
-                    };
-                    if let Some(text) = val.as_str() {
-                        if shell_like || lang_inspectable {
-                            let use_lang = matches!(key, "code" | "script")
-                                .then_some(language.as_deref())
-                                .flatten();
-                            let wrapped = wrap_for_shell_inspection(text, use_lang);
-                            if tool_is_powershell
-                                || (matches!(key, "code" | "script") && lang_is_powershell)
-                            {
-                                powershell_scripts.push(wrapped);
-                            } else {
-                                posix_scripts.push(wrapped);
-                            }
-                        }
-                    } else if !val.is_null() && shell_like {
-                        analysis_incomplete = true;
-                    }
-                }
-            }
-        }
-        let mut shell = ShellCommandInspection::default();
-        if !posix_scripts.is_empty() {
-            shell.merge(inspect_shell_command(&posix_scripts.join("\n"), &cwd, cfg));
-        }
-        if !powershell_scripts.is_empty() {
-            shell.merge(inspect_powershell_command(
-                &powershell_scripts.join("\n"),
-                &cwd,
-                cfg,
-            ));
-        }
-
+        let (shell, mut analysis_incomplete) =
+            inspect_scripts(payload, input, &norm, cursor_command, &cwd, cfg);
         let mut direct_writes = Vec::new();
         let mut candidate_paths = Vec::new();
 
@@ -736,6 +749,26 @@ impl Call {
             .chain(&self.shell.shell_write_targets)
     }
 
+    fn hits_protected_ancestor(&self, path: &Path, base: &Path, cfg: &ChainHomeConfig) -> bool {
+        let raw = path.to_string_lossy();
+        let c = classify_path(&raw, None, cfg, false);
+        let roots = [Some(base), Some(&self.cwd), c.repo_root.as_deref()];
+        let mut hits = roots
+            .into_iter()
+            .flatten()
+            .any(|root| contains_protected_path(path, Some(root), &cfg.protected_paths));
+        if !hits {
+            hits = match resolve_path_following_dangling_symlinks(&raw, Some(&self.cwd)) {
+                Err(_) => true,
+                Ok(resolved_link) => roots.into_iter().flatten().any(|root| {
+                    contains_protected_path(&resolved_link, Some(root), &cfg.protected_paths)
+                        || protected(&resolved_link, Some(root), &cfg.protected_paths)
+                }),
+            };
+        }
+        hits
+    }
+
     pub(super) fn deny(
         &self,
         cfg: &ChainHomeConfig,
@@ -795,25 +828,7 @@ impl Call {
                 return Some("The write target is protected.");
             }
         }
-        let hits_protected_ancestor = |path: &Path| {
-            let raw = path.to_string_lossy();
-            let c = classify_path(&raw, None, cfg, false);
-            let roots = [Some(base), Some(&self.cwd), c.repo_root.as_deref()];
-            let mut hits = roots
-                .into_iter()
-                .flatten()
-                .any(|root| contains_protected_path(path, Some(root), &cfg.protected_paths));
-            if !hits {
-                hits = match resolve_path_following_dangling_symlinks(&raw, Some(&self.cwd)) {
-                    Err(_) => true,
-                    Ok(resolved_link) => roots.into_iter().flatten().any(|root| {
-                        contains_protected_path(&resolved_link, Some(root), &cfg.protected_paths)
-                            || protected(&resolved_link, Some(root), &cfg.protected_paths)
-                    }),
-                };
-            }
-            hits
-        };
+        let hits_protected_ancestor = |path: &Path| self.hits_protected_ancestor(path, base, cfg);
         for path in &self.shell.shell_link_sources {
             if classify_target(path).0.worker_blocked_protected_path
                 || hits_protected_ancestor(path)

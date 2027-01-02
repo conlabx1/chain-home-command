@@ -222,58 +222,7 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
     let canon_wd = canonicalize_existing_ancestor(&spec.workdir);
     let canon_home = canonicalize_existing_ancestor(home);
     validate_home_workdir(&canon_home, &canon_wd)?;
-    // Deny ancestors of workdir (e.g. state_dir holding an active tx clone) first,
-    // so only the active workdir (minus .git and protected paths below) is writable.
-    let mut post_denies = Vec::new();
-    for denied in &spec.deny_write_paths {
-        let canon_d = canonicalize_existing_ancestor(denied);
-        if canon_wd != canon_d && canon_wd.starts_with(&canon_d) {
-            push_rule(&mut profile, "deny file-write*", "subpath", denied)?;
-        } else {
-            post_denies.push(denied);
-        }
-    }
-    if spec.capabilities.capabilities.fs_write {
-        if spec.allowed_paths.is_empty() {
-            let allowed = validate_writable_allowed_path(spec, &canon_wd, &spec.workdir)?;
-            push_exact_rule(&mut profile, "allow file-write*", "subpath", &allowed)?;
-        } else {
-            for allowed in &spec.allowed_paths {
-                let canon_allowed = validate_writable_allowed_path(spec, &canon_wd, allowed)?;
-                push_exact_rule(&mut profile, "allow file-write*", "subpath", &canon_allowed)?;
-            }
-        }
-    }
-    if let Some(temp_dir) = &spec.temp_dir {
-        push_rule(&mut profile, "allow file-write*", "subpath", temp_dir)?;
-    }
-    // Seatbelt evaluates matching rules in order with last-match precedence.
-    for protected in &spec.protected_paths {
-        push_rule(&mut profile, "deny file-write*", "subpath", protected)?;
-    }
-    for denied in post_denies {
-        push_rule(&mut profile, "deny file-write*", "subpath", denied)?;
-    }
-    let gemini = home.join(".gemini");
-    push_rule(&mut profile, "deny file-write*", "subpath", &gemini)?;
-    if let Some(parent) = spec.receipt_key_path.parent() {
-        let canon_parent = canonicalize_existing_ancestor(parent);
-        if canon_parent == canon_wd {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "receipt key parent directory must not equal sandbox workdir",
-            ));
-        }
-        if canon_parent != Path::new("/") {
-            push_rule(&mut profile, "deny file-write*", "subpath", parent)?;
-        }
-    }
-    push_rule(
-        &mut profile,
-        "deny file-write*",
-        "literal",
-        &spec.receipt_key_path,
-    )?;
+    emit_write_rules(&mut profile, spec, home, &canon_wd)?;
     emit_home_read_allowlist(&mut profile, spec, &canon_home, &canon_wd)?;
     push_rule(
         &mut profile,
@@ -312,6 +261,72 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
     for allowed_read in &spec.allow_read_files {
         push_rule(&mut profile, "allow file-read*", "literal", allowed_read)?;
     }
+    emit_network_rules(&mut profile, spec)?;
+    Ok(profile)
+}
+
+fn emit_write_rules(
+    profile: &mut String,
+    spec: &SandboxSpec,
+    home: &Path,
+    canon_wd: &Path,
+) -> io::Result<()> {
+    // Deny ancestors of workdir (e.g. state_dir holding an active tx clone) first,
+    // so only the active workdir (minus .git and protected paths below) is writable.
+    let mut post_denies = Vec::new();
+    for denied in &spec.deny_write_paths {
+        let canon_d = canonicalize_existing_ancestor(denied);
+        if canon_wd != canon_d && canon_wd.starts_with(&canon_d) {
+            push_rule(profile, "deny file-write*", "subpath", denied)?;
+        } else {
+            post_denies.push(denied);
+        }
+    }
+    if spec.capabilities.capabilities.fs_write {
+        if spec.allowed_paths.is_empty() {
+            let allowed = validate_writable_allowed_path(spec, canon_wd, &spec.workdir)?;
+            push_exact_rule(profile, "allow file-write*", "subpath", &allowed)?;
+        } else {
+            for allowed in &spec.allowed_paths {
+                let canon_allowed = validate_writable_allowed_path(spec, canon_wd, allowed)?;
+                push_exact_rule(profile, "allow file-write*", "subpath", &canon_allowed)?;
+            }
+        }
+    }
+    if let Some(temp_dir) = &spec.temp_dir {
+        push_rule(profile, "allow file-write*", "subpath", temp_dir)?;
+    }
+    // Seatbelt evaluates matching rules in order with last-match precedence.
+    for protected in &spec.protected_paths {
+        push_rule(profile, "deny file-write*", "subpath", protected)?;
+    }
+    for denied in post_denies {
+        push_rule(profile, "deny file-write*", "subpath", denied)?;
+    }
+    let gemini = home.join(".gemini");
+    push_rule(profile, "deny file-write*", "subpath", &gemini)?;
+    if let Some(parent) = spec.receipt_key_path.parent() {
+        let canon_parent = canonicalize_existing_ancestor(parent);
+        if canon_parent == canon_wd {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "receipt key parent directory must not equal sandbox workdir",
+            ));
+        }
+        if canon_parent != Path::new("/") {
+            push_rule(profile, "deny file-write*", "subpath", parent)?;
+        }
+    }
+    push_rule(
+        profile,
+        "deny file-write*",
+        "literal",
+        &spec.receipt_key_path,
+    )?;
+    Ok(())
+}
+
+fn emit_network_rules(profile: &mut String, spec: &SandboxSpec) -> io::Result<()> {
     profile.push_str("(deny network-outbound (remote unix-socket))\n");
     for socket in [
         "/private/var/run/mDNSResponder",
@@ -350,7 +365,7 @@ pub(crate) fn render_seatbelt_profile_with_home_and_codex(
     if !spec.capabilities.capabilities.network {
         profile.push_str("(deny network-outbound)\n(deny network-inbound)\n");
     }
-    Ok(profile)
+    Ok(())
 }
 
 pub struct SandboxGuard {

@@ -476,6 +476,20 @@ fn evaluate_stop_readonly(ctx: &HookContext<'_>, managed: bool) -> Option<&'stat
     }
 }
 
+fn record_post(ctx: &HookContext<'_>, s: &mut SessionState, events: &[LedgerEvent]) {
+    if !ctx.call.tool_id.is_empty() {
+        if s.completed_tool_calls.contains(&ctx.call.tool_id) {
+            return;
+        }
+        s.completed_tool_calls.push(ctx.call.tool_id.clone());
+    }
+    let success = !failed(ctx.payload);
+    ctx.call.record(s, ctx.cfg);
+    sync_workers(s, events, now(), ctx.cfg);
+    ctx.call.record_checks(s, success);
+    reconcile_audit_workdirs(s, ctx.cfg);
+}
+
 fn handle_post_or_stop(
     event: HookEvent,
     host: Host,
@@ -500,17 +514,7 @@ fn handle_post_or_stop(
         s.conversation_id = ctx.id.into();
         let events = read_events(ctx.dir).unwrap_or_default();
         if event == HookEvent::PostToolUse {
-            if !ctx.call.tool_id.is_empty() {
-                if s.completed_tool_calls.contains(&ctx.call.tool_id) {
-                    return Ok(json!({}));
-                }
-                s.completed_tool_calls.push(ctx.call.tool_id.clone());
-            }
-            let success = !failed(ctx.payload);
-            ctx.call.record(s, ctx.cfg);
-            sync_workers(s, &events, now(), ctx.cfg);
-            ctx.call.record_checks(s, success);
-            reconcile_audit_workdirs(s, ctx.cfg);
+            record_post(ctx, s, &events);
             return Ok(json!({}));
         }
         sync_workers(s, &events, now(), ctx.cfg);
@@ -779,20 +783,11 @@ fn check_pre_invocation_guards(
     None
 }
 
-fn handle_hook_with_modes(
-    event: HookEvent,
-    host: Host,
-    payload: &Value,
-    cfg: &ChainHomeConfig,
+fn guarded_config<'a>(
+    cfg: &'a ChainHomeConfig,
     global: &ChainHomeConfig,
     dir: &Path,
-    load_modes: impl FnOnce() -> io::Result<SessionModes>,
-) -> io::Result<Value> {
-    let host = host.detect(payload);
-    let base = workspace(payload);
-    if event == HookEvent::Stop && payload["fullyIdle"] == false {
-        return Ok(host.decision(event, None));
-    }
+) -> std::borrow::Cow<'a, ChainHomeConfig> {
     // Apply the same global boundaries to shell inspection and every write target,
     // and always protect Chain Home's own config, state, and receipt key paths.
     let mut guarded = std::borrow::Cow::Borrowed(cfg);
@@ -835,6 +830,24 @@ fn handle_hook_with_modes(
             }
         }
     }
+    guarded
+}
+
+fn handle_hook_with_modes(
+    event: HookEvent,
+    host: Host,
+    payload: &Value,
+    cfg: &ChainHomeConfig,
+    global: &ChainHomeConfig,
+    dir: &Path,
+    load_modes: impl FnOnce() -> io::Result<SessionModes>,
+) -> io::Result<Value> {
+    let host = host.detect(payload);
+    let base = workspace(payload);
+    if event == HookEvent::Stop && payload["fullyIdle"] == false {
+        return Ok(host.decision(event, None));
+    }
+    let guarded = guarded_config(cfg, global, dir);
     let cfg = guarded.as_ref();
     let id = session_id(payload);
     let model = field(payload, &["model"]).unwrap_or("");

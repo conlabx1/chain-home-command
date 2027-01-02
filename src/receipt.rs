@@ -251,14 +251,7 @@ fn ensure_private_parent(parent: &Path) -> io::Result<()> {
         }
         return Ok(());
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(parent)
+    crate::fs_util::ensure_private_dir(parent)
 }
 
 pub fn ensure_or_load_key(key_path: &Path) -> io::Result<[u8; KEY_LEN]> {
@@ -505,9 +498,6 @@ pub fn save_signed_receipt<T: Serialize>(
 ) -> io::Result<SignedReceipt<T>> {
     let key = ensure_or_load_key(key_path)?;
     let receipt = sign_receipt(kind, payload, now(), &key)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
     crate::ledger::atomic_json(path, &receipt)?;
     Ok(receipt)
 }

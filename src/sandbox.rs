@@ -454,60 +454,70 @@ fn deny_active_provider_history(
     }
 }
 
-pub(crate) fn default_deny_read_paths_with_env(
+const SENSITIVE_HOME_PATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".git-credentials",
+    ".config/git/credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".npmrc",
+    ".pypirc",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/stripe",
+    ".shared-memory",
+    "Library/Keychains",
+    "Documents/passwords.txt",
+    ".local/libexec/chain-home",
+    "Library/LaunchAgents",
+];
+const GEMINI_SENSITIVE_ENTRIES: &[&str] = &[
+    "oauth_creds.json",
+    "google_accounts.json",
+    "settings.json",
+    "installation_id",
+    "antigravity",
+    "tmp",
+    "sessions",
+    "history",
+];
+const AGY_SENSITIVE_ENTRIES: &[&str] = &[
+    "credentials.json",
+    "oauth_creds.json",
+    "settings.json",
+    "config.json",
+    "auth.json",
+    "sessions",
+];
+
+fn deny_inactive_providers(
+    deny_read_paths: &mut Vec<PathBuf>,
     home: &Path,
-    state_dir: &Path,
-    exec_dir: &Path,
-    engine_name: Option<&str>,
-    pool: Option<&str>,
-    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Vec<PathBuf> {
-    let canon_exec_dir = resolve_path(&exec_dir.to_string_lossy(), None);
-    let mut deny_read_paths = Vec::new();
+    canon_exec_dir: &Path,
+    (allow_claude, allow_codex, allow_gemini): (bool, bool, bool),
+    env_path: impl Fn(&str) -> Option<PathBuf> + Copy,
+    xdg_config: Option<&Path>,
+) {
     let push_if_outside = |list: &mut Vec<PathBuf>, candidate| {
-        push_denied_if_outside(list, &canon_exec_dir, candidate)
+        push_denied_if_outside(list, canon_exec_dir, candidate)
     };
-    const SENSITIVE_HOME_PATHS: &[&str] = &[
-        ".ssh",
-        ".aws",
-        ".gnupg",
-        ".kube",
-        ".docker",
-        ".netrc",
-        ".git-credentials",
-        ".config/git/credentials",
-        ".cargo/credentials",
-        ".cargo/credentials.toml",
-        ".npmrc",
-        ".pypirc",
-        ".config/gh",
-        ".config/gcloud",
-        ".config/stripe",
-        ".shared-memory",
-        "Library/Keychains",
-        "Documents/passwords.txt",
-        ".local/libexec/chain-home",
-        "Library/LaunchAgents",
-    ];
-    for rel in SENSITIVE_HOME_PATHS {
-        push_if_outside(&mut deny_read_paths, home.join(rel));
-    }
-    deny_state_dir_paths(&mut deny_read_paths, state_dir, &canon_exec_dir);
-    let active_providers = classify_provider(engine_name, pool);
-    let (allow_claude, allow_codex, allow_gemini) = active_providers;
-    let env_path = |key: &str| get_env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     if !allow_claude {
-        push_if_outside(&mut deny_read_paths, home.join(".claude.json"));
+        push_if_outside(deny_read_paths, home.join(".claude.json"));
     }
     let mut push_provider_dir = |dir: PathBuf, files: &[&str]| {
-        let (resolved, outside) = push_if_outside(&mut deny_read_paths, dir);
+        let (resolved, outside) = push_if_outside(deny_read_paths, dir);
         for (idx, file) in files.iter().enumerate() {
             let entry = resolved.join(file);
             let entry_resolved = resolve_path(&entry.to_string_lossy(), None);
             // When the directory is denied, keep the primary credential and escaping
             // symlink targets explicit. Other entries need no extra bwrap tmpfs stubs.
             if !outside || idx == 0 || !is_path_equal_or_inside(&entry_resolved, &resolved) {
-                push_if_outside(&mut deny_read_paths, entry);
+                push_if_outside(deny_read_paths, entry);
             }
         }
     };
@@ -535,34 +545,45 @@ pub(crate) fn default_deny_read_paths_with_env(
         let entries = [&["auth.json", "config.toml"][..], CODEX_HISTORY_ENTRIES].concat();
         deny_provider(CODEX_DIR_KEYS, ".codex", &entries);
     }
-    const GEMINI_SENSITIVE_ENTRIES: &[&str] = &[
-        "oauth_creds.json",
-        "google_accounts.json",
-        "settings.json",
-        "installation_id",
-        "antigravity",
-        "tmp",
-        "sessions",
-        "history",
-    ];
-    const AGY_SENSITIVE_ENTRIES: &[&str] = &[
-        "credentials.json",
-        "oauth_creds.json",
-        "settings.json",
-        "config.json",
-        "auth.json",
-        "sessions",
-    ];
-    let xdg_config = env_path("XDG_CONFIG_HOME");
     if !allow_gemini {
         push_provider_dir(home.join(".gemini"), GEMINI_SENSITIVE_ENTRIES);
         push_provider_dir(home.join(".config/antigravity"), AGY_SENSITIVE_ENTRIES);
         push_provider_dir(home.join(".config/agy"), AGY_SENSITIVE_ENTRIES);
-        if let Some(dir) = &xdg_config {
+        if let Some(dir) = xdg_config {
             push_provider_dir(dir.join("antigravity"), AGY_SENSITIVE_ENTRIES);
             push_provider_dir(dir.join("agy"), AGY_SENSITIVE_ENTRIES);
         }
     }
+}
+
+pub(crate) fn default_deny_read_paths_with_env(
+    home: &Path,
+    state_dir: &Path,
+    exec_dir: &Path,
+    engine_name: Option<&str>,
+    pool: Option<&str>,
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let canon_exec_dir = resolve_path(&exec_dir.to_string_lossy(), None);
+    let mut deny_read_paths = Vec::new();
+    let push_if_outside = |list: &mut Vec<PathBuf>, candidate| {
+        push_denied_if_outside(list, &canon_exec_dir, candidate)
+    };
+    for rel in SENSITIVE_HOME_PATHS {
+        push_if_outside(&mut deny_read_paths, home.join(rel));
+    }
+    deny_state_dir_paths(&mut deny_read_paths, state_dir, &canon_exec_dir);
+    let active_providers = classify_provider(engine_name, pool);
+    let env_path = |key: &str| get_env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let xdg_config = env_path("XDG_CONFIG_HOME");
+    deny_inactive_providers(
+        &mut deny_read_paths,
+        home,
+        &canon_exec_dir,
+        active_providers,
+        env_path,
+        xdg_config.as_deref(),
+    );
     deny_active_provider_history(
         &mut deny_read_paths,
         home,

@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::File,
     io,
     path::{Path, PathBuf},
 };
@@ -88,7 +88,7 @@ pub fn update_session<T>(
 ) -> io::Result<T> {
     let sessions = dir.join("sessions");
     let path = record_path(&sessions, id)?;
-    fs::create_dir_all(&sessions)?;
+    crate::fs_util::ensure_private_dir(&sessions)?;
     with_lock(&path.with_extension("lock"), || {
         let mut state = match File::open(&path) {
             Ok(file) => serde_json::from_reader(file)?,

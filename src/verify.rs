@@ -9,8 +9,13 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 use trust::ProofRules;
+
+fn built_in_regex(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap_or_else(|e| panic!("invalid built-in pattern: {e}"))
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum VerifyTool {
@@ -220,7 +225,7 @@ fn tla_checks(root: &Path, checks: &mut Vec<Check>) -> io::Result<()> {
         4,
         "",
     )?;
-    let suffix = Regex::new(r"(?i)_?(bug|sanity)$").map_err(io::Error::other)?;
+    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| built_in_regex(r"(?i)_?(bug|sanity)$"));
     for cfg in all
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "cfg"))
@@ -229,7 +234,7 @@ fn tla_checks(root: &Path, checks: &mut Vec<Check>) -> io::Result<()> {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::other("invalid TLC configuration name"))?;
-        let base = suffix.replace(stem, "");
+        let base = SUFFIX.replace(stem, "");
         let has_base = !base.is_empty();
         let exact = cfg.with_extension("tla");
         let stripped = cfg.with_file_name(format!("{base}.tla"));
@@ -297,13 +302,13 @@ fn tlc(root: &Path, cfg: &Path, model: &Path, check: Check) -> io::Result<Check>
 }
 
 fn kani_check(root: &Path, rules: &ProofRules) -> io::Result<Option<Check>> {
-    let attr =
-        Regex::new(r"^\s*#\s*\[\s*kani::(proof|requires|ensures)\b").map_err(io::Error::other)?;
+    static ATTR: LazyLock<Regex> =
+        LazyLock::new(|| built_in_regex(r"^\s*#\s*\[\s*kani::(proof|requires|ensures)\b"));
     let mut found = false;
     let check = Check::new("kani", ".".into());
     for path in files(root, &["src", "tests"], usize::MAX, "rs")? {
         let code = fs::read_to_string(&path)?;
-        if !code.lines().any(|line| attr.is_match(line)) {
+        if !code.lines().any(|line| ATTR.is_match(line)) {
             continue;
         }
         found = true;

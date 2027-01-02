@@ -234,16 +234,13 @@ fn check_bug_fix_gate(
     Ok(())
 }
 
-pub fn evaluate_automerge(
-    dir: &Path,
+fn audit_options(
+    root: Option<&Path>,
     options: &DiffOptions,
-    config: &ChainHomeConfig,
-) -> io::Result<AutoMergeResult> {
-    let resolved_dir = resolve_path(&dir.to_string_lossy(), None);
-    let root = find_git_root(&resolved_dir);
+) -> io::Result<(DiffOptions, Option<String>)> {
     let mut base_block_reason: Option<String> = None;
     let effective_options = if !options.cached {
-        if let Some(repo_root) = root.as_deref() {
+        if let Some(repo_root) = root {
             match crate::pipeline::resolve_effective_base(repo_root, options.base_ref.as_deref())? {
                 crate::pipeline::EffectiveBase::Ref(base_ref) => DiffOptions {
                     base_ref: Some(base_ref),
@@ -271,26 +268,36 @@ pub fn evaluate_automerge(
     } else {
         options.clone()
     };
-    let mut owned_cfg;
-    let effective_config = if let (Some(repo_root), Some(_)) =
-        (root.as_deref(), effective_options.base_ref.as_deref())
-    {
-        if !effective_options.cached {
-            if let Some(base_toml) =
-                crate::static_audit::repo_toml_at(repo_root, &effective_options)?
-            {
-                owned_cfg = config.clone();
-                crate::config::merge_repo_toml(&mut owned_cfg, repo_root, &base_toml)?;
-                &owned_cfg
-            } else {
-                config
-            }
-        } else {
-            config
-        }
-    } else {
-        config
+    Ok((effective_options, base_block_reason))
+}
+
+fn audit_config<'a>(
+    root: Option<&Path>,
+    options: &DiffOptions,
+    config: &'a ChainHomeConfig,
+) -> io::Result<std::borrow::Cow<'a, ChainHomeConfig>> {
+    use std::borrow::Cow;
+    let Some(root) = root.filter(|_| !options.cached && options.base_ref.is_some()) else {
+        return Ok(Cow::Borrowed(config));
     };
+    let Some(toml) = crate::static_audit::repo_toml_at(root, options)? else {
+        return Ok(Cow::Borrowed(config));
+    };
+    let mut cfg = config.clone();
+    crate::config::merge_repo_toml(&mut cfg, root, &toml)?;
+    Ok(Cow::Owned(cfg))
+}
+
+pub fn evaluate_automerge(
+    dir: &Path,
+    options: &DiffOptions,
+    config: &ChainHomeConfig,
+) -> io::Result<AutoMergeResult> {
+    let resolved_dir = resolve_path(&dir.to_string_lossy(), None);
+    let root = find_git_root(&resolved_dir);
+    let (effective_options, base_block_reason) = audit_options(root.as_deref(), options)?;
+    let cfg = audit_config(root.as_deref(), &effective_options, config)?;
+    let effective_config = cfg.as_ref();
     let changes = changes(dir, &effective_options)?;
     let audit = audit_changes(&changes, &effective_config.static_audit)?;
     let rules = &effective_config.automerge;

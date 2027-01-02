@@ -416,7 +416,7 @@ fn update(
     now: i64,
     change: impl FnOnce(&mut BoostStore) -> io::Result<()>,
 ) -> io::Result<Vec<RuntimeBoost>> {
-    fs::create_dir_all(state_dir)?;
+    crate::fs_util::ensure_private_dir(state_dir)?;
     ledger::with_lock(&state_dir.join("boosts.lock"), || {
         let mut store = BoostStore::load(state_dir, now)?;
         change(&mut store)?;
